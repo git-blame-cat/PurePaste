@@ -5,447 +5,400 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-// EventRecord 表示 Hub 持久化的单条加密同步事件。
+const ProtocolVersion = 2
+
+var (
+	ErrSenderSeqConflict = errors.New("sender sequence conflicts with a committed event")
+	ErrEventIDConflict   = errors.New("event id conflicts with a committed event")
+	ErrDeviceRevoked     = errors.New("device is revoked")
+	ErrDeviceNotFound    = errors.New("device not found")
+	ErrKeyEpochMismatch  = errors.New("key epoch mismatch")
+	ErrBlobNotFound      = errors.New("blob not found")
+	ErrBlobNotFrozen     = errors.New("blob is not frozen")
+	ErrBlobFrozen        = errors.New("blob is frozen")
+	ErrBlobBusy          = errors.New("blob has an active transfer")
+	ErrChunkConflict     = errors.New("chunk conflicts with verified chunk")
+	ErrChunkLength       = errors.New("chunk length mismatch")
+	ErrChunkSHA256       = errors.New("chunk sha256 mismatch")
+	ErrQuotaExceeded     = errors.New("storage quota exceeded")
+	ErrManifestMismatch  = errors.New("blob manifest mismatch")
+	ErrEventsAdvanced    = errors.New("events advanced")
+)
+
 type EventRecord struct {
-	Seq        int64  `json:"seq"`
-	SpaceID    string `json:"space_id"`
-	SyncKey    string `json:"sync_key"`
-	OpType     string `json:"op_type"`
+	ProtocolVersion int    `json:"protocol_version"`
+	CryptoProfile   int    `json:"crypto_profile"`
+	EventID         string `json:"event_id"`
+	SpaceID         string `json:"space_id"`
+	KeyEpoch        int    `json:"key_epoch"`
+	SenderDeviceID  string `json:"sender_device_id"`
+	SenderSeq       int64  `json:"sender_seq"`
+	SyncKey         string `json:"sync_key"`
+	OpType          string `json:"op_type"`
+	SourceRevision  string `json:"source_revision"`
+	CreatedAt       string `json:"created_at"`
+	Envelope        string `json:"envelope"`
+	EnvelopeSHA256  string `json:"envelope_sha256"`
+}
+
+type StoredEvent struct {
+	HubSeq      int64       `json:"hub_seq"`
+	Record      EventRecord `json:"record"`
+	CommittedAt string      `json:"-"`
+}
+
+type EventAck struct {
+	ProtocolVersion int    `json:"protocol_version"`
+	EventID         string `json:"event_id"`
+	SenderDeviceID  string `json:"sender_device_id"`
+	SenderSeq       int64  `json:"sender_seq"`
+	SyncKey         string `json:"sync_key"`
+	SourceRevision  string `json:"source_revision"`
+	Route           string `json:"route"`
+	Status          string `json:"status"`
+	CommittedAt     string `json:"committed_at"`
+	HubSeq          *int64 `json:"hub_seq,omitempty"`
+	PeerDeviceID    string `json:"peer_device_id,omitempty"`
+}
+
+type Device struct {
 	DeviceID   string `json:"device_id"`
-	Envelope   string `json:"envelope"`
-	CreatedAt  string `json:"created_at"`
+	DeviceName string `json:"device_name"`
+	Platform   string `json:"platform"`
+	AppVersion string `json:"app_version"`
+	LastSeenAt string `json:"last_seen_at"`
 }
 
-// BlobMeta 描述一个分块大文件在 Hub 上的元数据与状态。
-type BlobMeta struct {
-	SpaceID     string
-	BlobID      string
-	TotalBytes  int64
-	TotalChunks int
-	Completed   bool
-	LastAccess  time.Time
+type RecordSummary struct {
+	Seq       int64  `json:"seq"`
+	SyncKey   string `json:"sync_key"`
+	OpType    string `json:"op_type"`
+	DeviceID  string `json:"device_id"`
+	KeyEpoch  int    `json:"key_epoch"`
+	Envelope  string `json:"envelope"`
+	CreatedAt string `json:"created_at"`
 }
 
-// Store 封装 Hub 的 SQLite 元数据与磁盘密文分块存储。
+type HubStats struct {
+	UsedBytes    int64  `json:"used_bytes"`
+	EventCount   int64  `json:"event_count"`
+	BlobCount    int64  `json:"blob_count"`
+	OldestEvent  string `json:"oldest_event_at,omitempty"`
+	StagingBlobs int64  `json:"staging_blob_count"`
+	FrozenBlobs  int64  `json:"frozen_blob_count"`
+}
+
 type Store struct {
 	db      *sql.DB
 	dataDir string
+
+	quotaMu       sync.Mutex
+	coordMu       sync.Mutex
+	blobs         map[string]*blobCoord
+	icons         map[string]*sync.Mutex
+	leases        map[string]int
+	activeUploads map[string]int
 }
 
-// Open 初始化 Hub 数据目录、SQLite 数据库与表结构。
 func Open(dataDir string) (*Store, error) {
-	for _, sub := range []string{"", "blobs", "icons"} {
+	absoluteDataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve data directory: %w", err)
+	}
+	dataDir = absoluteDataDir
+	for _, sub := range []string{"", "blobs-v2", "icons-v2", "trash-v2"} {
 		if err := os.MkdirAll(filepath.Join(dataDir, sub), 0o700); err != nil {
-			return nil, fmt.Errorf("create data dir: %w", err)
+			return nil, fmt.Errorf("create data directory: %w", err)
 		}
 	}
-
-	dbPath := filepath.Join(dataDir, "hub.db")
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)", filepath.Join(dataDir, "hub.db"))
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-
-	s := &Store{db: db, dataDir: dataDir}
+	s := &Store{
+		db: db, dataDir: dataDir,
+		blobs: make(map[string]*blobCoord), icons: make(map[string]*sync.Mutex), leases: make(map[string]int), activeUploads: make(map[string]int),
+	}
 	if err := s.migrate(); err != nil {
-		_ = db.Close()
-		return nil, err
+		return nil, errors.Join(err, db.Close())
+	}
+	if err := s.recoverStorage(); err != nil {
+		return nil, errors.Join(fmt.Errorf("recover interrupted blob cleanup: %w", err), db.Close())
 	}
 	return s, nil
 }
 
-func (s *Store) Close() error {
-	return s.db.Close()
-}
+func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) migrate() error {
+	// Suite v1 rows do not contain enough authenticated metadata to be converted.
+	// Dedicated v2 tables preserve them without exposing them through v2 routes.
 	const ddl = `
-CREATE TABLE IF NOT EXISTS events (
-    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
-    space_id    TEXT NOT NULL,
-    event_id    TEXT NOT NULL,
-    sync_key    TEXT NOT NULL,
-    op_type     TEXT NOT NULL,
-    device_id   TEXT NOT NULL,
-    envelope    TEXT NOT NULL,
-    created_at  TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS hub_space_meta_v2 (
+    space_id TEXT PRIMARY KEY,
+    key_epoch INTEGER NOT NULL CHECK(key_epoch >= 1),
+    latest_seq INTEGER NOT NULL DEFAULT 0 CHECK(latest_seq >= 0),
+    min_available_seq INTEGER NOT NULL DEFAULT 0 CHECK(min_available_seq >= 0),
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hub_events_v2 (
+    space_id TEXT NOT NULL,
+    hub_seq INTEGER NOT NULL CHECK(hub_seq >= 1),
+    protocol_version INTEGER NOT NULL CHECK(protocol_version = 2),
+    crypto_profile INTEGER NOT NULL CHECK(crypto_profile = 1),
+    event_id TEXT NOT NULL,
+    key_epoch INTEGER NOT NULL CHECK(key_epoch >= 1),
+    sender_device_id TEXT NOT NULL,
+    sender_seq INTEGER NOT NULL CHECK(sender_seq >= 1),
+    sync_key TEXT NOT NULL,
+    op_type TEXT NOT NULL,
+    source_revision TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    envelope TEXT NOT NULL,
+    envelope_sha256 TEXT NOT NULL,
+    committed_at TEXT NOT NULL,
+    PRIMARY KEY(space_id, hub_seq),
+    UNIQUE(space_id, sender_device_id, sender_seq),
     UNIQUE(space_id, event_id)
 );
-CREATE INDEX IF NOT EXISTS idx_events_space_seq ON events(space_id, seq);
-
-CREATE TABLE IF NOT EXISTS blobs (
-    space_id       TEXT NOT NULL,
-    blob_id        TEXT NOT NULL,
-    total_bytes    INTEGER NOT NULL DEFAULT 0,
-    total_chunks   INTEGER NOT NULL DEFAULT 0,
-    completed      INTEGER NOT NULL DEFAULT 0,
-    created_at     TEXT NOT NULL,
+CREATE INDEX IF NOT EXISTS idx_hub_events_v2_space_created ON hub_events_v2(space_id, committed_at);
+CREATE TABLE IF NOT EXISTS hub_event_receipts_v2 (
+    space_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    sender_seq INTEGER NOT NULL,
+    key_epoch INTEGER NOT NULL,
+    event_id TEXT NOT NULL,
+    envelope_sha256 TEXT NOT NULL,
+    sync_key TEXT NOT NULL,
+    source_revision TEXT NOT NULL,
+    hub_seq INTEGER NOT NULL,
+    committed_at TEXT NOT NULL,
+    PRIMARY KEY(space_id, sender_device_id, sender_seq),
+    UNIQUE(space_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS hub_apply_acks_v2 (
+    space_id TEXT NOT NULL,
+    hub_seq INTEGER NOT NULL,
+    peer_device_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    sender_seq INTEGER NOT NULL,
+    sync_key TEXT NOT NULL,
+    source_revision TEXT NOT NULL,
+    committed_at TEXT NOT NULL,
+    PRIMARY KEY(space_id, hub_seq, peer_device_id)
+);
+CREATE TABLE IF NOT EXISTS hub_devices_v2 (
+    space_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    device_name TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT '',
+    app_version TEXT NOT NULL DEFAULT '',
+    key_epoch INTEGER NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    revoked_at TEXT,
+    PRIMARY KEY(space_id, device_id)
+);
+CREATE TABLE IF NOT EXISTS hub_blobs_v2 (
+    space_id TEXT NOT NULL,
+    blob_id TEXT NOT NULL,
+    key_epoch INTEGER NOT NULL,
+    chunk_count INTEGER NOT NULL CHECK(chunk_count >= 1),
+    ciphertext_total_bytes INTEGER NOT NULL DEFAULT 0 CHECK(ciphertext_total_bytes >= 0),
+    manifest_sha256 TEXT,
+    frozen INTEGER NOT NULL DEFAULT 0 CHECK(frozen IN (0,1)),
+    created_at TEXT NOT NULL,
     last_access_at TEXT NOT NULL,
     PRIMARY KEY(space_id, blob_id)
 );
-CREATE INDEX IF NOT EXISTS idx_blobs_lru ON blobs(completed, last_access_at);
-
-CREATE TABLE IF NOT EXISTS space_meta (
-    space_id          TEXT PRIMARY KEY,
-    min_available_seq INTEGER NOT NULL DEFAULT 0,
-    updated_at        TEXT NOT NULL
+CREATE INDEX IF NOT EXISTS idx_hub_blobs_v2_lru ON hub_blobs_v2(last_access_at);
+CREATE TABLE IF NOT EXISTS hub_blob_chunks_v2 (
+    space_id TEXT NOT NULL,
+    blob_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL CHECK(chunk_index >= 0),
+    chunk_length INTEGER NOT NULL CHECK(chunk_length > 0),
+    chunk_sha256 TEXT NOT NULL,
+    verified_at TEXT NOT NULL,
+    PRIMARY KEY(space_id, blob_id, chunk_index),
+    FOREIGN KEY(space_id, blob_id) REFERENCES hub_blobs_v2(space_id, blob_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS hub_app_icons_v2 (
+    space_id TEXT NOT NULL,
+    icon_hash TEXT NOT NULL,
+    ciphertext_sha256 TEXT NOT NULL,
+    byte_length INTEGER NOT NULL CHECK(byte_length > 0),
+    created_at TEXT NOT NULL,
+    last_access_at TEXT NOT NULL,
+    PRIMARY KEY(space_id, icon_hash)
+);
+CREATE TABLE IF NOT EXISTS hub_upload_reservations_v2 (
+    reservation_id TEXT PRIMARY KEY,
+    resource_kind TEXT NOT NULL CHECK(resource_kind IN ('chunk','icon')),
+    space_id TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    expected_bytes INTEGER NOT NULL CHECK(expected_bytes > 0),
+    expected_sha256 TEXT NOT NULL,
+    temp_path TEXT NOT NULL,
+    final_path TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('reserved','verified')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(resource_kind,space_id,resource_id,chunk_index)
+);
+CREATE TABLE IF NOT EXISTS hub_trash_v2 (
+    trash_path TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL,
+    blob_id TEXT NOT NULL,
+    byte_length INTEGER NOT NULL CHECK(byte_length >= 0),
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hub_space_file_ops_v2 (
+    space_id TEXT PRIMARY KEY,
+    operation TEXT NOT NULL,
+    started_at TEXT NOT NULL
 );
 `
-	_, err := s.db.Exec(ddl)
-	return err
-}
-
-// AppendEvent 幂等追加一条加密事件，返回该空间单调递增的全局序号。
-func (s *Store) AppendEvent(ctx context.Context, spaceID, eventID, syncKey, opType, deviceID, envelope string) (EventRecord, bool, error) {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.ExecContext(ctx,
-		`INSERT OR IGNORE INTO events (space_id, event_id, sync_key, op_type, device_id, envelope, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		spaceID, eventID, syncKey, opType, deviceID, envelope, now,
-	)
-	if err != nil {
-		return EventRecord{}, false, err
-	}
-	rows, _ := res.RowsAffected()
-	if rows > 0 {
-		seq, _ := res.LastInsertId()
-		return EventRecord{
-			Seq:       seq,
-			SpaceID:   spaceID,
-			SyncKey:   syncKey,
-			OpType:    opType,
-			DeviceID:  deviceID,
-			Envelope:  envelope,
-			CreatedAt: now,
-		}, true, nil
-	}
-
-	var rec EventRecord
-	err = s.db.QueryRowContext(ctx,
-		`SELECT seq, space_id, sync_key, op_type, device_id, envelope, created_at
-		 FROM events WHERE space_id = ? AND event_id = ?`,
-		spaceID, eventID,
-	).Scan(&rec.Seq, &rec.SpaceID, &rec.SyncKey, &rec.OpType, &rec.DeviceID, &rec.Envelope, &rec.CreatedAt)
-	return rec, false, err
-}
-
-// SequenceRange 返回空间的最新序号与最小可用序号。
-func (s *Store) SequenceRange(ctx context.Context, spaceID string) (latestSeq int64, minAvailableSeq int64, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events WHERE space_id = ?`, spaceID).Scan(&latestSeq)
-	if err != nil {
-		return 0, 0, err
-	}
-	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(min_available_seq, 0) FROM space_meta WHERE space_id = ?`, spaceID).Scan(&minAvailableSeq)
-	if errors.Is(err, sql.ErrNoRows) {
-		minAvailableSeq = 0
-		err = nil
-	}
-	return latestSeq, minAvailableSeq, err
-}
-
-// ListEventsAfter 按游标分页拉取事件。
-func (s *Store) ListEventsAfter(ctx context.Context, spaceID string, afterSeq int64, limit int) ([]EventRecord, int64, bool, int64, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 100
-	}
-	_, minAvail, err := s.SequenceRange(ctx, spaceID)
-	if err != nil {
-		return nil, afterSeq, false, 0, err
-	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT seq, space_id, sync_key, op_type, device_id, envelope, created_at
-		 FROM events WHERE space_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
-		spaceID, afterSeq, limit+1,
-	)
-	if err != nil {
-		return nil, afterSeq, false, minAvail, err
-	}
-	defer rows.Close()
-
-	items := make([]EventRecord, 0, limit)
-	for rows.Next() {
-		var rec EventRecord
-		if err := rows.Scan(&rec.Seq, &rec.SpaceID, &rec.SyncKey, &rec.OpType, &rec.DeviceID, &rec.Envelope, &rec.CreatedAt); err != nil {
-			return nil, afterSeq, false, minAvail, err
-		}
-		items = append(items, rec)
-	}
-	hasMore := len(items) > limit
-	if hasMore {
-		items = items[:limit]
-	}
-	nextSeq := afterSeq
-	if len(items) > 0 {
-		nextSeq = items[len(items)-1].Seq
-	}
-	return items, nextSeq, hasMore, minAvail, rows.Err()
-}
-
-func (s *Store) blobDir(spaceID, blobID string) string {
-	return filepath.Join(s.dataDir, "blobs", sanitizeSegment(spaceID), sanitizeSegment(blobID))
-}
-
-func (s *Store) chunkPath(spaceID, blobID string, index int) string {
-	return filepath.Join(s.blobDir(spaceID, blobID), fmt.Sprintf("%06d.chunk", index))
-}
-
-// BlobStatus 返回 Blob 是否已完整存在以及已上传的分块区间压缩串（如 "0-15,18"）。
-func (s *Store) BlobStatus(ctx context.Context, spaceID, blobID string) (exists bool, completed bool, ranges string, err error) {
-	var done int
-	err = s.db.QueryRowContext(ctx,
-		`SELECT completed FROM blobs WHERE space_id = ? AND blob_id = ?`,
-		spaceID, blobID,
-	).Scan(&done)
-	if err == nil && done == 1 {
-		_, _ = s.db.ExecContext(ctx, `UPDATE blobs SET last_access_at = ? WHERE space_id = ? AND blob_id = ?`,
-			time.Now().UTC().Format(time.RFC3339Nano), spaceID, blobID)
-		return true, true, "", nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, false, "", err
-	}
-
-	entries, readErr := os.ReadDir(s.blobDir(spaceID, blobID))
-	if errors.Is(readErr, os.ErrNotExist) {
-		return false, false, "", nil
-	}
-	if readErr != nil {
-		return false, false, "", readErr
-	}
-	indices := make([]int, 0, len(entries))
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasSuffix(name, ".chunk") {
-			continue
-		}
-		idx, parseErr := strconv.Atoi(strings.TrimSuffix(name, ".chunk"))
-		if parseErr == nil && idx >= 0 {
-			indices = append(indices, idx)
-		}
-	}
-	if len(indices) == 0 {
-		return false, false, "", nil
-	}
-	return true, false, CompressRanges(indices), nil
-}
-
-// PutBlobChunk 流式写入单个加密分块并原子替换落盘。
-func (s *Store) PutBlobChunk(ctx context.Context, spaceID, blobID string, index int, r io.Reader, maxBytes int64) (int64, error) {
-	dir := s.blobDir(spaceID, blobID)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return 0, err
-	}
-	tmpPath := fmt.Sprintf("%s.tmp.%d", s.chunkPath(spaceID, blobID, index), time.Now().UnixNano())
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return 0, err
-	}
-	n, copyErr := io.Copy(f, io.LimitReader(r, maxBytes+1))
-	closeErr := f.Close()
-	if copyErr != nil {
-		_ = os.Remove(tmpPath)
-		return 0, copyErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(tmpPath)
-		return 0, closeErr
-	}
-	if n > maxBytes {
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("chunk exceeds limit %d bytes", maxBytes)
-	}
-	if err := os.Rename(tmpPath, s.chunkPath(spaceID, blobID, index)); err != nil {
-		_ = os.Remove(tmpPath)
-		return 0, err
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO blobs (space_id, blob_id, completed, created_at, last_access_at)
-		 VALUES (?, ?, 0, ?, ?)
-		 ON CONFLICT(space_id, blob_id) DO UPDATE SET last_access_at = excluded.last_access_at`,
-		spaceID, blobID, now, now,
-	)
-	return n, err
-}
-
-// CompleteBlob 校验分块完整性并标记 Blob 原子生效。
-func (s *Store) CompleteBlob(ctx context.Context, spaceID, blobID string, totalChunks int, totalBytes int64) error {
-	if totalChunks <= 0 {
-		return errors.New("total_chunks must be positive")
-	}
-	for i := 0; i < totalChunks; i++ {
-		if _, err := os.Stat(s.chunkPath(spaceID, blobID, i)); err != nil {
-			return fmt.Errorf("missing chunk %d", i)
-		}
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO blobs (space_id, blob_id, total_bytes, total_chunks, completed, created_at, last_access_at)
-		 VALUES (?, ?, ?, ?, 1, ?, ?)
-		 ON CONFLICT(space_id, blob_id) DO UPDATE SET
-		   total_bytes = excluded.total_bytes,
-		   total_chunks = excluded.total_chunks,
-		   completed = 1,
-		   last_access_at = excluded.last_access_at`,
-		spaceID, blobID, totalBytes, totalChunks, now, now,
-	)
-	return err
-}
-
-// OpenBlobChunk 打开已存储的密文分块供流式下载。
-func (s *Store) OpenBlobChunk(ctx context.Context, spaceID, blobID string, index int) (*os.File, error) {
-	f, err := os.Open(s.chunkPath(spaceID, blobID, index))
-	if err != nil {
-		return nil, err
-	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE blobs SET last_access_at = ? WHERE space_id = ? AND blob_id = ?`,
-		time.Now().UTC().Format(time.RFC3339Nano), spaceID, blobID)
-	return f, nil
-}
-
-// PutAppIcon 保存加密的来源应用图标（上限 128 KiB）。
-func (s *Store) PutAppIcon(spaceID, iconHash string, data []byte) error {
-	dir := filepath.Join(s.dataDir, "icons", sanitizeSegment(spaceID))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, sanitizeSegment(iconHash)+".enc"), data, 0o600)
-}
-
-// GetAppIcon 读取加密的来源应用图标。
-func (s *Store) GetAppIcon(spaceID, iconHash string) ([]byte, error) {
-	return os.ReadFile(filepath.Join(s.dataDir, "icons", sanitizeSegment(spaceID), sanitizeSegment(iconHash)+".enc"))
-}
-
-// CleanupExpired 执行事件 TTL 清理与 Blob LRU 配额淘汰，并推进 min_available_seq。
-func (s *Store) CleanupExpired(ctx context.Context, maxBlobBytes int64, blobTTLDays, maxEventDays int) error {
-	now := time.Now().UTC()
-	if maxEventDays > 0 {
-		cutoff := now.AddDate(0, 0, -maxEventDays).Format(time.RFC3339Nano)
-		rows, err := s.db.QueryContext(ctx,
-			`SELECT space_id, MAX(seq) FROM events WHERE created_at < ? GROUP BY space_id`, cutoff)
-		if err == nil {
-			type pair struct {
-				space string
-				seq   int64
-			}
-			var updates []pair
-			for rows.Next() {
-				var p pair
-				if rows.Scan(&p.space, &p.seq) == nil {
-					updates = append(updates, p)
-				}
-			}
-			_ = rows.Close()
-			for _, u := range updates {
-				_, _ = s.db.ExecContext(ctx,
-					`INSERT INTO space_meta (space_id, min_available_seq, updated_at) VALUES (?, ?, ?)
-					 ON CONFLICT(space_id) DO UPDATE SET
-					   min_available_seq = MAX(min_available_seq, excluded.min_available_seq),
-					   updated_at = excluded.updated_at`,
-					u.space, u.seq, now.Format(time.RFC3339Nano),
-				)
-			}
-		}
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM events WHERE created_at < ?`, cutoff)
-	}
-
-	if blobTTLDays > 0 {
-		cutoff := now.AddDate(0, 0, -blobTTLDays).Format(time.RFC3339Nano)
-		s.evictBlobsByQuery(ctx, `SELECT space_id, blob_id FROM blobs WHERE last_access_at < ?`, cutoff)
-	}
-
-	if maxBlobBytes > 0 {
-		var used int64
-		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(total_bytes), 0) FROM blobs`).Scan(&used); err == nil && used > maxBlobBytes {
-			target := int64(float64(maxBlobBytes) * 0.85)
-			rows, err := s.db.QueryContext(ctx, `SELECT space_id, blob_id, total_bytes FROM blobs ORDER BY last_access_at ASC`)
-			if err == nil {
-				type victim struct {
-					space, blob string
-					size        int64
-				}
-				var victims []victim
-				for rows.Next() && used > target {
-					var v victim
-					if rows.Scan(&v.space, &v.blob, &v.size) == nil {
-						victims = append(victims, v)
-						used -= v.size
-					}
-				}
-				_ = rows.Close()
-				for _, v := range victims {
-					_ = os.RemoveAll(s.blobDir(v.space, v.blob))
-					_, _ = s.db.ExecContext(ctx, `DELETE FROM blobs WHERE space_id = ? AND blob_id = ?`, v.space, v.blob)
-				}
-			}
-		}
+	if _, err := s.db.Exec(ddl); err != nil {
+		return fmt.Errorf("migrate suite v2 store: %w", err)
 	}
 	return nil
 }
 
-func (s *Store) evictBlobsByQuery(ctx context.Context, query string, args ...any) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+func NowText() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
+
+func (s *Store) EnsureSpaceEpoch(ctx context.Context, spaceID string, epoch int, allowConfiguredAdvance bool) error {
+	now := NowText()
+	result, err := s.db.ExecContext(ctx, `INSERT INTO hub_space_meta_v2(space_id,key_epoch,latest_seq,min_available_seq,updated_at)
+		VALUES(?,?,0,0,?) ON CONFLICT(space_id) DO NOTHING`, spaceID, epoch, now)
 	if err != nil {
-		return
+		return err
 	}
-	type pair struct{ space, blob string }
-	var list []pair
-	for rows.Next() {
-		var p pair
-		if rows.Scan(&p.space, &p.blob) == nil {
-			list = append(list, p)
+	if affected, err := result.RowsAffected(); err != nil {
+		return err
+	} else if affected == 1 {
+		return nil
+	}
+	var current int
+	if err := s.db.QueryRowContext(ctx, `SELECT key_epoch FROM hub_space_meta_v2 WHERE space_id=?`, spaceID).Scan(&current); err != nil {
+		return err
+	}
+	if current != epoch {
+		if allowConfiguredAdvance && epoch > current {
+			result, err := s.db.ExecContext(ctx, `UPDATE hub_space_meta_v2 SET key_epoch=?,updated_at=? WHERE space_id=? AND key_epoch=?`, epoch, NowText(), spaceID, current)
+			if err != nil {
+				return err
+			}
+			if affected, err := result.RowsAffected(); err != nil {
+				return err
+			} else if affected == 1 {
+				return nil
+			}
 		}
+		return ErrKeyEpochMismatch
 	}
-	_ = rows.Close()
-	for _, p := range list {
-		_ = os.RemoveAll(s.blobDir(p.space, p.blob))
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM blobs WHERE space_id = ? AND blob_id = ?`, p.space, p.blob)
-	}
+	return nil
 }
 
-// StorageStats 返回当前空间或全局的密文存储使用统计。
-func (s *Store) StorageStats(ctx context.Context, spaceID string) (eventCount int64, blobCount int64, blobBytes int64, err error) {
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE space_id = ?`, spaceID).Scan(&eventCount)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(total_bytes), 0) FROM blobs WHERE space_id = ? AND completed = 1`, spaceID).Scan(&blobCount, &blobBytes)
-	return eventCount, blobCount, blobBytes, nil
+func (s *Store) SequenceRange(ctx context.Context, spaceID string) (int64, int64, error) {
+	var latest, minimum int64
+	err := s.db.QueryRowContext(ctx, `SELECT latest_seq,min_available_seq FROM hub_space_meta_v2 WHERE space_id=?`, spaceID).Scan(&latest, &minimum)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, nil
+	}
+	return latest, minimum, err
 }
 
-// CompressRanges 将有序或无序分块序号压缩为区间字符串，如 "0-15,18"。
+func (s *Store) StorageStats(ctx context.Context, spaceID string) (HubStats, error) {
+	var stats HubStats
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(committed_at),'') FROM hub_events_v2 WHERE space_id=?`, spaceID).Scan(&stats.EventCount, &stats.OldestEvent); err != nil {
+		return HubStats{}, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(CASE WHEN frozen=0 THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN frozen=1 THEN 1 ELSE 0 END),0) FROM hub_blobs_v2 WHERE space_id=?`, spaceID).Scan(&stats.BlobCount, &stats.StagingBlobs, &stats.FrozenBlobs); err != nil {
+		return HubStats{}, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT
+		COALESCE((SELECT SUM(chunk_length) FROM hub_blob_chunks_v2 WHERE space_id=?),0)+
+		COALESCE((SELECT SUM(byte_length) FROM hub_app_icons_v2 WHERE space_id=?),0)+
+		COALESCE((SELECT SUM(expected_bytes) FROM hub_upload_reservations_v2 WHERE space_id=?),0)+
+		COALESCE((SELECT SUM(t.byte_length) FROM hub_trash_v2 t
+			WHERE t.space_id=? AND NOT EXISTS (
+				SELECT 1 FROM hub_blobs_v2 b WHERE b.space_id=t.space_id AND b.blob_id=t.blob_id
+			)),0)`, spaceID, spaceID, spaceID, spaceID).Scan(&stats.UsedBytes); err != nil {
+		return HubStats{}, err
+	}
+	return stats, nil
+}
+
+func (s *Store) totalUsedBytesLocked(ctx context.Context) (int64, error) {
+	var used int64
+	if err := s.db.QueryRowContext(ctx, `SELECT
+		COALESCE((SELECT SUM(chunk_length) FROM hub_blob_chunks_v2),0)+
+		COALESCE((SELECT SUM(byte_length) FROM hub_app_icons_v2),0)+
+		COALESCE((SELECT SUM(expected_bytes) FROM hub_upload_reservations_v2),0)+
+		COALESCE((SELECT SUM(t.byte_length) FROM hub_trash_v2 t
+			WHERE NOT EXISTS (
+				SELECT 1 FROM hub_blobs_v2 b WHERE b.space_id=t.space_id AND b.blob_id=t.blob_id
+			)),0)`).Scan(&used); err != nil {
+		return 0, err
+	}
+	return used, nil
+}
+
+// advanceMinAvailableTx advances the persisted pruned-through boundary. Events
+// at or below this boundary may remain for cloud-record management, but are no
+// longer part of cursor backfill. This deliberately sacrifices an older prefix
+// when a hole is created, so clients never wait forever for a deleted sequence.
+func (s *Store) advanceMinAvailableTx(ctx context.Context, tx *sql.Tx, spaceID string, deletedThrough int64) (int64, error) {
+	var latest, current int64
+	if err := tx.QueryRowContext(ctx, `SELECT latest_seq,min_available_seq FROM hub_space_meta_v2 WHERE space_id=?`, spaceID).Scan(&latest, &current); err != nil {
+		return 0, err
+	}
+	if deletedThrough > latest {
+		deletedThrough = latest
+	}
+	next := current
+	if deletedThrough > next {
+		next = deletedThrough
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE hub_space_meta_v2 SET min_available_seq=?,updated_at=? WHERE space_id=?`, next, NowText(), spaceID); err != nil {
+		return 0, err
+	}
+	return next, nil
+}
+
 func CompressRanges(indices []int) string {
 	if len(indices) == 0 {
 		return ""
 	}
 	sort.Ints(indices)
-	var parts []string
-	start := indices[0]
-	prev := indices[0]
-	for _, v := range indices[1:] {
-		if v == prev {
+	parts := make([]string, 0)
+	start, previous := indices[0], indices[0]
+	for _, value := range indices[1:] {
+		if value == previous {
 			continue
 		}
-		if v == prev+1 {
-			prev = v
+		if value == previous+1 {
+			previous = value
 			continue
 		}
-		parts = append(parts, formatRange(start, prev))
-		start, prev = v, v
+		parts = append(parts, formatRange(start, previous))
+		start, previous = value, value
 	}
-	parts = append(parts, formatRange(start, prev))
-	return strings.Join(parts, ",")
+	return strings.Join(append(parts, formatRange(start, previous)), ",")
 }
 
 func formatRange(start, end int) string {
@@ -455,15 +408,14 @@ func formatRange(start, end int) string {
 	return fmt.Sprintf("%d-%d", start, end)
 }
 
-func sanitizeSegment(v string) string {
-	var b strings.Builder
-	for _, r := range v {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			b.WriteRune(r)
+func safeSegment(value string) string {
+	for _, char := range value {
+		if !((char >= 'a' && char <= 'z') || (char >= '0' && char <= '9') || char == '-') {
+			return "invalid"
 		}
 	}
-	if b.Len() == 0 {
-		return "default"
+	if value == "" {
+		return "invalid"
 	}
-	return b.String()
+	return value
 }

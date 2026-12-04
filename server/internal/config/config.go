@@ -12,6 +12,10 @@ type Config struct {
 	ListenAddr       string
 	DataDir          string
 	HubToken         string
+	SpaceID          string
+	KeyEpoch         int
+	TLSCertFile      string
+	TLSKeyFile       string
 	MaxBlobStorageGB int64
 	BlobTTLDays      int
 	MaxEventDays     int
@@ -25,16 +29,20 @@ func Load(devMode bool) Config {
 	if devMode && os.Getenv("PUREPASTE_DATA_DIR") == "" {
 		dataDir = filepath.Join(".", ".dev-data")
 	}
-
 	return Config{
 		ListenAddr:       envString("PUREPASTE_LISTEN_ADDR", ":8787"),
 		DataDir:          dataDir,
 		HubToken:         strings.TrimSpace(os.Getenv("PUREPASTE_HUB_TOKEN")),
+		SpaceID:          strings.TrimSpace(os.Getenv("PUREPASTE_SPACE_ID")),
+		KeyEpoch:         envInt("PUREPASTE_KEY_EPOCH", 0),
+		TLSCertFile:      strings.TrimSpace(os.Getenv("PUREPASTE_TLS_CERT_FILE")),
+		TLSKeyFile:       strings.TrimSpace(os.Getenv("PUREPASTE_TLS_KEY_FILE")),
 		MaxBlobStorageGB: int64(envInt("MAX_BLOB_STORAGE_GB", 20)),
 		BlobTTLDays:      envInt("BLOB_TTL_DAYS", 7),
 		MaxEventDays:     envInt("MAX_EVENT_DAYS", 90),
-		MaxChunkBytes:    int64(envInt("MAX_CHUNK_BYTES", 8*1024*1024)),
-		DevMode:          devMode,
+		// 4 MiB 明文分块加上固定 30 字节 AEAD envelope 开销。
+		MaxChunkBytes: int64(4*1024*1024 + 30),
+		DevMode:       devMode,
 	}
 }
 
