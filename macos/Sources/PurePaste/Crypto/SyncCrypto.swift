@@ -429,6 +429,67 @@ public enum SyncCrypto {
             .flatMap { String(data: $0, encoding: .utf8) }
     }
 
+    /// 审批端 60 秒配对会话只以二次密封后的密文保存在本机 Keychain；request_id 同时绑定 account 与 AAD。
+    public static func saveApproverPairingState(_ plaintext: Data, deviceId: String, requestId: String) throws {
+        let device = deviceId.lowercased(), request = requestId.lowercased()
+        guard UUID(uuidString: device) != nil, UUID(uuidString: request) != nil else {
+            throw SyncCryptoError.invalidPairingMaterial
+        }
+        let wrapKey = try loadOrCreatePairingStateWrapKey(deviceId: device)
+        let aad = pairingStateAAD(deviceId: device, requestId: request)
+        let sealed = try sealEnvelope(plaintext: plaintext, encKey: SymmetricKey(data: wrapKey), aad: aad)
+        try saveSecret(account: approverPairingStateAccount(deviceId: device, requestId: request), data: sealed)
+    }
+
+    public static func loadApproverPairingState(deviceId: String, requestId: String) throws -> Data? {
+        let device = deviceId.lowercased(), request = requestId.lowercased()
+        guard UUID(uuidString: device) != nil, UUID(uuidString: request) != nil else {
+            throw SyncCryptoError.invalidPairingMaterial
+        }
+        guard let sealed = try loadSecretThrowing(
+            account: approverPairingStateAccount(deviceId: device, requestId: request)
+        ) else { return nil }
+        guard let wrapKey = try loadSecretThrowing(account: pairingStateWrapKeyAccount(deviceId: device)),
+              wrapKey.count == 32 else { throw SyncCryptoError.invalidPairingMaterial }
+        let aad = pairingStateAAD(deviceId: device, requestId: request)
+        return try openEnvelope(
+            envelope: sealed, encKey: SymmetricKey(data: wrapKey), aadBuilder: { _ in aad }
+        ).0
+    }
+
+    public static func deleteApproverPairingState(deviceId: String, requestId: String) throws {
+        let device = deviceId.lowercased(), request = requestId.lowercased()
+        guard UUID(uuidString: device) != nil, UUID(uuidString: request) != nil else {
+            throw SyncCryptoError.invalidPairingMaterial
+        }
+        try deleteSecret(account: approverPairingStateAccount(deviceId: device, requestId: request))
+    }
+
+    public static func approverPairingStateRequestIds(deviceId: String) throws -> [String] {
+        let device = deviceId.lowercased()
+        guard UUID(uuidString: device) != nil else { throw SyncCryptoError.invalidPairingMaterial }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess else { throw SyncCryptoError.keychainError(status) }
+        let prefix = "device:\(device):pairing-approver:", suffix = ":v2"
+        let rows = result as? [[String: Any]] ?? []
+        return rows.compactMap { row in
+            guard let account = row[kSecAttrAccount as String] as? String,
+                  account.hasPrefix(prefix), account.hasSuffix(suffix) else { return nil }
+            let start = account.index(account.startIndex, offsetBy: prefix.count)
+            let end = account.index(account.endIndex, offsetBy: -suffix.count)
+            let request = String(account[start..<end])
+            return UUID(uuidString: request) == nil ? nil : request
+        }
+    }
+
     public static func loadOrCreateDeviceIdentityPrivateKey(deviceId: String) throws -> SecKey {
         let tag = Data("com.purepaste.app.device-identity:\(deviceId.lowercased())".utf8)
         let query: [String: Any] = [
@@ -463,6 +524,7 @@ public enum SyncCrypto {
         let privateKey = try loadOrCreateDeviceIdentityPrivateKey(deviceId: deviceId)
         if let certificate = loadDeviceCertificate(deviceId: deviceId),
            certificatePublicKeyMatches(certificate, privateKey: privateKey) {
+            try saveDeviceCertificate(SecCertificateCopyData(certificate) as Data, deviceId: deviceId)
             return .init(privateKey: privateKey, certificate: certificate)
         }
 
@@ -495,6 +557,31 @@ public enum SyncCrypto {
         return .init(privateKey: privateKey, certificate: securityCertificate)
     }
 
+    /// P-256 SubjectPublicKeyInfo DER 固定为算法标识 + SEC1 未压缩点；pin 不能对裸点或整张证书取摘要。
+    public static func certificateSPKISHA256(_ certificate: SecCertificate) throws -> Data {
+        guard let publicKey = SecCertificateCopyKey(certificate),
+              let point = externalKeyBytes(publicKey), point.count == 65, point.first == 0x04 else {
+            throw SyncCryptoError.invalidPairingMaterial
+        }
+        let p256SPKIPrefix = Data([
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+            0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00
+        ])
+        return Data(SHA256.hash(data: p256SPKIPrefix + point))
+    }
+
+    public static func certificateSPKIPin(_ certificate: SecCertificate) throws -> String {
+        base64UrlEncode(try certificateSPKISHA256(certificate))
+    }
+
+    /// Network.framework 需要 SecIdentity。私钥已持久化在 Keychain，系统据证书公钥定位同一私钥。
+    public static func securityIdentity(_ identity: DeviceIdentity) throws -> SecIdentity {
+        var result: SecIdentity?
+        let status = SecIdentityCreateWithCertificate(nil, identity.certificate, &result)
+        guard status == errSecSuccess, let result else { throw SyncCryptoError.keychainError(status) }
+        return result
+    }
+
     private static func certificatePublicKeyMatches(_ certificate: SecCertificate, privateKey: SecKey) -> Bool {
         guard let certificatePublicKey = SecCertificateCopyKey(certificate),
               let privatePublicKey = SecKeyCopyPublicKey(privateKey),
@@ -510,6 +597,18 @@ public enum SyncCrypto {
 
     public static func saveDeviceCertificate(_ der: Data, deviceId: String) throws {
         try saveSecret(account: "device:\(deviceId.lowercased()):tls-certificate", data: der)
+        let label = "PurePaste TLS \(deviceId.lowercased())"
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassCertificate,
+            kSecAttrLabel as String: label
+        ]
+        SecItemDelete(query as CFDictionary)
+        var attributes = query
+        attributes[kSecValueData as String] = der
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        guard status == errSecSuccess || status == errSecDuplicateItem else {
+            throw SyncCryptoError.keychainError(status)
+        }
     }
 
     public static func loadDeviceCertificate(deviceId: String) -> SecCertificate? {
@@ -546,7 +645,61 @@ public enum SyncCrypto {
         return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess ? result as? Data : nil
     }
 
+    private static func loadOrCreatePairingStateWrapKey(deviceId: String) throws -> Data {
+        let account = pairingStateWrapKeyAccount(deviceId: deviceId)
+        if let existing = try loadSecretThrowing(account: account) {
+            guard existing.count == 32 else { throw SyncCryptoError.invalidPairingMaterial }
+            return existing
+        }
+        let key = randomData(count: 32)
+        try saveSecret(account: account, data: key)
+        return key
+    }
+
+    private static func pairingStateWrapKeyAccount(deviceId: String) -> String {
+        "device:\(deviceId):pairing-state-wrap-key:v2"
+    }
+
+    private static func approverPairingStateAccount(deviceId: String, requestId: String) -> String {
+        "device:\(deviceId):pairing-approver:\(requestId):v2"
+    }
+
+    private static func pairingStateAAD(deviceId: String, requestId: String) -> Data {
+        Data("purepaste/pairing-state/v2\n\(deviceId)\n\(requestId)".utf8)
+    }
+
+    private static func loadSecretThrowing(account: String) throws -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data else {
+            throw SyncCryptoError.keychainError(status)
+        }
+        return data
+    }
+
+    private static func deleteSecret(account: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw SyncCryptoError.keychainError(status)
+        }
+    }
+
     public static func sha256Hex(_ data: Data) -> String { hex(Data(SHA256.hash(data: data))) }
+
+    public static func secureCompare(_ lhs: Data, _ rhs: Data) -> Bool { constantTimeEqual(lhs, rhs) }
 
     public static func base64UrlEncode(_ data: Data) -> String {
         data.base64EncodedString()

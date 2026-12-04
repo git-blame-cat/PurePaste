@@ -246,7 +246,10 @@ public final class ClipboardEngine: ObservableObject {
             syncFacts: .empty
         )
         do {
-            guard try db.insertLocalCapture(item) else { return true }
+            guard try db.insertLocalCapture(item) else {
+                onItemCaptured?(item) // 复用事件已在同一事务进入 Outbox；通知调度器立即投递。
+                return true
+            }
         } catch {
             Self.logger.error("文本记录提交失败：\(String(describing: error), privacy: .public)")
             return true
@@ -300,7 +303,10 @@ public final class ClipboardEngine: ObservableObject {
                 deletedAt: nil, syncFacts: .empty
             )
             do {
-                guard try database.insertLocalCapture(item) else { return }
+                guard try database.insertLocalCapture(item) else {
+                    await MainActor.run { self?.onItemCaptured?(item) }
+                    return
+                }
             } catch {
                 if !imageAlreadyExisted { try? FileManager.default.removeItem(at: imageURL) }
                 Self.logger.error("图片记录提交失败：\(String(describing: error), privacy: .public)")
@@ -395,7 +401,10 @@ public final class ClipboardEngine: ObservableObject {
             syncFacts: .empty
         )
         do {
-            guard try db.insertLocalCapture(item) else { return }
+            guard try db.insertLocalCapture(item) else {
+                onItemCaptured?(item)
+                return
+            }
         } catch {
             Self.logger.error("文件记录提交失败：\(String(describing: error), privacy: .public)")
             return
@@ -407,7 +416,12 @@ public final class ClipboardEngine: ObservableObject {
 
     // MARK: - Write Back & Simulated Paste
 
-    public func writeToClipboard(item: ClipboardItem, asPlainText: Bool = false, asFilePath: Bool = false) {
+    public func writeToClipboard(
+        item: ClipboardItem,
+        asPlainText: Bool = false,
+        asFilePath: Bool = false,
+        recordReuse: Bool = true
+    ) {
         let pb = NSPasteboard.general
         let oldCount = pb.changeCount
         let generation = beginWriteToken()
@@ -442,12 +456,19 @@ public final class ClipboardEngine: ObservableObject {
                 pbItem.setString(paths, forType: .string)
                 registerSuppression(hash: SyncCrypto.sha256Hex(Data("text:\(paths)".utf8)), isImage: false)
             } else {
-                let urls = item.fileEntries.filter(\.exists).map { NSURL(fileURLWithPath: $0.path) }
+                let entries = item.fileEntries.filter(\.exists)
+                let urls = entries.map { NSURL(fileURLWithPath: $0.path) }
+                if let json = try? JSONEncoder().encode(entries.map(\.path)),
+                   let value = String(data: json, encoding: .utf8) {
+                    registerSuppression(
+                        hash: SyncCrypto.sha256Hex(Data("files:\(value)".utf8)), isImage: false
+                    )
+                }
                 guard pb.writeObjects(urls) else { rollbackWriteToken(generation); return }
                 pb.setData(originData, forType: Self.originPasteboardType)
                 commitWriteToken(generation, from: oldCount, through: pb.changeCount)
                 lastChangeCount = pb.changeCount
-                if settingsProvider().updateOnReuse { db.markReused(itemId: item.id) }
+                if recordReuse && settingsProvider().updateOnReuse { db.markReused(itemId: item.id); onItemCaptured?(item) }
                 return
             }
         }
@@ -464,7 +485,7 @@ public final class ClipboardEngine: ObservableObject {
             if let data = try? Data(contentsOf: url) { registerImageSuppression(imageData: data) }
         case .files: break
         }
-        if settingsProvider().updateOnReuse { db.markReused(itemId: item.id) }
+        if recordReuse && settingsProvider().updateOnReuse { db.markReused(itemId: item.id); onItemCaptured?(item) }
     }
 
     public func simulatePaste() {

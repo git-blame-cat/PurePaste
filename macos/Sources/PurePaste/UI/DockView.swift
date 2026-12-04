@@ -64,30 +64,36 @@ public final class AppViewModel: ObservableObject {
             guard let self else { return }
             self.reloadItems()
             self.sync.enqueueItemSync(item)
+            self.sync.prepareBlobIfNeeded(item)
         }
-        syncEngine.onRemoteItemReceived = { [weak self] item, peerId in
-            guard let self else { return false }
-            do {
-                _ = try self.db.applyRemoteItem(item)
-                try self.db.markLanPeerAcked(syncKey: item.syncKey, peerId: peerId)
-                self.reloadItems()
-                if self.settings.autoWriteClipboard {
-                    self.clipboard.writeToClipboard(item: item)
-                }
-                return true
-            } catch {
-                NSLog("PurePaste LAN 入站持久化失败：%@", String(describing: error))
-                return false
-            }
-        }
-        syncEngine.onLanPeerAcked = { [weak self] syncKey, peerId in
+        syncEngine.onCommittedRemoteItem = { [weak self] item in
             guard let self else { return }
-            do {
-                try self.db.markLanPeerAcked(syncKey: syncKey, peerId: peerId)
-                self.reloadItems()
-            } catch {
-                NSLog("PurePaste LAN ACK 持久化失败：%@", String(describing: error))
+            self.reloadItems()
+            if item.blobId != nil, item.remoteFileState == "available" {
+                Task {
+                    try? await self.sync.downloadRemoteBlob(syncKey: item.syncKey)
+                    self.reloadItems()
+                }
+                return
             }
+            guard self.settings.autoWriteClipboard else { return }
+            // ACK 已经发送成功；先登记第 2 层候选，再触碰系统剪贴板。
+            switch item.kind {
+            case .text:
+                let text = self.db.fetchFullContent(itemId: item.id) ?? item.content
+                self.clipboard.registerSuppression(
+                    hash: SyncCrypto.sha256Hex(Data("text:\(text)".utf8)), isImage: false
+                )
+            case .image:
+                let url = self.db.dataDir.appendingPathComponent(item.content)
+                if let data = try? Data(contentsOf: url) { self.clipboard.registerImageSuppression(imageData: data) }
+            case .files:
+                break
+            }
+            self.clipboard.writeToClipboard(item: item, recordReuse: false)
+        }
+        syncEngine.onLanPeerAcked = { [weak self] _, _ in
+            self?.reloadItems()
         }
         syncEngine.onPairingConfigApplied = { [weak self] hubUrl in
             guard let self else { return }
@@ -170,7 +176,7 @@ public final class AppViewModel: ObservableObject {
             preference: settings.openPreferenceShortcut
         )
         NSApp.setActivationPolicy(settings.dockIcon ? .regular : .accessory)
-        sync.start()
+        sync.applySettings()
         reloadItems()
     }
 
@@ -358,6 +364,14 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func copyItem(_ item: ClipboardItem, asPlainText: Bool = false) {
+        if item.blobId != nil && (item.remoteFileState == "available" || item.remoteFileState == "failed") {
+            Task {
+                try? await sync.downloadRemoteBlob(syncKey: item.syncKey, userInitiated: true)
+                reloadItems()
+                if let local = items.first(where: { $0.syncKey == item.syncKey }) { copyItem(local, asPlainText: asPlainText) }
+            }
+            return
+        }
         let plain = asPlainText || settings.copyPlain
         clipboard.writeToClipboard(item: item, asPlainText: plain)
         if settings.copyThenHideWindow {
@@ -379,11 +393,13 @@ public final class AppViewModel: ObservableObject {
 
     public func toggleFavorite(_ item: ClipboardItem) {
         db.toggleFavorite(itemId: item.id, deviceId: deviceId)
+        sync.kickDispatch()
         reloadItems()
     }
 
     public func togglePinned(_ item: ClipboardItem) {
         db.togglePinned(itemId: item.id, deviceId: deviceId)
+        sync.kickDispatch()
         reloadItems()
     }
 
@@ -408,6 +424,7 @@ public final class AppViewModel: ObservableObject {
             if alert.runModal() != .alertFirstButtonReturn { return }
         }
         db.softDelete(itemId: item.id, deviceId: deviceId)
+        sync.kickDispatch()
         reloadItems()
     }
 
@@ -420,6 +437,7 @@ public final class AppViewModel: ObservableObject {
         alert.addButton(withTitle: "取消")
         if alert.runModal() == .alertFirstButtonReturn {
             db.clearItems(favoriteOnly: favOnly, deviceId: deviceId)
+            sync.kickDispatch()
             reloadItems()
         }
     }
@@ -437,11 +455,13 @@ public final class AppViewModel: ObservableObject {
             sortOrder: groups.count
         )
         db.upsertGroup(g)
+        sync.kickDispatch()
         groups = db.listGroups()
     }
 
     public func deleteGroup(_ group: ClipboardGroup) {
         db.deleteGroup(groupId: group.id)
+        sync.kickDispatch()
         if selectedGroupId == group.id { selectedGroupId = nil }
         groups = db.listGroups()
         reloadItems()
@@ -449,6 +469,7 @@ public final class AppViewModel: ObservableObject {
 
     public func assignItem(_ item: ClipboardItem, toGroup groupId: String?) {
         db.assignItemToGroup(itemId: item.id, groupId: groupId, deviceId: deviceId)
+        sync.kickDispatch()
         reloadItems()
     }
 
@@ -461,6 +482,7 @@ public final class AppViewModel: ObservableObject {
         guard let target = editingNoteItem else { return }
         let trimmed = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         db.updateNote(itemId: target.id, note: trimmed.isEmpty ? nil : trimmed, deviceId: deviceId)
+        sync.kickDispatch()
         editingNoteItem = nil
         reloadItems()
     }

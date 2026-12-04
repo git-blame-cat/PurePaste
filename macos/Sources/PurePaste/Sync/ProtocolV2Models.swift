@@ -1,0 +1,553 @@
+import CryptoKit
+import Foundation
+import NIOHTTP1
+
+public enum ProtocolV2 {
+    public static let version = 2
+    public static let cryptoProfile = 1
+    public static let eventPlaintextLimit = 1_048_576
+    public static let eventEnvelopeLimit = 1_048_606
+    public static let eventRecordLimit = 1_500_000
+    public static let eventBatchLimit = 8_388_608
+    public static let eventBatchCount = 100
+    public static let blobChunkBytes = 4 * 1_024 * 1_024
+    public static let inlineBlobLimit = 512 * 1_024
+    public static let timestampSkew: Int64 = 30
+
+    public static func eventAAD(
+        spaceId: String,
+        keyEpoch: Int,
+        eventId: String,
+        syncKey: String,
+        opType: SyncOperation,
+        senderDeviceId: String,
+        senderSeq: Int64,
+        sourceRevision: String,
+        createdAt: String,
+        flags: UInt8
+    ) -> Data {
+        Data([
+            "purepaste-event-aad-v2", String(version), String(cryptoProfile), spaceId,
+            String(keyEpoch), eventId, syncKey, opType.rawValue, senderDeviceId,
+            String(senderSeq), sourceRevision, createdAt, String(flags)
+        ].joined(separator: "\n").utf8)
+    }
+
+    public static func blobAAD(
+        spaceId: String,
+        keyEpoch: Int,
+        blobId: String,
+        chunkIndex: Int,
+        chunkCount: Int,
+        flags: UInt8
+    ) -> Data {
+        Data([
+            "purepaste-blob-aad-v2", String(version), String(cryptoProfile), spaceId,
+            String(keyEpoch), blobId, String(chunkIndex), String(chunkCount), String(flags)
+        ].joined(separator: "\n").utf8)
+    }
+
+    public static func protocolError(code: String, message: String) -> Data {
+        (try? JSONEncoder.protocolV2.encode(ProtocolErrorEnvelope(error: .init(code: code, message: message)))) ?? Data()
+    }
+}
+
+public enum SyncOperation: String, Codable, Sendable, CaseIterable {
+    case upsertItem = "upsert_item"
+    case updateMeta = "update_meta"
+    case deleteItem = "delete_item"
+    case upsertGroup = "upsert_group"
+    case deleteGroup = "delete_group"
+}
+
+public enum SyncLane: String, Codable, Sendable {
+    case realtime
+    case backfill
+    case meta
+}
+
+public enum SyncRoute: Sendable, Hashable {
+    case hub
+    case peer(String)
+
+    public var databaseValue: String {
+        switch self {
+        case .hub: "hub"
+        case .peer(let id): "peer:\(id)"
+        }
+    }
+}
+
+public enum ProtocolV2Error: LocalizedError, Sendable {
+    case invalidRecord(String)
+    case unsupportedProtocol
+    case eventTooLarge
+    case authenticationFailed
+    case receiptConflict
+    case pendingContract(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidRecord(let field): "事件字段无效：\(field)"
+        case .unsupportedProtocol: "只支持 Protocol Suite v2"
+        case .eventTooLarge: "实时事件超过 1 MiB 上限"
+        case .authenticationFailed: "局域网请求认证失败"
+        case .receiptConflict: "入站 sender_seq 与既有收据冲突"
+        case .pendingContract(let feature): "跨端协议尚未冻结：\(feature)"
+        }
+    }
+}
+
+public struct EventRecord: Codable, Sendable, Hashable {
+    public let protocolVersion: Int
+    public let cryptoProfile: Int
+    public let eventId: String
+    public let spaceId: String
+    public let keyEpoch: Int
+    public let senderDeviceId: String
+    public let senderSeq: Int64
+    public let syncKey: String
+    public let opType: SyncOperation
+    public let sourceRevision: String
+    public let createdAt: String
+    public let envelope: String
+    public let envelopeSHA256: String
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version"
+        case cryptoProfile = "crypto_profile"
+        case eventId = "event_id"
+        case spaceId = "space_id"
+        case keyEpoch = "key_epoch"
+        case senderDeviceId = "sender_device_id"
+        case senderSeq = "sender_seq"
+        case syncKey = "sync_key"
+        case opType = "op_type"
+        case sourceRevision = "source_revision"
+        case createdAt = "created_at"
+        case envelope
+        case envelopeSHA256 = "envelope_sha256"
+    }
+
+    public func validated(authenticatedSpaceId: String? = nil, authenticatedDeviceId: String? = nil) throws -> EventRecord {
+        guard protocolVersion == ProtocolV2.version, cryptoProfile == ProtocolV2.cryptoProfile else {
+            throw ProtocolV2Error.unsupportedProtocol
+        }
+        guard eventId == eventId.lowercased(), SyncCrypto.isCanonicalUUIDv7(eventId) else {
+            throw ProtocolV2Error.invalidRecord("event_id")
+        }
+        guard Self.isCanonicalUUID(spaceId), authenticatedSpaceId == nil || spaceId == authenticatedSpaceId else {
+            throw ProtocolV2Error.invalidRecord("space_id")
+        }
+        guard keyEpoch >= 1 else { throw ProtocolV2Error.invalidRecord("key_epoch") }
+        guard Self.isCanonicalUUID(senderDeviceId), authenticatedDeviceId == nil || senderDeviceId == authenticatedDeviceId else {
+            throw ProtocolV2Error.invalidRecord("sender_device_id")
+        }
+        guard senderSeq >= 1 else { throw ProtocolV2Error.invalidRecord("sender_seq") }
+        guard Self.isCanonicalUUID(syncKey) else { throw ProtocolV2Error.invalidRecord("sync_key") }
+        guard SyncCrypto.isCanonicalUUIDv7(sourceRevision) else { throw ProtocolV2Error.invalidRecord("source_revision") }
+        guard Database.parseTimestamp(createdAt) != nil, createdAt.count == 24 else {
+            throw ProtocolV2Error.invalidRecord("created_at")
+        }
+        guard envelope.utf8.count <= 1_398_142,
+              let bytes = SyncCrypto.base64UrlDecode(envelope), bytes.count >= 30,
+              bytes.count <= ProtocolV2.eventEnvelopeLimit,
+              SyncCrypto.sha256Hex(bytes) == envelopeSHA256 else {
+            throw ProtocolV2Error.invalidRecord("envelope")
+        }
+        guard (try? JSONEncoder.protocolV2.encode(self).count) ?? .max <= ProtocolV2.eventRecordLimit else {
+            throw ProtocolV2Error.eventTooLarge
+        }
+        return self
+    }
+
+    private static func isCanonicalUUID(_ value: String) -> Bool {
+        value == value.lowercased() && value.count == 36 && UUID(uuidString: value) != nil
+    }
+}
+
+public struct EventBatch: Codable, Sendable {
+    public let protocolVersion: Int
+    public let events: [EventRecord]
+
+    public init(events: [EventRecord]) {
+        protocolVersion = ProtocolV2.version
+        self.events = events
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version"
+        case events
+    }
+}
+
+public struct EventAck: Codable, Sendable, Hashable {
+    public let protocolVersion: Int
+    public let eventId: String
+    public let senderDeviceId: String
+    public let senderSeq: Int64
+    public let syncKey: String
+    public let sourceRevision: String
+    public let route: String
+    public let status: String
+    public let committedAt: String
+    public let hubSeq: Int64?
+    public let peerDeviceId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version"
+        case eventId = "event_id"
+        case senderDeviceId = "sender_device_id"
+        case senderSeq = "sender_seq"
+        case syncKey = "sync_key"
+        case sourceRevision = "source_revision"
+        case route, status
+        case committedAt = "committed_at"
+        case hubSeq = "hub_seq"
+        case peerDeviceId = "peer_device_id"
+    }
+}
+
+public struct EventSubmitResponse: Codable, Sendable {
+    public let protocolVersion: Int
+    public let acks: [EventAck]
+    public let rejected: [RejectedEvent]
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version"
+        case acks, rejected
+    }
+}
+
+public struct RejectedEvent: Codable, Sendable {
+    public let eventId: String
+    public let senderDeviceId: String
+    public let senderSeq: Int64
+    public let code: String
+    public let message: String
+
+    enum CodingKeys: String, CodingKey {
+        case eventId = "event_id"
+        case senderDeviceId = "sender_device_id"
+        case senderSeq = "sender_seq"
+        case code, message
+    }
+}
+
+public struct HubEventPage: Codable, Sendable {
+    public struct Entry: Codable, Sendable {
+        public let hubSeq: Int64
+        public let record: EventRecord
+        enum CodingKeys: String, CodingKey { case hubSeq = "hub_seq"; case record }
+    }
+    public let protocolVersion: Int
+    public let events: [Entry]
+    public let nextSeq: Int64
+    public let hasMore: Bool
+    public let latestSeq: Int64
+    public let minAvailableSeq: Int64
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version"; case events
+        case nextSeq = "next_seq"; case hasMore = "has_more"
+        case latestSeq = "latest_seq"; case minAvailableSeq = "min_available_seq"
+    }
+}
+
+public struct SyncItemPayload: Codable, Sendable {
+    public let payloadVersion: Int
+    public let item: ClipboardItemWire
+    enum CodingKeys: String, CodingKey { case payloadVersion = "payload_version"; case item }
+}
+
+public struct SyncGroupPayload: Codable, Sendable {
+    public let payloadVersion: Int
+    public let group: ClipboardGroup
+    public let deletedAt: String?
+    enum CodingKeys: String, CodingKey {
+        case payloadVersion = "payload_version"
+        case group
+        case deletedAt = "deleted_at"
+    }
+}
+
+public struct SyncMetadataChanges: Codable, Sendable {
+    public let groupId: String?
+    public let useCount: Int
+    public let isFavorite: Bool
+    public let isPinned: Bool
+    public let isSensitive: Bool
+    public let note: String?
+    enum CodingKeys: String, CodingKey {
+        case groupId = "group_id"; case useCount = "use_count"; case isFavorite = "is_favorite"
+        case isPinned = "is_pinned"; case isSensitive = "is_sensitive"; case note
+    }
+}
+
+public struct SyncMetadataPayload: Codable, Sendable {
+    public let payloadVersion: Int
+    public let updatedByDeviceId: String
+    public let metaUpdatedAt: String
+    public let changes: SyncMetadataChanges
+    enum CodingKeys: String, CodingKey {
+        case payloadVersion = "payload_version"; case updatedByDeviceId = "updated_by_device_id"
+        case metaUpdatedAt = "meta_updated_at"; case changes
+    }
+}
+
+public struct SyncDeletePayload: Codable, Sendable {
+    public let payloadVersion: Int
+    public let updatedByDeviceId: String
+    public let metaUpdatedAt: String
+    public let deletedAt: String
+    enum CodingKeys: String, CodingKey {
+        case payloadVersion = "payload_version"; case updatedByDeviceId = "updated_by_device_id"
+        case metaUpdatedAt = "meta_updated_at"; case deletedAt = "deleted_at"
+    }
+}
+
+public struct ClipboardItemWire: Codable, Sendable {
+    public struct SourceApp: Codable, Sendable {
+        public let id: String
+        public let name: String
+        public let iconHash: String?
+        public let accentStart: String
+        public let accentEnd: String
+        enum CodingKeys: String, CodingKey {
+            case id, name; case iconHash = "icon_hash"; case accentStart = "accent_start"; case accentEnd = "accent_end"
+        }
+    }
+
+    public let id: String
+    public let kind: String
+    public let subKind: String?
+    public let groupId: String?
+    public let sourceApp: SourceApp?
+    public let contentDeviceId: String
+    public let contentDeviceName: String
+    public let updatedByDeviceId: String
+    public let content: String
+    public let richContent: String?
+    public let contentHash: String
+    public let perceptualHash: String?
+    public let summary: String
+    public let textCharCount: Int
+    public let searchText: String?
+    public let fileTypes: String?
+    public let sizeBytes: Int64
+    public let width: Int?
+    public let height: Int?
+    public let useCount: Int
+    public let isFavorite: Bool
+    public let isPinned: Bool
+    public let isSensitive: Bool
+    public let note: String?
+    public let blob: BlobReference?
+    public let platform: String
+    public let createdAt: String
+    public let updatedAt: String
+    public let metaUpdatedAt: String
+    public let deletedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, content, summary, width, height, note, platform
+        case subKind = "sub_kind"; case groupId = "group_id"; case sourceApp = "source_app"
+        case contentDeviceId = "content_device_id"
+        case contentDeviceName = "content_device_name"; case updatedByDeviceId = "updated_by_device_id"
+        case richContent = "rich_content"; case contentHash = "content_hash"; case perceptualHash = "perceptual_hash"
+        case textCharCount = "text_char_count"; case searchText = "search_text"; case fileTypes = "file_types"
+        case sizeBytes = "size_bytes"; case useCount = "use_count"
+        case isFavorite = "is_favorite"; case isPinned = "is_pinned"; case isSensitive = "is_sensitive"
+        case blob
+        case createdAt = "created_at"; case updatedAt = "updated_at"; case metaUpdatedAt = "meta_updated_at"
+        case deletedAt = "deleted_at"
+    }
+
+    public struct BlobReference: Codable, Sendable {
+        public let blobId: String
+        public let plaintextSHA256Hex: String
+        public let plaintextBytes: Int64
+        public let chunkSize: Int
+        public let chunkCount: Int
+        public let isZip: Bool
+        enum CodingKeys: String, CodingKey {
+            case blobId = "blob_id"; case plaintextSHA256Hex = "plaintext_sha256_hex"
+            case plaintextBytes = "plaintext_bytes"; case chunkSize = "chunk_size"
+            case chunkCount = "chunk_count"; case isZip = "is_zip"
+        }
+    }
+
+    public init(_ item: ClipboardItem, blob: BlobReference? = nil, contentOverride: String? = nil) {
+        id = item.syncKey; kind = item.kind.rawValue; subKind = item.subKind?.rawValue; groupId = item.groupId
+        sourceApp = item.sourceAppId.map {
+            SourceApp(
+                id: $0, name: item.sourceAppName ?? $0, iconHash: item.sourceAppIconHash,
+                accentStart: item.sourceAppAccentStart, accentEnd: item.sourceAppAccentEnd
+            )
+        }
+        contentDeviceId = item.contentDeviceId; contentDeviceName = item.contentDeviceName
+        updatedByDeviceId = item.updatedByDeviceId; content = contentOverride ?? item.content; richContent = item.richContent
+        contentHash = item.contentHash; perceptualHash = item.perceptualHash; summary = item.summary
+        textCharCount = item.textCharCount; searchText = item.searchText; fileTypes = item.fileTypes
+        sizeBytes = item.sizeBytes; width = item.width; height = item.height
+        useCount = item.useCount; isFavorite = item.isFavorite; isPinned = item.isPinned
+        isSensitive = item.isSensitive; note = item.note; self.blob = blob; platform = item.platform
+        createdAt = Database.timestamp(item.createdAt); updatedAt = Database.timestamp(item.updatedAt)
+        metaUpdatedAt = Database.timestamp(item.metaUpdatedAt); deletedAt = item.deletedAt.map(Database.timestamp)
+    }
+
+    public func item(syncKey: String, sourceRevision: String, dataDirectory: URL) throws -> ClipboardItem {
+        let fields = [content, searchText ?? "", richContent ?? "", note ?? ""]
+        guard fields.allSatisfy({ $0.lengthOfBytes(using: .utf8) <= ProtocolV2.inlineBlobLimit }),
+              fields.reduce(0, { $0 + $1.lengthOfBytes(using: .utf8) }) <= ProtocolV2.eventPlaintextLimit else {
+            throw ProtocolV2Error.eventTooLarge
+        }
+        guard let kind = ClipboardKind(rawValue: kind),
+              let created = Database.parseTimestamp(createdAt),
+              let updated = Database.parseTimestamp(updatedAt),
+              let meta = Database.parseTimestamp(metaUpdatedAt) else {
+            throw ProtocolV2Error.invalidRecord("item")
+        }
+        let parsedSubKind = subKind.flatMap(ClipboardSubKind.init(rawValue:))
+        guard subKind == nil || parsedSubKind != nil,
+              (platform == "macos" || platform == "windows" || platform == "android"),
+              Self.isCanonicalUUID(contentDeviceId), Self.isCanonicalUUID(updatedByDeviceId),
+              contentDeviceName.count <= 80,
+              groupId == nil || Self.isCanonicalUUID(groupId!),
+              Self.isLowerHex(contentHash, bytes: 32),
+              perceptualHash == nil || Self.isLowerHex(perceptualHash!, bytes: 32),
+              textCharCount >= 0, sizeBytes >= 0, useCount >= 0,
+              width.map({ $0 > 0 }) ?? true, height.map({ $0 > 0 }) ?? true,
+              createdAt.count == 24, updatedAt.count == 24, metaUpdatedAt.count == 24,
+              deletedAt == nil || (deletedAt!.count == 24 && Database.parseTimestamp(deletedAt!) != nil),
+              sourceApp.map({ app in
+                  !app.id.isEmpty && app.id.utf8.count <= 255 && !app.name.isEmpty && app.name.count <= 80
+                    && (app.iconHash == nil || Self.isLowerHex(app.iconHash!, bytes: 32))
+                    && Self.isHexColor(app.accentStart) && Self.isHexColor(app.accentEnd)
+              }) ?? true else {
+            throw ProtocolV2Error.invalidRecord("item_fields")
+        }
+        let expectsRichContent = kind == .text && (parsedSubKind == .html || parsedSubKind == .rtf)
+        guard expectsRichContent ? (richContent?.isEmpty == false) : richContent == nil else {
+            throw ProtocolV2Error.invalidRecord("rich_content")
+        }
+        if let blob {
+            guard blob.plaintextBytes >= 0 else { throw ProtocolV2Error.invalidRecord("blob_reference") }
+            let expectedChunks = blob.plaintextBytes == 0 ? 1 : Int(
+                (blob.plaintextBytes - 1) / Int64(ProtocolV2.blobChunkBytes) + 1
+            )
+            guard blob.chunkSize == ProtocolV2.blobChunkBytes,
+                  blob.chunkCount == expectedChunks, blob.chunkCount > 0, blob.chunkCount <= 1_000_000,
+                  Self.isLowerHex(blob.blobId, bytes: 32),
+                  Self.isLowerHex(blob.plaintextSHA256Hex, bytes: 32),
+                  !blob.isZip || kind == .files else {
+                throw ProtocolV2Error.invalidRecord("blob_reference")
+            }
+        }
+        var localContent = content
+        if kind == .image, blob == nil {
+            guard let bytes = SyncCrypto.base64UrlDecode(content), bytes.count <= ProtocolV2.inlineBlobLimit,
+                  SyncCrypto.sha256Hex(bytes) == contentHash else {
+                throw ProtocolV2Error.invalidRecord("inline_image")
+            }
+            localContent = "images/\(contentHash).png"
+            let destination = dataDirectory.appendingPathComponent(localContent)
+            if !FileManager.default.fileExists(atPath: destination.path) { try bytes.write(to: destination, options: .atomic) }
+        }
+        return ClipboardItem(
+            id: syncKey, syncKey: syncKey, kind: kind, subKind: subKind.flatMap(ClipboardSubKind.init(rawValue:)),
+            groupId: groupId, sourceAppId: sourceApp?.id, sourceAppName: sourceApp?.name,
+            sourceAppIconHash: sourceApp?.iconHash, sourceAppAccentStart: sourceApp?.accentStart ?? "#2B8FF7",
+            sourceAppAccentEnd: sourceApp?.accentEnd ?? "#1B80F4", sourceRevision: sourceRevision,
+            contentDeviceId: contentDeviceId, contentDeviceName: contentDeviceName,
+            updatedByDeviceId: updatedByDeviceId, content: localContent, richContent: richContent,
+            contentHash: contentHash, perceptualHash: perceptualHash, summary: summary,
+            textCharCount: textCharCount, searchText: searchText, fileTypes: fileTypes,
+            sizeBytes: sizeBytes, width: width, height: height, thumbnailFile: nil,
+            useCount: useCount, isFavorite: isFavorite, isPinned: isPinned, isSensitive: isSensitive,
+            note: note, blobId: blob?.blobId, remoteFileState: blob == nil ? nil : "available",
+            platform: platform, createdAt: created, updatedAt: updated, metaUpdatedAt: meta,
+            deletedAt: try deletedAt.map { value in
+                guard let date = Database.parseTimestamp(value) else { throw ProtocolV2Error.invalidRecord("deleted_at") }
+                return date
+            },
+            syncFacts: .init(lanAckedPeers: [], hubAckedSeq: nil, blobLocalReady: blob == nil, blobHubReady: false, lastError: nil)
+        )
+    }
+
+    private static func isCanonicalUUID(_ value: String) -> Bool {
+        value == value.lowercased() && value.count == 36 && UUID(uuidString: value) != nil
+    }
+
+    private static func isLowerHex(_ value: String, bytes: Int) -> Bool {
+        value.utf8.count == bytes * 2 && value.utf8.allSatisfy {
+            ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
+        }
+    }
+
+    private static func isHexColor(_ value: String) -> Bool {
+        guard value.utf8.count == 7, value.first == "#" else { return false }
+        return value.dropFirst().utf8.allSatisfy {
+            ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) || ($0 >= 65 && $0 <= 70)
+        }
+    }
+}
+
+public struct ProtocolErrorEnvelope: Codable, Sendable {
+    public struct Detail: Codable, Sendable { public let code: String; public let message: String }
+    public let protocolVersion = ProtocolV2.version
+    public let error: Detail
+    enum CodingKeys: String, CodingKey { case protocolVersion = "protocol_version"; case error }
+}
+
+public struct LANRequestAuthenticator: Sendable {
+    public let deviceId: String
+    public let spaceId: String
+    public let keyEpoch: Int
+    public let key: SymmetricKey
+
+    public func headers(method: HTTPMethod, pathAndQuery: String, now: Date = Date()) -> HTTPHeaders {
+        let timestamp = String(Int64(now.timeIntervalSince1970))
+        let signature = SyncCrypto.lanHmacSignature(
+            method: method.rawValue, pathAndQuery: pathAndQuery, timestamp: timestamp,
+            deviceId: deviceId, spaceId: spaceId, keyEpoch: keyEpoch, lanAuthKey: key
+        )
+        var headers = HTTPHeaders()
+        headers.add(name: "X-PurePaste-Protocol", value: "2")
+        headers.add(name: "X-Device-Id", value: deviceId)
+        headers.add(name: "X-Space-Id", value: spaceId)
+        headers.add(name: "X-Key-Epoch", value: String(keyEpoch))
+        headers.add(name: "X-Timestamp", value: timestamp)
+        headers.add(name: "X-Lan-Signature", value: signature)
+        return headers
+    }
+
+    public func validate(method: HTTPMethod, pathAndQuery: String, headers: HTTPHeaders, now: Date = Date()) -> Bool {
+        guard headers.first(name: "X-PurePaste-Protocol") == "2",
+              headers.first(name: "X-Device-Id") == deviceId,
+              headers.first(name: "X-Space-Id") == spaceId,
+              headers.first(name: "X-Key-Epoch") == String(keyEpoch),
+              let timestamp = headers.first(name: "X-Timestamp"),
+              !timestamp.isEmpty, timestamp.first != "0",
+              timestamp.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), let seconds = Int64(timestamp),
+              abs(Int64(now.timeIntervalSince1970) - seconds) <= ProtocolV2.timestampSkew,
+              let supplied = headers.first(name: "X-Lan-Signature"), supplied.count == 64,
+              supplied.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else { return false }
+        let expected = SyncCrypto.lanHmacSignature(
+            method: method.rawValue, pathAndQuery: pathAndQuery, timestamp: timestamp,
+            deviceId: deviceId, spaceId: spaceId, keyEpoch: keyEpoch, lanAuthKey: key
+        )
+        return SyncCrypto.secureCompare(Data(supplied.utf8), Data(expected.utf8))
+    }
+}
+
+extension JSONEncoder {
+    static var protocolV2: JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return encoder
+    }
+}
+
+extension JSONDecoder {
+    static var protocolV2: JSONDecoder { JSONDecoder() }
+}

@@ -387,8 +387,8 @@ public struct SettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.green)
                         } else {
-                            Button("申请加入") {
-                                vm.sync.requestJoinNearbyDevice(dev)
+                            Button("切换并加入") {
+                                vm.sync.requestJoinNearbyDevice(dev, replaceExistingSpace: true)
                             }
                             .disabled(vm.sync.joinAttempt?.state == "pending")
                         }
@@ -403,9 +403,16 @@ public struct SettingsView: View {
                         .foregroundStyle(.secondary)
                     Text(attempt.comparisonCode)
                         .font(.system(size: 22, weight: .bold, design: .monospaced))
-                    Text(attempt.state == "pending" ? "等待对方确认..." : (attempt.state == "approved" ? "已成功加入该同步空间" : (attempt.lastError ?? "加入未完成")))
+                    Text(attempt.state == "pending" ? "正在建立安全会话..." : (attempt.state == "awaiting_confirmation" ? "请核对本机与对方显示的比对码" : (attempt.state == "approved" ? "已成功加入该同步空间" : (attempt.lastError ?? "加入未完成"))))
                         .font(.caption)
-                        .foregroundStyle(attempt.state == "approved" ? .green : (attempt.state == "pending" ? .secondary : .red))
+                        .foregroundStyle(attempt.state == "approved" ? .green : ((attempt.state == "pending" || attempt.state == "awaiting_confirmation") ? .secondary : .red))
+                    if attempt.state == "awaiting_confirmation" {
+                        HStack {
+                            Button("比对码一致，继续") { vm.sync.confirmJoinAttempt(true) }
+                                .buttonStyle(.borderedProminent)
+                            Button("不一致，取消", role: .destructive) { vm.sync.confirmJoinAttempt(false) }
+                        }
+                    }
                 }
                 .padding(.vertical, 4)
             }
