@@ -1,0 +1,26 @@
+name: Build Windows App
+
+on:
+  push:
+    branches: [master]
+    paths: ["windows/**", "spec/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Publish single-file WPF exe
+        working-directory: windows
+        run: dotnet publish PurePaste.csproj -c Release -r win-x64 --self-contained true -o ../artifacts/windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: purepaste-windows-x64
+          path: artifacts/windows/PurePaste.exe

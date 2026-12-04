@@ -1,0 +1,32 @@
+{
+  "event_envelope" : {
+    "aad_utf8" : "event:66c16fe8f6629ff190786dd4c9fb8c65:01940000-0000-7000-8000-000000000001:upsert_item:0",
+    "envelope_b64url" : "AQAQERITFBUWFxgZGht1l2ZdrdkF-mjX9JotP0n6vZ6l1tMqF58I86TO3sPVbMpr-gN4KkcM3YyT7EoI3msXVD8TrpPRl3y-8ww",
+    "envelope_hex" : "0100101112131415161718191a1b7597665dadd905fa68d7f49a2d3f49fabd9ea5d6d32a179f08f3a4cedec3d56cca6bfa03782a470cdd8c93ec4a08de6b17543f13ae93d1977cbef30c",
+    "flags" : 0,
+    "nonce_hex" : "101112131415161718191a1b",
+    "op_type" : "upsert_item",
+    "plaintext_utf8" : "{\"kind\":\"text\",\"content\":\"你好 PurePaste\"}",
+    "sync_key" : "01940000-0000-7000-8000-000000000001",
+    "version" : 1
+  },
+  "hkdf" : {
+    "enc_key_hex" : "5df41ea806bab80a49c0199d3fca7483a83c3fcff4907d4b09fb1aa9f9197c5d",
+    "group_key_b64url" : "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "group_key_hex" : "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "lan_auth_key_hex" : "558c532d378e49050a6c4ba3dc2b6b9ceaa7a560d471db9edb1ca3119c96477c",
+    "lan_space_id_hex" : "66c16fe8f6629ff190786dd4c9fb8c65",
+    "salt_utf8" : "purepaste-v1"
+  },
+  "lan_hmac_signature" : {
+    "method" : "POST",
+    "path" : "\/v1\/events",
+    "signature_hex" : "d20bbc13e124ddf1920301648234b94103c5e993aa264e1ee84481efa5591999",
+    "timestamp" : "1796342400"
+  },
+  "stable_lan_port" : {
+    "device_id" : "550e8400-e29b-41d4-a716-446655440000",
+    "port" : 31096
+  },
+  "version" : 1
+}

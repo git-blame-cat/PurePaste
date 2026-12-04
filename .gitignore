@@ -1,0 +1,27 @@
+# macOS
+macos/.build/
+macos/.swiftpm/
+*.xcuserstate
+DerivedData/
+
+# Windows (.NET)
+windows/bin/
+windows/obj/
+*.user
+
+# Android (Gradle)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+
+# Go Hub
+server/.dev-data/
+server/purepaste-hub
+
+# Artifacts & local logs
+artifacts/
+*.log
+.DS_Store

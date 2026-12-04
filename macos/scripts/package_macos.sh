@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+MACOS_DIR="${ROOT_DIR}/macos"
+OUT_DIR="${ROOT_DIR}/artifacts/macos"
+APP_DIR="${OUT_DIR}/PurePaste.app"
+ZIP_PATH="${OUT_DIR}/PurePaste-2.0.0-arm64.zip"
+DMG_PATH="${OUT_DIR}/PurePaste-2.0.0-arm64.dmg"
+
+rm -rf "${APP_DIR}" "${ZIP_PATH}" "${DMG_PATH}"
+mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+
+SWIFT_FILES=()
+while IFS= read -r f; do
+  SWIFT_FILES+=("$f")
+done < <(find "${MACOS_DIR}/Sources/PurePaste" -name '*.swift' | sort)
+
+swiftc -O -parse-as-library \
+  -target arm64-apple-macosx15.0 \
+  "${SWIFT_FILES[@]}" \
+  -lsqlite3 \
+  -framework AppKit \
+  -framework SwiftUI \
+  -framework CryptoKit \
+  -framework Network \
+  -framework Security \
+  -framework Carbon \
+  -framework AVFoundation \
+  -framework ImageIO \
+  -framework UniformTypeIdentifiers \
+  -framework CoreImage \
+  -o "${APP_DIR}/Contents/MacOS/PurePaste"
+
+cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleExecutable</key>
+  <string>PurePaste</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.purepaste.app</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>PurePaste</string>
+  <key>CFBundleDisplayName</key>
+  <string>PurePaste</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>2.0.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>26.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>PurePaste 需要访问本地网络以在局域网内发现同空间设备并高速直传大文件。</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_purepaste._tcp</string>
+  </array>
+</dict>
+</plist>
+PLIST
+
+codesign --force --deep --sign - "${APP_DIR}"
+ditto -c -k --keepParent "${APP_DIR}" "${ZIP_PATH}"
+
+STAGING="${OUT_DIR}/dmg-staging"
+rm -rf "${STAGING}"
+mkdir -p "${STAGING}"
+cp -R "${APP_DIR}" "${STAGING}/PurePaste.app"
+ln -s /Applications "${STAGING}/Applications"
+if hdiutil create -volname "PurePaste" -srcfolder "${STAGING}" -ov -format UDZO "${DMG_PATH}" 2>/dev/null; then
+  echo "Packaged macOS DMG: ${DMG_PATH}"
+else
+  echo "Notice: hdiutil unavailable in sandbox; PurePaste.app and PurePaste-2.0.0-arm64.zip are ready."
+fi
+rm -rf "${STAGING}"
+
+echo "Packaged macOS App: ${APP_DIR}"
+echo "Packaged macOS ZIP: ${ZIP_PATH}"
+ls -lh "${APP_DIR}/Contents/MacOS/PurePaste" "${ZIP_PATH}"

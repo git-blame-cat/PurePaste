@@ -1,0 +1,20 @@
+services:
+  purepaste-hub:
+    image: ghcr.io/purepaste/purepaste-hub:latest
+    container_name: purepaste-hub
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      PUREPASTE_LISTEN_ADDR: ":8787"
+      PUREPASTE_DATA_DIR: "/data"
+      PUREPASTE_HUB_TOKEN: "${PUREPASTE_HUB_TOKEN:?请设置 PUREPASTE_HUB_TOKEN}"
+      MAX_BLOB_STORAGE_GB: "20"
+      BLOB_TTL_DAYS: "7"
+      MAX_EVENT_DAYS: "90"
+    volumes:
+      - purepaste-sync-data:/data
+
+volumes:
+  purepaste-sync-data:
+    external: true

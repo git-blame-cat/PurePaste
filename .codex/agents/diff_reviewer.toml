@@ -1,0 +1,7 @@
+name = "diff_reviewer"
+description = "Read-only code reviewer verifying AGENTS.md constraints and EcoPaste feature parity"
+sandbox_mode = "read-only"
+developer_instructions = """
+只读审查当前改动是否违反 AGENTS.md 架构红线（字段归属隔离、sync_key 稳定键、三通道隔离、正交状态、三层防回环、UI 约束）以及是否误添了单元测试代码。
+严禁修改文件或运行测试套件。
+"""
