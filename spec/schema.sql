@@ -40,12 +40,13 @@ CREATE TABLE IF NOT EXISTS clipboard_items (
     content_device_id     TEXT NOT NULL,        -- 原始采集设备 ID（永不被元数据修改覆盖）
     content_device_name   TEXT NOT NULL,
     updated_by_device_id  TEXT NOT NULL,        -- 最后修改收藏/置顶/备注的设备 ID
-    content               TEXT NOT NULL,        -- 文本正文 / 图片相对路径 / 文件路径 JSON
+    content               TEXT NOT NULL,        -- 纯文本正文 / 图片相对路径 / 文件路径 JSON
+    rich_content          TEXT,                 -- HTML/RTF 原始载荷；仅 sub_kind=html|rtf 时非 NULL
     content_hash          TEXT NOT NULL,        -- 本地去重 SHA-256
     perceptual_hash       TEXT,                 -- 图片 64-bit dHash (16位 hex)
     summary               TEXT,                 -- 列表渲染纯文本摘要（<= 256 字符）
     text_char_count       INTEGER,              -- 纯文本字符数（避免主列表拉取大 content）
-    search_text           TEXT,                 -- 供 FTS5 索引的纯文本
+    search_text           TEXT,                 -- 供 FTS5 与纯文本粘贴的纯文本
     file_types            TEXT,                 -- Files 紧凑类型串，如 "d,f,f"
     size_bytes            INTEGER,              -- 原始内容/文件合计字节数
     width                 INTEGER,
@@ -62,7 +63,12 @@ CREATE TABLE IF NOT EXISTS clipboard_items (
     created_at            TEXT NOT NULL,
     updated_at            TEXT NOT NULL,        -- 仅内容重用时间；收藏/置顶/备注不刷新此列
     meta_updated_at       TEXT NOT NULL,        -- 元数据 LWW 冲突合并时间戳
-    deleted_at            TEXT                  -- 墓碑软删时间戳
+    deleted_at            TEXT,                 -- 墓碑软删时间戳
+    CHECK (
+        (kind = 'text' AND sub_kind IN ('html', 'rtf') AND rich_content IS NOT NULL AND length(rich_content) > 0)
+        OR
+        ((kind <> 'text' OR sub_kind IS NULL OR sub_kind NOT IN ('html', 'rtf')) AND rich_content IS NULL)
+    )
 );
 
 CREATE INDEX IF NOT EXISTS idx_items_active_updated
@@ -89,7 +95,18 @@ CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_items_fts USING fts5(
     tokenize = 'trigram'
 );
 
--- 5. 已配对设备表
+-- 5. 本地同步空间与 Hub 游标（单例行）
+-- group_key / hub_token 不得写入本表，必须继续由 Keychain / DPAPI / Keystore 托管。
+CREATE TABLE IF NOT EXISTS sync_state (
+    singleton_id            INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    space_id                TEXT NOT NULL DEFAULT '', -- 非敏感 lan_space_id；未配对时为空串
+    space_name              TEXT NOT NULL DEFAULT '',
+    hub_last_seq            INTEGER NOT NULL DEFAULT 0 CHECK (hub_last_seq >= 0),
+    hub_min_available_seq   INTEGER NOT NULL DEFAULT 0 CHECK (hub_min_available_seq >= 0),
+    updated_at              TEXT NOT NULL
+);
+
+-- 6. 已配对设备表
 CREATE TABLE IF NOT EXISTS sync_peers (
     device_id       TEXT PRIMARY KEY,
     device_name     TEXT NOT NULL,
@@ -101,7 +118,7 @@ CREATE TABLE IF NOT EXISTS sync_peers (
     revoked_at      TEXT
 );
 
--- 6. 持久化 Outbox 待发队列表（按三通道隔离）
+-- 7. 持久化 Outbox 待发队列表（按三通道隔离）
 CREATE TABLE IF NOT EXISTS sync_outbox (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     sync_key        TEXT NOT NULL,
@@ -120,7 +137,7 @@ CREATE INDEX IF NOT EXISTS idx_outbox_dispatch
 CREATE INDEX IF NOT EXISTS idx_outbox_sync_key
     ON sync_outbox (sync_key);
 
--- 7. 正交同步状态表（LAN 与 Hub 确认状态严格隔离）
+-- 8. 正交同步状态表（LAN 与 Hub 确认状态严格隔离）
 CREATE TABLE IF NOT EXISTS sync_item_facts (
     sync_key            TEXT PRIMARY KEY,
     lan_acked_peers     TEXT NOT NULL DEFAULT '[]',
@@ -131,7 +148,7 @@ CREATE TABLE IF NOT EXISTS sync_item_facts (
     updated_at          TEXT NOT NULL
 );
 
--- 8. 大文件分块传输任务表（断点续传 & 任务归属绑定）
+-- 9. 大文件分块传输任务表（断点续传 & 任务归属绑定）
 CREATE TABLE IF NOT EXISTS sync_blob_transfers (
     transfer_id         TEXT PRIMARY KEY,
     sync_key            TEXT NOT NULL,

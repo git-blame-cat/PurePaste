@@ -10,6 +10,53 @@
     "sync_key" : "01940000-0000-7000-8000-000000000001",
     "version" : 1
   },
+  "zstd_event_envelope" : {
+    "aad_utf8" : "event:66c16fe8f6629ff190786dd4c9fb8c65:01940000-0000-7000-8000-000000000002:upsert_item:1",
+    "compressed_hex" : "28b52ffd608004f50000b05075726550617374652d5a7374642de59091e9878f0a0100ceca7f3601",
+    "compressed_sha256_hex" : "849509447abadf37c7b4f86bd3c84dc817e46c977793d27ea81bdb7205a8603f",
+    "compression" : {
+      "algorithm" : "zstd",
+      "checksum" : false,
+      "content_size_in_frame" : true,
+      "dictionary" : null,
+      "level" : 3
+    },
+    "envelope_b64url" : "AQEgISIjJCUmJygpKisLw9hj-8VndGU86o-uhP4ovfZ0dOO2JMAu4xcDAbg1F62JbOtPV-wMlXVgwuYq7TVkgcMx-ZYz0g",
+    "envelope_hex" : "0101202122232425262728292a2b0bc3d863fbc56774653cea8fae84fe28bdf67474e3b624c02ee3170301b83517ad896ceb4f57ec0c957560c2e62aed356481c331f99633d2",
+    "flags" : 1,
+    "nonce_hex" : "202122232425262728292a2b",
+    "op_type" : "upsert_item",
+    "sync_key" : "01940000-0000-7000-8000-000000000002",
+    "uncompressed_repeat_count" : 64,
+    "uncompressed_sha256_hex" : "3e40bdee1515bfb4fbfbc080d0e098eab6c15f054b57c944b1af97b38984405b",
+    "uncompressed_size_bytes" : 1408,
+    "uncompressed_utf8_pattern" : "PurePaste-Zstd-向量\n",
+    "validation" : "解密结果必须等于 compressed_hex，解压后必须等于 uncompressed_utf8_pattern 重复 64 次；不要求不同 Zstd 编码器重压后逐字节相同",
+    "version" : 1
+  },
+  "dhash_64" : {
+    "bit_order" : "row-major; each row compares luma[col] > luma[col+1]; col 0 is the least-significant bit",
+    "expected_hex" : "8001aa55f00f00ff",
+    "far_hamming_distance" : 3,
+    "far_hex" : "8001aa55f00f00f8",
+    "far_should_suppress" : false,
+    "hex_encoding" : "16 lower-case hexadecimal digits of the unsigned 64-bit value, most-significant byte first",
+    "luma_9x8" : [
+      [ 8, 7, 6, 5, 4, 3, 2, 1, 0 ],
+      [ 0, 1, 2, 3, 4, 5, 6, 7, 8 ],
+      [ 8, 7, 6, 5, 4, 5, 6, 7, 8 ],
+      [ 4, 5, 6, 7, 8, 7, 6, 5, 4 ],
+      [ 8, 7, 8, 7, 8, 7, 8, 7, 8 ],
+      [ 7, 8, 7, 8, 7, 8, 7, 8, 7 ],
+      [ 8, 7, 8, 9, 10, 11, 12, 13, 14 ],
+      [ 0, 1, 2, 3, 4, 5, 6, 7, 6 ]
+    ],
+    "near_hamming_distance" : 2,
+    "near_hex" : "8001aa55f00f00fc",
+    "near_should_suppress" : true,
+    "resize_input" : "9x8 grayscale luma; image decoder and resize interpolation are outside this vector",
+    "suppression_threshold" : 2
+  },
   "hkdf" : {
     "enc_key_hex" : "5df41ea806bab80a49c0199d3fca7483a83c3fcff4907d4b09fb1aa9f9197c5d",
     "group_key_b64url" : "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
@@ -23,6 +70,65 @@
     "path" : "\/v1\/events",
     "signature_hex" : "d20bbc13e124ddf1920301648234b94103c5e993aa264e1ee84481efa5591999",
     "timestamp" : "1796342400"
+  },
+  "lww_conflicts" : {
+    "cases" : [
+      {
+        "description" : "meta_updated_at 相同时 updated_by_device_id 字典序较大者胜出",
+        "expected_deleted_at" : null,
+        "expected_winner" : "remote",
+        "local" : {
+          "deleted_at" : null,
+          "is_favorite" : false,
+          "meta_updated_at" : "2026-12-05T12:00:01.000Z",
+          "sync_key" : "01940000-0000-7000-8000-000000000003",
+          "updated_by_device_id" : "device-a"
+        },
+        "remote" : {
+          "deleted_at" : null,
+          "is_favorite" : true,
+          "meta_updated_at" : "2026-12-05T12:00:01.000Z",
+          "sync_key" : "01940000-0000-7000-8000-000000000003",
+          "updated_by_device_id" : "device-b"
+        }
+      },
+      {
+        "description" : "较新版本的软删除墓碑胜出",
+        "expected_deleted_at" : "2026-12-05T12:00:02.000Z",
+        "expected_winner" : "remote",
+        "local" : {
+          "deleted_at" : null,
+          "meta_updated_at" : "2026-12-05T12:00:01.000Z",
+          "sync_key" : "01940000-0000-7000-8000-000000000004",
+          "updated_by_device_id" : "device-b"
+        },
+        "remote" : {
+          "deleted_at" : "2026-12-05T12:00:02.000Z",
+          "meta_updated_at" : "2026-12-05T12:00:02.000Z",
+          "sync_key" : "01940000-0000-7000-8000-000000000004",
+          "updated_by_device_id" : "device-a"
+        }
+      },
+      {
+        "description" : "比较版本完全相同时墓碑胜出，保证合并的交换律",
+        "expected_deleted_at" : "2026-12-05T12:00:03.000Z",
+        "expected_winner" : "remote",
+        "local" : {
+          "deleted_at" : null,
+          "meta_updated_at" : "2026-12-05T12:00:03.000Z",
+          "sync_key" : "01940000-0000-7000-8000-000000000005",
+          "updated_by_device_id" : "device-c"
+        },
+        "remote" : {
+          "deleted_at" : "2026-12-05T12:00:03.000Z",
+          "meta_updated_at" : "2026-12-05T12:00:03.000Z",
+          "sync_key" : "01940000-0000-7000-8000-000000000005",
+          "updated_by_device_id" : "device-c"
+        }
+      }
+    ],
+    "comparison_order" : [ "meta_updated_at", "updated_by_device_id", "tombstone_on_exact_tie" ],
+    "deleted_at_invariant" : "创建墓碑时 deleted_at 必须等于 meta_updated_at，且 updated_by_device_id 必须是删除操作设备"
   },
   "stable_lan_port" : {
     "device_id" : "550e8400-e29b-41d4-a716-446655440000",
