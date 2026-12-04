@@ -31,6 +31,9 @@ public final class AppViewModel: ObservableObject {
         let loadedSettings = db.loadSettings()
         self.settings = loadedSettings
         self.sort = loadedSettings.defaultSort
+        Task.detached(priority: .utility) {
+            _ = db.runCleanup(settings: loadedSettings)
+        }
 
         let idKey = "purepaste_device_id"
         let devId: String
@@ -47,7 +50,7 @@ public final class AppViewModel: ObservableObject {
 
         let settingsBox = loadedSettings
         let engine = ClipboardEngine(db: db, deviceId: devId) { settingsBox }
-        let syncEngine = SyncEngine(deviceId: devId) { settingsBox }
+        let syncEngine = try SyncEngine(db: db, deviceId: devId) { settingsBox }
         self.clipboard = engine
         self.sync = syncEngine
 
@@ -63,18 +66,28 @@ public final class AppViewModel: ObservableObject {
             self.sync.enqueueItemSync(item)
         }
         syncEngine.onRemoteItemReceived = { [weak self] item, peerId in
-            guard let self else { return }
-            self.db.insertOrBumpItem(item)
-            self.db.markLanPeerAcked(syncKey: item.syncKey, peerId: peerId)
-            self.reloadItems()
-            if self.settings.autoWriteClipboard {
-                self.clipboard.writeToClipboard(item: item)
+            guard let self else { return false }
+            do {
+                _ = try self.db.applyRemoteItem(item)
+                try self.db.markLanPeerAcked(syncKey: item.syncKey, peerId: peerId)
+                self.reloadItems()
+                if self.settings.autoWriteClipboard {
+                    self.clipboard.writeToClipboard(item: item)
+                }
+                return true
+            } catch {
+                NSLog("PurePaste LAN 入站持久化失败：%@", String(describing: error))
+                return false
             }
         }
         syncEngine.onLanPeerAcked = { [weak self] syncKey, peerId in
             guard let self else { return }
-            self.db.markLanPeerAcked(syncKey: syncKey, peerId: peerId)
-            self.reloadItems()
+            do {
+                try self.db.markLanPeerAcked(syncKey: syncKey, peerId: peerId)
+                self.reloadItems()
+            } catch {
+                NSLog("PurePaste LAN ACK 持久化失败：%@", String(describing: error))
+            }
         }
         syncEngine.onPairingConfigApplied = { [weak self] hubUrl in
             guard let self else { return }

@@ -4,15 +4,26 @@ import PackageDescription
 let package = Package(
     name: "PurePaste",
     platforms: [
-        .macOS(.v15)
+        .macOS("26.0")
     ],
     products: [
         .executable(name: "PurePaste", targets: ["PurePaste"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/facebook/zstd.git", exact: "1.5.7"),
+        .package(url: "https://github.com/apple/swift-certificates.git", .upToNextMajor(from: "1.21.0"))
+    ],
     targets: [
         .executableTarget(
             name: "PurePaste",
+            dependencies: [
+                .product(name: "libzstd", package: "zstd"),
+                .product(name: "X509", package: "swift-certificates")
+            ],
             path: "Sources/PurePaste",
+            resources: [
+                .process("Storage/schema.sql")
+            ],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("AppKit"),

@@ -106,7 +106,7 @@ final class ShortcutRecorderNSButton: NSButton {
         }
     }
 
-    deinit {
+    isolated deinit {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
     }
 }
@@ -161,7 +161,7 @@ public struct SettingsView: View {
             .formStyle(.grouped)
             .onChange(of: vm.settings) { _, _ in vm.saveSettings() }
             .onAppear {
-                ui.accessKeyInput = SyncCrypto.loadSecret(account: "hub_token").flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                ui.accessKeyInput = vm.sync.currentHubToken()
                 ui.accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted()
                 refreshStorage()
             }
@@ -442,7 +442,7 @@ public struct SettingsView: View {
                 TextField("Hub 地址", text: $vm.settings.hubUrl)
                 TextField("访问凭证（回车保存至 Keychain）", text: $ui.accessKeyInput)
                     .onSubmit {
-                        try? SyncCrypto.saveSecret(account: "hub_token", data: Data(ui.accessKeyInput.utf8))
+                        vm.sync.updateHubToken(ui.accessKeyInput)
                         vm.sync.reconnectNow()
                     }
                 Stepper("大文件自动上传阈值：\(vm.settings.autoUploadMaxMB) MB", value: $vm.settings.autoUploadMaxMB, in: 0...500, step: 5)

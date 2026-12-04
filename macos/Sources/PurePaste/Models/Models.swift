@@ -113,14 +113,17 @@ public struct ClipboardItem: Identifiable, Sendable, Hashable {
     public var sourceAppIconHash: String?
     public var sourceAppAccentStart: String
     public var sourceAppAccentEnd: String
+    public var sourceRevision: String
     public var contentDeviceId: String
     public var contentDeviceName: String
     public var updatedByDeviceId: String
     public var content: String
+    public var richContent: String?
     public var contentHash: String
     public var perceptualHash: String?
     public var summary: String
     public var textCharCount: Int
+    public var searchText: String?
     public var fileTypes: String?
     public var sizeBytes: Int64
     public var width: Int?
@@ -137,6 +140,7 @@ public struct ClipboardItem: Identifiable, Sendable, Hashable {
     public var createdAt: Date
     public var updatedAt: Date
     public var metaUpdatedAt: Date
+    public var deletedAt: Date?
     public var syncFacts: SyncItemFacts
 
     public var displayTypeLabel: String {
@@ -212,6 +216,75 @@ public enum AutoPasteMode: String, Codable, CaseIterable, Sendable {
     case doubleClickCopy = "双击复制"
 }
 
+public enum MiddleClickAction: String, Codable, CaseIterable, Sendable {
+    case disabled
+    case singleClickPaste
+    case singleClickPastePlain
+    case singleClickCopy
+    case singleClickCopyPlain
+}
+
+public enum CaptureKind: String, Codable, CaseIterable, Sendable {
+    case files
+    case image
+    case html
+    case rtf
+    case text
+
+    public static let defaultOrder: [CaptureKind] = [.files, .image, .html, .rtf, .text]
+}
+
+public enum WindowOpenRangeSelection: String, Codable, CaseIterable, Sendable {
+    case preserve
+    case all
+    case favorite
+}
+
+public enum WindowOpenCategorySelection: String, Codable, CaseIterable, Sendable {
+    case preserve
+    case all
+    case text
+    case image
+    case files
+}
+
+public enum RetentionUnit: String, Codable, CaseIterable, Sendable {
+    case hours
+    case days
+    case weeks
+    case months
+    case forever
+}
+
+public struct RetentionPolicy: Codable, Sendable, Equatable {
+    public var value: Int = 0
+    public var unit: RetentionUnit = .forever
+
+    public init(value: Int = 0, unit: RetentionUnit = .forever) {
+        self.value = max(0, value)
+        self.unit = unit
+    }
+
+    public var interval: TimeInterval? {
+        guard unit != .forever, value > 0 else { return nil }
+        let secondsPerUnit: Int
+        switch unit {
+        case .hours: secondsPerUnit = 3_600
+        case .days: secondsPerUnit = 86_400
+        case .weeks: secondsPerUnit = 604_800
+        case .months: secondsPerUnit = 2_592_000
+        case .forever: return nil
+        }
+        return TimeInterval(value * secondsPerUnit)
+    }
+}
+
+public enum UpdateFrequency: String, Codable, CaseIterable, Sendable {
+    case daily
+    case weekly
+    case monthly
+}
+
 public enum WindowPositionMode: String, Codable, CaseIterable, Sendable {
     case followCursor = "跟随鼠标"
     case remember = "记住上次位置"
@@ -251,6 +324,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var captureRtf: Bool = true
     public var captureImage: Bool = true
     public var captureFiles: Bool = true
+    public var captureOrder: [CaptureKind] = CaptureKind.defaultOrder
     public var maxTextMB: Int = 4
     public var maxImageMB: Int = 100
     public var excludedAppIds: [String] = ["com.apple.keychainaccess", "com.apple.Passwords"]
@@ -259,17 +333,19 @@ public struct AppSettings: Codable, Sendable, Equatable {
 
     // 内容与交互
     public var autoPaste: AutoPasteMode = .doubleClickPaste
+    public var middleClick: MiddleClickAction = .disabled
     public var copyPlain: Bool = false
     public var copyThenHideWindow: Bool = false
     public var pastePlain: Bool = false
     public var pasteFilesAsPath: Bool = false
     public var hoverPreview: Bool = false
-    public var hoverPreviewDelayMs: Int = 500
+    public var hoverDelayMs: Int = 500
     public var spacePreview: Bool = true
     public var showOriginalPreview: Bool = true
     public var deleteConfirm: Bool = true
     public var deleteFavoriteItems: Bool = false
     public var deleteFavoriteConfirm: Bool = true
+    public var deleteFavoriteItemsOnlyInFavoriteGroup: Bool = true
     public var deletePinnedItems: Bool = false
     public var deletePinnedConfirm: Bool = true
     public var autoFavorite: Bool = false
@@ -277,19 +353,29 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var defaultSort: ClipboardSort = .updatedAtDesc
     public var alwaysShowItemActions: Bool = false
     public var enabledItemActions: [ItemActionKind] = [.copy, .star, .pinItem, .delete]
+    public var itemActionOrder: [ItemActionKind] = ItemActionKind.allCases
     public var fileMaxCount: Int = 3
     public var copySound: Bool = false
 
     // 窗口与搜索
     public var windowPosition: WindowPositionMode = .followCursor
     public var scrollToTopOnOpen: Bool = true
+    public var selectRangeOnOpen: WindowOpenRangeSelection = .preserve
+    public var selectCategoryOnOpen: WindowOpenCategorySelection = .preserve
+    public var selectGroupOnOpen: String = "preserve"
+    public var windowHeight: Double = 560
     public var searchDefaultFocus: Bool = false
     public var searchClearOnHide: Bool = true
 
     // 历史与存储
     public var retentionDays: Int = 0 // 0 = 永久
+    public var retention: RetentionPolicy = .init()
     public var maxCount: Int = 0 // 0 = 不限
     public var maxStorageMB: Int = 0 // 0 = 不限
+    public var storageCleanupTriggerPercent: Int = 90
+    public var storageCleanupTargetPercent: Int = 70
+    public var storageCheckMinIntervalMinutes: Int = 10
+    public var storageFallbackIntervalMinutes: Int = 60
 
     // 多端同步
     public var syncEnabled: Bool = false
@@ -303,8 +389,20 @@ public struct AppSettings: Codable, Sendable, Equatable {
 
     // 更新
     public var autoCheckUpdate: Bool = true
+    public var updateFrequency: UpdateFrequency = .daily
     public var includeBeta: Bool = false
     public var skippedVersion: String = ""
 
+    public var onboardingCompleted: Bool = false
+
     public init() {}
+
+    /// 去重并补齐用户配置中的采集顺序，避免手改配置造成漏采或重复读取。
+    public var orderedCaptureKinds: [CaptureKind] {
+        var result: [CaptureKind] = []
+        for kind in captureOrder + CaptureKind.defaultOrder where !result.contains(kind) {
+            result.append(kind)
+        }
+        return result
+    }
 }

@@ -3,20 +3,39 @@ import AudioToolbox
 import CoreGraphics
 import Foundation
 import ImageIO
+import OSLog
 import UniformTypeIdentifiers
 
-/// macOS 原生剪贴板引擎：监听、分类、三层防回环（序列号 + 私有 Marker + 5秒 dHash）、来源应用图标提取与 CGEvent 模拟粘贴。
+/// macOS 原生剪贴板引擎：保真采集、三层防回环、异步缩略图/来源图标回填与 CGEvent 写回。
 @MainActor
 public final class ClipboardEngine: ObservableObject {
     public static let originPasteboardType = NSPasteboard.PasteboardType("com.purepaste.origin")
     private static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
     private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    nonisolated private static let logger = Logger(subsystem: "com.purepaste.app", category: "clipboard")
 
     private let db: Database
     private var timer: Timer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
-    private var lastWrittenChangeCount: Int = -1
-    private var recentSuppressedHashes: [(hash: String, isImage: Bool, expiresAt: Date)] = []
+    private var writeGeneration: UInt64 = 0
+    private var writeTokens: [WriteSuppressionToken] = []
+    private var recentCandidates: [RecentCandidate] = []
+
+    private struct WriteSuppressionToken {
+        let generation: UInt64
+        var changeRange: ClosedRange<Int>?
+        let expiresAt: Date
+    }
+
+    private struct RecentCandidate {
+        let textHash: String?
+        let image: ImageFingerprint256?
+        let expiresAt: Date
+    }
+
+    private struct ImageSnapshot: Sendable {
+        let data: Data
+    }
 
     public let deviceId: String
     public let deviceName: String
@@ -45,24 +64,61 @@ public final class ClipboardEngine: ObservableObject {
         timer = nil
     }
 
-    /// 供远端同步写回前登记第 2 层 5 秒去重指纹（防 RustDesk/RDP 剥离私有 Marker 后回环）。
+    /// 远端同步/写回的文本候选。只有显式归因的候选才参与第 2 层抑制。
     public func registerSuppression(hash: String, isImage: Bool) {
-        let now = Date()
-        recentSuppressedHashes.removeAll { $0.expiresAt < now }
-        recentSuppressedHashes.append((hash: hash, isImage: isImage, expiresAt: now.addingTimeInterval(5.0)))
+        guard !isImage else { return }
+        pruneSuppressionState()
+        recentCandidates.append(.init(textHash: hash, image: nil, expiresAt: Date().addingTimeInterval(5)))
     }
 
-    private func isSuppressed(hash: String, isImage: Bool) -> Bool {
-        let now = Date()
-        recentSuppressedHashes.removeAll { $0.expiresAt < now }
-        for entry in recentSuppressedHashes where entry.isImage == isImage {
-            if isImage {
-                if SyncCrypto.hammingDistance(entry.hash, hash) <= 2 { return true }
-            } else if entry.hash == hash {
-                return true
-            }
+    public func registerImageSuppression(imageData: Data) {
+        guard let fingerprint = SyncCrypto.imageFingerprint256(imageData: imageData) else { return }
+        pruneSuppressionState()
+        recentCandidates.append(.init(textHash: nil, image: fingerprint, expiresAt: Date().addingTimeInterval(5)))
+    }
+
+    private func shouldSuppress(textHash: String) -> Bool {
+        pruneSuppressionState()
+        return recentCandidates.contains { $0.textHash == textHash }
+    }
+
+    private func shouldSuppress(image: ImageFingerprint256) -> Bool {
+        pruneSuppressionState()
+        return recentCandidates.contains { candidate in
+            guard let expected = candidate.image else { return false }
+            return SyncCrypto.hammingDistance(expected.hashHex, image.hashHex) <= 8
+                && SyncCrypto.normalizedGrayMAE(expected.grayscale, image.grayscale) <= 0.02
         }
-        return false
+    }
+
+    private func pruneSuppressionState() {
+        let now = Date()
+        writeTokens.removeAll { $0.expiresAt < now }
+        recentCandidates.removeAll { $0.expiresAt < now }
+    }
+
+    private func beginWriteToken() -> UInt64 {
+        pruneSuppressionState()
+        writeGeneration &+= 1
+        writeTokens.append(.init(generation: writeGeneration, changeRange: nil, expiresAt: Date().addingTimeInterval(5)))
+        return writeGeneration
+    }
+
+    private func commitWriteToken(_ generation: UInt64, from oldCount: Int, through newCount: Int) {
+        guard let index = writeTokens.firstIndex(where: { $0.generation == generation }) else { return }
+        guard newCount > oldCount else { writeTokens.remove(at: index); return }
+        writeTokens[index].changeRange = (oldCount + 1)...newCount
+    }
+
+    private func rollbackWriteToken(_ generation: UInt64) {
+        writeTokens.removeAll { $0.generation == generation }
+    }
+
+    private func consumeWriteToken(changeCount: Int) -> Bool {
+        pruneSuppressionState()
+        guard let index = writeTokens.firstIndex(where: { $0.changeRange?.contains(changeCount) == true }) else { return false }
+        writeTokens.remove(at: index)
+        return true
     }
 
     private func pollPasteboard() {
@@ -71,8 +127,8 @@ public final class ClipboardEngine: ObservableObject {
         guard currentCount != lastChangeCount else { return }
         lastChangeCount = currentCount
 
-        // 第 1 层防回环：序列号与私有隐藏 Marker（0ms 拦截自身写回）
-        if currentCount == lastWrittenChangeCount { return }
+        // 第 1 层防回环：有界 changeCount 令牌成功消费，失败写入会回滚；Marker 作同轮兜底。
+        if consumeWriteToken(changeCount: currentCount) { return }
         if pb.data(forType: Self.originPasteboardType) != nil { return }
 
         let settings = settingsProvider()
@@ -86,61 +142,71 @@ public final class ClipboardEngine: ObservableObject {
         let hasSystemSensitiveMarker = pb.data(forType: Self.concealedType) != nil || pb.data(forType: Self.transientType) != nil
         if hasSystemSensitiveMarker && !settings.collectSecrets { return }
 
-        let appRecord = extractAndSaveSourceApp(frontApp)
+        let appRecord = captureSourceApp(frontApp)
 
-        // 按优先级采集：文件 > 图片 > HTML/RTF/文本
-        if settings.captureFiles,
-           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            captureFiles(urls: urls, app: appRecord, settings: settings)
-            return
-        }
+        // 同一 changeCount 只做一次快照，之后严格按 capture.order 选择唯一表示。
+        let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        let imageSnapshot = pb.data(forType: .png).map { ImageSnapshot(data: $0) }
+            ?? pb.data(forType: .tiff).map { ImageSnapshot(data: $0) }
+        let plainText = pb.string(forType: .string)
+        let htmlData = pb.data(forType: .html)
+        let rtfData = pb.data(forType: .rtf)
 
-        if settings.captureImage,
-           let imgData = pb.data(forType: .png) ?? pb.data(forType: .tiff).flatMap(convertTiffToPng) {
-            if settings.maxImageMB == 0 || imgData.count <= settings.maxImageMB * 1024 * 1024 {
-                captureImage(pngData: imgData, app: appRecord, settings: settings)
-                return
-            }
-        }
-
-        if settings.captureText, let str = pb.string(forType: .string), !str.isEmpty {
-            let bytes = Data(str.utf8)
-            if settings.maxTextMB == 0 || bytes.count <= settings.maxTextMB * 1024 * 1024 {
-                let hasHtml = settings.captureHtml && pb.data(forType: .html) != nil
-                let hasRtf = settings.captureRtf && pb.data(forType: .rtf) != nil
-                captureText(
-                    text: str,
-                    hasHtml: hasHtml,
-                    hasRtf: hasRtf,
-                    isSystemSensitive: hasSystemSensitiveMarker,
-                    app: appRecord,
-                    settings: settings
-                )
+        for kind in settings.orderedCaptureKinds {
+            switch kind {
+            case .files where settings.captureFiles:
+                if let fileURLs, !fileURLs.isEmpty { captureFiles(urls: fileURLs, app: appRecord, settings: settings); return }
+            case .image where settings.captureImage:
+                if let imageSnapshot,
+                   settings.maxImageMB == 0 || imageSnapshot.data.count <= settings.maxImageMB * 1_048_576 {
+                    captureImage(snapshot: imageSnapshot, app: appRecord, settings: settings); return
+                }
+            case .html where settings.captureHtml:
+                if let htmlData, let rich = Self.decodeRichText(htmlData),
+                   let plain = Self.plainText(htmlData: htmlData, fallback: plainText),
+                   captureTextIfAllowed(plain: plain, requestedRichKind: .html, richContent: rich,
+                                        isSystemSensitive: hasSystemSensitiveMarker, app: appRecord, settings: settings) { return }
+            case .rtf where settings.captureRtf:
+                if let rtfData, let rich = Self.decodeRichText(rtfData),
+                   let plain = Self.plainText(rtfData: rtfData, fallback: plainText),
+                   captureTextIfAllowed(plain: plain, requestedRichKind: .rtf, richContent: rich,
+                                        isSystemSensitive: hasSystemSensitiveMarker, app: appRecord, settings: settings) { return }
+            case .text where settings.captureText:
+                if let plainText,
+                   captureTextIfAllowed(plain: plainText, requestedRichKind: nil, richContent: nil,
+                                        isSystemSensitive: hasSystemSensitiveMarker, app: appRecord, settings: settings) { return }
+            default: break
             }
         }
     }
 
-    private func captureText(
-        text: String,
-        hasHtml: Bool,
-        hasRtf: Bool,
+    @discardableResult
+    private func captureTextIfAllowed(
+        plain text: String,
+        requestedRichKind: ClipboardSubKind?,
+        richContent: String?,
         isSystemSensitive: Bool,
         app: ClipboardAppRecord?,
         settings: AppSettings
-    ) {
+    ) -> Bool {
+        guard !text.isEmpty else { return false }
+        let payloadBytes = text.utf8.count + (richContent?.utf8.count ?? 0)
+        guard settings.maxTextMB == 0 || payloadBytes <= settings.maxTextMB * 1_048_576 else { return false }
         let hash = SyncCrypto.sha256Hex(Data("text:\(text)".utf8))
-        if isSuppressed(hash: hash, isImage: false) { return }
+        if shouldSuppress(textHash: hash) { return true }
 
         let isSecret = isSystemSensitive || detectSensitiveSecret(text)
-        if isSecret && !settings.collectSecrets { return }
+        if isSecret && !settings.collectSecrets { return true }
 
-        let subKind = classifyText(text, hasHtml: hasHtml, hasRtf: hasRtf)
+        // capture.order 已选择 HTML/RTF 时必须保留该表示；URL/邮箱/颜色/路径只属于纯文本分支。
+        let subKind = requestedRichKind ?? classifyPlainText(text)
+        let storedRich = (subKind == .html || subKind == .rtf) ? richContent : nil
         let summary = String(text.prefix(256))
         let now = Date()
+        let id = SyncCrypto.uuidV7(now: now)
         let item = ClipboardItem(
-            id: UUID().uuidString.lowercased(),
-            syncKey: UUID().uuidString.lowercased(),
+            id: id,
+            syncKey: id,
             kind: .text,
             subKind: subKind,
             groupId: nil,
@@ -149,14 +215,17 @@ public final class ClipboardEngine: ObservableObject {
             sourceAppIconHash: app?.iconHash,
             sourceAppAccentStart: app?.accentStart ?? "#2563EB",
             sourceAppAccentEnd: app?.accentEnd ?? "#3B82F6",
+            sourceRevision: SyncCrypto.uuidV7(),
             contentDeviceId: deviceId,
             contentDeviceName: deviceName,
             updatedByDeviceId: deviceId,
             content: text,
+            richContent: storedRich,
             contentHash: hash,
             perceptualHash: nil,
             summary: summary,
             textCharCount: text.count,
+            searchText: text,
             fileTypes: nil,
             sizeBytes: Int64(text.utf8.count),
             width: nil,
@@ -173,65 +242,96 @@ public final class ClipboardEngine: ObservableObject {
             createdAt: now,
             updatedAt: now,
             metaUpdatedAt: now,
+            deletedAt: nil,
             syncFacts: .empty
         )
-        db.insertOrBumpItem(item)
+        do {
+            guard try db.insertLocalCapture(item) else { return true }
+        } catch {
+            Self.logger.error("文本记录提交失败：\(String(describing: error), privacy: .public)")
+            return true
+        }
+        db.scheduleCleanupIfNeeded(settings: settings)
         if settings.copySound { playCopySound() }
         onItemCaptured?(item)
+        return true
     }
 
-    private func captureImage(pngData: Data, app: ClipboardAppRecord?, settings: AppSettings) {
-        let dHash = SyncCrypto.computeDHash(imageData: pngData)
-        // 第 2 层防回环：5 秒内 dHash 汉明距离 <= 2 抑制 RustDesk/RDP 图片重编码回环
-        if let dHash, isSuppressed(hash: dHash, isImage: true) { return }
+    private func captureImage(snapshot: ImageSnapshot, app: ClipboardAppRecord?, settings: AppSettings) {
+        let database = db
+        let dataDirectory = db.dataDir
+        let captureDeviceId = deviceId
+        let captureDeviceName = deviceName
+        Task.detached(priority: .userInitiated) { [weak self] in
+            // 统一在后台解码并应用容器/EXIF orientation，再进入哈希、落盘和缩略图阶段。
+            guard let pngData = Self.convertImageToPng(snapshot.data) else { return }
+            guard let fingerprint = SyncCrypto.imageFingerprint256(imageData: pngData) else { return }
+            let suppressed = await MainActor.run { self?.shouldSuppress(image: fingerprint) ?? true }
+            guard !suppressed else { return }
 
-        let hash = SyncCrypto.sha256Hex(pngData)
-        let imgRelPath = "images/\(hash).png"
-        let imgUrl = db.dataDir.appendingPathComponent(imgRelPath)
-        try? pngData.write(to: imgUrl, options: .atomic)
+            let hash = SyncCrypto.sha256Hex(pngData)
+            let imageRelativePath = "images/\(hash).png"
+            let imageURL = dataDirectory.appendingPathComponent(imageRelativePath)
+            let imageAlreadyExisted = FileManager.default.fileExists(atPath: imageURL.path)
+            do {
+                if !imageAlreadyExisted { try pngData.write(to: imageURL, options: .atomic) }
+            } catch {
+                Self.logger.error("原图原子落盘失败：\(error.localizedDescription, privacy: .public)")
+                return
+            }
 
-        let (w, h, thumbRel) = createThumbnailAndDimensions(imageData: pngData, hash: hash)
-        let now = Date()
-        let item = ClipboardItem(
-            id: UUID().uuidString.lowercased(),
-            syncKey: UUID().uuidString.lowercased(),
-            kind: .image,
-            subKind: nil,
-            groupId: nil,
-            sourceAppId: app?.id,
-            sourceAppName: app?.name,
-            sourceAppIconHash: app?.iconHash,
-            sourceAppAccentStart: app?.accentStart ?? "#0D9488",
-            sourceAppAccentEnd: app?.accentEnd ?? "#14B8A6",
-            contentDeviceId: deviceId,
-            contentDeviceName: deviceName,
-            updatedByDeviceId: deviceId,
-            content: imgRelPath,
-            contentHash: hash,
-            perceptualHash: dHash,
-            summary: "\(w) × \(h)",
-            textCharCount: 0,
-            fileTypes: nil,
-            sizeBytes: Int64(pngData.count),
-            width: w,
-            height: h,
-            thumbnailFile: thumbRel,
-            useCount: 0,
-            isFavorite: settings.autoFavorite,
-            isPinned: false,
-            isSensitive: false,
-            note: nil,
-            blobId: hash,
-            remoteFileState: nil,
-            platform: "macos",
-            createdAt: now,
-            updatedAt: now,
-            metaUpdatedAt: now,
-            syncFacts: .empty
-        )
-        db.insertOrBumpItem(item)
-        if settings.copySound { playCopySound() }
-        onItemCaptured?(item)
+            let dimensions = Self.orientedDimensions(imageData: pngData)
+            let now = Date()
+            let id = SyncCrypto.uuidV7(now: now)
+            let revision = SyncCrypto.uuidV7()
+            var item = ClipboardItem(
+                id: id, syncKey: id, kind: .image, subKind: nil, groupId: nil,
+                sourceAppId: app?.id, sourceAppName: app?.name, sourceAppIconHash: app?.iconHash,
+                sourceAppAccentStart: app?.accentStart ?? "#0D9488",
+                sourceAppAccentEnd: app?.accentEnd ?? "#14B8A6", sourceRevision: revision,
+                contentDeviceId: captureDeviceId, contentDeviceName: captureDeviceName,
+                updatedByDeviceId: captureDeviceId, content: imageRelativePath, richContent: nil,
+                contentHash: hash, perceptualHash: fingerprint.hashHex,
+                summary: "\(dimensions.0) × \(dimensions.1)", textCharCount: 0, searchText: nil,
+                fileTypes: nil, sizeBytes: Int64(pngData.count), width: dimensions.0, height: dimensions.1,
+                thumbnailFile: nil, useCount: 0, isFavorite: settings.autoFavorite,
+                isPinned: false, isSensitive: false, note: nil, blobId: nil, remoteFileState: nil,
+                platform: "macos", createdAt: now, updatedAt: now, metaUpdatedAt: now,
+                deletedAt: nil, syncFacts: .empty
+            )
+            do {
+                guard try database.insertLocalCapture(item) else { return }
+            } catch {
+                if !imageAlreadyExisted { try? FileManager.default.removeItem(at: imageURL) }
+                Self.logger.error("图片记录提交失败：\(String(describing: error), privacy: .public)")
+                return
+            }
+
+            if let thumbnail = Self.makeThumbnail(
+                imageData: pngData,
+                sourceRevision: revision,
+                dataDirectory: dataDirectory
+            ) {
+                if database.updateThumbnail(
+                    syncKey: id, sourceRevision: revision,
+                    width: thumbnail.width, height: thumbnail.height,
+                    thumbnailFile: thumbnail.relativePath, perceptualHash: thumbnail.perceptualHash
+                ) {
+                    item.width = thumbnail.width
+                    item.height = thumbnail.height
+                    item.thumbnailFile = thumbnail.relativePath
+                } else {
+                    try? FileManager.default.removeItem(at: dataDirectory.appendingPathComponent(thumbnail.relativePath))
+                    Self.logger.error("缩略图 revision 原子回填失败：\(revision, privacy: .public)")
+                }
+            }
+            database.scheduleCleanupIfNeeded(settings: settings)
+            await MainActor.run {
+                guard let self else { return }
+                if settings.copySound { self.playCopySound() }
+                self.onItemCaptured?(item)
+            }
+        }
     }
 
     private func captureFiles(urls: [URL], app: ClipboardAppRecord?, settings: AppSettings) {
@@ -239,7 +339,7 @@ public final class ClipboardEngine: ObservableObject {
         guard let jsonData = try? JSONEncoder().encode(paths),
               let jsonStr = String(data: jsonData, encoding: .utf8) else { return }
         let hash = SyncCrypto.sha256Hex(Data("files:\(jsonStr)".utf8))
-        if isSuppressed(hash: hash, isImage: false) { return }
+        if shouldSuppress(textHash: hash) { return }
 
         var totalBytes: Int64 = 0
         var typeFlags: [String] = []
@@ -252,9 +352,10 @@ public final class ClipboardEngine: ObservableObject {
             }
         }
         let now = Date()
+        let id = SyncCrypto.uuidV7(now: now)
         let item = ClipboardItem(
-            id: UUID().uuidString.lowercased(),
-            syncKey: UUID().uuidString.lowercased(),
+            id: id,
+            syncKey: id,
             kind: .files,
             subKind: nil,
             groupId: nil,
@@ -263,14 +364,17 @@ public final class ClipboardEngine: ObservableObject {
             sourceAppIconHash: app?.iconHash,
             sourceAppAccentStart: app?.accentStart ?? "#EA580C",
             sourceAppAccentEnd: app?.accentEnd ?? "#F97316",
+            sourceRevision: SyncCrypto.uuidV7(),
             contentDeviceId: deviceId,
             contentDeviceName: deviceName,
             updatedByDeviceId: deviceId,
             content: jsonStr,
+            richContent: nil,
             contentHash: hash,
             perceptualHash: nil,
             summary: urls.map(\.lastPathComponent).joined(separator: ", "),
             textCharCount: 0,
+            searchText: urls.map(\.lastPathComponent).joined(separator: " "),
             fileTypes: typeFlags.joined(separator: ","),
             sizeBytes: totalBytes,
             width: nil,
@@ -287,9 +391,16 @@ public final class ClipboardEngine: ObservableObject {
             createdAt: now,
             updatedAt: now,
             metaUpdatedAt: now,
+            deletedAt: nil,
             syncFacts: .empty
         )
-        db.insertOrBumpItem(item)
+        do {
+            guard try db.insertLocalCapture(item) else { return }
+        } catch {
+            Self.logger.error("文件记录提交失败：\(String(describing: error), privacy: .public)")
+            return
+        }
+        db.scheduleCleanupIfNeeded(settings: settings)
         if settings.copySound { playCopySound() }
         onItemCaptured?(item)
     }
@@ -298,6 +409,8 @@ public final class ClipboardEngine: ObservableObject {
 
     public func writeToClipboard(item: ClipboardItem, asPlainText: Bool = false, asFilePath: Bool = false) {
         let pb = NSPasteboard.general
+        let oldCount = pb.changeCount
+        let generation = beginWriteToken()
         pb.clearContents()
         let pbItem = NSPasteboardItem()
         let originData = Data("\(deviceId):\(item.syncKey)".utf8)
@@ -305,14 +418,23 @@ public final class ClipboardEngine: ObservableObject {
 
         switch item.kind {
         case .text:
-            let full = db.fetchFullContent(itemId: item.id) ?? item.content
-            pbItem.setString(full, forType: .string)
-            registerSuppression(hash: item.contentHash, isImage: false)
+            let payload = db.fetchTextPayload(itemId: item.id)
+            let plain = payload?.plainText ?? item.content
+            pbItem.setString(plain, forType: .string)
+            if !asPlainText, let rich = payload?.richContent {
+                switch payload?.subKind {
+                case .html: pbItem.setData(Data(rich.utf8), forType: .html)
+                case .rtf: pbItem.setData(Data(rich.utf8), forType: .rtf)
+                default: break
+                }
+            }
         case .image:
             let url = db.dataDir.appendingPathComponent(item.content)
             if let data = try? Data(contentsOf: url) {
                 pbItem.setData(data, forType: .png)
-                if let dHash = item.perceptualHash { registerSuppression(hash: dHash, isImage: true) }
+            } else {
+                rollbackWriteToken(generation)
+                return
             }
         case .files:
             if asFilePath || asPlainText {
@@ -321,18 +443,27 @@ public final class ClipboardEngine: ObservableObject {
                 registerSuppression(hash: SyncCrypto.sha256Hex(Data("text:\(paths)".utf8)), isImage: false)
             } else {
                 let urls = item.fileEntries.filter(\.exists).map { NSURL(fileURLWithPath: $0.path) }
-                pb.writeObjects(urls)
+                guard pb.writeObjects(urls) else { rollbackWriteToken(generation); return }
                 pb.setData(originData, forType: Self.originPasteboardType)
-                lastWrittenChangeCount = pb.changeCount
+                commitWriteToken(generation, from: oldCount, through: pb.changeCount)
                 lastChangeCount = pb.changeCount
                 if settingsProvider().updateOnReuse { db.markReused(itemId: item.id) }
                 return
             }
         }
 
-        pb.writeObjects([pbItem])
-        lastWrittenChangeCount = pb.changeCount
+        guard pb.writeObjects([pbItem]) else { rollbackWriteToken(generation); return }
+        commitWriteToken(generation, from: oldCount, through: pb.changeCount)
         lastChangeCount = pb.changeCount
+        switch item.kind {
+        case .text:
+            let plain = db.fetchFullContent(itemId: item.id) ?? item.content
+            registerSuppression(hash: SyncCrypto.sha256Hex(Data("text:\(plain)".utf8)), isImage: false)
+        case .image:
+            let url = db.dataDir.appendingPathComponent(item.content)
+            if let data = try? Data(contentsOf: url) { registerImageSuppression(imageData: data) }
+        case .files: break
+        }
         if settingsProvider().updateOnReuse { db.markReused(itemId: item.id) }
     }
 
@@ -352,85 +483,166 @@ public final class ClipboardEngine: ObservableObject {
         NSSound(named: NSSound.Name("Pop"))?.play()
     }
 
-    private func convertTiffToPng(_ tiff: Data) -> Data? {
-        guard let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        return rep.representation(using: .png, properties: [:])
+    nonisolated private static func convertImageToPng(_ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let width = properties?[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let height = properties?[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let maxDimension = max(1, max(width, height))
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let mutable = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(mutable, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        return CGImageDestinationFinalize(destination) ? mutable as Data : nil
     }
 
-    private func createThumbnailAndDimensions(imageData: Data, hash: String) -> (Int, Int, String?) {
-        guard let src = CGImageSourceCreateWithData(imageData as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
-            return (0, 0, nil)
+    nonisolated private static func decodeRichText(_ data: Data) -> String? {
+        String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+    }
+
+    nonisolated private static func plainText(htmlData: Data, fallback: String?) -> String? {
+        if let fallback, !fallback.isEmpty { return fallback }
+        return try? NSAttributedString(
+            data: htmlData,
+            options: [
+                .documentType: NSAttributedString.DocumentType.html,
+                .characterEncoding: String.Encoding.utf8.rawValue
+            ],
+            documentAttributes: nil
+        ).string
+    }
+
+    nonisolated private static func plainText(rtfData: Data, fallback: String?) -> String? {
+        if let fallback, !fallback.isEmpty { return fallback }
+        return NSAttributedString(rtf: rtfData, documentAttributes: nil)?.string
+    }
+
+    nonisolated private static func orientedDimensions(imageData: Data) -> (Int, Int) {
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return (0, 0)
         }
-        let w = props[kCGImagePropertyPixelWidth] as? Int ?? 0
-        let h = props[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        return (5...8).contains(orientation) ? (height, width) : (width, height)
+    }
+
+    nonisolated private static func makeThumbnail(
+        imageData: Data,
+        sourceRevision: String,
+        dataDirectory: URL
+    ) -> (width: Int, height: Int, relativePath: String, perceptualHash: String?)? {
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil) else { return nil }
+        let dimensions = orientedDimensions(imageData: imageData)
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: 480,
             kCGImageSourceCreateThumbnailWithTransform: true
         ]
-        guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else {
-            return (w, h, nil)
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let hasAlpha: Bool
+        switch thumbnail.alphaInfo {
+        case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly: hasAlpha = true
+        default: hasAlpha = false
         }
-        let rel = "thumbnails/\(hash).jpg"
-        let dstUrl = db.dataDir.appendingPathComponent(rel)
-        if let dest = CGImageDestinationCreateWithURL(dstUrl as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
-            CGImageDestinationAddImage(dest, thumb, [kCGImageDestinationLossyCompressionQuality: 0.78] as CFDictionary)
-            CGImageDestinationFinalize(dest)
-            return (w, h, rel)
+        let fileExtension = hasAlpha ? "png" : "jpg"
+        let type = hasAlpha ? UTType.png.identifier : UTType.jpeg.identifier
+        let relative = "thumbnails/\(sourceRevision).\(fileExtension)"
+        let destinationURL = dataDirectory.appendingPathComponent(relative)
+        let temporaryURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(sourceRevision)-\(UUID().uuidString).tmp")
+        guard let destination = CGImageDestinationCreateWithURL(temporaryURL as CFURL, type as CFString, 1, nil) else { return nil }
+        let properties: [CFString: Any] = hasAlpha ? [:] : [kCGImageDestinationLossyCompressionQuality: 0.82]
+        CGImageDestinationAddImage(destination, thumbnail, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            try? FileManager.default.removeItem(at: temporaryURL)
+            return nil
         }
-        return (w, h, nil)
+        do {
+            try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
+        } catch {
+            try? FileManager.default.removeItem(at: temporaryURL)
+            return nil
+        }
+        return (
+            dimensions.0,
+            dimensions.1,
+            relative,
+            SyncCrypto.imageFingerprint256(imageData: imageData)?.hashHex
+        )
     }
 
     /// 启动时用真实 32×32 像素主色提取算法刷新历史应用记录的渐变色，替代早期旧哈希色。
     public func refreshExistingAppAccents() {
-        for app in db.listApps() {
-            guard let iconHash = app.iconHash else { continue }
-            let iconUrl = db.dataDir.appendingPathComponent("app-icons/\(iconHash).png")
-            guard let png = try? Data(contentsOf: iconUrl) else { continue }
-            let (start, end) = Self.extractDominantGradient(fromPngData: png)
-            if start != app.accentStart || end != app.accentEnd {
-                db.upsertApp(ClipboardAppRecord(
-                    id: app.id,
-                    name: app.name,
-                    iconHash: iconHash,
-                    accentStart: start,
-                    accentEnd: end,
-                    platform: app.platform
-                ))
+        let database = db
+        let directory = db.dataDir
+        Task.detached(priority: .utility) {
+            for app in database.listApps() {
+                guard let iconHash = app.iconHash else { continue }
+                let iconURL = directory.appendingPathComponent("app-icons/\(iconHash).png")
+                guard let png = try? Data(contentsOf: iconURL) else { continue }
+                let (start, end) = Self.extractDominantGradient(fromPngData: png)
+                if start != app.accentStart || end != app.accentEnd {
+                    database.upsertApp(.init(
+                        id: app.id, name: app.name, iconHash: iconHash,
+                        accentStart: start, accentEnd: end, platform: app.platform
+                    ))
+                }
             }
         }
     }
 
-    private func extractAndSaveSourceApp(_ app: NSRunningApplication?) -> ClipboardAppRecord? {
+    private func captureSourceApp(_ app: NSRunningApplication?) -> ClipboardAppRecord? {
         guard let app, let bundleId = app.bundleIdentifier else { return nil }
         let name = app.localizedName ?? bundleId
-        var iconHash: String?
-        var accentStart = "#2B8FF7"
-        var accentEnd = "#1B80F4"
-        if let icon = app.icon, let tiff = icon.tiffRepresentation, let png = convertTiffToPng(tiff) {
-            let h = SyncCrypto.sha256Hex(png)
-            iconHash = h
-            let path = db.dataDir.appendingPathComponent("app-icons/\(h).png")
-            if !FileManager.default.fileExists(atPath: path.path) {
-                try? png.write(to: path, options: .atomic)
-            }
-            (accentStart, accentEnd) = Self.extractDominantGradient(fromPngData: png)
-        }
         let rec = ClipboardAppRecord(
-            id: bundleId,
-            name: name,
-            iconHash: iconHash,
-            accentStart: accentStart,
-            accentEnd: accentEnd,
-            platform: "macos"
+            id: bundleId, name: name, iconHash: nil,
+            accentStart: "#2B8FF7", accentEnd: "#1B80F4", platform: "macos"
         )
-        db.upsertApp(rec)
+        guard let bundleURL = app.bundleURL else { return rec }
+        let database = db
+        let directory = db.dataDir
+        Task.detached(priority: .utility) {
+            guard let iconData = Self.loadBundleIconData(bundleURL: bundleURL),
+                  let png = Self.convertImageToPng(iconData) else { return }
+            let hash = SyncCrypto.sha256Hex(png)
+            let path = directory.appendingPathComponent("app-icons/\(hash).png")
+            do {
+                if !FileManager.default.fileExists(atPath: path.path) {
+                    try png.write(to: path, options: .atomic)
+                }
+            } catch {
+                Self.logger.error("来源应用图标原子落盘失败：\(error.localizedDescription, privacy: .public)")
+                return
+            }
+            let (start, end) = Self.extractDominantGradient(fromPngData: png)
+            database.upsertApp(.init(
+                id: bundleId, name: name, iconHash: hash,
+                accentStart: start, accentEnd: end, platform: "macos"
+            ))
+        }
         return rec
     }
 
+    /// 只在线程安全的 URL/Data 层读取 bundle 图标，避免把 NSImage/TIFF 编码留在采集主线程。
+    nonisolated private static func loadBundleIconData(bundleURL: URL) -> Data? {
+        guard let bundle = Bundle(url: bundleURL),
+              var iconName = bundle.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
+              !iconName.isEmpty else { return nil }
+        if (iconName as NSString).pathExtension.isEmpty { iconName += ".icns" }
+        guard let resourceURL = bundle.resourceURL?.appendingPathComponent(iconName) else { return nil }
+        return try? Data(contentsOf: resourceURL, options: [.mappedIfSafe])
+    }
+
     /// 1:1 复刻原 EcoPaste dominantColor.ts：32×32 像素采样 + 12 色相桶加权 + 单色深灰识别 + Apple 渐变协调。
-    public static func extractDominantGradient(fromPngData pngData: Data) -> (String, String) {
+    nonisolated public static func extractDominantGradient(fromPngData pngData: Data) -> (String, String) {
         let defaultGradient = ("#2B8FF7", "#1B80F4")
         let darkMonochrome = ("#1E293B", "#0F172A")
 
@@ -513,7 +725,7 @@ public final class ClipboardEngine: ObservableObject {
         return harmonizeAppleGradient(r: avgR, g: avgG, b: avgB)
     }
 
-    private static func rgbToHsl(r: Double, g: Double, b: Double) -> (h: Double, s: Double, l: Double) {
+    nonisolated private static func rgbToHsl(r: Double, g: Double, b: Double) -> (h: Double, s: Double, l: Double) {
         let rf = r / 255.0
         let gf = g / 255.0
         let bf = b / 255.0
@@ -537,7 +749,7 @@ public final class ClipboardEngine: ObservableObject {
         return (h * 360.0, s * 100.0, l * 100.0)
     }
 
-    private static func hslToHex(h: Double, s: Double, l: Double) -> String {
+    nonisolated private static func hslToHex(h: Double, s: Double, l: Double) -> String {
         let sf = s / 100.0
         let lf = l / 100.0
         let c = (1.0 - abs(2.0 * lf - 1.0)) * sf
@@ -558,7 +770,7 @@ public final class ClipboardEngine: ObservableObject {
         return String(format: "#%02X%02X%02X", ri, gi, bi)
     }
 
-    private static func harmonizeAppleGradient(r: Double, g: Double, b: Double) -> (String, String) {
+    nonisolated private static func harmonizeAppleGradient(r: Double, g: Double, b: Double) -> (String, String) {
         var (h, s, _) = rgbToHsl(r: r, g: g, b: b)
         s = max(78.0, min(95.0, s))
         if h >= 38.0 && h <= 65.0 {
@@ -567,23 +779,75 @@ public final class ClipboardEngine: ObservableObject {
         return (hslToHex(h: h, s: s, l: 58.0), hslToHex(h: h, s: s, l: 51.0))
     }
 
-    private func classifyText(_ text: String, hasHtml: Bool, hasRtf: Bool) -> ClipboardSubKind? {
+    private func classifyPlainText(_ text: String) -> ClipboardSubKind? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") { return .url }
-        if trimmed.range(of: #"^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$"#, options: .regularExpression) != nil { return .color }
-        if trimmed.range(of: #"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$"#, options: .regularExpression) != nil { return .email }
-        if trimmed.hasPrefix("/") && FileManager.default.fileExists(atPath: trimmed) { return .path }
-        if hasHtml { return .html }
-        if hasRtf { return .rtf }
+        guard !trimmed.isEmpty else { return nil }
+        if Self.matches(#"^(?:(?:https?|ftp|file)://[^\s]+|www\.[^\s]+\.[^\s]+)$"#, trimmed, caseInsensitive: true) {
+            return .url
+        }
+        if Self.matches(#"^[A-Za-z0-9._%+\-一-龥]+@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$"#, trimmed) {
+            return .email
+        }
+        if Self.isCSSColorOrGradient(trimmed) { return .color }
+        if (trimmed as NSString).isAbsolutePath && FileManager.default.fileExists(atPath: trimmed) { return .path }
         return nil
     }
 
     private func detectSensitiveSecret(_ text: String) -> Bool {
-        let patterns = [
-            #"ghp_[A-Za-z0-9]{30,}"#,
-            #"sk-[A-Za-z0-9]{20,}"#,
-            #"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----"#
+        let exactPatterns = [
+            #"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"#,
+            #"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"#,
+            #"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"#
         ]
-        return patterns.contains { text.range(of: $0, options: .regularExpression) != nil }
+        if exactPatterns.contains(where: { Self.matches($0, text) }) { return true }
+
+        let caseInsensitivePatterns = [
+            #"\bgh[pousr]_[A-Za-z0-9_]{36,}\b"#,
+            #"\bgithub_pat_[A-Za-z0-9_]{40,}\b"#,
+            #"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b"#,
+            #"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"#,
+            #"\b(?:api|access|refresh|secret)[_-]?token_[A-Za-z0-9_-]{24,}\b"#,
+            #"\b(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer)\b['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9][A-Za-z0-9._~+/=-]{23,}['\"]?"#
+        ]
+        return caseInsensitivePatterns.contains { Self.matches($0, text, caseInsensitive: true) }
+    }
+
+    nonisolated private static func isCSSColorOrGradient(_ value: String) -> Bool {
+        if matches(#"^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$"#, value, caseInsensitive: true) {
+            return true
+        }
+        let colorFunction = matches(
+            #"^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\(.+\)$"#,
+            value,
+            caseInsensitive: true
+        )
+        let gradient = matches(
+            #"^(?:repeating-)?(?:linear|radial|conic)-gradient\(.+\)$"#,
+            value,
+            caseInsensitive: true
+        )
+        return (colorFunction || gradient) && isSafeCSSValue(value)
+    }
+
+    nonisolated private static func isSafeCSSValue(_ value: String) -> Bool {
+        if value.contains(";") || value.contains("<") || value.contains(">") { return false }
+        let lowercased = value.lowercased()
+        if ["url(", "expression(", "javascript:", "@import"].contains(where: lowercased.contains) { return false }
+        var depth = 0
+        for character in value {
+            if character == "(" { depth += 1 }
+            if character == ")" {
+                depth -= 1
+                if depth < 0 { return false }
+            }
+        }
+        return depth == 0
+    }
+
+    nonisolated private static func matches(_ pattern: String, _ value: String, caseInsensitive: Bool = false) -> Bool {
+        let options: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
+        guard let expression = try? NSRegularExpression(pattern: pattern, options: options) else { return false }
+        let range = NSRange(value.startIndex..<value.endIndex, in: value)
+        return expression.firstMatch(in: value, options: [], range: range) != nil
     }
 }
