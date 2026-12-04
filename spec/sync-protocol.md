@@ -74,6 +74,14 @@ blob_id_key  = HKDF-SHA256(group_key, kdf_salt,
        chunk_index + "\n" + chunk_count + "\n" + flags)
   ```
 
+- 来源应用图标固定使用当前 epoch 的 `enc_key`，`version=0x01`、`flags=0x00`，禁止 Zstd。图标 AAD 为：
+
+  ```text
+  UTF8("purepaste-app-icon-aad-v2\n" +
+       protocol_version + "\n" + crypto_profile + "\n" +
+       space_id + "\n" + key_epoch + "\n" + icon_hash + "\n" + flags)
+  ```
+
 所有整数均用无前导零十进制。已提交封包及其 AAD 不可因收藏、置顶、备注或重试而改写。
 
 ### 1.4 设备 TLS 身份与强制 LAN 加密
@@ -262,10 +270,56 @@ approver_proof  = HMAC-SHA256(
 
 ### 2.4 密钥轮换、撤销与离线设备
 
-- 轮换生成新 `group_key`，令 `key_epoch += 1`；`space_id` 不变。同时生成并原子启用新 `hub_token`，旧 Token 立即撤销，避免被撤销设备仅伪造新 `device_id` 继续访问。
+- 轮换生成新 `group_key`，令 `to_key_epoch > from_key_epoch`；`space_id` 不变。已配置 Hub 时同时生成并启用新 `hub_token`，旧 Token 撤销后，被撤销设备不得仅伪造新 `device_id` 继续访问。
 - 新密钥和 Token 只通过已固定 SPKI、已认证且未撤销的 LAN 会话，或重新执行 2.2–2.3 配对交付；不得用旧共享 Hub 通道向所有设备广播新秘密。
 - 旧 epoch 事件/Blob 可按明确保留策略只读解密；Hub 拒绝用旧 epoch 新增事件或覆盖 Blob。离线设备错过轮换窗口后必须重新配对，不能仅凭旧 `group_key` 自助恢复。
 - 撤销成员、分发新密钥、切换 Hub Token 与记录轮换边界必须具备可恢复顺序；任一步失败不能产生“Hub 已拒绝所有授权设备但本地已删除新密钥”的死状态。
+
+跨设备轮换固定使用 `POST /lan/v2/key-rotate`，**严禁走 Hub**。该请求只能在已固定对端 SPKI pin、TLS 1.2/1.3、发送设备未撤销的 LAN 会话中发送；必须按 4.1 节用当前旧 epoch 的 `lan_auth_key` 签名，且 `X-Key-Epoch == from_key_epoch`、`X-Device-Id == sender_device_id`。请求体为：
+
+```json
+{
+  "protocol_version": 2,
+  "crypto_profile": 1,
+  "space_id": "018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f",
+  "from_key_epoch": 7,
+  "to_key_epoch": 8,
+  "sender_device_id": "550e8400-e29b-41d4-a716-446655440000",
+  "rotation_id": "01940000-0000-7000-8000-000000000301",
+  "created_at": "2026-12-05T12:00:02.000Z",
+  "encrypted_payload": "<Base64URL 无填充 AES-256-GCM envelope>"
+}
+```
+
+- `protocol_version=2`、`crypto_profile=1`；`space_id` 必须等于认证空间；`from_key_epoch` 必须是接收端当前 epoch 且等于 `X-Key-Epoch`；`to_key_epoch > from_key_epoch`。
+- `sender_device_id` 必须等于 `X-Device-Id`；`rotation_id` 是规范小写 UUIDv7；`created_at` 固定为 UTC RFC3339 毫秒。
+- `encrypted_payload` 是 Base64URL 无填充的 1.3 节 envelope，固定 `version=0x01`、`flags=0`，禁止 Zstd；使用 `enc_key(space_id, from_key_epoch)` 加密。AAD 为：
+
+  ```text
+  UTF8("purepaste-key-rotate-aad-v2\n" +
+       protocol_version + "\n" + crypto_profile + "\n" +
+       space_id + "\n" + from_key_epoch + "\n" + to_key_epoch + "\n" +
+       rotation_id + "\n" + sender_device_id + "\n" + created_at + "\n" + flags)
+  ```
+
+解密明文是 JSON（字段顺序不参与语义）：
+
+```json
+{
+  "space_id": "018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f",
+  "to_key_epoch": 8,
+  "group_key": "<Base64URL 无填充 32B>",
+  "hub_url": "https://hub.example.test",
+  "hub_token": "<非空字符串>",
+  "rotated_by_device_id": "550e8400-e29b-41d4-a716-446655440000"
+}
+```
+
+`space_id/to_key_epoch` 必须等于外层字段，`group_key` 解码后必须恰为 32 字节，`rotated_by_device_id` 必须等于已认证的 `sender_device_id`。`hub_url` 为可选字符串，`null` 或省略表示不变；`hub_token` 为可选非空字符串，仅在存在且非空时轮换本地 Hub Token，空字符串非法。
+
+接收端完成外层字段、设备身份、SPKI 信任、LAN 签名、AAD/GCM 和明文一致性校验后，必须先将新 `group_key` 写入 `space_id + to_key_epoch` 的受保护密钥槽，再用单个 SQLite 事务更新 `sync_state.key_epoch` 及必要的非秘密轮换边界。不得重置 `sender_seq_high_water`、删除历史或在事务提交前回应成功；新密钥槽写入后而事务失败时，当前旧 epoch 仍为活动状态，孤立新槽可延后回收。
+
+成功首次提交返回 `200 {"protocol_version":2,"status":"committed","to_key_epoch":8}`；同一 `rotation_id` 的同一轮换幂等重放可返回 `status="already_committed"`。除已记录的完全相同幂等重放外，复用 `rotation_id` 但请求不同、`from_key_epoch` 已非当前旧 epoch、或当前状态与目标 epoch 冲突时返回 `409 key_epoch_conflict`。Go Hub 不实现该路由；配置了 Hub 时，运维必须配合将 Hub 配置中的 `HUB_TOKEN` 更新为新 Token。
 
 ---
 
@@ -560,8 +614,13 @@ Hub 要求 `peer_device_id` 等于当前认证设备，并逐项核对 `hub_seq 
 | `/v2/blobs/{blob_id}` | HEAD | 完成状态或仅已验证的范围压缩续传信息 |
 | `/v2/blobs/{blob_id}/chunks/{index}` | PUT/GET | 上传/下载单个密文分块 |
 | `/v2/blobs/{blob_id}/complete` | POST | 验证清单、实际总长并原子冻结 |
-| `/v2/assets/app-icon/{icon_hash}` | PUT/GET | 加密来源图标，≤128 KiB |
+| `/v2/assets/app-icon/{icon_hash}` | PUT/GET | Hub/LAN 一致的加密来源图标路由，密文正文 1..131072 字节 |
+| `/lan/v2/key-rotate` | POST | LAN-only 跨设备密钥轮换，禁止 Hub |
 | `/v2/health` | GET | 可执行的 suite/profile/上限与能力响应 |
+
+`PUT /v2/assets/app-icon/{icon_hash}` 的请求正文与 `GET /v2/assets/app-icon/{icon_hash}` 的成功响应正文都是 1.3 节图标 envelope 的原始二进制字节，总长固定限制为 `1..131072` 字节，`Content-Type: application/octet-stream`。Hub 与 LAN 使用同一 `/v2` 路径和字节格式：LAN 按 4.1 节的 SPKI pin + LAN 签名鉴权，Hub 按 `Authorization` 与 `X-Device-Id/X-Space-Id/X-Key-Epoch` 身份头鉴权。`icon_hash` 必须是图标明文的 SHA-256 小写 hex；下载端用当前 epoch 解密后必须重算明文 SHA-256 并与路径 `icon_hash` 精确比较，不一致立即丢弃，不得入库或写入图标缓存。
+
+`POST /lan/v2/key-rotate` 的请求、AAD、密文明文、原子提交和响应格式以 2.4 节为准。该路由不属于 Hub 与 LAN 共享的 `/v2/*` 数据面；Hub 收到同名或转发请求时必须拒绝，不解密 `encrypted_payload`。
 
 ### 4.5 Hub 设备与记录管理
 
