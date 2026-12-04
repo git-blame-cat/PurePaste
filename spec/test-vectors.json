@@ -1,138 +1,330 @@
 {
-  "event_envelope" : {
-    "aad_utf8" : "event:66c16fe8f6629ff190786dd4c9fb8c65:01940000-0000-7000-8000-000000000001:upsert_item:0",
-    "envelope_b64url" : "AQAQERITFBUWFxgZGht1l2ZdrdkF-mjX9JotP0n6vZ6l1tMqF58I86TO3sPVbMpr-gN4KkcM3YyT7EoI3msXVD8TrpPRl3y-8ww",
-    "envelope_hex" : "0100101112131415161718191a1b7597665dadd905fa68d7f49a2d3f49fabd9ea5d6d32a179f08f3a4cedec3d56cca6bfa03782a470cdd8c93ec4a08de6b17543f13ae93d1977cbef30c",
-    "flags" : 0,
-    "nonce_hex" : "101112131415161718191a1b",
-    "op_type" : "upsert_item",
-    "plaintext_utf8" : "{\"kind\":\"text\",\"content\":\"你好 PurePaste\"}",
-    "sync_key" : "01940000-0000-7000-8000-000000000001",
-    "version" : 1
+  "vector_schema_version": 2,
+  "protocol_version": 2,
+  "crypto_profile": 1,
+  "envelope_version": 1,
+  "identity_context": {
+    "space_id": "018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f",
+    "space_id_kind": "uuidv7",
+    "key_epoch": 7,
+    "sender_device_id": "550e8400-e29b-41d4-a716-446655440000",
+    "timestamp_format_example": "2026-12-05T12:00:01.000Z"
   },
-  "zstd_event_envelope" : {
-    "aad_utf8" : "event:66c16fe8f6629ff190786dd4c9fb8c65:01940000-0000-7000-8000-000000000002:upsert_item:1",
-    "compressed_hex" : "28b52ffd608004f50000b05075726550617374652d5a7374642de59091e9878f0a0100ceca7f3601",
-    "compressed_sha256_hex" : "849509447abadf37c7b4f86bd3c84dc817e46c977793d27ea81bdb7205a8603f",
-    "compression" : {
-      "algorithm" : "zstd",
-      "checksum" : false,
-      "content_size_in_frame" : true,
-      "dictionary" : null,
-      "level" : 3
+  "hkdf": {
+    "algorithm": "HKDF-SHA256",
+    "group_key_b64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "group_key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "salt_input_utf8": "purepaste/kdf-salt/v1:018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f",
+    "salt_sha256_hex": "a8ae8df1821de7d4e63f23f42982d3cc9f19ea210d0b31dd52ce6032ed5274de",
+    "context_utf8": "018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f:7",
+    "enc_info_utf8": "purepaste/enc/v1:018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f:7",
+    "enc_key_hex": "45fda7f1089da6c2a66329991adcdc537f65d5590f6be5eba94c5ad394c24744",
+    "lan_auth_info_utf8": "purepaste/lan-auth/v1:018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f:7",
+    "lan_auth_key_hex": "17ef5f5ccaa3e64c2ba73365bd076de680b4b11d6343b7804c98212de616155c",
+    "blob_id_info_utf8": "purepaste/blob-id/v1:018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f:7",
+    "blob_id_key_hex": "b6ce2dfe348ced4106fc91218e270f6de97bc6f35dd5e1197c2d3bf97e9bad7a"
+  },
+  "event_envelope": {
+    "vector_kind": "protocol_v2_business_event",
+    "protocol_version": 2,
+    "crypto_profile": 1,
+    "envelope_version": 1,
+    "flags": 0,
+    "event_id": "01940000-0000-7000-8000-000000000101",
+    "sync_key": "01940000-0000-7000-8000-000000000001",
+    "op_type": "upsert_item",
+    "sender_seq": 42,
+    "source_revision": "01940000-0000-7000-8000-000000000201",
+    "created_at": "2026-12-05T12:00:00.000Z",
+    "nonce_hex": "101112131415161718191a1b",
+    "aad_utf8": "purepaste-event-aad-v2\n2\n1\n018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f\n7\n01940000-0000-7000-8000-000000000101\n01940000-0000-7000-8000-000000000001\nupsert_item\n550e8400-e29b-41d4-a716-446655440000\n42\n01940000-0000-7000-8000-000000000201\n2026-12-05T12:00:00.000Z\n0",
+    "plaintext_utf8": "{\"payload_version\":2,\"item\":{\"id\":\"01940000-0000-7000-8000-000000000001\",\"kind\":\"text\",\"sub_kind\":\"html\",\"group_id\":null,\"source_app\":{\"id\":\"com.example.notes\",\"name\":\"备忘录\",\"icon_hash\":null,\"accent_start\":\"#4A90E2\",\"accent_end\":\"#7B61FF\"},\"content_device_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"content_device_name\":\"MacBook\",\"updated_by_device_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"content\":\"你好 PurePaste\",\"search_text\":\"你好 PurePaste\",\"rich_content\":\"<p><b>你好</b> PurePaste</p>\",\"content_hash\":\"2b85723d1456ebe9eca262eacd76e4bdbebb0f69e51d7d52af674a36c360f83d\",\"summary\":\"你好 PurePaste\",\"text_char_count\":12,\"file_types\":null,\"size_bytes\":16,\"width\":null,\"height\":null,\"blob\":null,\"use_count\":0,\"is_favorite\":false,\"is_pinned\":false,\"is_sensitive\":false,\"note\":null,\"platform\":\"macos\",\"created_at\":\"2026-12-05T12:00:00.000Z\",\"updated_at\":\"2026-12-05T12:00:00.000Z\",\"meta_updated_at\":\"2026-12-05T12:00:00.000Z\",\"deleted_at\":null}}",
+    "envelope_size_bytes": 991,
+    "envelope_sha256_hex": "4f3d2f6dd2db1c679e02a4a1bb3b63806139eb60beed5db3b02a485cfc1ff274",
+    "envelope_b64url": "AQAQERITFBUWFxgZGhvmprEwg1KSpJNfvAK5yvN9cSURfrBT8o4oz_ABjfio5WSqWnarEehV9zmjI1UGtkyr54R3dtvi68_qM2NG2ZkTBBTkWH1XqSc_cBGeSidbQ_do3cAqLUmns579z_XnjM1491xXYw0xTW0HSXTNoUIXDsCVlWNMH7SCFp-ygIAsVZ_1We8-w9TKERyvYTSHhF50eL2i_PXA9dXuAzvfjC6s1tnUs8oy184baayUOShE6czeoljrI2l8JyELQvGxxoOsLgJzSGefrswFj_owMys4G30QgVN9kGaggRHxWqfNnYkMtnL5iV72h8yyJ-mb4t6U8BDUnPf2U7SEAIZ3CYnXFCtC6PcfF08soDhRX3LVBWcOWI8Mbmc1eFV2MT8eCZF6ElCsx3zN-Y3r04y6DfYG3eQEEX6B-6SVry6Bzlp9JMExbYFyhmjgM-DTY5h4Cbt4AySgGShrhys8IiAqvBmA4sKBglUIwk8RfeLMkLjDjTJ0Y9xeoVvFjeflLNphWBIej5mEx77rixzmY9bXsbSgxwPVEHTrsVkNZx8oehec7uuGJd4LPNIUgyD7Xx2rbkQgNZSvqBrEGsTof8T-TPlwqlVWCAfA0RmbukPZzzNIwQHysCkjX0yOHZbug7Mo1J9J_YJsGP3yGQluSO_wy9VFEnI8-vZjQa1Y3uSqn1XYsIHDeFfm95VBGMy9uerOd0Oldvv9RjRvjWHQ8huDm5u4wviD2cBtVSKbwKj3GHQVh_Hsonm5UQjvpdzusonXmkg4hTEUWrev9mhszwB-PJe7ubMERXOJGhnka3KpUeng_BzRZ9DrPqWKyPTSTbRgQrktdOse6gSAnp7QSCzAw7lEhtn5rPeYbyEnSC4m6KtlvN3vZjHsiM_dCAHZrCD7UEY0BBpKZWKXR-FU5k8e6zULf25OS1I_No-yMF7K62c2YIvpGJuAS2n8kIzJdcNK2vz5YrqWdeaae9ofsZVHX111YE_illsqBWo6cp6EdeS0i2zjN2Snd3HZhpbu8Cs4wNoa8pLWatudQX-KVmwwTT1vv-_yI4hTi5jqr2ILjrrI96YjkxvOhcIr4FYqHPAnSRRoGDh9ldhtFD56shrrg8XmkhFnptlI6xnUUTGTHDlzObJSPK0rRRS57xStjYv7qixXMD7vlvzsqq8HHQ7PeU1VimsMiQgdVd1Lb7av_uIJKT9YSPzDyMwv6KQ1uj7yoVaRl8J7oQDNDw_5-qTfDvo7bnus4xIkA8vtgpckMEgDol2I2yrYqSzJAhkV0E7RosR7sdVE3YqsZqNHBNruA6mNVQ"
+  },
+  "event_wire_record": {
+    "protocol_version": 2,
+    "crypto_profile": 1,
+    "event_id": "01940000-0000-7000-8000-000000000101",
+    "space_id": "018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f",
+    "key_epoch": 7,
+    "sender_device_id": "550e8400-e29b-41d4-a716-446655440000",
+    "sender_seq": 42,
+    "sync_key": "01940000-0000-7000-8000-000000000001",
+    "op_type": "upsert_item",
+    "source_revision": "01940000-0000-7000-8000-000000000201",
+    "created_at": "2026-12-05T12:00:00.000Z",
+    "envelope": "AQAQERITFBUWFxgZGhvmprEwg1KSpJNfvAK5yvN9cSURfrBT8o4oz_ABjfio5WSqWnarEehV9zmjI1UGtkyr54R3dtvi68_qM2NG2ZkTBBTkWH1XqSc_cBGeSidbQ_do3cAqLUmns579z_XnjM1491xXYw0xTW0HSXTNoUIXDsCVlWNMH7SCFp-ygIAsVZ_1We8-w9TKERyvYTSHhF50eL2i_PXA9dXuAzvfjC6s1tnUs8oy184baayUOShE6czeoljrI2l8JyELQvGxxoOsLgJzSGefrswFj_owMys4G30QgVN9kGaggRHxWqfNnYkMtnL5iV72h8yyJ-mb4t6U8BDUnPf2U7SEAIZ3CYnXFCtC6PcfF08soDhRX3LVBWcOWI8Mbmc1eFV2MT8eCZF6ElCsx3zN-Y3r04y6DfYG3eQEEX6B-6SVry6Bzlp9JMExbYFyhmjgM-DTY5h4Cbt4AySgGShrhys8IiAqvBmA4sKBglUIwk8RfeLMkLjDjTJ0Y9xeoVvFjeflLNphWBIej5mEx77rixzmY9bXsbSgxwPVEHTrsVkNZx8oehec7uuGJd4LPNIUgyD7Xx2rbkQgNZSvqBrEGsTof8T-TPlwqlVWCAfA0RmbukPZzzNIwQHysCkjX0yOHZbug7Mo1J9J_YJsGP3yGQluSO_wy9VFEnI8-vZjQa1Y3uSqn1XYsIHDeFfm95VBGMy9uerOd0Oldvv9RjRvjWHQ8huDm5u4wviD2cBtVSKbwKj3GHQVh_Hsonm5UQjvpdzusonXmkg4hTEUWrev9mhszwB-PJe7ubMERXOJGhnka3KpUeng_BzRZ9DrPqWKyPTSTbRgQrktdOse6gSAnp7QSCzAw7lEhtn5rPeYbyEnSC4m6KtlvN3vZjHsiM_dCAHZrCD7UEY0BBpKZWKXR-FU5k8e6zULf25OS1I_No-yMF7K62c2YIvpGJuAS2n8kIzJdcNK2vz5YrqWdeaae9ofsZVHX111YE_illsqBWo6cp6EdeS0i2zjN2Snd3HZhpbu8Cs4wNoa8pLWatudQX-KVmwwTT1vv-_yI4hTi5jqr2ILjrrI96YjkxvOhcIr4FYqHPAnSRRoGDh9ldhtFD56shrrg8XmkhFnptlI6xnUUTGTHDlzObJSPK0rRRS57xStjYv7qixXMD7vlvzsqq8HHQ7PeU1VimsMiQgdVd1Lb7av_uIJKT9YSPzDyMwv6KQ1uj7yoVaRl8J7oQDNDw_5-qTfDvo7bnus4xIkA8vtgpckMEgDol2I2yrYqSzJAhkV0E7RosR7sdVE3YqsZqNHBNruA6mNVQ",
+    "envelope_sha256": "4f3d2f6dd2db1c679e02a4a1bb3b63806139eb60beed5db3b02a485cfc1ff274"
+  },
+  "event_ack_samples": {
+    "hub_ingest": {
+      "protocol_version": 2,
+      "event_id": "01940000-0000-7000-8000-000000000101",
+      "sender_device_id": "550e8400-e29b-41d4-a716-446655440000",
+      "sender_seq": 42,
+      "sync_key": "01940000-0000-7000-8000-000000000001",
+      "source_revision": "01940000-0000-7000-8000-000000000201",
+      "route": "hub_ingest",
+      "status": "committed",
+      "committed_at": "2026-12-05T12:00:00.100Z",
+      "hub_seq": 1235
     },
-    "envelope_b64url" : "AQEgISIjJCUmJygpKisLw9hj-8VndGU86o-uhP4ovfZ0dOO2JMAu4xcDAbg1F62JbOtPV-wMlXVgwuYq7TVkgcMx-ZYz0g",
-    "envelope_hex" : "0101202122232425262728292a2b0bc3d863fbc56774653cea8fae84fe28bdf67474e3b624c02ee3170301b83517ad896ceb4f57ec0c957560c2e62aed356481c331f99633d2",
-    "flags" : 1,
-    "nonce_hex" : "202122232425262728292a2b",
-    "op_type" : "upsert_item",
-    "sync_key" : "01940000-0000-7000-8000-000000000002",
-    "uncompressed_repeat_count" : 64,
-    "uncompressed_sha256_hex" : "3e40bdee1515bfb4fbfbc080d0e098eab6c15f054b57c944b1af97b38984405b",
-    "uncompressed_size_bytes" : 1408,
-    "uncompressed_utf8_pattern" : "PurePaste-Zstd-向量\n",
-    "validation" : "解密结果必须等于 compressed_hex，解压后必须等于 uncompressed_utf8_pattern 重复 64 次；不要求不同 Zstd 编码器重压后逐字节相同",
-    "version" : 1
+    "peer_lan": {
+      "protocol_version": 2,
+      "event_id": "01940000-0000-7000-8000-000000000101",
+      "sender_device_id": "550e8400-e29b-41d4-a716-446655440000",
+      "sender_seq": 42,
+      "sync_key": "01940000-0000-7000-8000-000000000001",
+      "source_revision": "01940000-0000-7000-8000-000000000201",
+      "route": "peer_lan",
+      "status": "committed",
+      "committed_at": "2026-12-05T12:00:00.200Z",
+      "peer_device_id": "36ff9ed1-a794-4c76-90f4-909e884e3c3f"
+    },
+    "hub_apply": {
+      "protocol_version": 2,
+      "event_id": "01940000-0000-7000-8000-000000000101",
+      "sender_device_id": "550e8400-e29b-41d4-a716-446655440000",
+      "sender_seq": 42,
+      "sync_key": "01940000-0000-7000-8000-000000000001",
+      "source_revision": "01940000-0000-7000-8000-000000000201",
+      "route": "hub_apply",
+      "status": "committed",
+      "committed_at": "2026-12-05T12:00:01.000Z",
+      "hub_seq": 1235,
+      "peer_device_id": "36ff9ed1-a794-4c76-90f4-909e884e3c3f"
+    }
   },
-  "dhash_64" : {
-    "bit_order" : "row-major; each row compares luma[col] > luma[col+1]; col 0 is the least-significant bit",
-    "expected_hex" : "8001aa55f00f00ff",
-    "far_hamming_distance" : 3,
-    "far_hex" : "8001aa55f00f00f8",
-    "far_should_suppress" : false,
-    "hex_encoding" : "16 lower-case hexadecimal digits of the unsigned 64-bit value, most-significant byte first",
-    "luma_9x8" : [
-      [ 8, 7, 6, 5, 4, 3, 2, 1, 0 ],
-      [ 0, 1, 2, 3, 4, 5, 6, 7, 8 ],
-      [ 8, 7, 6, 5, 4, 5, 6, 7, 8 ],
-      [ 4, 5, 6, 7, 8, 7, 6, 5, 4 ],
-      [ 8, 7, 8, 7, 8, 7, 8, 7, 8 ],
-      [ 7, 8, 7, 8, 7, 8, 7, 8, 7 ],
-      [ 8, 7, 8, 9, 10, 11, 12, 13, 14 ],
-      [ 0, 1, 2, 3, 4, 5, 6, 7, 6 ]
+  "zstd_event_envelope": {
+    "vector_kind": "crypto_profile_only_not_business_schema",
+    "protocol_version": 2,
+    "crypto_profile": 1,
+    "envelope_version": 1,
+    "flags": 1,
+    "event_id": "01940000-0000-7000-8000-000000000102",
+    "sync_key": "01940000-0000-7000-8000-000000000002",
+    "op_type": "upsert_item",
+    "sender_seq": 43,
+    "source_revision": "01940000-0000-7000-8000-000000000202",
+    "created_at": "2026-12-05T12:00:00.001Z",
+    "nonce_hex": "202122232425262728292a2b",
+    "aad_utf8": "purepaste-event-aad-v2\n2\n1\n018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f\n7\n01940000-0000-7000-8000-000000000102\n01940000-0000-7000-8000-000000000002\nupsert_item\n550e8400-e29b-41d4-a716-446655440000\n43\n01940000-0000-7000-8000-000000000202\n2026-12-05T12:00:00.001Z\n1",
+    "compression": {
+      "algorithm": "zstd",
+      "level": 3,
+      "checksum": false,
+      "content_size_in_frame": true,
+      "dictionary": null
+    },
+    "uncompressed_utf8_pattern": "PurePaste-Zstd-向量\n",
+    "uncompressed_repeat_count": 64,
+    "uncompressed_size_bytes": 1408,
+    "uncompressed_sha256_hex": "3e40bdee1515bfb4fbfbc080d0e098eab6c15f054b57c944b1af97b38984405b",
+    "compressed_hex": "28b52ffd608004f50000b05075726550617374652d5a7374642de59091e9878f0a0100ceca7f3601",
+    "compressed_sha256_hex": "849509447abadf37c7b4f86bd3c84dc817e46c977793d27ea81bdb7205a8603f",
+    "envelope_hex": "0101202122232425262728292a2b78950d3695bb408f8a51e67d70e90b2d861780f2f586ecd7e03e1bed3a6d808f406e9292e34dffec5ac10893ebc09330762f54640321854e",
+    "envelope_b64url": "AQEgISIjJCUmJygpKit4lQ02lbtAj4pR5n1w6QsthheA8vWG7NfgPhvtOm2Aj0BukpLjTf_sWsEIk-vAkzB2L1RkAyGFTg",
+    "envelope_sha256_hex": "f02ac1644afe982ec482272e3ae4a168297a44bdff28bf9cf5c33ccbda5df645",
+    "validation": "解密结果必须等于 compressed_hex；解压结果必须等于 pattern 重复 64 次；不同 Zstd 编码器无需重压成相同字节"
+  },
+  "blob_id": {
+    "plaintext_utf8": "PurePaste blob vector\n",
+    "plaintext_size_bytes": 22,
+    "plaintext_sha256_hex": "0f1eb5149e568826214edbe27534bea3b1980e1f924d48ecce22f045ef617597",
+    "hmac_message_utf8": "blob-id:0f1eb5149e568826214edbe27534bea3b1980e1f924d48ecce22f045ef617597",
+    "blob_id_hex": "a0d085522ea3a7d41c0304e1a09174b5b791c1f893aca52014dd13f551be3d85"
+  },
+  "blob_chunk_envelope": {
+    "protocol_version": 2,
+    "crypto_profile": 1,
+    "envelope_version": 1,
+    "flags": 0,
+    "chunk_index": 0,
+    "chunk_count": 1,
+    "nonce_hex": "303132333435363738393a3b",
+    "aad_utf8": "purepaste-blob-aad-v2\n2\n1\n018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f\n7\na0d085522ea3a7d41c0304e1a09174b5b791c1f893aca52014dd13f551be3d85\n0\n1\n0",
+    "plaintext_utf8": "PurePaste blob vector\n",
+    "envelope_size_bytes": 52,
+    "envelope_sha256_hex": "cac7e20ab1a1fed58b98672ca3b5186d35bc03583b282559bb99a817e449e343",
+    "envelope_hex": "0100303132333435363738393a3bf500cefdc74354e515a26b08931038d691ea90cd7d45e70d0737dd0eac413a9a8a900fb5918d",
+    "envelope_b64url": "AQAwMTIzNDU2Nzg5Ojv1AM79x0NU5RWiawiTEDjWkeqQzX1F5w0HN90OrEE6moqQD7WRjQ"
+  },
+  "lan_hmac_signature": {
+    "method": "POST",
+    "protocol_version_header": "2",
+    "path_and_query": "/v2/events?batch=1",
+    "timestamp": "1796342400",
+    "device_id": "550e8400-e29b-41d4-a716-446655440000",
+    "space_id": "018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f",
+    "key_epoch": 7,
+    "timestamp_format": "unsigned decimal Unix seconds without leading zero",
+    "canonical_utf8": "POST\n/v2/events?batch=1\n1796342400\n550e8400-e29b-41d4-a716-446655440000\n018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f\n7",
+    "signature_hex": "7492f8c72d1acf9286fb60ad3aaeaffa83a534be081726548b80365c0057b7be"
+  },
+  "p256_pairing": {
+    "protocol_version": 2,
+    "warning": "私钥标量仅用于确定性测试向量，生产必须使用 CSPRNG",
+    "request_id": "2f3ad6f0-7ac8-4d8f-a5d0-91f61375250f",
+    "applicant": {
+      "device_id": "550e8400-e29b-41d4-a716-446655440000",
+      "private_scalar_hex": "01",
+      "ephemeral_public_key_b64url": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+      "nonce_b64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "tls_spki_sha256_b64url": "K5hbrfG6yCk_a5LowKzBE5vFpey7-Xpicdzw1PbGivY",
+      "binding_utf8": "2\napplicant\n2f3ad6f0-7ac8-4d8f-a5d0-91f61375250f\n550e8400-e29b-41d4-a716-446655440000\nBGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU\nAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\nK5hbrfG6yCk_a5LowKzBE5vFpey7-Xpicdzw1PbGivY",
+      "commitment_hex": "901bba8219cb901186449157921e1cc682d21906c64f1855d4d2efad12c8e31e",
+      "proof_hex": "e09c1691ca8aa17f84cf07d2dd1fcf784dba929eda8b8aef4777e5aedf88520e"
+    },
+    "approver": {
+      "device_id": "36ff9ed1-a794-4c76-90f4-909e884e3c3f",
+      "private_scalar_hex": "02",
+      "ephemeral_public_key_b64url": "BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E",
+      "nonce_b64url": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+      "tls_spki_sha256_b64url": "Pqs_ulAmth0AfL9BG5DzyI_4nPCoCIy7_D6qyoZ91mM",
+      "binding_utf8": "2\napprover\n2f3ad6f0-7ac8-4d8f-a5d0-91f61375250f\n36ff9ed1-a794-4c76-90f4-909e884e3c3f\nBHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E\nICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8\nPqs_ulAmth0AfL9BG5DzyI_4nPCoCIy7_D6qyoZ91mM",
+      "commitment_hex": "e635ad4260c7ecbedd39336eb8c26712cbb612f3bded06911386079b9fa6c817",
+      "proof_hex": "205981c4e2c8568ab74cd38adf8524e3547434626d6f8ec80055590bfb099c87"
+    },
+    "shared_secret_x_hex": "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+    "pair_salt_hex": "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108",
+    "transcript_hash_hex": "1560bec5c2e9d2dc950cf2f4d44b409bd87a64d7ef342547c585074b057936ac",
+    "pair_info_utf8": "purepaste/pair/v2:2f3ad6f0-7ac8-4d8f-a5d0-91f61375250f:1560bec5c2e9d2dc950cf2f4d44b409bd87a64d7ef342547c585074b057936ac",
+    "pair_key_hex": "2aa1b470fc1d6189ebfb0b3a8fd2a0032e51ac780236f37b70106a2d9adde7ac",
+    "sas_code": "407363",
+    "confirm_true_proof_hex": "43897093c8405a78064cf5ac760997ecff7eec8ca7b048d8d6b67c0a487be46a",
+    "persisted_confirm_true_proof_sha256_hex": "324bf3bfd2b3ce21915a9dc7ea39f377f34c98c49bb8a2220d4780b8bcb7e032",
+    "confirm_false_proof_hex": "86afa1d3dfe901cb6ba9a8c056cc6976b0f2edcb1b4a0375e4bac188c0b0c939",
+    "persisted_confirm_false_proof_sha256_hex": "c5d565443e6e320b0ffac73aad3e28a8c869ac04f507cad16695254c07a75c81"
+  },
+  "image_loop_guard_256": {
+    "grid": "17x16 grayscale luma",
+    "base_luma_formula": "row even: 40 + 6*row + 4*col; row odd: 210 - 4*row - 4*col; row=0..15, col=0..16",
+    "bit_order": "row-major comparisons luma[row][col] > luma[row][col+1]; col 0 is the most-significant bit of each 16-bit row; serialize rows from 0 to 15",
+    "hex_encoding": "64 lower-case hexadecimal digits, network byte order",
+    "base_hex": "0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff",
+    "thresholds": {
+      "candidate_window_ms": 5000,
+      "candidate_must_be_attributed_to_sync_or_writeback": true,
+      "max_hamming_distance": 8,
+      "max_normalized_gray_mae": 0.02
+    },
+    "near": {
+      "modifications": [
+        { "row": 0, "col": 16, "value": 99 },
+        { "row": 2, "col": 16, "value": 111 },
+        { "row": 4, "col": 16, "value": 123 },
+        { "row": 6, "col": 16, "value": 135 }
+      ],
+      "hash_hex": "0001ffff0001ffff0001ffff0001ffff0000ffff0000ffff0000ffff0000ffff",
+      "hamming_distance": 4,
+      "normalized_gray_mae": 0.000288350634,
+      "recent_attributed_candidate": true,
+      "should_suppress": true
+    },
+    "far_hamming": {
+      "modifications": [
+        { "row": 0, "col": 16, "value": 99 },
+        { "row": 2, "col": 16, "value": 111 },
+        { "row": 4, "col": 16, "value": 123 },
+        { "row": 6, "col": 16, "value": 135 },
+        { "row": 8, "col": 16, "value": 147 },
+        { "row": 10, "col": 16, "value": 159 },
+        { "row": 12, "col": 16, "value": 171 },
+        { "row": 14, "col": 16, "value": 183 },
+        { "row": 1, "col": 16, "value": 147 }
+      ],
+      "hash_hex": "0001fffe0001ffff0001ffff0001ffff0001ffff0001ffff0001ffff0001ffff",
+      "hamming_distance": 9,
+      "normalized_gray_mae": 0.000648788927,
+      "recent_attributed_candidate": true,
+      "should_suppress": false
+    },
+    "far_gray": {
+      "transformation": "add 20 to every base luma sample, clamp to 0..255",
+      "hash_hex": "0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff",
+      "hamming_distance": 0,
+      "normalized_gray_mae": 0.078431372549,
+      "recent_attributed_candidate": true,
+      "should_suppress": false
+    }
+  },
+  "lww_conflicts": {
+    "comparison_order": [
+      "meta_updated_at",
+      "updated_by_device_id",
+      "tombstone_on_exact_tie"
     ],
-    "near_hamming_distance" : 2,
-    "near_hex" : "8001aa55f00f00fc",
-    "near_should_suppress" : true,
-    "resize_input" : "9x8 grayscale luma; image decoder and resize interpolation are outside this vector",
-    "suppression_threshold" : 2
-  },
-  "hkdf" : {
-    "enc_key_hex" : "5df41ea806bab80a49c0199d3fca7483a83c3fcff4907d4b09fb1aa9f9197c5d",
-    "group_key_b64url" : "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-    "group_key_hex" : "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-    "lan_auth_key_hex" : "558c532d378e49050a6c4ba3dc2b6b9ceaa7a560d471db9edb1ca3119c96477c",
-    "lan_space_id_hex" : "66c16fe8f6629ff190786dd4c9fb8c65",
-    "salt_utf8" : "purepaste-v1"
-  },
-  "lan_hmac_signature" : {
-    "method" : "POST",
-    "path" : "\/v1\/events",
-    "signature_hex" : "d20bbc13e124ddf1920301648234b94103c5e993aa264e1ee84481efa5591999",
-    "timestamp" : "1796342400"
-  },
-  "lww_conflicts" : {
-    "cases" : [
+    "deleted_at_invariant": "创建墓碑时 deleted_at 必须等于 meta_updated_at，updated_by_device_id 必须是删除设备",
+    "cases": [
       {
-        "description" : "meta_updated_at 相同时 updated_by_device_id 字典序较大者胜出",
-        "expected_deleted_at" : null,
-        "expected_winner" : "remote",
-        "local" : {
-          "deleted_at" : null,
-          "is_favorite" : false,
-          "meta_updated_at" : "2026-12-05T12:00:01.000Z",
-          "sync_key" : "01940000-0000-7000-8000-000000000003",
-          "updated_by_device_id" : "device-a"
+        "description": "同毫秒时 updated_by_device_id 字典序较大者胜出",
+        "local": {
+          "sync_key": "01940000-0000-7000-8000-000000000003",
+          "meta_updated_at": "2026-12-05T12:00:01.000Z",
+          "updated_by_device_id": "device-a",
+          "is_favorite": false,
+          "deleted_at": null
         },
-        "remote" : {
-          "deleted_at" : null,
-          "is_favorite" : true,
-          "meta_updated_at" : "2026-12-05T12:00:01.000Z",
-          "sync_key" : "01940000-0000-7000-8000-000000000003",
-          "updated_by_device_id" : "device-b"
-        }
+        "remote": {
+          "sync_key": "01940000-0000-7000-8000-000000000003",
+          "meta_updated_at": "2026-12-05T12:00:01.000Z",
+          "updated_by_device_id": "device-b",
+          "is_favorite": true,
+          "deleted_at": null
+        },
+        "expected_winner": "remote",
+        "expected_deleted_at": null
       },
       {
-        "description" : "较新版本的软删除墓碑胜出",
-        "expected_deleted_at" : "2026-12-05T12:00:02.000Z",
-        "expected_winner" : "remote",
-        "local" : {
-          "deleted_at" : null,
-          "meta_updated_at" : "2026-12-05T12:00:01.000Z",
-          "sync_key" : "01940000-0000-7000-8000-000000000004",
-          "updated_by_device_id" : "device-b"
+        "description": "较新墓碑胜出",
+        "local": {
+          "sync_key": "01940000-0000-7000-8000-000000000004",
+          "meta_updated_at": "2026-12-05T12:00:01.000Z",
+          "updated_by_device_id": "device-b",
+          "deleted_at": null
         },
-        "remote" : {
-          "deleted_at" : "2026-12-05T12:00:02.000Z",
-          "meta_updated_at" : "2026-12-05T12:00:02.000Z",
-          "sync_key" : "01940000-0000-7000-8000-000000000004",
-          "updated_by_device_id" : "device-a"
-        }
+        "remote": {
+          "sync_key": "01940000-0000-7000-8000-000000000004",
+          "meta_updated_at": "2026-12-05T12:00:02.000Z",
+          "updated_by_device_id": "device-a",
+          "deleted_at": "2026-12-05T12:00:02.000Z"
+        },
+        "expected_winner": "remote",
+        "expected_deleted_at": "2026-12-05T12:00:02.000Z"
       },
       {
-        "description" : "比较版本完全相同时墓碑胜出，保证合并的交换律",
-        "expected_deleted_at" : "2026-12-05T12:00:03.000Z",
-        "expected_winner" : "remote",
-        "local" : {
-          "deleted_at" : null,
-          "meta_updated_at" : "2026-12-05T12:00:03.000Z",
-          "sync_key" : "01940000-0000-7000-8000-000000000005",
-          "updated_by_device_id" : "device-c"
+        "description": "比较版本完全相同时墓碑胜出",
+        "local": {
+          "sync_key": "01940000-0000-7000-8000-000000000005",
+          "meta_updated_at": "2026-12-05T12:00:03.000Z",
+          "updated_by_device_id": "device-c",
+          "deleted_at": null
         },
-        "remote" : {
-          "deleted_at" : "2026-12-05T12:00:03.000Z",
-          "meta_updated_at" : "2026-12-05T12:00:03.000Z",
-          "sync_key" : "01940000-0000-7000-8000-000000000005",
-          "updated_by_device_id" : "device-c"
-        }
+        "remote": {
+          "sync_key": "01940000-0000-7000-8000-000000000005",
+          "meta_updated_at": "2026-12-05T12:00:03.000Z",
+          "updated_by_device_id": "device-c",
+          "deleted_at": "2026-12-05T12:00:03.000Z"
+        },
+        "expected_winner": "remote",
+        "expected_deleted_at": "2026-12-05T12:00:03.000Z"
       }
+    ]
+  },
+  "sender_seq_idempotency": {
+    "key": [
+      "space_id",
+      "sender_device_id",
+      "sender_seq"
     ],
-    "comparison_order" : [ "meta_updated_at", "updated_by_device_id", "tombstone_on_exact_tie" ],
-    "deleted_at_invariant" : "创建墓碑时 deleted_at 必须等于 meta_updated_at，且 updated_by_device_id 必须是删除操作设备"
+    "same_key_epoch_event_id_and_envelope_sha256": "idempotent_replay",
+    "different_epoch_event_or_envelope_at_same_sender_seq": "sender_seq_conflict",
+    "sequence_must_survive_space_switch": true
   },
-  "stable_lan_port" : {
-    "device_id" : "550e8400-e29b-41d4-a716-446655440000",
-    "port" : 31096
-  },
-  "version" : 1
+  "stable_lan_port": {
+    "device_id": "550e8400-e29b-41d4-a716-446655440000",
+    "port": 31096
+  }
 }
