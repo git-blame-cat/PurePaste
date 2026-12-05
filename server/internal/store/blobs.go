@@ -12,6 +12,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 )
 
 type BlobChunkSpec struct {
@@ -51,8 +53,21 @@ func (s *Store) chunkPath(spaceID, blobID string, index int) string {
 	return filepath.Join(s.blobDir(spaceID, blobID), fmt.Sprintf("%08d.chunk", index))
 }
 
-func (s *Store) iconPath(spaceID, iconHash string) string {
-	return filepath.Join(s.dataDir, "icons-v2", safeSegment(spaceID), safeSegment(iconHash)+".enc")
+func (s *Store) iconPath(spaceID string, keyEpoch int, iconHash string) string {
+	return filepath.Join(s.dataDir, "icons-v2", safeSegment(spaceID), strconv.Itoa(keyEpoch), safeSegment(iconHash)+".enc")
+}
+
+func iconResourceID(keyEpoch int, iconHash string) string {
+	return strconv.Itoa(keyEpoch) + "-" + iconHash
+}
+
+func parseIconResourceID(value string) (int, string, bool) {
+	epochText, iconHash, found := strings.Cut(value, "-")
+	if !found || len(iconHash) != 64 {
+		return 0, "", false
+	}
+	epoch, err := strconv.Atoi(epochText)
+	return epoch, iconHash, err == nil && epoch >= 1
 }
 
 func (s *Store) BlobStatus(ctx context.Context, spaceID, blobID string) (BlobStatus, error) {
@@ -397,23 +412,21 @@ func (s *Store) OpenBlobChunk(ctx context.Context, spaceID, blobID string, index
 	return &BlobReader{file: file, release: release}, length, hash, nil
 }
 
-func (s *Store) PutAppIcon(ctx context.Context, spaceID, iconHash string, data []byte, maxStorageBytes int64) (bool, error) {
-	lock := s.iconCoord(spaceID, iconHash)
+func (s *Store) PutAppIcon(ctx context.Context, spaceID string, keyEpoch int, iconHash string, data []byte, maxStorageBytes int64) (bool, error) {
+	lock := s.iconCoord(spaceID, keyEpoch, iconHash)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := s.recoverResourceReservation(ctx, "icon", spaceID, iconHash, -1); err != nil {
+	resourceID := iconResourceID(keyEpoch, iconHash)
+	if err := s.recoverResourceReservation(ctx, "icon", spaceID, resourceID, -1); err != nil {
 		return false, err
 	}
 	digest := sha256.Sum256(data)
 	digestText := hex.EncodeToString(digest[:])
 	var storedDigest string
 	var storedLength int64
-	err := s.db.QueryRowContext(ctx, `SELECT ciphertext_sha256,byte_length FROM hub_app_icons_v2 WHERE space_id=? AND icon_hash=?`, spaceID, iconHash).Scan(&storedDigest, &storedLength)
+	err := s.db.QueryRowContext(ctx, `SELECT ciphertext_sha256,byte_length FROM hub_app_icons_v2 WHERE space_id=? AND key_epoch=? AND icon_hash=?`, spaceID, keyEpoch, iconHash).Scan(&storedDigest, &storedLength)
 	if err == nil {
-		if storedDigest != digestText || storedLength != int64(len(data)) {
-			return false, ErrChunkConflict
-		}
-		actualLength, actualHash, err := fileDigest(s.iconPath(spaceID, iconHash))
+		actualLength, actualHash, err := fileDigest(s.iconPath(spaceID, keyEpoch, iconHash))
 		if err != nil {
 			return false, err
 		}
@@ -425,10 +438,10 @@ func (s *Store) PutAppIcon(ctx context.Context, spaceID, iconHash string, data [
 	if !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.iconPath(spaceID, iconHash)), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.iconPath(spaceID, keyEpoch, iconHash)), 0o700); err != nil {
 		return false, err
 	}
-	reservation, err := s.reserveUpload(ctx, "icon", spaceID, iconHash, -1, int64(len(data)), digestText, s.iconPath(spaceID, iconHash), maxStorageBytes, "", "")
+	reservation, err := s.reserveUpload(ctx, "icon", spaceID, resourceID, -1, int64(len(data)), digestText, s.iconPath(spaceID, keyEpoch, iconHash), maxStorageBytes, "", "")
 	if err != nil {
 		return false, err
 	}
@@ -462,8 +475,8 @@ func (s *Store) PutAppIcon(ctx context.Context, spaceID, iconHash string, data [
 	}
 	defer tx.Rollback()
 	now := NowText()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO hub_app_icons_v2(space_id,icon_hash,ciphertext_sha256,byte_length,created_at,last_access_at)
-		VALUES(?,?,?,?,?,?)`, spaceID, iconHash, digestText, len(data), now, now); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO hub_app_icons_v2(space_id,key_epoch,icon_hash,ciphertext_sha256,byte_length,created_at,last_access_at)
+		VALUES(?,?,?,?,?,?,?)`, spaceID, keyEpoch, iconHash, digestText, len(data), now, now); err != nil {
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM hub_upload_reservations_v2 WHERE reservation_id=?`, reservation.ID); err != nil {
@@ -475,19 +488,19 @@ func (s *Store) PutAppIcon(ctx context.Context, spaceID, iconHash string, data [
 	return true, nil
 }
 
-func (s *Store) GetAppIcon(ctx context.Context, spaceID, iconHash string) ([]byte, error) {
-	lock := s.iconCoord(spaceID, iconHash)
+func (s *Store) GetAppIcon(ctx context.Context, spaceID string, keyEpoch int, iconHash string) ([]byte, error) {
+	lock := s.iconCoord(spaceID, keyEpoch, iconHash)
 	lock.Lock()
 	defer lock.Unlock()
 	var expectedLength int64
 	var expectedHash string
-	if err := s.db.QueryRowContext(ctx, `SELECT byte_length,ciphertext_sha256 FROM hub_app_icons_v2 WHERE space_id=? AND icon_hash=?`, spaceID, iconHash).Scan(&expectedLength, &expectedHash); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT byte_length,ciphertext_sha256 FROM hub_app_icons_v2 WHERE space_id=? AND key_epoch=? AND icon_hash=?`, spaceID, keyEpoch, iconHash).Scan(&expectedLength, &expectedHash); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, os.ErrNotExist
 		}
 		return nil, err
 	}
-	data, err := os.ReadFile(s.iconPath(spaceID, iconHash))
+	data, err := os.ReadFile(s.iconPath(spaceID, keyEpoch, iconHash))
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +508,7 @@ func (s *Store) GetAppIcon(ctx context.Context, spaceID, iconHash string) ([]byt
 	if int64(len(data)) != expectedLength || hex.EncodeToString(digest[:]) != expectedHash {
 		return nil, fmt.Errorf("app icon ciphertext changed on disk")
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE hub_app_icons_v2 SET last_access_at=? WHERE space_id=? AND icon_hash=?`, NowText(), spaceID, iconHash); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE hub_app_icons_v2 SET last_access_at=? WHERE space_id=? AND key_epoch=? AND icon_hash=?`, NowText(), spaceID, keyEpoch, iconHash); err != nil {
 		return nil, err
 	}
 	return data, nil

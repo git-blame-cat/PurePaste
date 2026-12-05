@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"sync"
 )
 
@@ -48,8 +49,8 @@ func (coord *blobCoord) chunk(index int) *sync.Mutex {
 	return lock
 }
 
-func (s *Store) iconCoord(spaceID, iconHash string) *sync.Mutex {
-	key := spaceID + ":" + iconHash
+func (s *Store) iconCoord(spaceID string, keyEpoch int, iconHash string) *sync.Mutex {
+	key := spaceID + ":" + strconv.Itoa(keyEpoch) + ":" + iconHash
 	s.coordMu.Lock()
 	defer s.coordMu.Unlock()
 	lock := s.icons[key]

@@ -270,6 +270,7 @@ func (s *Server) handleGetEvents(w http.ResponseWriter, r *http.Request, auth au
 		"has_more":          hasMore,
 		"latest_seq":        latest,
 		"min_available_seq": minimum,
+		"trimmed":           after < minimum,
 	})
 }
 

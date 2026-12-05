@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -28,7 +29,7 @@ type stagedDirectory struct {
 
 func (s *Store) ClearEvents(ctx context.Context, spaceID string, through int64, deleteBlobs bool) (result ClearResult, resultErr error) {
 	if !deleteBlobs {
-		return s.clearEventsTransaction(ctx, spaceID, through, nil)
+		return s.clearEventsTransaction(ctx, spaceID, through, nil, false)
 	}
 	if err := s.beginSpaceFileOperation(ctx, spaceID, "clear"); err != nil {
 		return ClearResult{}, err
@@ -57,6 +58,20 @@ func (s *Store) ClearEvents(ctx context.Context, spaceID string, through int64, 
 		}
 	}
 	defer unlockBlobCoords(coords)
+	icons, err := s.listAppIconKeys(ctx, spaceID)
+	if err != nil {
+		return ClearResult{}, err
+	}
+	iconLocks := make([]*sync.Mutex, 0, len(icons))
+	for _, icon := range icons {
+		lock := s.iconCoord(spaceID, icon.keyEpoch, icon.iconHash)
+		if !lock.TryLock() {
+			unlockIconCoords(iconLocks)
+			return ClearResult{}, ErrBlobBusy
+		}
+		iconLocks = append(iconLocks, lock)
+	}
+	defer unlockIconCoords(iconLocks)
 	staged := make([]stagedDirectory, 0, len(blobIDs))
 	for _, blobID := range blobIDs {
 		entry, err := s.stageBlobDirectory(ctx, spaceID, blobID)
@@ -65,21 +80,24 @@ func (s *Store) ClearEvents(ctx context.Context, spaceID string, through int64, 
 		}
 		staged = append(staged, entry)
 	}
-	result, err = s.clearEventsTransaction(ctx, spaceID, through, blobIDs)
+	result, err = s.clearEventsTransaction(ctx, spaceID, through, blobIDs, true)
 	if err != nil {
 		return ClearResult{}, errors.Join(err, s.restoreStagedDirectories(ctx, staged))
+	}
+	if err := s.finalizeStagedDirectories(ctx, staged); err != nil {
+		return result, err
+	}
+	if err := os.RemoveAll(filepath.Join(s.dataDir, "icons-v2", safeSegment(spaceID))); err != nil {
+		return result, err
 	}
 	if err := s.endSpaceFileOperation(ctx, spaceID); err != nil {
 		return result, err
 	}
 	operationActive = false
-	if err := s.finalizeStagedDirectories(ctx, staged); err != nil {
-		return result, err
-	}
 	return result, nil
 }
 
-func (s *Store) clearEventsTransaction(ctx context.Context, spaceID string, through int64, deleteBlobIDs []string) (ClearResult, error) {
+func (s *Store) clearEventsTransaction(ctx context.Context, spaceID string, through int64, deleteBlobIDs []string, deleteAppIcons bool) (ClearResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ClearResult{}, err
@@ -96,6 +114,9 @@ func (s *Store) clearEventsTransaction(ctx context.Context, spaceID string, thro
 	if err != nil {
 		return ClearResult{}, err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM hub_apply_acks_v2 WHERE space_id=? AND hub_seq<=?`, spaceID, through); err != nil {
+		return ClearResult{}, err
+	}
 	deletedEvents, err := eventResult.RowsAffected()
 	if err != nil {
 		return ClearResult{}, err
@@ -108,6 +129,11 @@ func (s *Store) clearEventsTransaction(ctx context.Context, spaceID string, thro
 		}
 		deletedBlobs, err = blobResult.RowsAffected()
 		if err != nil {
+			return ClearResult{}, err
+		}
+	}
+	if deleteAppIcons {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM hub_app_icons_v2 WHERE space_id=?`, spaceID); err != nil {
 			return ClearResult{}, err
 		}
 	}
@@ -173,6 +199,15 @@ func (s *Store) CleanupExpired(ctx context.Context, maxBlobBytes int64, blobTTLD
 				return err
 			}
 		}
+		icons, err := s.appIconCandidates(ctx, `WHERE last_access_at<?`, `ORDER BY last_access_at`, cutoff)
+		if err != nil {
+			return err
+		}
+		for _, icon := range icons {
+			if _, err := s.tryRemoveAppIcon(ctx, icon.spaceID, icon.keyEpoch, icon.iconHash); err != nil {
+				return err
+			}
+		}
 	}
 	if maxBlobBytes <= 0 {
 		return nil
@@ -201,6 +236,22 @@ func (s *Store) CleanupExpired(ctx context.Context, maxBlobBytes int64, blobTTLD
 		}
 		if removed {
 			used -= candidate.bytes
+		}
+	}
+	icons, err := s.appIconCandidates(ctx, ``, `ORDER BY last_access_at`)
+	if err != nil {
+		return err
+	}
+	for _, icon := range icons {
+		if used <= target {
+			break
+		}
+		removed, err := s.tryRemoveAppIcon(ctx, icon.spaceID, icon.keyEpoch, icon.iconHash)
+		if err != nil {
+			return err
+		}
+		if removed {
+			used -= icon.bytes
 		}
 	}
 	if used > maxBlobBytes {
@@ -243,6 +294,22 @@ func (s *Store) ensureQuotaAvailable(ctx context.Context, maxBytes, additional i
 		}
 		if removed {
 			used -= candidate.bytes
+		}
+	}
+	icons, err := s.appIconCandidates(ctx, ``, `ORDER BY last_access_at`)
+	if err != nil {
+		return err
+	}
+	for _, icon := range icons {
+		if used <= maxBytes-additional {
+			return nil
+		}
+		removed, err := s.tryRemoveAppIcon(ctx, icon.spaceID, icon.keyEpoch, icon.iconHash)
+		if err != nil {
+			return err
+		}
+		if removed {
+			used -= icon.bytes
 		}
 	}
 	if used > maxBytes-additional {
@@ -334,18 +401,17 @@ func (s *Store) cleanupExpiredEvents(ctx context.Context, cutoff time.Time) erro
 	}
 	defer tx.Rollback()
 	cutoffText := cutoff.UTC().Format("2006-01-02T15:04:05.000Z")
-	rows, err := tx.QueryContext(ctx, `SELECT space_id,MAX(hub_seq) FROM hub_events_v2 WHERE committed_at<? GROUP BY space_id`, cutoffText)
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT space_id FROM hub_events_v2 WHERE committed_at<? ORDER BY space_id`, cutoffText)
 	if err != nil {
 		return err
 	}
 	type expiredSpace struct {
 		spaceID string
-		through int64
 	}
 	var spaces []expiredSpace
 	for rows.Next() {
 		var item expiredSpace
-		if err := rows.Scan(&item.spaceID, &item.through); err != nil {
+		if err := rows.Scan(&item.spaceID); err != nil {
 			return errors.Join(err, rows.Close())
 		}
 		spaces = append(spaces, item)
@@ -354,10 +420,19 @@ func (s *Store) cleanupExpiredEvents(ctx context.Context, cutoff time.Time) erro
 		return err
 	}
 	for _, item := range spaces {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM hub_events_v2 WHERE space_id=? AND committed_at<?`, item.spaceID, cutoffText); err != nil {
+		var through int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(
+			(SELECT MIN(hub_seq)-1 FROM hub_events_v2 WHERE space_id=? AND committed_at>=?),
+			(SELECT latest_seq FROM hub_space_meta_v2 WHERE space_id=?))`, item.spaceID, cutoffText, item.spaceID).Scan(&through); err != nil {
 			return err
 		}
-		if _, err := s.advanceMinAvailableTx(ctx, tx, item.spaceID, item.through); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM hub_events_v2 WHERE space_id=? AND hub_seq<=?`, item.spaceID, through); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM hub_apply_acks_v2 WHERE space_id=? AND hub_seq<=?`, item.spaceID, through); err != nil {
+			return err
+		}
+		if _, err := s.advanceMinAvailableTx(ctx, tx, item.spaceID, through); err != nil {
 			return err
 		}
 	}
@@ -368,6 +443,30 @@ type blobCandidate struct {
 	spaceID string
 	blobID  string
 	bytes   int64
+}
+
+type appIconCandidate struct {
+	spaceID  string
+	keyEpoch int
+	iconHash string
+	bytes    int64
+}
+
+func (s *Store) appIconCandidates(ctx context.Context, where, order string, args ...any) ([]appIconCandidate, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT space_id,key_epoch,icon_hash,byte_length FROM hub_app_icons_v2 `+where+` `+order, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var candidates []appIconCandidate
+	for rows.Next() {
+		var candidate appIconCandidate
+		if err := rows.Scan(&candidate.spaceID, &candidate.keyEpoch, &candidate.iconHash, &candidate.bytes); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, candidate)
+	}
+	return candidates, rows.Err()
 }
 
 func (s *Store) blobCandidates(ctx context.Context, where, order string, args ...any) ([]blobCandidate, error) {
@@ -414,6 +513,37 @@ func (s *Store) tryRemoveBlob(ctx context.Context, spaceID, blobID string) (bool
 		return false, errors.Join(err, s.restoreStagedDirectories(ctx, []stagedDirectory{entry}))
 	}
 	if err := s.finalizeStagedDirectories(ctx, []stagedDirectory{entry}); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func (s *Store) tryRemoveAppIcon(ctx context.Context, spaceID string, keyEpoch int, iconHash string) (bool, error) {
+	lock := s.iconCoord(spaceID, keyEpoch, iconHash)
+	if !lock.TryLock() {
+		return false, nil
+	}
+	defer lock.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `DELETE FROM hub_app_icons_v2 WHERE space_id=? AND key_epoch=? AND icon_hash=?`, spaceID, keyEpoch, iconHash)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected == 0 {
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if err := os.Remove(s.iconPath(spaceID, keyEpoch, iconHash)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return true, err
 	}
 	return true, nil
@@ -490,9 +620,37 @@ func (s *Store) listBlobIDs(ctx context.Context, spaceID string) ([]string, erro
 	return blobIDs, rows.Err()
 }
 
+type appIconKey struct {
+	keyEpoch int
+	iconHash string
+}
+
+func (s *Store) listAppIconKeys(ctx context.Context, spaceID string) ([]appIconKey, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key_epoch,icon_hash FROM hub_app_icons_v2 WHERE space_id=? ORDER BY key_epoch,icon_hash`, spaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var icons []appIconKey
+	for rows.Next() {
+		var icon appIconKey
+		if err := rows.Scan(&icon.keyEpoch, &icon.iconHash); err != nil {
+			return nil, err
+		}
+		icons = append(icons, icon)
+	}
+	return icons, rows.Err()
+}
+
 func unlockBlobCoords(coords []*blobCoord) {
 	for index := len(coords) - 1; index >= 0; index-- {
 		coords[index].mu.Unlock()
+	}
+}
+
+func unlockIconCoords(locks []*sync.Mutex) {
+	for index := len(locks) - 1; index >= 0; index-- {
+		locks[index].Unlock()
 	}
 }
 

@@ -273,8 +273,11 @@ func (s *Store) DeleteEvent(ctx context.Context, spaceID string, seq int64) (int
 	if affected == 0 {
 		return 0, sql.ErrNoRows
 	}
-	minimum, err := s.advanceMinAvailableTx(ctx, tx, spaceID, seq)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM hub_apply_acks_v2 WHERE space_id=? AND hub_seq=?`, spaceID, seq); err != nil {
+		return 0, err
+	}
+	var minimum int64
+	if err := tx.QueryRowContext(ctx, `SELECT min_available_seq FROM hub_space_meta_v2 WHERE space_id=?`, spaceID).Scan(&minimum); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {

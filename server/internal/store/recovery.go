@@ -112,7 +112,11 @@ func (s *Store) reservationCommitted(ctx context.Context, reservation uploadRese
 	if reservation.ResourceKind == "chunk" {
 		err = s.db.QueryRowContext(ctx, `SELECT 1 FROM hub_blob_chunks_v2 WHERE space_id=? AND blob_id=? AND chunk_index=?`, reservation.SpaceID, reservation.ResourceID, reservation.ChunkIndex).Scan(&marker)
 	} else {
-		err = s.db.QueryRowContext(ctx, `SELECT 1 FROM hub_app_icons_v2 WHERE space_id=? AND icon_hash=?`, reservation.SpaceID, reservation.ResourceID).Scan(&marker)
+		keyEpoch, iconHash, valid := parseIconResourceID(reservation.ResourceID)
+		if !valid {
+			return false, nil
+		}
+		err = s.db.QueryRowContext(ctx, `SELECT 1 FROM hub_app_icons_v2 WHERE space_id=? AND key_epoch=? AND icon_hash=?`, reservation.SpaceID, keyEpoch, iconHash).Scan(&marker)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -125,7 +129,7 @@ func (s *Store) removeOrphanFiles(ctx context.Context) error {
 		if walkErr != nil || entry.IsDir() {
 			return walkErr
 		}
-		if strings.HasSuffix(entry.Name(), ".tmp") {
+		if strings.HasSuffix(entry.Name(), ".tmp") || strings.HasSuffix(entry.Name(), ".migrate") {
 			return os.Remove(path)
 		}
 		if !strings.HasSuffix(entry.Name(), ".chunk") {
@@ -156,7 +160,7 @@ func (s *Store) removeOrphanFiles(ctx context.Context) error {
 		if walkErr != nil || entry.IsDir() {
 			return walkErr
 		}
-		if strings.HasSuffix(entry.Name(), ".tmp") {
+		if strings.HasSuffix(entry.Name(), ".tmp") || strings.HasSuffix(entry.Name(), ".migrate") {
 			return os.Remove(path)
 		}
 		if !strings.HasSuffix(entry.Name(), ".enc") {
@@ -167,12 +171,16 @@ func (s *Store) removeOrphanFiles(ctx context.Context) error {
 			return err
 		}
 		parts := strings.Split(filepath.ToSlash(relative), "/")
-		if len(parts) != 2 {
+		if len(parts) != 3 {
 			return fmt.Errorf("unexpected icon path: %s", path)
 		}
-		iconHash := strings.TrimSuffix(parts[1], ".enc")
+		keyEpoch, err := strconv.Atoi(parts[1])
+		if err != nil || keyEpoch < 1 || strconv.Itoa(keyEpoch) != parts[1] {
+			return fmt.Errorf("invalid icon epoch path: %s", path)
+		}
+		iconHash := strings.TrimSuffix(parts[2], ".enc")
 		var marker int
-		err = s.db.QueryRowContext(ctx, `SELECT 1 FROM hub_app_icons_v2 WHERE space_id=? AND icon_hash=?`, parts[0], iconHash).Scan(&marker)
+		err = s.db.QueryRowContext(ctx, `SELECT 1 FROM hub_app_icons_v2 WHERE space_id=? AND key_epoch=? AND icon_hash=?`, parts[0], keyEpoch, iconHash).Scan(&marker)
 		if errors.Is(err, sql.ErrNoRows) {
 			return os.Remove(path)
 		}
@@ -204,21 +212,22 @@ func (s *Store) verifyPublishedFiles(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	rows, err = s.db.QueryContext(ctx, `SELECT space_id,icon_hash,byte_length,ciphertext_sha256 FROM hub_app_icons_v2`)
+	rows, err = s.db.QueryContext(ctx, `SELECT space_id,key_epoch,icon_hash,byte_length,ciphertext_sha256 FROM hub_app_icons_v2`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var spaceID, iconHash string
+		var keyEpoch int
 		var length int64
 		var expectedHash string
-		if err := rows.Scan(&spaceID, &iconHash, &length, &expectedHash); err != nil {
+		if err := rows.Scan(&spaceID, &keyEpoch, &iconHash, &length, &expectedHash); err != nil {
 			return err
 		}
-		actualLength, actualHash, err := fileDigest(s.iconPath(spaceID, iconHash))
+		actualLength, actualHash, err := fileDigest(s.iconPath(spaceID, keyEpoch, iconHash))
 		if err != nil || actualLength != length || actualHash != expectedHash {
-			return errors.Join(fmt.Errorf("published icon file missing or length changed: %s/%s", spaceID, iconHash), err)
+			return errors.Join(fmt.Errorf("published icon file missing or length changed: %s/%d/%s", spaceID, keyEpoch, iconHash), err)
 		}
 	}
 	return rows.Err()

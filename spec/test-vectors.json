@@ -135,6 +135,7 @@
     "crypto_profile": 1,
     "envelope_version": 1,
     "flags": 0,
+    "header_key_epoch_uint32_be_hex": "00000007",
     "space_id": "018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f",
     "key_epoch": 7,
     "icon_hash": "f44ea18a442d25ade10ea702bc4dc79ba9604b1065118828a9eff51348a7b72a",
@@ -144,10 +145,10 @@
     "plaintext_size_bytes": 70,
     "plaintext_sha256_hex": "f44ea18a442d25ade10ea702bc4dc79ba9604b1065118828a9eff51348a7b72a",
     "plaintext_hex": "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f09af0e83f0005a002bcb605f1ab0000000049454e44ae426082",
-    "envelope_size_bytes": 100,
-    "envelope_sha256_hex": "5be34efd2e8ef3e13d2cac36ff2061209a4d0775cf62bafb131279343a297245",
-    "envelope_hex": "0100404142434445464748494a4b2d7e5366ac59fd5e196dab29df64f063ac99f94d5e76e939e5df3f42b47c1b3c1b860bbe0ec32a7a8db240ac35b1167b2def4475898665480ce111760fd071fc6d364c090cccee51f181880a8baea11251538528c14b",
-    "envelope_b64url": "AQBAQUJDREVGR0hJSkstflNmrFn9XhltqynfZPBjrJn5TV526Tnl3z9CtHwbPBuGC74Owyp6jbJArDWxFnst70R1iYZlSAzhEXYP0HH8bTZMCQzM7lHxgYgKi66hElFThSjBSw"
+    "envelope_size_bytes": 104,
+    "envelope_sha256_hex": "242dbad088a8564131d501b984e89b37038ccc8af7bc4718df83407102408b33",
+    "envelope_hex": "010000000007404142434445464748494a4b2d7e5366ac59fd5e196dab29df64f063ac99f94d5e76e939e5df3f42b47c1b3c1b860bbe0ec32a7a8db240ac35b1167b2def4475898665480ce111760fd071fc6d364c090cccee51f181880a8baea11251538528c14b",
+    "envelope_b64url": "AQAAAAAHQEFCQ0RFRkdISUpLLX5TZqxZ_V4Zbasp32TwY6yZ-U1eduk55d8_QrR8Gzwbhgu-DsMqeo2yQKw1sRZ7Le9EdYmGZUgM4RF2D9Bx_G02TAkMzO5R8YGICouuoRJRU4UowUs"
   },
   "blob_id": {
     "plaintext_utf8": "PurePaste blob vector\n",

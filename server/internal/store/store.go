@@ -237,12 +237,13 @@ CREATE TABLE IF NOT EXISTS hub_blob_chunks_v2 (
 );
 CREATE TABLE IF NOT EXISTS hub_app_icons_v2 (
     space_id TEXT NOT NULL,
+    key_epoch INTEGER NOT NULL CHECK(key_epoch >= 1),
     icon_hash TEXT NOT NULL,
     ciphertext_sha256 TEXT NOT NULL,
     byte_length INTEGER NOT NULL CHECK(byte_length > 0),
     created_at TEXT NOT NULL,
     last_access_at TEXT NOT NULL,
-    PRIMARY KEY(space_id, icon_hash)
+    PRIMARY KEY(space_id, key_epoch, icon_hash)
 );
 CREATE TABLE IF NOT EXISTS hub_upload_reservations_v2 (
     reservation_id TEXT PRIMARY KEY,
@@ -275,7 +276,7 @@ CREATE TABLE IF NOT EXISTS hub_space_file_ops_v2 (
 	if _, err := s.db.Exec(ddl); err != nil {
 		return fmt.Errorf("migrate suite v2 store: %w", err)
 	}
-	return nil
+	return s.migrateAppIconEpochSchema()
 }
 
 func NowText() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
@@ -358,10 +359,9 @@ func (s *Store) totalUsedBytesLocked(ctx context.Context) (int64, error) {
 	return used, nil
 }
 
-// advanceMinAvailableTx advances the persisted pruned-through boundary. Events
-// at or below this boundary may remain for cloud-record management, but are no
-// longer part of cursor backfill. This deliberately sacrifices an older prefix
-// when a hole is created, so clients never wait forever for a deleted sequence.
+// advanceMinAvailableTx advances the persisted inclusive pruned-through
+// boundary. Only prefix cleanup (TTL or clear-all) may call this helper;
+// deleting one event leaves a legal sequence gap without moving the boundary.
 func (s *Store) advanceMinAvailableTx(ctx context.Context, tx *sql.Tx, spaceID string, deletedThrough int64) (int64, error) {
 	var latest, current int64
 	if err := tx.QueryRowContext(ctx, `SELECT latest_seq,min_available_seq FROM hub_space_meta_v2 WHERE space_id=?`, spaceID).Scan(&latest, &current); err != nil {

@@ -1,9 +1,11 @@
 package hub
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -204,6 +206,11 @@ func (s *Server) handlePutAppIcon(w http.ResponseWriter, r *http.Request, auth a
 		writeAPIError(w, fail(http.StatusBadRequest, "invalid_icon_hash", "图标哈希必须是 64 位小写十六进制"))
 		return
 	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/octet-stream" {
+		writeAPIError(w, fail(http.StatusUnsupportedMediaType, "unsupported_media_type", "图标上传必须使用 Content-Type: application/octet-stream"))
+		return
+	}
 	controller := http.NewResponseController(w)
 	if err := controller.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		writeAPIError(w, fail(http.StatusInternalServerError, "activity_deadline_unavailable", "服务端无法设置图标读取活跃超时"))
@@ -218,11 +225,16 @@ func (s *Server) handlePutAppIcon(w http.ResponseWriter, r *http.Request, auth a
 		writeAPIError(w, fail(http.StatusRequestTimeout, "asset_activity_timeout", "图标上传连续 30 秒没有字节进展"))
 		return
 	}
-	if err != nil || len(data) < 1 || len(data) > 128*1024 {
-		writeAPIError(w, fail(http.StatusBadRequest, "invalid_app_icon", "加密图标大小必须在 1 到 131072 字节之间"))
+	if err != nil || len(data) < 34 || len(data) > 128*1024 || data[0] != EnvelopeVersion || data[1] != 0 {
+		writeAPIError(w, fail(http.StatusBadRequest, "invalid_app_icon", "图标 envelope 版本、标志或长度无效"))
 		return
 	}
-	inserted, err := s.store.PutAppIcon(r.Context(), auth.spaceID, iconHash, data, s.maxStorageBytes())
+	headerEpoch := binary.BigEndian.Uint32(data[2:6])
+	if headerEpoch < 1 || headerEpoch > 1<<31-1 || int(headerEpoch) != auth.keyEpoch {
+		writeAPIError(w, fail(http.StatusBadRequest, "key_epoch_mismatch", "图标 envelope 头部密钥代次与 X-Key-Epoch 不一致"))
+		return
+	}
+	inserted, err := s.store.PutAppIcon(r.Context(), auth.spaceID, auth.keyEpoch, iconHash, data, s.maxStorageBytes())
 	if err != nil {
 		writeAPIError(w, mapStoreError(err))
 		return
@@ -275,7 +287,7 @@ func (s *Server) handleGetAppIcon(w http.ResponseWriter, r *http.Request, auth a
 		writeAPIError(w, fail(http.StatusBadRequest, "invalid_icon_hash", "图标哈希必须是 64 位小写十六进制"))
 		return
 	}
-	data, err := s.store.GetAppIcon(r.Context(), auth.spaceID, iconHash)
+	data, err := s.store.GetAppIcon(r.Context(), auth.spaceID, auth.keyEpoch, iconHash)
 	if errors.Is(err, os.ErrNotExist) {
 		writeAPIError(w, fail(http.StatusNotFound, "app_icon_not_found", "加密来源图标不存在"))
 		return
@@ -286,5 +298,6 @@ func (s *Server) handleGetAppIcon(w http.ResponseWriter, r *http.Request, auth a
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("X-Key-Epoch", strconv.Itoa(auth.keyEpoch))
 	_, _ = w.Write(data)
 }

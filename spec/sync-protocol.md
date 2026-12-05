@@ -74,7 +74,15 @@ blob_id_key  = HKDF-SHA256(group_key, kdf_salt,
        chunk_index + "\n" + chunk_count + "\n" + flags)
   ```
 
-- 来源应用图标固定使用当前 epoch 的 `enc_key`，`version=0x01`、`flags=0x00`，禁止 Zstd。图标 AAD 为：
+- 来源应用图标固定使用当前 epoch 的 `enc_key`，禁止 Zstd。为让不持有密钥的 Hub 也能在解密前校验 epoch，图标资产使用带明文 epoch 的专用 envelope 头：
+
+  ```text
+  +------------+-----------+-----------------------+------------------+----------------------+----------------+
+  | version(1B)| flags(1B) | key_epoch (4B, BE)    | nonce (12B)      | ciphertext (N bytes) | gcm_tag (16B)  |
+  +------------+-----------+-----------------------+------------------+----------------------+----------------+
+  ```
+
+  `version=0x01`、`flags=0x00`，`key_epoch` 是 `1..2147483647` 的无符号大端整数，且必须等于 AAD 与请求头 `X-Key-Epoch` 中的十进制值。`key_epoch` 是明文路由头但同时进入 AAD，因此客户端解密时仍须用它重建 AAD 并完成 GCM 认证；Hub 只检查头部，不解密正文。图标 envelope 固定开销为 34 字节、总长 `34..131072` 字节。图标 AAD 为：
 
   ```text
   UTF8("purepaste-app-icon-aad-v2\n" +
@@ -420,7 +428,43 @@ Lane 1 单事件解密后 JSON 上限 1 MiB；文本/备注各 ≤512 KiB，小�
 - `item.id` 必须等于外层 `sync_key`；内容版本使用外层、已被 AAD 认证的 `source_revision`，不在明文重复一份可分歧字段。
 - `sub_kind=html|rtf` 时 `rich_content` 必须非空，`content/search_text` 是同次剪贴板的纯文本回退；其它 kind/sub_kind 的 `rich_content` 必须为 `null`。
 - `blob` 非空时包含 `blob_id/plaintext_sha256_hex/plaintext_bytes/chunk_size/chunk_count/is_zip`，只存在密文内。大文件卡片的 `content` 只含不泄露本地绝对路径的展示清单。
-- `update_meta` 明文只含 `payload_version`、`updated_by_device_id`、`meta_updated_at` 与显式 `changes`；`delete_item` 含同样的修改者、`meta_updated_at/deleted_at`，且两时间相等；group 操作使用对应 group 字段。任何 op 的明文结构与 `op_type` 不匹配都返回 `invalid_event_payload`。
+- `item.text_char_count` 是必填、非 `null` 的非负 JSON 整数。`kind=text` 时它保存采集端用于界面展示的字符计数；图片、文件等所有非文本条目固定发送 `0`。缺失、负数或 `null` 都以 `invalid_event_payload` 拒绝。
+- `update_meta` 明文权威形状如下；`changes` 必须是至少含一个成员的稀疏对象，允许字段集合严格为 `is_favorite`、`is_pinned`、`is_sensitive`、`note`、`group_id`：
+
+  ```json
+  {
+    "payload_version": 2,
+    "updated_by_device_id": "550e8400-e29b-41d4-a716-446655440000",
+    "meta_updated_at": "2026-12-05T12:00:01.000Z",
+    "changes": {
+      "is_sensitive": true,
+      "note": null
+    }
+  }
+  ```
+
+  字段省略表示不修改；只有可空字段 `note/group_id` 可显式发送 `null`，表示清空该字段；非空值表示覆盖。`is_favorite/is_pinned/is_sensitive` 只接受 JSON boolean，`note` 只接受字符串或 `null`，`group_id` 只接受规范 UUID 字符串或 `null`。三端编解码器都必须保留“缺失”和“显式 null”的区别，不得用带默认值的全量对象把缺失字段解码为 `false/0/null`，并且必须接受 `is_sensitive`。`use_count` 不属于 `update_meta.changes`；内容重用通过 `upsert_item` 表达。
+- `delete_group` 采用完整 group 墓碑，权威形状如下；禁止只发送零散顶层 `group_id/updated_at/deleted_at`：
+
+  ```json
+  {
+    "payload_version": 2,
+    "group": {
+      "id": "01940000-0000-7000-8000-000000000010",
+      "name": "工作",
+      "icon": "#007AFF",
+      "is_hidden": false,
+      "sort_order": 0,
+      "created_at": "2026-12-05T11:00:00.000Z",
+      "updated_at": "2026-12-05T12:00:02.000Z",
+      "deleted_at": "2026-12-05T12:00:02.000Z"
+    },
+    "deleted_at": "2026-12-05T12:00:02.000Z"
+  }
+  ```
+
+  `group.id` 必须等于外层 `sync_key`；`group.deleted_at`、顶层 `deleted_at` 与 `group.updated_at` 必须相等。`upsert_group` 复用同一 `group` 结构但 `group.deleted_at` 与顶层 `deleted_at` 均为 `null`。保留完整墓碑可让尚未见过该 group 的设备稳定提交删除。
+- `delete_item` 含修改者、`meta_updated_at/deleted_at`，且两时间相等。任何 op 的明文结构与 `op_type` 不匹配都返回 `invalid_event_payload`。
 - 条目所有时间同样固定 RFC3339 毫秒。Hub 只持久化外层 EventRecord 和密文，不解密、不索引业务载荷。
 
 ### 3.5 EventAck 线格式
@@ -564,11 +608,14 @@ Hub 向原发送端转发已持久化 apply ACK：
   "next_seq": 1235,
   "has_more": false,
   "latest_seq": 1235,
-  "min_available_seq": 1000
+  "min_available_seq": 1000,
+  "trimmed": false
 }
 ```
 
-`next_seq` 是本页最后一个实际返回的 Hub seq；空页等于请求 `after`。客户端只按 3.6 的本地提交结果推进 applied，不能仅复制 `next_seq`。
+`min_available_seq` 是 Hub 已完成**前缀裁剪到（含）**的 applied 边界，不是“第一条仍可读取事件”的 seq；因此有效回补记录始终满足 `hub_seq > min_available_seq`。当请求 `after < min_available_seq` 时，Hub 返回 `trimmed=true`，查询从 `hub_seq > min_available_seq` 开始，且同一页仍按序返回该边界之后尚存活的事件；客户端必须先把本地 `hub_applied_seq` 原子推进到**恰好** `min_available_seq`，再逐条提交响应事件。不得推进到 `min_available_seq - 1`（否则下一次请求仍会得到 `trimmed=true` 并死循环），也不得直接越过响应中尚未提交的事件。`after >= min_available_seq` 时 `trimmed=false`。
+
+`next_seq` 是本页最后一个实际返回的 Hub seq；空页等于请求 `after`，包括被裁剪且边界后没有存活事件的情形。客户端只按 3.6 的本地提交结果推进 applied，不能仅复制 `next_seq`。管理接口单条删除会形成合法、永久且允许跳过的 seq 间隙：Hub 不为间隙生成占位记录，也不推进 `min_available_seq`；回补自然按升序返回 `after` 之后剩余的有效事件，客户端提交相邻返回事件时可以跨过这种间隙。
 
 #### 4.3.4 Hub apply ACK
 
@@ -604,7 +651,7 @@ Hub 要求 `peer_device_id` 等于当前认证设备，并逐项核对 `hub_seq 
 | `/v2/ws` | GET (WS) | 实时双向通道，首帧 hello，心跳与 resume_required |
 | `/v2/events` | POST | 批量提交密文事件，按 sender_seq 幂等并返回 Hub seq |
 | `/v2/events/apply-acks` | POST | Hub-only，接收设备提交持久 apply ACK，Hub 持久化并转发给原发送端 |
-| `/v2/events?after={seq}&limit=100` | GET | 游标回补，返回 events、next_seq、has_more、latest_seq、min_available_seq |
+| `/v2/events?after={seq}&limit=100` | GET | 游标回补，返回 events、next_seq、has_more、latest_seq、min_available_seq、trimmed |
 | `/v2/devices/current` | PUT | Hub-only，幂等刷新当前认证设备元数据 |
 | `/v2/devices` | GET | Hub-only，设备在线状态与配额摘要 |
 | `/v2/devices/{device_id}` | DELETE | Hub-only，逻辑撤销；安全撤销还须执行 2.4 轮换 |
@@ -614,11 +661,15 @@ Hub 要求 `peer_device_id` 等于当前认证设备，并逐项核对 `hub_seq 
 | `/v2/blobs/{blob_id}` | HEAD | 完成状态或仅已验证的范围压缩续传信息 |
 | `/v2/blobs/{blob_id}/chunks/{index}` | PUT/GET | 上传/下载单个密文分块 |
 | `/v2/blobs/{blob_id}/complete` | POST | 验证清单、实际总长并原子冻结 |
-| `/v2/assets/app-icon/{icon_hash}` | PUT/GET | Hub/LAN 一致的加密来源图标路由，密文正文 1..131072 字节 |
+| `/v2/assets/app-icon/{icon_hash}` | PUT/GET | Hub/LAN 一致的加密来源图标路由，密文正文 34..131072 字节 |
 | `/lan/v2/key-rotate` | POST | LAN-only 跨设备密钥轮换，禁止 Hub |
 | `/v2/health` | GET | 可执行的 suite/profile/上限与能力响应 |
 
-`PUT /v2/assets/app-icon/{icon_hash}` 的请求正文与 `GET /v2/assets/app-icon/{icon_hash}` 的成功响应正文都是 1.3 节图标 envelope 的原始二进制字节，总长固定限制为 `1..131072` 字节，`Content-Type: application/octet-stream`。Hub 与 LAN 使用同一 `/v2` 路径和字节格式：LAN 按 4.1 节的 SPKI pin + LAN 签名鉴权，Hub 按 `Authorization` 与 `X-Device-Id/X-Space-Id/X-Key-Epoch` 身份头鉴权。`icon_hash` 必须是图标明文的 SHA-256 小写 hex；下载端用当前 epoch 解密后必须重算明文 SHA-256 并与路径 `icon_hash` 精确比较，不一致立即丢弃，不得入库或写入图标缓存。
+`PUT /v2/assets/app-icon/{icon_hash}` 的请求正文与 `GET /v2/assets/app-icon/{icon_hash}` 的成功响应正文都是 1.3 节图标专用 envelope 的原始二进制字节，总长固定限制为 `34..131072` 字节。PUT 和 GET 都必须显式携带规范正整数 `X-Key-Epoch`；不得根据 Hub 当前 epoch 隐式补值。PUT 还必须携带可解析为 `application/octet-stream` 的 `Content-Type`，缺失或其它媒体类型返回 `415 unsupported_media_type`。服务端在读写存储前检查 envelope 的 `version=0x01`、`flags=0x00`、最小长度及明文大端 `key_epoch`，头部 epoch 与 `X-Key-Epoch` 不同返回 `400 key_epoch_mismatch`；Hub 绝不解密正文。GET 成功响应同时回显 `X-Key-Epoch` 与 `Content-Type: application/octet-stream`。
+
+Hub 按 `(space_id, key_epoch, icon_hash)` 隔离图标密文与文件路径。相同三元组采用 first-write-wins 幂等语义：首次合法 PUT 冻结该份密文字节并返回 `200 status=committed`；后续 PUT 无论字节是否与首份相同，都保留首份并返回 `200 status=already_committed`。不同设备为同一明文图标独立生成随机 nonce 因而得到不同合法密文是正常并发，不得返回永久 `409`。不同 epoch 是不同资产，互不覆盖。空间清理中 `delete_blobs=true` 时一并删除该空间所有 epoch 的图标资产；图标也按 Blob TTL/LRU 参与过期与配额清理。
+
+Hub 与 LAN 使用同一 `/v2` 路径和字节格式：LAN 按 4.1 节的 SPKI pin + LAN 签名鉴权，Hub 按 `Authorization` 与 `X-Device-Id/X-Space-Id/X-Key-Epoch` 身份头鉴权。`icon_hash` 必须是图标明文的 SHA-256 小写 hex；下载端按响应 epoch 解密后必须重算明文 SHA-256 并与路径 `icon_hash` 精确比较，不一致立即丢弃，不得入库或写入图标缓存。
 
 `POST /lan/v2/key-rotate` 的请求、AAD、密文明文、原子提交和响应格式以 2.4 节为准。该路由不属于 Hub 与 LAN 共享的 `/v2/*` 数据面；Hub 收到同名或转发请求时必须拒绝，不解密 `encrypted_payload`。
 
@@ -630,9 +681,9 @@ Hub 要求 `peer_device_id` 等于当前认证设备，并逐项核对 `hub_seq 
 
 `DELETE /v2/devices/{id}` 对已撤销目标幂等返回 204，目标不存在返回 `404 device_not_found`；不允许删除当前请求设备，返回 `409 current_device`。成功后写撤销墓碑、关闭该设备 WS，后续请求返回 `403 device_revoked`。该逻辑墓碑不能抵御持有共享旧 Token 的恶意端；用户要求安全撤销时必须轮换 group key、epoch 与 Hub Token。
 
-记录管理按 seq 倒序、limit 1..100，返回 `records[]`（`seq/sync_key/op_type/device_id/key_epoch/envelope/created_at`）、`next_before_seq/has_more/total`；打开/翻页/刷新不得修改 `hub_applied_seq`。单条删除不广播 `delete_item`，seq 永不复用，Blob 由 TTL/LRU 回收。
+记录管理按 seq 倒序、limit 1..100，返回 `records[]`（`seq/sync_key/op_type/device_id/key_epoch/envelope/created_at`）、`next_before_seq/has_more/total`；打开/翻页/刷新不得修改 `hub_applied_seq`。单条删除只物理删除指定 Hub 中转事件及关联 apply ACK，不广播 `delete_item`，不删除持久入站收据，不推进前缀裁剪线 `min_available_seq`；seq 永不复用，形成的间隙由回补自然跳过。Blob 由 TTL/LRU 回收。
 
-`POST /v2/events/clear` 请求携带 `through_seq`、`confirm_space_id`、`delete_blobs`。事务内要求 `through_seq == latest_seq`；空间或游标不匹配分别返回 `space_confirmation_mismatch` / `events_advanced`。`delete_blobs=false` 只删事件，`true` 在同一空间排他操作中删除中转 Blob。清理提交与 `min_available_seq` 推进原子，但 `latest_seq` 保持原单调值；响应返回 `deleted_events/deleted_blobs/cleared_through_seq/latest_seq/min_available_seq`。在线端收到 `records_cleared` 后只按证明的边界推进 applied，不删除本地历史。
+`POST /v2/events/clear` 请求携带 `through_seq`、`confirm_space_id`、`delete_blobs`。事务内要求 `through_seq == latest_seq`；空间或游标不匹配分别返回 `space_confirmation_mismatch` / `events_advanced`。`delete_blobs=false` 只删事件，`true` 在同一空间排他操作中删除中转 Blob 及该空间所有 epoch 的来源图标。清理提交与 `min_available_seq` 推进原子，但 `latest_seq` 保持原单调值；响应返回 `deleted_events/deleted_blobs/cleared_through_seq/latest_seq/min_available_seq`。在线端收到 `records_cleared` 后把 applied 推进到**恰好** `min_available_seq`，不使用 `min_available_seq - 1`，也不删除本地历史。
 
 ### 4.6 Health 与能力确认
 
