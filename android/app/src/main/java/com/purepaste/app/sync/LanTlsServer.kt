@@ -104,7 +104,7 @@ class LanTlsServer(
         }
         val response = runCatching { runBlocking { handler(request, peer) } }
             .getOrElse { ProtocolValidator.error(400, (it as? ProtocolFailure)?.code ?: "invalid_request") }
-        write(output, response)
+        write(output, response, includeBody = request.method != "HEAD")
         response.afterFlush?.let { runBlocking { it() } }
     }
 
@@ -122,13 +122,13 @@ class LanTlsServer(
         return null
     }
 
-    private fun write(output: BufferedOutputStream, response: LanHttpResponse) {
+    private fun write(output: BufferedOutputStream, response: LanHttpResponse, includeBody: Boolean = true) {
         val reason = mapOf(200 to "OK", 201 to "Created", 202 to "Accepted", 204 to "No Content", 206 to "Partial Content", 400 to "Bad Request", 401 to "Unauthorized", 403 to "Forbidden", 404 to "Not Found", 409 to "Conflict", 413 to "Payload Too Large", 415 to "Unsupported Media Type", 426 to "Upgrade Required", 429 to "Too Many Requests")[response.status] ?: "Error"
         val headers = linkedMapOf("Content-Length" to response.body.size.toString(), "Content-Type" to response.contentType, "Connection" to "close", "X-PurePaste-Protocol" to "2") + response.headers
         output.write("HTTP/1.1 ${response.status} $reason\r\n".toByteArray())
         headers.forEach { (key, value) -> output.write("$key: $value\r\n".toByteArray()) }
         output.write("\r\n".toByteArray())
-        output.write(response.body)
+        if (includeBody) output.write(response.body)
         output.flush()
     }
 

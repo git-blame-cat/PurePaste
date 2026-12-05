@@ -94,7 +94,6 @@ class BlobDispatcher(
             }
             if (db.syncDao().unreadyBlobRouteCount(transfer.transferId) == 0) {
                 db.syncDao().upsertTransfer((db.syncDao().transfer(transfer.transferId) ?: transfer).copy(state = "completed", quotaLeaseId = null, updatedAt = now))
-                engine.cleanupUploadCiphertext(transfer)
             }
             onUploadCompleted()
         }.exceptionOrNull()

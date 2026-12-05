@@ -14,7 +14,9 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -33,8 +35,24 @@ interface BlobTransport {
     suspend fun complete(blobId: String, chunks: List<BlobChunkManifest>, ciphertextBytes: Long)
 }
 
-class BlobTransferEngine(private val db: PurePasteDatabase, private val ciphertextRoot: File) {
+class BlobTransferEngine(
+    private val db: PurePasteDatabase,
+    private val ciphertextRoot: File,
+    private val legacyCiphertextRoot: File? = null,
+) {
     init { ciphertextRoot.mkdirs() }
+
+    suspend fun recoverLegacyCiphertext() = withContext(Dispatchers.IO) {
+        ciphertextRoot.listFiles().orEmpty()
+            .filter { it.isDirectory && ProtocolValidation.lowerHex(it.name, 32) }
+            .forEach(File::deleteRecursively)
+        val legacyRoot = legacyCiphertextRoot?.takeIf(File::exists) ?: return@withContext
+        legacyRoot.walkTopDown()
+            .filter { it.isDirectory && File(it, "manifest.json").isFile }
+            .toList()
+            .forEach { directory -> runCatching { migrateLegacyDirectory(directory) }.onFailure { directory.deleteRecursively() } }
+        legacyRoot.deleteRecursively()
+    }
     suspend fun upload(
         syncKey: String, spaceId: String, keyEpoch: Long, snapshot: File,
         plaintextSha256: String, blobId: String, keys: DerivedKeys,
@@ -174,56 +192,45 @@ class BlobTransferEngine(private val db: PurePasteDatabase, private val cipherte
         db.syncDao().upsertTransfer(transfer.copy(snapshotFile = target.absolutePath, verifiedRanges = RangeCodec.encode((0 until existing.chunkCount).toSet()), state = "completed", quotaLeaseId = null, updatedAt = ProtocolTime.now()))
     }
 
-    fun cleanupUploadCiphertext(transfer: SyncBlobTransferEntity) {
-        if (transfer.direction == "upload") uploadDirectory(transfer).deleteRecursively()
-    }
-
     private fun prepareEncryptedUpload(
         transfer: SyncBlobTransferEntity,
         snapshot: File,
         keys: DerivedKeys,
     ): List<Pair<BlobChunkManifest, File>> {
-        val directory = uploadDirectory(transfer).apply { mkdirs() }
+        val directory = uploadDirectory(transfer)
         val manifestFile = File(directory, "manifest.json")
-        if (manifestFile.isFile) return readPersistedManifest(manifestFile, directory, transfer)
+        if (manifestFile.isFile) {
+            runCatching { readPersistedManifest(manifestFile, directory, transfer) }
+                .onSuccess { return it }
+        }
+        if (directory.exists()) directory.deleteRecursively()
+        require(directory.mkdirs() || directory.isDirectory) { "blob_ciphertext_directory_unavailable" }
         val result = (0 until transfer.chunkCount).map { index ->
             val file = File(directory, "$index.chunk")
-            if (!file.isFile) {
-                val offset = index.toLong() * BLOB_CHUNK_BYTES
-                val length = minOf(BLOB_CHUNK_BYTES.toLong(), snapshot.length() - offset).coerceAtLeast(0).toInt()
-                val plain = ByteArray(length)
-                RandomAccessFile(snapshot, "r").use { it.seek(offset); it.readFully(plain) }
-                val envelope = ProtocolCrypto.seal(
-                    plain, keys.encKey,
-                    ProtocolCrypto.blobAad(transfer.spaceId, transfer.keyEpoch, transfer.blobId, index, transfer.chunkCount, 0),
-                )
-                val temporary = File(directory, ".$index.${System.nanoTime()}.tmp")
-                try {
-                    temporary.writeBytes(envelope)
-                    Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                } finally { temporary.delete() }
-            }
+            val offset = index.toLong() * BLOB_CHUNK_BYTES
+            val length = minOf(BLOB_CHUNK_BYTES.toLong(), snapshot.length() - offset).coerceAtLeast(0).toInt()
+            val plain = ByteArray(length)
+            RandomAccessFile(snapshot, "r").use { it.seek(offset); it.readFully(plain) }
+            val envelope = ProtocolCrypto.seal(
+                plain, keys.encKey,
+                ProtocolCrypto.blobAad(transfer.spaceId, transfer.keyEpoch, transfer.blobId, index, transfer.chunkCount, 0),
+            )
+            atomicWrite(file, envelope)
             require(file.length() in 30..(BLOB_CHUNK_BYTES + 30).toLong()) { "invalid_cached_chunk" }
             BlobChunkManifest(index, file.length().toInt(), sha256File(file)) to file
         }
+        val ciphertextTotal = result.sumOf { it.first.length.toLong() }
         val manifest = JSONObject()
             .put("protocol_version", 2)
             .put("space_id", transfer.spaceId)
             .put("key_epoch", transfer.keyEpoch)
-            .put("sync_key", transfer.syncKey)
-            .put("transfer_id", transfer.transferId)
-            .put("blob_id", transfer.blobId)
-            .put("plaintext_sha256", transfer.plaintextSha256)
             .put("chunk_count", transfer.chunkCount)
             .put("chunks", JSONArray().also { array -> result.forEach { (chunk, _) ->
                 array.put(JSONObject().put("index", chunk.index).put("length", chunk.length).put("sha256", chunk.sha256))
             } })
+            .put("ciphertext_total_bytes", ciphertextTotal)
             .toString().toByteArray()
-        val temporary = File(directory, ".manifest.${System.nanoTime()}.tmp")
-        try {
-            temporary.writeBytes(manifest)
-            Files.move(temporary.toPath(), manifestFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } finally { temporary.delete() }
+        atomicWrite(manifestFile, manifest)
         return result
     }
 
@@ -235,12 +242,10 @@ class BlobTransferEngine(private val db: PurePasteDatabase, private val cipherte
         val root = JSONObject(manifestFile.readText())
         require(root.getInt("protocol_version") == 2)
         require(root.getString("space_id") == transfer.spaceId && root.getLong("key_epoch") == transfer.keyEpoch)
-        require(root.getString("sync_key") == transfer.syncKey && root.getString("transfer_id") == transfer.transferId)
-        require(root.getString("blob_id") == transfer.blobId && root.getString("plaintext_sha256") == transfer.plaintextSha256)
         require(root.getInt("chunk_count") == transfer.chunkCount)
         val chunks = root.getJSONArray("chunks")
         require(chunks.length() == transfer.chunkCount)
-        (0 until chunks.length()).map { index ->
+        val result = (0 until chunks.length()).map { index ->
             val value = chunks.getJSONObject(index)
             require(value.getInt("index") == index)
             val chunk = BlobChunkManifest(index, value.getInt("length"), value.getString("sha256"))
@@ -249,14 +254,69 @@ class BlobTransferEngine(private val db: PurePasteDatabase, private val cipherte
             require(file.isFile && file.length() == chunk.length.toLong() && sha256File(file) == chunk.sha256)
             chunk to file
         }
+        require(root.getLong("ciphertext_total_bytes") == result.sumOf { it.first.length.toLong() })
+        result
     } catch (error: Throwable) {
         throw ProtocolFailure("invalid_cached_blob_manifest")
     }
 
     private fun uploadDirectory(transfer: SyncBlobTransferEntity): File = File(
         ciphertextRoot,
-        "${transfer.spaceId}/${transfer.keyEpoch}/${transfer.transferId}-${transfer.blobId}",
+        "${transfer.spaceId}/${transfer.keyEpoch}/${transfer.blobId}",
     )
+
+    private fun migrateLegacyDirectory(directory: File) {
+        val legacy = JSONObject(File(directory, "manifest.json").readText())
+        require(legacy.getInt("protocol_version") == 2)
+        val spaceId = legacy.getString("space_id")
+        val keyEpoch = legacy.getLong("key_epoch")
+        val blobId = legacy.getString("blob_id")
+        val count = legacy.getInt("chunk_count")
+        require(ProtocolValidation.uuidV4or7(spaceId) && keyEpoch in 1..Int.MAX_VALUE)
+        require(ProtocolValidation.lowerHex(blobId, 32) && count in 1..1_000_000)
+        val chunks = legacy.getJSONArray("chunks")
+        require(chunks.length() == count)
+        var total = 0L
+        for (index in 0 until count) {
+            val chunk = chunks.getJSONObject(index)
+            val length = chunk.getInt("length")
+            val hash = chunk.getString("sha256")
+            val file = File(directory, "$index.chunk")
+            require(chunk.getInt("index") == index && length in 30..(BLOB_CHUNK_BYTES + 30))
+            require(ProtocolValidation.lowerHex(hash, 32) && file.isFile && file.length() == length.toLong() && sha256File(file) == hash)
+            total = Math.addExact(total, length.toLong())
+        }
+        val normalized = JSONObject()
+            .put("protocol_version", 2)
+            .put("space_id", spaceId)
+            .put("key_epoch", keyEpoch)
+            .put("chunk_count", count)
+            .put("chunks", chunks)
+            .put("ciphertext_total_bytes", total)
+            .toString().toByteArray()
+        atomicWrite(File(directory, "manifest.json"), normalized)
+        val target = File(ciphertextRoot, "$spaceId/$keyEpoch/$blobId")
+        if (target.exists()) target.deleteRecursively()
+        target.parentFile?.mkdirs()
+        try {
+            Files.move(directory.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(directory.toPath(), target.toPath())
+        }
+    }
+
+    private fun atomicWrite(target: File, bytes: ByteArray) {
+        target.parentFile?.mkdirs()
+        val temporary = File(target.parentFile, ".${target.name}.${System.nanoTime()}.tmp")
+        try {
+            FileOutputStream(temporary).use { output -> output.write(bytes); output.fd.sync() }
+            try {
+                Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally { temporary.delete() }
+    }
 
     private fun sha256File(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")

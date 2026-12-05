@@ -311,6 +311,9 @@ interface SyncDao {
     @Query("UPDATE sync_state SET hub_observed_latest_seq=MAX(hub_observed_latest_seq,:latestSeq), hub_min_available_seq=MAX(hub_min_available_seq,:minSeq), updated_at=:now WHERE singleton_id=1")
     suspend fun observeHubBoundary(latestSeq: Long, minSeq: Long, now: String): Int
 
+    @Query("UPDATE sync_state SET hub_observed_latest_seq=MAX(hub_observed_latest_seq,:seq), updated_at=:now WHERE singleton_id=1 AND :seq>=1")
+    suspend fun observeHubEvent(seq: Long, now: String): Int
+
     @Query("UPDATE sync_state SET hub_applied_seq=:seq, updated_at=:now WHERE singleton_id=1 AND hub_applied_seq < :seq AND :seq <= hub_observed_latest_seq")
     suspend fun advanceHubApplied(seq: Long, now: String): Int
 

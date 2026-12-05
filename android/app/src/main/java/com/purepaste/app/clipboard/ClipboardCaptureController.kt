@@ -22,7 +22,9 @@ import com.purepaste.app.storage.ClipboardItemEntity
 import com.purepaste.app.storage.ClipboardAppEntity
 import com.purepaste.app.sync.SafeZip
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.ByteArrayOutputStream
@@ -104,7 +106,9 @@ class ClipboardCaptureController(
 
     suspend fun importSharedText(text: String) = saveText(text, SensitiveContentClassifier.contentLooksSensitive(text), null)
 
-    suspend fun importSharedUris(uris: List<Uri>) {
+    suspend fun importSharedUris(uris: List<Uri>) = withContext(Dispatchers.IO) { importSharedUrisOnIo(uris) }
+
+    private suspend fun importSharedUrisOnIo(uris: List<Uri>) {
         val values = uris.distinct()
         require(values.size <= 1_000) { "share_entry_limit" }
         if (values.isEmpty()) return
@@ -303,7 +307,11 @@ class ClipboardCaptureController(
         onCaptured(CapturedClipboardItem(entity, sourceApp = source?.first, sourceIconFile = source?.second))
     }
 
-    private suspend fun saveImage(uri: Uri, sensitive: Boolean, sourcePackage: String?) {
+    private suspend fun saveImage(uri: Uri, sensitive: Boolean, sourcePackage: String?) = withContext(Dispatchers.IO) {
+        saveImageOnIo(uri, sensitive, sourcePackage)
+    }
+
+    private suspend fun saveImageOnIo(uri: Uri, sensitive: Boolean, sourcePackage: String?) {
         val maxBytes = uiPreferences.getInt("max_image_mb", 100).takeIf { it > 0 }?.toLong()?.times(1024 * 1024)
         val knownSize = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } }.getOrNull()
         require(maxBytes == null || knownSize == null || knownSize < 0 || knownSize <= maxBytes) { "image_capture_too_large" }

@@ -9,6 +9,8 @@ import com.purepaste.app.storage.ClipboardItemEntity
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
@@ -24,6 +26,8 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 
 const val MAX_DECRYPTED_EVENT_BYTES = 1_048_576
 const val MAX_ENVELOPE_BYTES = 1_048_606
@@ -149,8 +153,56 @@ data class DeleteItemPayload(
 data class GroupPayload(
     @SerialName("payload_version") override val payloadVersion: Int,
     val group: GroupWire,
-    @SerialName("deleted_at") val deletedAt: String?,
+    @SerialName("deleted_at") val deletedAt: String? = null,
 ) : BusinessPayload
+
+object NullAsZeroNonNegativeIntSerializer : KSerializer<Int> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("NonNegativeInt", PrimitiveKind.INT)
+
+    override fun serialize(encoder: Encoder, value: Int) {
+        require(value >= 0) { "negative_integer" }
+        encoder.encodeInt(value)
+    }
+
+    override fun deserialize(decoder: Decoder): Int {
+        val value = if (decoder is JsonDecoder) {
+            when (val element = decoder.decodeJsonElement()) {
+                JsonNull -> 0
+                is JsonPrimitive -> {
+                    require(!element.isString) { "invalid_integer" }
+                    element.intOrNull ?: error("invalid_integer")
+                }
+                else -> error("invalid_integer")
+            }
+        } else decoder.decodeInt()
+        require(value >= 0) { "negative_integer" }
+        return value
+    }
+}
+
+object NullAsZeroNonNegativeLongSerializer : KSerializer<Long> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("NonNegativeLong", PrimitiveKind.LONG)
+
+    override fun serialize(encoder: Encoder, value: Long) {
+        require(value >= 0) { "negative_integer" }
+        encoder.encodeLong(value)
+    }
+
+    override fun deserialize(decoder: Decoder): Long {
+        val value = if (decoder is JsonDecoder) {
+            when (val element = decoder.decodeJsonElement()) {
+                JsonNull -> 0L
+                is JsonPrimitive -> {
+                    require(!element.isString) { "invalid_integer" }
+                    element.longOrNull ?: error("invalid_integer")
+                }
+                else -> error("invalid_integer")
+            }
+        } else decoder.decodeLong()
+        require(value >= 0) { "negative_integer" }
+        return value
+    }
+}
 
 sealed interface SparseField<out T> {
     data object Absent : SparseField<Nothing>
@@ -256,9 +308,9 @@ data class ClipboardWireItem(
     @SerialName("content_hash") val contentHash: String,
     @SerialName("perceptual_hash") val perceptualHash: String? = null,
     val summary: String,
-    @SerialName("text_char_count") val textCharCount: Int,
+    @SerialName("text_char_count") @Serializable(with = NullAsZeroNonNegativeIntSerializer::class) val textCharCount: Int,
     @SerialName("file_types") val fileTypes: String? = null,
-    @SerialName("size_bytes") val sizeBytes: Long,
+    @SerialName("size_bytes") @Serializable(with = NullAsZeroNonNegativeLongSerializer::class) val sizeBytes: Long,
     val width: Int? = null,
     val height: Int? = null,
     val blob: BlobWire? = null,
