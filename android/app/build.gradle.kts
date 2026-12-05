@@ -1,3 +1,6 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,6 +8,23 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
     id("com.google.devtools.ksp")
 }
+
+val hasInjectedSigning = providers.gradleProperty("android.injected.signing.store.file").isPresent
+val localSigningFile = listOf(
+    rootProject.file("keystore/signing.properties"),
+    File(System.getProperty("user.home"), ".config/purepaste/android-signing.properties")
+).firstOrNull { it.isFile }
+val localSigningProps = Properties().apply {
+    if (!hasInjectedSigning && localSigningFile != null) {
+        localSigningFile.inputStream().use { load(it) }
+    }
+}
+val hasLocalSigning = !hasInjectedSigning &&
+    localSigningFile != null &&
+    !localSigningProps.getProperty("storeFile").isNullOrBlank() &&
+    !localSigningProps.getProperty("storePassword").isNullOrBlank() &&
+    !localSigningProps.getProperty("keyAlias").isNullOrBlank() &&
+    !localSigningProps.getProperty("keyPassword").isNullOrBlank()
 
 android {
     namespace = "com.purepaste.app"
@@ -22,8 +42,31 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasLocalSigning && localSigningFile != null) {
+            create("release") {
+                val rawStorePath = localSigningProps.getProperty("storeFile")
+                val resolvedStore = File(rawStorePath).let { candidate ->
+                    if (candidate.isAbsolute) candidate else File(localSigningFile.parentFile, rawStorePath)
+                }
+                storeFile = resolvedStore
+                storePassword = localSigningProps.getProperty("storePassword")
+                keyAlias = localSigningProps.getProperty("keyAlias")
+                keyPassword = localSigningProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (hasLocalSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
+            if (hasLocalSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
