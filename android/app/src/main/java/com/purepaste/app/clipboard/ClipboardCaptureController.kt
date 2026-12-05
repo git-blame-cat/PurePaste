@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.PersistableBundle
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.text.Html
 import androidx.core.content.FileProvider
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.ProtocolTime
@@ -55,6 +56,7 @@ class ClipboardCaptureController(
     }
 
     private val clipboard = context.getSystemService(ClipboardManager::class.java)
+    private val uiPreferences = context.getSharedPreferences("purepaste_ui", Context.MODE_PRIVATE)
     private val contentRoot = File(context.filesDir, "clipboard-content").apply { mkdirs() }
     @Volatile private var running = false
 
@@ -70,17 +72,34 @@ class ClipboardCaptureController(
         val clip = clipboard.primaryClip ?: return; val description = clip.description
         if (description.extras?.getString(ORIGIN_EXTRA) != null || clip.itemCount == 0) return
         val sourcePackage = description.extras?.getString(SOURCE_PACKAGE_EXTRA)
+        val ignored = uiPreferences.getString("ignored_apps", "").orEmpty().split(',').map(String::trim).filter(String::isNotEmpty).toSet()
+        if (sourcePackage != null && sourcePackage in ignored) return
         val systemSensitive = SensitiveContentClassifier.isSystemSensitive(description)
         if (policy().ignorePasswordManagersAndSystemSensitive && (systemSensitive || SensitiveContentClassifier.isPasswordManager(sourcePackage))) return
         val item = clip.getItemAt(0)
         val text = item.text?.toString() ?: item.coerceToText(context)?.toString()
-        if (!text.isNullOrBlank()) {
-            if (!loopGuard.shouldSuppressText(text)) scope.launch { saveText(text, systemSensitive || SensitiveContentClassifier.contentLooksSensitive(text), sourcePackage) }
-            return
+        val html = item.htmlText?.takeIf(String::isNotBlank)
+        val uri = item.uri
+        val orderNames = mapOf("文件" to "files", "图片" to "image", "纯文本" to "text")
+        val order = uiPreferences.getString("capture_order", "files,image,html,rtf,text").orEmpty()
+            .split(Regex("[,>\\s]+"))
+            .mapNotNull { value -> (orderNames[value] ?: value.lowercase()).takeIf { it in setOf("files", "image", "html", "rtf", "text") } }
+            .let { parsed -> parsed + listOf("files", "image", "html", "rtf", "text").filterNot(parsed::contains) }
+        val selected = order.firstOrNull { kind -> when (kind) {
+            "files" -> uri != null && !description.hasMimeType("image/*") && uiPreferences.getBoolean("capture_files", true)
+            "image" -> uri != null && description.hasMimeType("image/*") && uiPreferences.getBoolean("capture_image", true)
+            "html" -> html != null && uiPreferences.getBoolean("capture_html", true)
+            "rtf" -> !text.isNullOrBlank() && description.hasMimeType("text/rtf") && uiPreferences.getBoolean("capture_rtf", true)
+            "text" -> !text.isNullOrBlank() && uiPreferences.getBoolean("capture_text", true)
+            else -> false
+        } } ?: return
+        when (selected) {
+            "files" -> scope.launch { importSharedUris(listOf(requireNotNull(uri))) }
+            "image" -> scope.launch { saveImage(requireNotNull(uri), systemSensitive, sourcePackage) }
+            "html" -> scope.launch { saveRichText(text.orEmpty(), requireNotNull(html), "html", systemSensitive || SensitiveContentClassifier.contentLooksSensitive(text.orEmpty()), sourcePackage) }
+            "rtf" -> scope.launch { saveRichText(requireNotNull(text), text, "rtf", systemSensitive || SensitiveContentClassifier.contentLooksSensitive(text), sourcePackage) }
+            "text" -> if (!loopGuard.shouldSuppressText(requireNotNull(text))) scope.launch { saveText(text, systemSensitive || SensitiveContentClassifier.contentLooksSensitive(text), sourcePackage) }
         }
-        val uri = item.uri ?: return
-        if (!description.hasMimeType("image/*")) return
-        scope.launch { saveImage(uri, systemSensitive, sourcePackage) }
     }
 
     suspend fun importSharedText(text: String) = saveText(text, SensitiveContentClassifier.contentLooksSensitive(text), null)
@@ -217,6 +236,8 @@ class ClipboardCaptureController(
     private fun setOrRevoke(clip: ClipData): Boolean = runCatching { clipboard.setPrimaryClip(clip); true }.getOrElse { loopGuard.revokeLatest(); false }
 
     private suspend fun saveText(text: String, sensitive: Boolean, sourcePackage: String?): ClipboardItemEntity {
+        val maxBytes = uiPreferences.getInt("max_text_mb", 4).takeIf { it > 0 }?.toLong()?.times(1024 * 1024)
+        require(maxBytes == null || text.toByteArray().size <= maxBytes) { "text_capture_too_large" }
         val id = UuidV7.create(); val revision = UuidV7.create(); val now = ProtocolTime.now()
         val summary = text.codePoints().limit(256).toArray().let { String(it, 0, it.size) }
         val entity = ClipboardItemEntity(
@@ -231,7 +252,28 @@ class ClipboardCaptureController(
         onCaptured(CapturedClipboardItem(entity, sourceApp = source?.first, sourceIconFile = source?.second)); return entity
     }
 
+    private suspend fun saveRichText(plainText: String, richText: String, subKind: String, sensitive: Boolean, sourcePackage: String?) {
+        val plain = if (subKind == "html") Html.fromHtml(richText, Html.FROM_HTML_MODE_COMPACT).toString().ifBlank { plainText } else plainText
+        val maxBytes = uiPreferences.getInt("max_text_mb", 4).takeIf { it > 0 }?.toLong()?.times(1024 * 1024)
+        require(maxBytes == null || plain.toByteArray().size + richText.toByteArray().size <= maxBytes) { "rich_text_capture_too_large" }
+        if (loopGuard.shouldSuppressText(plain)) return
+        val id = UuidV7.create(); val revision = UuidV7.create(); val now = ProtocolTime.now()
+        val summary = plain.codePoints().limit(256).toArray().let { String(it, 0, it.size) }
+        val entity = ClipboardItemEntity(
+            id = id, syncKey = id, kind = "text", subKind = subKind, sourceAppId = sourcePackage, sourceRevision = revision,
+            contentDeviceId = deviceId, contentDeviceName = android.os.Build.MODEL, updatedByDeviceId = deviceId,
+            content = plain, richContent = richText, contentHash = ProtocolCrypto.sha256Hex("$subKind:$richText".toByteArray()), summary = summary,
+            textCharCount = plain.codePointCount(0, plain.length), searchText = plain, sizeBytes = (plain.toByteArray().size + richText.toByteArray().size).toLong(),
+            isSensitive = sensitive, createdAt = now, updatedAt = now, metaUpdatedAt = now,
+        )
+        val source = sourceApp(sourcePackage)
+        onCaptured(CapturedClipboardItem(entity, sourceApp = source?.first, sourceIconFile = source?.second))
+    }
+
     private suspend fun saveImage(uri: Uri, sensitive: Boolean, sourcePackage: String?) {
+        val maxBytes = uiPreferences.getInt("max_image_mb", 100).takeIf { it > 0 }?.toLong()?.times(1024 * 1024)
+        val knownSize = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } }.getOrNull()
+        require(maxBytes == null || knownSize == null || knownSize < 0 || knownSize <= maxBytes) { "image_capture_too_large" }
         val bitmap = context.contentResolver.openInputStream(uri)?.use(BitmapFactory::decodeStream) ?: return
         if (loopGuard.shouldSuppressImage(bitmap)) {
             bitmap.recycle()

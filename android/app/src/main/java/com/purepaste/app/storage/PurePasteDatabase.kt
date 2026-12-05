@@ -20,7 +20,9 @@ import kotlinx.coroutines.flow.Flow
 
 internal const val LIST_COLUMNS = """
     i.id, i.sync_key, i.kind, i.sub_kind, i.group_id, i.source_revision,
-    i.content_device_name, i.summary, i.text_char_count, i.size_bytes,
+    i.content_device_name, i.source_app_id, a.name AS source_app_name,
+    i.summary, i.note, i.text_char_count, i.size_bytes, i.width, i.height,
+    i.file_types, i.remote_file_state, i.use_count, i.created_at, i.updated_at,
     i.is_favorite, i.is_pinned, i.is_sensitive, i.thumbnail_file,
     a.icon_hash, a.accent_start, a.accent_end,
     EXISTS(
@@ -44,8 +46,20 @@ interface ClipboardDao {
     @RawQuery(observedEntities = [ClipboardItemEntity::class, ClipboardAppEntity::class, SyncItemFactEntity::class, SyncItemPeerFactEntity::class, SyncStateEntity::class])
     fun observeSearch(query: RoomRawQuery): Flow<List<ClipboardListItem>>
 
+    @Query("SELECT * FROM clipboard_groups WHERE deleted_at IS NULL ORDER BY sort_order,id")
+    fun observeGroups(): Flow<List<ClipboardGroupEntity>>
+
+    @Query("SELECT * FROM clipboard_apps ORDER BY name,id")
+    fun observeApps(): Flow<List<ClipboardAppEntity>>
+
     @Query("SELECT * FROM clipboard_items WHERE id = :id LIMIT 1")
     suspend fun get(id: String): ClipboardItemEntity?
+
+    @Query("SELECT COUNT(*) FROM clipboard_items WHERE deleted_at IS NULL")
+    suspend fun activeCount(): Int
+
+    @Query("SELECT COALESCE(SUM(COALESCE(size_bytes,0)),0) FROM clipboard_items WHERE deleted_at IS NULL")
+    suspend fun activeSizeBytes(): Long
 
     @Query("SELECT * FROM clipboard_apps WHERE id=:id LIMIT 1")
     suspend fun app(id: String): ClipboardAppEntity?
@@ -58,6 +72,9 @@ interface ClipboardDao {
 
     @Upsert
     suspend fun upsertGroup(group: ClipboardGroupEntity)
+
+    @Query("SELECT * FROM clipboard_groups WHERE deleted_at IS NULL ORDER BY sort_order,id")
+    suspend fun groups(): List<ClipboardGroupEntity>
 
     @Upsert
     suspend fun upsert(item: ClipboardItemEntity)
@@ -88,6 +105,9 @@ interface ClipboardDao {
 interface SyncDao {
     @Query("SELECT * FROM sync_state WHERE singleton_id = 1")
     suspend fun state(): SyncStateEntity?
+
+    @Query("SELECT * FROM sync_state WHERE singleton_id = 1")
+    fun observeState(): Flow<SyncStateEntity?>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun initializeState(state: SyncStateEntity): Long
@@ -195,6 +215,21 @@ interface SyncDao {
     @Query("SELECT * FROM sync_blob_transfers WHERE state IN ('pending','running','paused') ORDER BY updated_at")
     suspend fun resumableTransfers(): List<SyncBlobTransferEntity>
 
+    @Query("SELECT * FROM sync_blob_transfers ORDER BY updated_at DESC")
+    fun observeTransfers(): Flow<List<SyncBlobTransferEntity>>
+
+    @Query("SELECT COALESCE(SUM(CASE WHEN state='pending' THEN 1 ELSE 0 END),0) AS pending, COALESCE(SUM(CASE WHEN state='in_flight' THEN 1 ELSE 0 END),0) AS in_flight, COALESCE(SUM(CASE WHEN state='acked' THEN 1 ELSE 0 END),0) AS acked, COALESCE(SUM(CASE WHEN state='cancelled' THEN 1 ELSE 0 END),0) AS cancelled FROM android_backfill_routes")
+    fun observeBackfillProgress(): Flow<BackfillProgress>
+
+    @Query("UPDATE sync_blob_transfers SET state='failed',last_error='cancelled_by_user',updated_at=:now WHERE transfer_id=:transferId AND state IN ('pending','running','paused')")
+    suspend fun cancelTransfer(transferId: String, now: String): Int
+
+    @Query("UPDATE sync_blob_transfers SET state='pending',last_error=NULL,updated_at=:now WHERE transfer_id=:transferId AND state IN ('paused','failed')")
+    suspend fun retryTransfer(transferId: String, now: String): Int
+
+    @Query("DELETE FROM android_transfer_retries WHERE transfer_id=:transferId")
+    suspend fun clearTransferRetryForUser(transferId: String): Int
+
     @Query("SELECT * FROM sync_blob_transfers WHERE space_id=:spaceId AND key_epoch=:keyEpoch AND sync_key=:syncKey ORDER BY updated_at DESC LIMIT 1")
     suspend fun latestTransfer(spaceId: String, keyEpoch: Long, syncKey: String): SyncBlobTransferEntity?
 
@@ -243,8 +278,14 @@ interface SyncDao {
     @Query("SELECT * FROM sync_peers WHERE revoked_at IS NULL")
     suspend fun activePeers(): List<SyncPeerEntity>
 
+    @Query("SELECT * FROM sync_peers WHERE revoked_at IS NULL ORDER BY device_name,device_id")
+    fun observeActivePeers(): Flow<List<SyncPeerEntity>>
+
     @Query("SELECT * FROM sync_peers WHERE device_id=:deviceId AND revoked_at IS NULL LIMIT 1")
     suspend fun activePeer(deviceId: String): SyncPeerEntity?
+
+    @Query("UPDATE sync_peers SET revoked_at=:now WHERE device_id=:deviceId AND revoked_at IS NULL")
+    suspend fun revokePeer(deviceId: String, now: String): Int
 
     @Query("SELECT * FROM sync_outbox WHERE id=:id LIMIT 1")
     suspend fun outbox(id: Long): SyncOutboxEntity?

@@ -26,6 +26,10 @@ import com.purepaste.app.storage.ThumbnailStore
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.security.SecureRandom
+import java.util.Collections
 import java.util.TreeMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -40,6 +44,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -63,6 +69,7 @@ private data class RouteLease(val generation: Long, val dialJob: Job? = null, va
 /** Application/FGS 持有的 Android 底座；Activity 只观察和发起用户操作。 */
 class PurePasteRuntime(private val context: Context, private val scope: CoroutineScope) {
     private val preferences = context.getSharedPreferences("purepaste_meta", Context.MODE_PRIVATE)
+    private val uiPreferences = context.getSharedPreferences("purepaste_ui", Context.MODE_PRIVATE)
     val deviceId: String = preferences.getString("device_id", null)
         ?: UUID.randomUUID().toString().also { preferences.edit().putString("device_id", it).apply() }
     private val deviceName = android.os.Build.MODEL.take(80)
@@ -73,7 +80,9 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private val secrets = KeystoreSecretStore(context)
     private val tlsIdentity = TlsIdentityStore(context)
     private val contentRoot = File(context.filesDir, "clipboard-content").apply { mkdirs() }
-    private val quotaLeases = ContentQuotaLeaseStore(context, contentRoot)
+    private val quotaLeases = ContentQuotaLeaseStore(context, contentRoot) {
+        uiPreferences.getInt("max_storage_mb", 0).takeIf { it > 0 }?.toLong()?.times(1024 * 1024) ?: 20L * 1024 * 1024 * 1024
+    }
     private val syncRepository = SyncRepository(database, secrets, deviceId, contentRoot, quotaLeases)
     private val stateSnapshot = AtomicReference(SyncStateEntity(updatedAt = ProtocolTime.now()))
     private val startMutex = Mutex()
@@ -111,6 +120,15 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private lateinit var networkMonitor: LanNetworkMonitor
     @Volatile private var started = false
     @Volatile private var lanEnabled = false
+    @Volatile private var syncEnabled = true
+    private val discoveredMutable = MutableStateFlow<List<DiscoveredPeer>>(emptyList())
+    val discoveredPeers = discoveredMutable.asStateFlow()
+    val transfers = database.syncDao().observeTransfers()
+    val backfillProgress = database.syncDao().observeBackfillProgress()
+    val syncState = database.syncDao().observeState()
+    val pairedPeers = database.syncDao().observeActivePeers()
+    val groups = clipboardRepository.observeGroups()
+    val sourceApps = clipboardRepository.observeApps()
 
     val clipboard = ClipboardCaptureController(context, scope, deviceId, policyStore::load, loopGuard, quotaLeases) { captured ->
         persistCapture(captured)
@@ -155,7 +173,12 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             webSocketHandler = ::handleLanWebSocket,
         )
         discovery = LanDiscovery(context, deviceId, deviceName, { stateSnapshot.get().spaceId }) { peer ->
-            scope.launch { if (database.syncDao().activePeer(peer.deviceId) != null) refreshPeerRoute(peer.deviceId, peer.host, peer.port) }
+            discoveredMutable.value = (discoveredMutable.value.filterNot { it.deviceId == peer.deviceId } + peer).sortedBy { it.name }
+            scope.launch {
+                if (peer.spaceId == stateSnapshot.get().spaceId && database.syncDao().activePeer(peer.deviceId) != null) {
+                    refreshPeerRoute(peer.deviceId, peer.host, peer.port)
+                }
+            }
         }
         networkMonitor = LanNetworkMonitor(context) {
             discovery.refreshLease()
@@ -182,14 +205,19 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         startHubConsumer()
         scheduleHubAckRetries()
         clipboard.start()
-        scheduler.start()
-        blobDispatcher.start()
-        iconDispatcher.start()
-        clipboardRepository.evictExpired(100)
-        setLanEnabled(preferences.getBoolean("lan_enabled", true))
-        connectHubIfConfigured()
-        if (pairingOrchestrator.resumePending()) refreshAfterStateChange()
-        resumePendingRotation()
+        cleanupAccordingToPreferences(100)
+        syncEnabled = uiPreferences.getBoolean("sync_enabled", true)
+        if (syncEnabled) {
+            scheduler.start()
+            blobDispatcher.start()
+            iconDispatcher.start()
+            setLanEnabled(uiPreferences.getBoolean("lan_enabled_ui", preferences.getBoolean("lan_enabled", true)))
+            connectHubIfConfigured()
+        }
+        if (syncEnabled) {
+            if (pairingOrchestrator.resumePending()) refreshAfterStateChange()
+            resumePendingRotation()
+        }
         started = true
     }
 
@@ -210,6 +238,44 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
 
     fun policy(): ClipboardPolicy = policyStore.load()
 
+    suspend fun cleanupAccordingToPreferences(limit: Int = 100): Int {
+        val unit = uiPreferences.getString("retention_unit", "day")
+        var removed = 0
+        if (unit != "forever") {
+            val value = uiPreferences.getInt("retention_value", 30).coerceAtLeast(1).toLong()
+            val hours = when (unit) { "hour" -> value; "week" -> value * 24 * 7; "month" -> value * 24 * 30; else -> value * 24 }
+            removed += clipboardRepository.evictExpired(limit, hours)
+        }
+        val remaining = (limit - removed).coerceAtLeast(0)
+        val maxCount = uiPreferences.getInt("max_count", 0)
+        if (remaining > 0 && maxCount > 0) {
+            val excess = (clipboardRepository.activeCount() - maxCount).coerceAtLeast(0)
+            if (excess > 0) removed += clipboardRepository.evictExpired(minOf(remaining, excess), 24)
+        }
+        val storageLimit = uiPreferences.getInt("max_storage_mb", 0).takeIf { it > 0 }?.toLong()?.times(1024 * 1024)
+        var budget = limit - removed
+        while (storageLimit != null && budget > 0 && clipboardRepository.activeSizeBytes() > storageLimit) {
+            val batch = clipboardRepository.evictExpired(minOf(25, budget), 24)
+            if (batch == 0) break
+            removed += batch; budget -= batch
+        }
+        return removed
+    }
+
+    fun setSyncEnabled(enabled: Boolean) {
+        uiPreferences.edit().putBoolean("sync_enabled", enabled).apply()
+        if (enabled == syncEnabled) return
+        syncEnabled = enabled
+        if (!started) return
+        if (enabled) {
+            scheduler.start(); blobDispatcher.start(); iconDispatcher.start()
+            setLanEnabled(uiPreferences.getBoolean("lan_enabled_ui", true))
+            scope.launch { connectHubIfConfigured() }
+        } else {
+            setLanEnabled(false); scheduler.stop(); blobDispatcher.stop(); iconDispatcher.stop(); hub.stop()
+        }
+    }
+
     suspend fun copyItem(id: String): Boolean {
         val item = clipboardRepository.item(id) ?: return false
         return when (item.kind) {
@@ -223,6 +289,146 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         syncRepository.toggleFavorite(id)
         scheduler.wake()
     }
+
+    suspend fun togglePinned(id: String) {
+        syncRepository.togglePinned(id)
+        scheduler.wake()
+    }
+
+    suspend fun updateNote(id: String, note: String?) {
+        syncRepository.updateNote(id, note)
+        scheduler.wake()
+    }
+
+    suspend fun assignGroup(id: String, groupId: String?) {
+        syncRepository.assignGroup(id, groupId)
+        scheduler.wake()
+    }
+
+    suspend fun saveGroup(id: String?, name: String, icon: String, hidden: Boolean, sortOrder: Int): String {
+        val normalized = name.trim()
+        require(normalized.codePointCount(0, normalized.length) in 1..80)
+        val groupId = id ?: UuidV7.create()
+        val old = id?.let { database.clipboardDao().group(it) }
+        val now = ProtocolTime.now()
+        syncRepository.upsertGroup(com.purepaste.app.storage.ClipboardGroupEntity(
+            groupId, normalized, icon.take(16).ifBlank { "标签" }, hidden, sortOrder,
+            old?.createdAt ?: now, now,
+        ))
+        scheduler.wake()
+        return groupId
+    }
+
+    suspend fun deleteGroup(id: String) {
+        syncRepository.deleteGroup(id)
+        scheduler.wake()
+    }
+
+    fun pendingPairApprovals(): List<PairingEngine.ApprovalRequest> = pairing.pendingApprovals()
+
+    suspend fun createSpace(name: String = "我的空间", hubUrl: String? = null, hubToken: String? = null): SyncStateEntity {
+        val groupKey = ByteArray(32).also(SecureRandom()::nextBytes)
+        val spaceId = UUID.randomUUID().toString()
+        syncRepository.switchSpace(spaceId, name.trim().take(80), 1, groupKey, hubToken?.takeIf(String::isNotBlank))
+        preferences.edit().apply {
+            if (hubUrl.isNullOrBlank()) remove("hub_url") else putString("hub_url", hubUrl.trim().trimEnd('/'))
+        }.apply()
+        refreshAfterStateChange()
+        return syncRepository.activeState()
+    }
+
+    suspend fun configureHub(url: String, token: String) {
+        val normalized = url.trim().trimEnd('/')
+        require(normalized.startsWith("https://") || normalized.startsWith("http://")) { "hub_url_invalid" }
+        var state = syncRepository.activeState()
+        if (state.spaceId.isBlank()) state = createSpace(hubUrl = normalized, hubToken = token)
+        else {
+            require(token.isNotBlank()) { "hub_token_required" }
+            secrets.put(state.spaceId, state.keyEpoch, SecretPurpose.HUB_TOKEN, token.toByteArray())
+            preferences.edit().putString("hub_url", normalized).apply()
+            if (syncEnabled) connectHubIfConfigured()
+        }
+    }
+
+    suspend fun disableHub() {
+        preferences.edit().remove("hub_url").apply()
+        hub.stop()
+    }
+
+    fun configuredHubUrl(): String = preferences.getString("hub_url", "").orEmpty()
+
+    suspend fun pairingQrPayload(): String {
+        var state = syncRepository.activeState()
+        if (state.spaceId.isBlank()) state = createSpace()
+        if (!lanEnabled) setLanEnabled(true)
+        val host = localIpv4() ?: throw ProtocolFailure("lan_address_unavailable")
+        return JSONObject()
+            .put("protocol_version", 2)
+            .put("request_id", UUID.randomUUID().toString())
+            .put("device_id", deviceId)
+            .put("device_name", deviceName)
+            .put("space_id", state.spaceId)
+            .put("tls_spki_sha256", tlsIdentity.spkiSha256Base64Url())
+            .put("host", host)
+            .put("port", lanServer.boundPort)
+            .put("hub_url", configuredHubUrl().takeIf(String::isNotBlank))
+            .toString()
+    }
+
+    fun parsePairingQr(raw: String): PairingQrTarget {
+        val json = JSONObject(raw)
+        require(json.getInt("protocol_version") == 2) { "unsupported_protocol_version" }
+        return PairingQrTarget(
+            protocolVersion = 2,
+            requestId = json.getString("request_id"),
+            deviceId = json.getString("device_id"),
+            tlsSpkiSha256 = json.getString("tls_spki_sha256"),
+            host = json.getString("host"),
+            port = json.getInt("port"),
+            hubUrl = json.optString("hub_url").takeIf(String::isNotBlank),
+        )
+    }
+
+    suspend fun removePeer(deviceId: String) {
+        database.syncDao().revokePeer(deviceId, ProtocolTime.now())
+    }
+
+    suspend fun reconnectPeer(deviceId: String) {
+        val peer = database.syncDao().activePeer(deviceId) ?: return
+        val host = peer.lanHost
+        if (host != null) refreshPeerRoute(deviceId, host, peer.lanPort) else discovery.refreshLease()
+        scheduler.wake()
+    }
+
+    suspend fun requestRemoteFile(syncKey: String) {
+        val state = syncRepository.activeState()
+        val transfer = database.syncDao().latestTransfer(state.spaceId, state.keyEpoch, syncKey) ?: return
+        if (transfer.state in setOf("failed", "paused")) retryTransfer(transfer.transferId)
+        else blobDispatcher.wake()
+    }
+
+    suspend fun cancelTransfer(transferId: String) {
+        database.syncDao().cancelTransfer(transferId, ProtocolTime.now())
+        database.syncDao().clearTransferRetryForUser(transferId)
+    }
+
+    suspend fun retryTransfer(transferId: String) {
+        database.syncDao().clearTransferRetryForUser(transferId)
+        database.syncDao().retryTransfer(transferId, ProtocolTime.now())
+        blobDispatcher.wake()
+    }
+
+    suspend fun item(id: String) = clipboardRepository.item(id)
+
+    suspend fun contentResource(syncKey: String, sourceRevision: String) = clipboardRepository.resource(syncKey, sourceRevision)
+
+    private fun localIpv4(): String? = Collections.list(NetworkInterface.getNetworkInterfaces()).asSequence()
+        .filter { runCatching { it.isUp && !it.isLoopback && !it.isVirtual }.getOrDefault(false) }
+        .filter { network -> listOf("tun", "tap", "vpn", "docker", "veth", "virbr", "wg", "ppp").none(network.name.lowercase()::startsWith) }
+        .flatMap { Collections.list(it.inetAddresses).asSequence() }
+        .filterIsInstance<Inet4Address>()
+        .firstOrNull { it.isSiteLocalAddress && !it.isLinkLocalAddress }
+        ?.hostAddress
 
     suspend fun requestSourceIcon(hash: String) = withContext(Dispatchers.IO) {
         if (!ProtocolValidation.lowerHex(hash, 32)) return@withContext
@@ -361,7 +567,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             val uri = captured.contentFile?.let(Uri::fromFile) ?: captured.sourceUri
             if (uri != null) runCatching { thumbnailStore.ensureImageThumbnail(item, uri) }
         }
-        clipboardRepository.evictExpired(25)
+        cleanupAccordingToPreferences(25)
         scheduler.wake()
         blobDispatcher.wake()
         iconDispatcher.wake()
@@ -754,12 +960,11 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         database.syncDao().requeueLocalIcons(ProtocolTime.now())
         hubInputs.send(HubInput.Reset)
         if (lanEnabled) { discovery.stop(); discovery.start(lanServer.boundPort) }
-        connectHubIfConfigured()
-        scheduler.start()
-        blobDispatcher.start()
-        iconDispatcher.start()
-        scheduler.wake(); blobDispatcher.wake()
-        iconDispatcher.wake()
+        if (syncEnabled) {
+            connectHubIfConfigured()
+            scheduler.start(); blobDispatcher.start(); iconDispatcher.start()
+            scheduler.wake(); blobDispatcher.wake(); iconDispatcher.wake()
+        }
     }
 
     private fun iconEnvelopeFile(spaceId: String, keyEpoch: Long, hash: String): File =

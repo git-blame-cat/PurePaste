@@ -93,9 +93,19 @@ data class ClipboardListItem(
     @ColumnInfo(name = "group_id") val groupId: String?,
     @ColumnInfo(name = "source_revision") val sourceRevision: String,
     @ColumnInfo(name = "content_device_name") val contentDeviceName: String,
+    @ColumnInfo(name = "source_app_id") val sourceAppId: String?,
+    @ColumnInfo(name = "source_app_name") val sourceAppName: String?,
     val summary: String?,
+    val note: String?,
     @ColumnInfo(name = "text_char_count") val textCharCount: Int?,
     @ColumnInfo(name = "size_bytes") val sizeBytes: Long?,
+    val width: Int?,
+    val height: Int?,
+    @ColumnInfo(name = "file_types") val fileTypes: String?,
+    @ColumnInfo(name = "remote_file_state") val remoteFileState: String?,
+    @ColumnInfo(name = "use_count") val useCount: Int,
+    @ColumnInfo(name = "created_at") val createdAt: String,
+    @ColumnInfo(name = "updated_at") val updatedAt: String,
     @ColumnInfo(name = "is_favorite") val isFavorite: Boolean,
     @ColumnInfo(name = "is_pinned") val isPinned: Boolean,
     @ColumnInfo(name = "is_sensitive") val isSensitive: Boolean,
@@ -266,6 +276,15 @@ data class AndroidBackfillRouteEntity(
     @ColumnInfo(name = "created_at") val createdAt: String,
     @ColumnInfo(name = "updated_at") val updatedAt: String,
 )
+
+data class BackfillProgress(
+    val pending: Int,
+    @ColumnInfo(name = "in_flight") val inFlight: Int,
+    val acked: Int,
+    val cancelled: Int,
+) {
+    val total: Int get() = pending + inFlight + acked + cancelled
+}
 
 @Entity(
     tableName = "android_transfer_retries",

@@ -14,27 +14,48 @@ class ClipboardRepository(
 ) {
     private val dao = db.clipboardDao()
 
-    fun observe(query: String): Flow<List<ClipboardListItem>> {
-        val tokens = tokenize(query)
-        if (tokens.isEmpty()) return dao.observeAll()
-        return if (tokens.any { it.codePointCount(0, it.length) < 3 }) {
-            val pattern = "%${escapeLike(tokens.joinToString(" "))}%"
-            dao.observeSearch(RoomRawQuery(
-                "SELECT $LIST_COLUMNS FROM clipboard_items i LEFT JOIN clipboard_apps a ON a.id=i.source_app_id WHERE i.deleted_at IS NULL AND (COALESCE(i.search_text,'') LIKE ? ESCAPE '\\' OR COALESCE(i.note,'') LIKE ? ESCAPE '\\') ORDER BY i.is_pinned DESC,i.updated_at DESC,i.id DESC LIMIT 100"
-            ) { statement -> statement.bindText(1, pattern); statement.bindText(2, pattern) })
-        } else {
-            val match = tokens.joinToString(" AND ") { "\"${it.replace("\"", "\"\"")}\"" }
-            dao.observeSearch(RoomRawQuery(
-                "SELECT $LIST_COLUMNS FROM clipboard_items i LEFT JOIN clipboard_apps a ON a.id=i.source_app_id WHERE i.deleted_at IS NULL AND i.sync_key IN (SELECT sync_key FROM clipboard_items_fts WHERE clipboard_items_fts MATCH ?) ORDER BY i.is_pinned DESC,i.updated_at DESC,i.id DESC LIMIT 100"
-            ) { statement -> statement.bindText(1, match) })
+    fun observe(query: String): Flow<List<ClipboardListItem>> = observe(ClipboardQuery(keyword = query))
+
+    fun observe(query: ClipboardQuery): Flow<List<ClipboardListItem>> {
+        val tokens = tokenize(query.keyword)
+        val where = mutableListOf("i.deleted_at IS NULL")
+        val args = mutableListOf<String>()
+        when (query.category) {
+            "text", "image", "files" -> { where += "i.kind=?"; args += query.category }
+            "favorite" -> where += "i.is_favorite=1"
         }
+        query.groupId?.let { where += "i.group_id=?"; args += it }
+        query.sourceAppId?.let { where += "i.source_app_id=?"; args += it }
+        if (tokens.isNotEmpty()) {
+            if (tokens.any { it.codePointCount(0, it.length) < 3 }) {
+                val pattern = "%${escapeLike(tokens.joinToString(" "))}%"
+                where += "(COALESCE(i.search_text,'') LIKE ? ESCAPE '\\' OR COALESCE(i.note,'') LIKE ? ESCAPE '\\' OR COALESCE(i.summary,'') LIKE ? ESCAPE '\\')"
+                repeat(3) { args += pattern }
+            } else {
+                where += "i.sync_key IN (SELECT sync_key FROM clipboard_items_fts WHERE clipboard_items_fts MATCH ?)"
+                args += tokens.joinToString(" AND ") { "\"${it.replace("\"", "\"\"")}\"" }
+            }
+        }
+        val order = when (query.sort) {
+            "created" -> "i.is_pinned DESC,i.created_at DESC,i.id DESC"
+            "frequent" -> "i.is_pinned DESC,i.use_count DESC,i.updated_at DESC,i.id DESC"
+            else -> "i.is_pinned DESC,i.updated_at DESC,i.id DESC"
+        }
+        return dao.observeSearch(RoomRawQuery(
+            "SELECT $LIST_COLUMNS FROM clipboard_items i LEFT JOIN clipboard_apps a ON a.id=i.source_app_id WHERE ${where.joinToString(" AND ")} ORDER BY $order LIMIT 200"
+        ) { statement -> args.forEachIndexed { index, value -> statement.bindText(index + 1, value) } })
     }
 
+    fun observeGroups(): Flow<List<ClipboardGroupEntity>> = dao.observeGroups()
+    fun observeApps(): Flow<List<ClipboardAppEntity>> = dao.observeApps()
+
     suspend fun item(id: String): ClipboardItemEntity? = dao.get(id)
+    suspend fun activeCount(): Int = dao.activeCount()
+    suspend fun activeSizeBytes(): Long = dao.activeSizeBytes()
     suspend fun resource(syncKey: String, sourceRevision: String): AndroidContentResourceEntity? = db.syncDao().contentResource(syncKey, sourceRevision)
-    suspend fun evictExpired(maxItems: Int): Int {
+    suspend fun evictExpired(maxItems: Int, retentionHours: Long = 24): Int {
         val victims = db.withTransaction {
-            val cutoff = ProtocolTime.hoursAgo(24)
+            val cutoff = ProtocolTime.hoursAgo(retentionHours.coerceAtLeast(1))
             val candidates = dao.evictionCandidates(cutoff, maxItems)
             val resources = candidates.associateWith { db.syncDao().contentResources(it.syncKey) }
             candidates.forEach {
@@ -71,6 +92,14 @@ class ClipboardRepository(
         .replace("%", "\\%")
         .replace("_", "\\_")
 }
+
+data class ClipboardQuery(
+    val keyword: String = "",
+    val category: String = "all",
+    val groupId: String? = null,
+    val sourceAppId: String? = null,
+    val sort: String = "recent",
+)
 
 data class DeletePolicy(
     val allowFavorite: Boolean = false,

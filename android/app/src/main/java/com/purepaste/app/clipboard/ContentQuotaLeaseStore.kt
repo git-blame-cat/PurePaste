@@ -6,7 +6,7 @@ import org.json.JSONObject
 import java.io.File
 
 /** 分享冷启动期间先持久预留、再写每一批字节；DB 建立资源引用后才释放临时租约。 */
-class ContentQuotaLeaseStore(context: Context, private val contentRoot: File, private val maxBytes: Long = 20L * 1024 * 1024 * 1024) {
+class ContentQuotaLeaseStore(context: Context, private val contentRoot: File, private val maxBytes: () -> Long = { 20L * 1024 * 1024 * 1024 }) {
     private val directory = File(context.noBackupFilesDir, "content-quota-leases").apply { mkdirs() }
 
     @Synchronized fun begin(leaseId: String) = write(leaseId, JSONObject().put("lease_id", leaseId).put("reserved_bytes", 0L).put("state", "creating"))
@@ -18,7 +18,7 @@ class ContentQuotaLeaseStore(context: Context, private val contentRoot: File, pr
             runCatching { JSONObject(AtomicFile(file).readFully().decodeToString()).getLong("reserved_bytes") }.getOrDefault(0L)
         }
         val used = contentRoot.walkTopDown().filter(File::isFile).sumOf(File::length)
-        require(Math.addExact(Math.addExact(used, other), bytes) <= maxBytes) { "share_quota_exceeded" }
+        require(Math.addExact(Math.addExact(used, other), bytes) <= maxBytes()) { "share_quota_exceeded" }
         write(leaseId, current.put("reserved_bytes", bytes))
     }
 

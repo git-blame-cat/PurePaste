@@ -248,6 +248,7 @@ class PairingEngine(
     private val db: PurePasteDatabase,
     private val bootstrapProvider: suspend () -> ByteArray,
 ) {
+    data class ApprovalRequest(val requestId: String, val deviceName: String, val platform: String, val sas: String?)
     private data class Session(
         val applicant: PairParty, val approver: PairParty, val name: String, val platform: String,
         val created: Long, val expiresAt: String, val requestHash: String, var failures: Int = 0,
@@ -283,6 +284,10 @@ class PairingEngine(
         session.locallyApproved = approved
         return session.material?.sas
     }
+
+    fun pendingApprovals(): List<ApprovalRequest> = sessions.values.map {
+        ApprovalRequest(it.applicant.requestId, it.name, it.platform, it.material?.sas)
+    }.sortedBy { it.deviceName }
 
     private fun create(request: LanHttpRequest): LanHttpResponse {
         val json = JSONObject(request.body.decodeToString())

@@ -20,7 +20,7 @@ class PurePasteKeepAliveService : Service() {
         )
         val notification = Notification.Builder(this, channelId)
             .setContentTitle("PurePaste 正在运行")
-            .setContentText("剪贴板采集与同步正在运行")
+            .setContentText("剪贴板采集与同步正在运行；dataSync 到限后会自动暂停")
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .build()
         startForeground(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -34,7 +34,6 @@ class PurePasteKeepAliveService : Service() {
         stopSelf(startId)
     }
     override fun onDestroy() {
-        (application as PurePasteApplication).stopRuntime()
         super.onDestroy()
     }
     override fun onBind(intent: Intent?): IBinder? = null

@@ -106,6 +106,24 @@ class SyncRepository(
         return updateMeta(id, current.metadataChanges(isFavorite = !current.isFavorite))
     }
 
+    suspend fun togglePinned(id: String): EventRecord? {
+        val current = clipboardDao.get(id) ?: throw ProtocolFailure("item_not_found")
+        return updateMeta(id, current.metadataChanges().copy(isPinned = !current.isPinned))
+    }
+
+    suspend fun updateNote(id: String, note: String?): EventRecord? {
+        val current = clipboardDao.get(id) ?: throw ProtocolFailure("item_not_found")
+        val normalized = note?.trim()?.takeIf(String::isNotEmpty)
+        require((normalized?.toByteArray()?.size ?: 0) <= 512 * 1024) { "note_too_large" }
+        return updateMeta(id, current.metadataChanges().copy(note = normalized))
+    }
+
+    suspend fun assignGroup(id: String, groupId: String?): EventRecord? {
+        if (groupId != null) requireNotNull(clipboardDao.group(groupId)) { "group_not_found" }
+        val current = clipboardDao.get(id) ?: throw ProtocolFailure("item_not_found")
+        return updateMeta(id, current.metadataChanges().copy(groupId = groupId))
+    }
+
     suspend fun deleteItem(item: ClipboardListItem, policy: DeletePolicy, isFavoriteGroup: Boolean): Boolean {
         if (item.isPinned && !policy.allowPinned) return false
         if (item.isFavorite && (!policy.allowFavorite || (policy.deleteFavoriteItemsOnlyInFavoriteGroup && !isFavoriteGroup))) return false

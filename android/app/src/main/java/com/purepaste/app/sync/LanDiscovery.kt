@@ -11,7 +11,7 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 
-data class DiscoveredPeer(val deviceId: String, val name: String, val platform: String, val host: String, val port: Int)
+data class DiscoveredPeer(val deviceId: String, val name: String, val platform: String, val host: String, val port: Int, val spaceId: String)
 
 class LanDiscovery(
     context: Context,
@@ -77,13 +77,13 @@ class LanDiscovery(
             override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) { callbacks.remove(service.serviceName) }
             override fun onServiceUpdated(info: NsdServiceInfo) {
                 val attributes = info.attributes.mapValues { it.value.decodeToString() }
-                if (attributes["v"] != "2" || attributes["sid"] != currentSpaceId()) return
+                if (attributes["v"] != "2") return
                 val did = attributes["did"] ?: return
                 if (did == deviceId) return
                 val host = info.hostAddresses.filterIsInstance<Inet4Address>().firstOrNull { usableAddress(it.hostAddress.orEmpty()) }?.hostAddress ?: return
                 val port = attributes["port"]?.toIntOrNull()?.takeIf { it == info.port } ?: info.port
                 if (port !in 1..65535) return
-                onPeer(DiscoveredPeer(did, attributes["name"].orEmpty(), attributes["plat"].orEmpty(), host, port))
+                onPeer(DiscoveredPeer(did, attributes["name"].orEmpty(), attributes["plat"].orEmpty(), host, port, attributes["sid"].orEmpty()))
             }
             override fun onServiceLost() { callbacks.remove(service.serviceName) }
             override fun onServiceInfoCallbackUnregistered() = Unit
