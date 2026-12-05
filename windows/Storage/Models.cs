@@ -58,7 +58,7 @@ public sealed record ItemPayload(
     [property:JsonPropertyName("search_text")]string? SearchText,[property:JsonPropertyName("rich_content")]string? RichContent,
     [property:JsonPropertyName("content_hash")]string ContentHash,[property:JsonPropertyName("summary")]string? Summary,
     [property:JsonPropertyName("text_char_count")]int TextCharCount,[property:JsonPropertyName("file_types")]string? FileTypes,
-    [property:JsonPropertyName("size_bytes")]long? SizeBytes,[property:JsonPropertyName("width")]int? Width,[property:JsonPropertyName("height")]int? Height,
+    [property:JsonPropertyName("size_bytes")]long SizeBytes,[property:JsonPropertyName("width")]int? Width,[property:JsonPropertyName("height")]int? Height,
     [property:JsonPropertyName("blob")]BlobPayload? Blob,[property:JsonPropertyName("use_count")]int UseCount,
     [property:JsonPropertyName("is_favorite")]bool IsFavorite,[property:JsonPropertyName("is_pinned")]bool IsPinned,
     [property:JsonPropertyName("is_sensitive")]bool IsSensitive,[property:JsonPropertyName("note")]string? Note,
@@ -72,6 +72,8 @@ public sealed record UpdateMetaPayload(
     [property:JsonPropertyName("updated_by_device_id")]string UpdatedByDeviceId,
     [property:JsonPropertyName("meta_updated_at")]string MetaUpdatedAt,
     [property:JsonPropertyName("changes")]Dictionary<string,JsonElement> Changes):EventPayload(2);
+public sealed record LegacyUpdateMetaPayload(
+    string UpdatedByDeviceId,string MetaUpdatedAt,Dictionary<string,JsonElement> Changes):EventPayload(2);
 public sealed record DeleteItemPayload(
     [property:JsonPropertyName("updated_by_device_id")]string UpdatedByDeviceId,
     [property:JsonPropertyName("meta_updated_at")]string MetaUpdatedAt,
@@ -80,11 +82,15 @@ public sealed record GroupPayload(
     [property:JsonPropertyName("id")]string Id,[property:JsonPropertyName("name")]string Name,[property:JsonPropertyName("icon")]string Icon,
     [property:JsonPropertyName("is_hidden")]bool IsHidden,[property:JsonPropertyName("sort_order")]int SortOrder,
     [property:JsonPropertyName("created_at")]string CreatedAt,[property:JsonPropertyName("updated_at")]string UpdatedAt,
-    [property:JsonPropertyName("deleted_at")]string? DeletedAt);
-public sealed record UpsertGroupPayload([property:JsonPropertyName("group")]GroupPayload Group):EventPayload(2);
+    [property:JsonPropertyName("deleted_at"),JsonIgnore(Condition=JsonIgnoreCondition.Never)]string? DeletedAt);
+public sealed record UpsertGroupPayload(
+    [property:JsonPropertyName("group")]GroupPayload Group,
+    [property:JsonPropertyName("deleted_at"),JsonIgnore(Condition=JsonIgnoreCondition.Never)]string? DeletedAt=null):EventPayload(2);
 public sealed record DeleteGroupPayload(
     [property:JsonPropertyName("group")]GroupPayload Group,
     [property:JsonPropertyName("deleted_at")]string DeletedAt):EventPayload(2);
+public sealed record LegacyDeleteGroupPayload(
+    string UpdatedByDeviceId,string MetaUpdatedAt,string DeletedAt):EventPayload(2);
 
 public sealed record SyncState(string SpaceId,string SpaceName,long KeyEpoch,long SenderSeqHighWater,
     long HubObservedLatestSeq,long HubAppliedSeq,long HubMinAvailableSeq,long StorageGeneration);

@@ -51,7 +51,7 @@ public sealed class BlobStore
 
     public async Task CompleteAsync(string authenticatedSpaceId,long authenticatedKeyEpoch,string blobId,BlobCompleteRequest request,CancellationToken ct)
     {
-        ValidateBlobId(blobId);if(request.ProtocolVersion!=2||request.SpaceId!=authenticatedSpaceId||request.KeyEpoch!=authenticatedKeyEpoch||request.ChunkCount!=request.Chunks.Count||request.Chunks.Select(x=>x.Index).Order().Where((x,i)=>x!=i).Any())throw new InvalidDataException("invalid_manifest");
+        ValidateBlobId(blobId);if(request.ProtocolVersion!=2||request.SpaceId!=authenticatedSpaceId||request.KeyEpoch!=authenticatedKeyEpoch||request.ChunkCount<1||request.ChunkCount!=request.Chunks.Count||request.Chunks.Select(x=>x.Index).Order().Where((x,i)=>x!=i).Any())throw new InvalidDataException("invalid_manifest");
         var dir=DirectoryFor(blobId);Directory.CreateDirectory(dir);long total=0;foreach(var expected in request.Chunks.OrderBy(x=>x.Index))
         {
             ValidateHash(expected.Sha256);if(expected.Length<30)throw new InvalidDataException("invalid_manifest");

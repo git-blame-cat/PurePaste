@@ -158,6 +158,7 @@ public sealed class ClipboardCaptureService : IAsyncDisposable
         }
         if (kind is null || content is null || summary is null) return;
         if (kind == "text" && policy.TextLimitMb > 0 && Encoding.UTF8.GetByteCount(content) > policy.TextLimitMb * 1024L * 1024L) return;
+        if (kind == "text") size = Encoding.UTF8.GetByteCount(content);
 
         if (_guard.IsAttributedDuplicate(kind == "text" ? content : null, capturedImage)) return;
         var hashBytes = kind == "image" ? File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(_contentRoot)!, content)) : Encoding.UTF8.GetBytes(content);
