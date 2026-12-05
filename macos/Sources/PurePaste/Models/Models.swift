@@ -222,6 +222,16 @@ public enum MiddleClickAction: String, Codable, CaseIterable, Sendable {
     case singleClickPastePlain
     case singleClickCopy
     case singleClickCopyPlain
+
+    public var title: String {
+        switch self {
+        case .disabled: "不执行操作"
+        case .singleClickPaste: "粘贴"
+        case .singleClickPastePlain: "纯文本粘贴"
+        case .singleClickCopy: "复制"
+        case .singleClickCopyPlain: "纯文本复制"
+        }
+    }
 }
 
 public enum CaptureKind: String, Codable, CaseIterable, Sendable {
@@ -232,12 +242,26 @@ public enum CaptureKind: String, Codable, CaseIterable, Sendable {
     case text
 
     public static let defaultOrder: [CaptureKind] = [.files, .image, .html, .rtf, .text]
+
+    public var title: String {
+        switch self {
+        case .files: "文件"
+        case .image: "图片"
+        case .html: "HTML"
+        case .rtf: "RTF"
+        case .text: "纯文本"
+        }
+    }
 }
 
 public enum WindowOpenRangeSelection: String, Codable, CaseIterable, Sendable {
     case preserve
     case all
     case favorite
+
+    public var title: String {
+        switch self { case .preserve: "保持上次范围"; case .all: "全部历史"; case .favorite: "收藏" }
+    }
 }
 
 public enum WindowOpenCategorySelection: String, Codable, CaseIterable, Sendable {
@@ -246,6 +270,16 @@ public enum WindowOpenCategorySelection: String, Codable, CaseIterable, Sendable
     case text
     case image
     case files
+
+    public var title: String {
+        switch self {
+        case .preserve: "保持上次分类"
+        case .all: "全部类型"
+        case .text: "文本"
+        case .image: "图片"
+        case .files: "文件"
+        }
+    }
 }
 
 public enum RetentionUnit: String, Codable, CaseIterable, Sendable {
@@ -254,6 +288,16 @@ public enum RetentionUnit: String, Codable, CaseIterable, Sendable {
     case weeks
     case months
     case forever
+
+    public var title: String {
+        switch self {
+        case .hours: "小时"
+        case .days: "天"
+        case .weeks: "周"
+        case .months: "月"
+        case .forever: "永久"
+        }
+    }
 }
 
 public struct RetentionPolicy: Codable, Sendable, Equatable {
@@ -392,6 +436,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var updateFrequency: UpdateFrequency = .daily
     public var includeBeta: Bool = false
     public var skippedVersion: String = ""
+    public var updateManifestURL: String = ""
 
     public var onboardingCompleted: Bool = false
 

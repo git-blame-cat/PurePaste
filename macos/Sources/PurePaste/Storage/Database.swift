@@ -112,6 +112,34 @@ public struct StoredSyncPeer: Sendable, Hashable {
     public let revokedAt: Date?
 }
 
+public struct PendingSourceIconRoute: Sendable, Hashable {
+    public let iconHash: String
+    public let keyEpoch: Int
+    public let targetScope: String
+    public let direction: String
+    public let localFile: String?
+    public let state: String
+    public let attempts: Int
+}
+
+public struct OutgoingKeyRotationTarget: Sendable, Hashable {
+    public let deviceId: String
+    public let deviceName: String
+    public let state: String
+    public let attempts: Int
+}
+
+public struct StoredOutgoingKeyRotation: Sendable {
+    public let rotationId: String
+    public let requestBody: Data
+    public let requestSHA256: String
+    public let spaceId: String
+    public let fromEpoch: Int
+    public let toEpoch: Int
+    public let hubTokenRotated: Bool
+    public let targets: [OutgoingKeyRotationTarget]
+}
+
 private struct BlobVersionMaterial {
     let blobId: String
     let plaintextSHA256: String
@@ -387,7 +415,7 @@ public final class Database: @unchecked Sendable {
         CREATE TABLE IF NOT EXISTS macos_source_icon_queue (
           icon_hash TEXT PRIMARY KEY,
           local_file TEXT,
-          state TEXT NOT NULL CHECK(state IN ('pending_upload','pending_download','completed','failed','contract_pending')),
+          state TEXT NOT NULL CHECK(state IN ('pending_upload','pending_download','completed','failed')),
           attempts INTEGER NOT NULL DEFAULT 0,
           last_error TEXT,
           updated_at TEXT NOT NULL
@@ -558,6 +586,54 @@ public final class Database: @unchecked Sendable {
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS macos_key_rotations_v2 (
+          rotation_id TEXT PRIMARY KEY,
+          request_sha256 TEXT NOT NULL,
+          space_id TEXT NOT NULL,
+          from_key_epoch INTEGER NOT NULL,
+          to_key_epoch INTEGER NOT NULL,
+          sender_device_id TEXT NOT NULL,
+          committed_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS macos_outgoing_key_rotations_v2 (
+          rotation_id TEXT PRIMARY KEY,
+          request_body BLOB NOT NULL,
+          request_sha256 TEXT NOT NULL,
+          space_id TEXT NOT NULL,
+          from_key_epoch INTEGER NOT NULL,
+          to_key_epoch INTEGER NOT NULL,
+          hub_token_rotated INTEGER NOT NULL CHECK(hub_token_rotated IN (0,1)),
+          state TEXT NOT NULL CHECK(state IN ('prepared','activated')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_macos_outgoing_rotation_prepared_v2
+          ON macos_outgoing_key_rotations_v2(space_id) WHERE state='prepared';
+        CREATE TABLE IF NOT EXISTS macos_outgoing_key_rotation_targets_v2 (
+          rotation_id TEXT NOT NULL REFERENCES macos_outgoing_key_rotations_v2(rotation_id) ON DELETE CASCADE,
+          target_device_id TEXT NOT NULL,
+          target_device_name TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('pending','delivered','failed')),
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY(rotation_id,target_device_id)
+        );
+        CREATE TABLE IF NOT EXISTS macos_source_icon_routes_v2 (
+          icon_hash TEXT NOT NULL,
+          key_epoch INTEGER NOT NULL,
+          target_scope TEXT NOT NULL,
+          direction TEXT NOT NULL CHECK(direction IN ('upload','download')),
+          local_file TEXT,
+          state TEXT NOT NULL CHECK(state IN ('pending','completed','failed')),
+          attempts INTEGER NOT NULL DEFAULT 0,
+          next_retry_at TEXT,
+          last_error TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY(icon_hash,key_epoch,target_scope)
+        );
+        CREATE INDEX IF NOT EXISTS idx_macos_source_icon_routes_retry_v2
+          ON macos_source_icon_routes_v2(key_epoch,state,next_retry_at);
         CREATE INDEX IF NOT EXISTS idx_macos_publish_ready_v3
           ON macos_post_ack_publish_intents_v3(space_id,key_epoch,state,updated_at);
         CREATE INDEX IF NOT EXISTS idx_macos_publish_event_ready_v4
@@ -566,6 +642,18 @@ public final class Database: @unchecked Sendable {
           ON macos_blob_route_jobs_v3(space_id,key_epoch,state,next_retry_at);
         CREATE INDEX IF NOT EXISTS idx_macos_outbox_blob_version_v5
           ON macos_outbox_blob_events_v5(space_id,key_epoch,sync_key,source_revision,blob_id);
+        """, on: writeDB)
+        // 早期单行队列迁移为 epoch + target_scope 独立路线；旧表只作为历史兼容输入。
+        try execute("""
+        INSERT OR IGNORE INTO macos_source_icon_routes_v2(
+          icon_hash,key_epoch,target_scope,direction,local_file,state,attempts,next_retry_at,last_error,updated_at
+        )
+        SELECT q.icon_hash,s.key_epoch,'unrouted',
+          CASE WHEN q.local_file IS NULL THEN 'download' ELSE 'upload' END,
+          q.local_file,
+          CASE WHEN q.state='completed' THEN 'completed' WHEN q.state='failed' THEN 'failed' ELSE 'pending' END,
+          q.attempts,NULL,q.last_error,q.updated_at
+        FROM macos_source_icon_queue q JOIN sync_state s ON s.singleton_id=1;
         """, on: writeDB)
         if !columnExists("response_json", in: "macos_pairing_request_state_v2", on: writeDB) {
             try execute("ALTER TABLE macos_pairing_request_state_v2 ADD COLUMN response_json BLOB;", on: writeDB)
@@ -676,12 +764,22 @@ public final class Database: @unchecked Sendable {
         decoded.captureOrder = decoded.orderedCaptureKinds
         decoded.itemActionOrder = Self.normalizedActionOrder(decoded.itemActionOrder)
         decoded.enabledItemActions = decoded.itemActionOrder.filter(Set(decoded.enabledItemActions).contains)
+        decoded.storageCleanupTriggerPercent = max(50, min(100, decoded.storageCleanupTriggerPercent))
+        decoded.storageCleanupTargetPercent = max(
+            10, min(decoded.storageCleanupTriggerPercent - 1, decoded.storageCleanupTargetPercent)
+        )
+        decoded.storageCheckMinIntervalMinutes = max(1, decoded.storageCheckMinIntervalMinutes)
+        decoded.storageFallbackIntervalMinutes = max(5, decoded.storageFallbackIntervalMinutes)
         return decoded
     }
 
     public func saveSettings(_ settings: AppSettings) {
-        guard let data = try? JSONEncoder().encode(settings) else { return }
-        try? data.write(to: dataDir.appendingPathComponent("settings.json"), options: .atomic)
+        try? saveSettingsChecked(settings)
+    }
+
+    public func saveSettingsChecked(_ settings: AppSettings) throws {
+        let data = try JSONEncoder().encode(settings)
+        try data.write(to: dataDir.appendingPathComponent("settings.json"), options: .atomic)
     }
 
     private static func merge(defaults: [String: Any], saved: [String: Any]) -> [String: Any] {
@@ -724,9 +822,14 @@ public final class Database: @unchecked Sendable {
             if let hash = app.iconHash, !hash.isEmpty {
                 let now = Self.timestamp(Date())
                 withStatement("""
-                INSERT INTO macos_source_icon_queue(icon_hash,local_file,state,last_error,updated_at)
-                VALUES(?,?,'contract_pending','跨端图标密文 AAD/body 契约待冻结',?)
-                ON CONFLICT(icon_hash) DO UPDATE SET local_file=COALESCE(excluded.local_file,local_file),updated_at=excluded.updated_at;
+                INSERT INTO macos_source_icon_routes_v2(
+                  icon_hash,key_epoch,target_scope,direction,local_file,state,last_error,updated_at
+                )
+                SELECT ?,s.key_epoch,'unrouted','upload',?,'pending',NULL,? FROM sync_state s WHERE s.singleton_id=1
+                ON CONFLICT(icon_hash,key_epoch,target_scope) DO UPDATE SET
+                  direction='upload',local_file=COALESCE(excluded.local_file,local_file),
+                  state=CASE WHEN macos_source_icon_routes_v2.state='completed' THEN 'completed' ELSE 'pending' END,
+                  next_retry_at=NULL,last_error=NULL,updated_at=excluded.updated_at;
                 """, on: writeDB) { statement in
                     bindText(statement, 1, hash); bindText(statement, 2, "app-icons/\(hash).png")
                     bindText(statement, 3, now); sqlite3_step(statement)
@@ -917,6 +1020,7 @@ public final class Database: @unchecked Sendable {
     public func queryItems(
         tab: ClipboardFilterTab,
         groupId: String?,
+        sourceAppId: String? = nil,
         keyword: String,
         sort: ClipboardSort,
         limit: Int = 80
@@ -932,6 +1036,7 @@ public final class Database: @unchecked Sendable {
             case .favorite: clauses.append("i.is_favorite=1")
             }
             if let groupId, !groupId.isEmpty { clauses.append("i.group_id=?"); bindings.append(groupId) }
+            if let sourceAppId, !sourceAppId.isEmpty { clauses.append("i.source_app_id=?"); bindings.append(sourceAppId) }
 
             let tokens = keyword.split(whereSeparator: \Character.isWhitespace).map(String.init)
             if !tokens.isEmpty {
@@ -1013,6 +1118,41 @@ public final class Database: @unchecked Sendable {
                 }
             }
             return items
+        }
+    }
+
+    public func countItems(
+        tab: ClipboardFilterTab, groupId: String?, sourceAppId: String?, keyword: String
+    ) -> Int {
+        readQueue.sync {
+            var clauses = ["i.deleted_at IS NULL"]
+            var bindings: [String] = []
+            switch tab {
+            case .all: break
+            case .text: clauses.append("i.kind='text'")
+            case .image: clauses.append("i.kind='image'")
+            case .files: clauses.append("i.kind='files'")
+            case .favorite: clauses.append("i.is_favorite=1")
+            }
+            if let groupId, !groupId.isEmpty { clauses.append("i.group_id=?"); bindings.append(groupId) }
+            if let sourceAppId, !sourceAppId.isEmpty { clauses.append("i.source_app_id=?"); bindings.append(sourceAppId) }
+            let tokens = keyword.split(whereSeparator: \Character.isWhitespace).map(String.init)
+            if !tokens.isEmpty {
+                if tokens.contains(where: { $0.count < 3 }) {
+                    clauses.append("(COALESCE(i.search_text,'') LIKE ? ESCAPE '\\' OR COALESCE(i.note,'') LIKE ? ESCAPE '\\')")
+                    let pattern = "%\(Self.escapeLike(keyword.trimmingCharacters(in: .whitespacesAndNewlines)))%"
+                    bindings.append(pattern); bindings.append(pattern)
+                } else {
+                    clauses.append("i.sync_key IN (SELECT sync_key FROM clipboard_items_fts WHERE clipboard_items_fts MATCH ?)")
+                    bindings.append(tokens.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }.joined(separator: " "))
+                }
+            }
+            var count = 0
+            withStatement("SELECT COUNT(*) FROM clipboard_items i WHERE \(clauses.joined(separator: " AND "));", on: readDB) { statement in
+                for (index, value) in bindings.enumerated() { bindText(statement, Int32(index + 1), value) }
+                if sqlite3_step(statement) == SQLITE_ROW { count = Int(sqlite3_column_int64(statement, 0)) }
+            }
+            return count
         }
     }
 
@@ -2309,6 +2449,200 @@ public final class Database: @unchecked Sendable {
         }
     }
 
+    /// 保存轮换的唯一请求体与目标快照。密钥本身只在调用前写入 Keychain，不进入 SQLite。
+    public func prepareOutgoingKeyRotation(
+        rotationId: String, requestBody: Data, requestSHA256: String,
+        spaceId: String, fromEpoch: Int, toEpoch: Int, hubTokenRotated: Bool,
+        targets: [StoredSyncPeer]
+    ) throws {
+        try writeQueue.sync {
+            try transaction {
+                var preparedId: String?
+                try withThrowingStatement("""
+                SELECT rotation_id FROM macos_outgoing_key_rotations_v2
+                WHERE space_id=? AND state='prepared' LIMIT 1;
+                """, on: writeDB) { statement in
+                    bindText(statement, 1, spaceId)
+                    if sqlite3_step(statement) == SQLITE_ROW { preparedId = colText(statement, 0) }
+                }
+                if let preparedId {
+                    guard preparedId == rotationId else { throw DatabaseWriteError.invalidRemoteIdentity }
+                    return
+                }
+                let now = Self.timestamp(Date())
+                try withThrowingStatement("""
+                INSERT INTO macos_outgoing_key_rotations_v2(
+                  rotation_id,request_body,request_sha256,space_id,from_key_epoch,to_key_epoch,
+                  hub_token_rotated,state,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,'prepared',?,?);
+                """, on: writeDB) { statement in
+                    bindText(statement, 1, rotationId)
+                    _ = requestBody.withUnsafeBytes {
+                        sqlite3_bind_blob(
+                            statement, 2, $0.baseAddress, Int32($0.count),
+                            unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                        )
+                    }
+                    bindText(statement, 3, requestSHA256); bindText(statement, 4, spaceId)
+                    sqlite3_bind_int64(statement, 5, Int64(fromEpoch)); sqlite3_bind_int64(statement, 6, Int64(toEpoch))
+                    sqlite3_bind_int(statement, 7, hubTokenRotated ? 1 : 0)
+                    bindText(statement, 8, now); bindText(statement, 9, now); try requireDone(statement)
+                }
+                for target in targets where target.revokedAt == nil && target.authenticatedEpoch == fromEpoch {
+                    try withThrowingStatement("""
+                    INSERT INTO macos_outgoing_key_rotation_targets_v2(
+                      rotation_id,target_device_id,target_device_name,state,updated_at
+                    ) VALUES(?,?,?,'pending',?);
+                    """, on: writeDB) { statement in
+                        bindText(statement, 1, rotationId); bindText(statement, 2, target.deviceId)
+                        bindText(statement, 3, target.deviceName); bindText(statement, 4, now); try requireDone(statement)
+                    }
+                }
+            }
+        }
+    }
+
+    public func preparedOutgoingKeyRotation(spaceId: String) -> StoredOutgoingKeyRotation? {
+        readQueue.sync {
+            var header: (String, Data, String, Int, Int, Bool)?
+            withStatement("""
+            SELECT rotation_id,request_body,request_sha256,from_key_epoch,to_key_epoch,hub_token_rotated
+            FROM macos_outgoing_key_rotations_v2 WHERE space_id=? AND state='prepared' LIMIT 1;
+            """, on: readDB) { statement in
+                bindText(statement, 1, spaceId)
+                if sqlite3_step(statement) == SQLITE_ROW {
+                    let body = sqlite3_column_blob(statement, 1).map {
+                        Data(bytes: $0, count: Int(sqlite3_column_bytes(statement, 1)))
+                    } ?? Data()
+                    header = (
+                        colText(statement, 0), body, colText(statement, 2),
+                        Int(sqlite3_column_int64(statement, 3)), Int(sqlite3_column_int64(statement, 4)),
+                        sqlite3_column_int(statement, 5) != 0
+                    )
+                }
+            }
+            guard let header else { return nil }
+            var targets: [OutgoingKeyRotationTarget] = []
+            withStatement("""
+            SELECT target_device_id,target_device_name,state,attempts
+            FROM macos_outgoing_key_rotation_targets_v2 WHERE rotation_id=? ORDER BY target_device_name;
+            """, on: readDB) { statement in
+                bindText(statement, 1, header.0)
+                while sqlite3_step(statement) == SQLITE_ROW {
+                    targets.append(.init(
+                        deviceId: colText(statement, 0), deviceName: colText(statement, 1),
+                        state: colText(statement, 2), attempts: Int(sqlite3_column_int64(statement, 3))
+                    ))
+                }
+            }
+            return .init(
+                rotationId: header.0, requestBody: header.1, requestSHA256: header.2,
+                spaceId: spaceId, fromEpoch: header.3, toEpoch: header.4,
+                hubTokenRotated: header.5, targets: targets
+            )
+        }
+    }
+
+    public func updateOutgoingKeyRotationTarget(
+        rotationId: String, deviceId: String, delivered: Bool,
+        terminalFailure: Bool = true, error: String? = nil
+    ) {
+        writeQueue.sync {
+            withStatement("""
+            UPDATE macos_outgoing_key_rotation_targets_v2
+            SET state=?,attempts=attempts+1,last_error=?,updated_at=?
+            WHERE rotation_id=? AND target_device_id=? AND state='pending';
+            """, on: writeDB) { statement in
+                bindText(statement, 1, delivered ? "delivered" : (terminalFailure ? "failed" : "pending"))
+                bindOptionalText(statement, 2, error); bindText(statement, 3, Self.timestamp(Date()))
+                bindText(statement, 4, rotationId); bindText(statement, 5, deviceId); sqlite3_step(statement)
+            }
+        }
+    }
+
+    /// 激活同空间新 epoch；只更新密钥边界与 peer epoch，不触碰 sender 高水位、历史、收据或 Outbox。
+    /// 返回 true 表示完全相同的 rotation_id 已提交过。
+    public func commitKeyRotation(
+        rotationId: String, requestSHA256: String, spaceId: String,
+        fromEpoch: Int, toEpoch: Int, senderDeviceId: String,
+        activatePreparedOutgoing: Bool = false
+    ) throws -> Bool {
+        try writeQueue.sync {
+            var replay = false
+            try transaction {
+                var existing: (String, String, Int, Int, String)?
+                try withThrowingStatement("""
+                SELECT request_sha256,space_id,from_key_epoch,to_key_epoch,sender_device_id
+                FROM macos_key_rotations_v2 WHERE rotation_id=?;
+                """, on: writeDB) { statement in
+                    bindText(statement, 1, rotationId)
+                    if sqlite3_step(statement) == SQLITE_ROW {
+                        existing = (
+                            colText(statement, 0), colText(statement, 1),
+                            Int(sqlite3_column_int64(statement, 2)), Int(sqlite3_column_int64(statement, 3)),
+                            colText(statement, 4)
+                        )
+                    }
+                }
+                if let existing {
+                    guard existing.0 == requestSHA256, existing.1 == spaceId,
+                          existing.2 == fromEpoch, existing.3 == toEpoch,
+                          existing.4 == senderDeviceId else {
+                        throw DatabaseWriteError.invalidRemoteIdentity
+                    }
+                    replay = true
+                    return
+                }
+
+                var currentSpace = ""; var currentEpoch = 0
+                try withThrowingStatement("SELECT space_id,key_epoch FROM sync_state WHERE singleton_id=1;", on: writeDB) { statement in
+                    guard sqlite3_step(statement) == SQLITE_ROW else {
+                        throw DatabaseWriteError.sqlite("sync_state 单例行缺失")
+                    }
+                    currentSpace = colText(statement, 0)
+                    currentEpoch = Int(sqlite3_column_int64(statement, 1))
+                }
+                guard currentSpace == spaceId, currentEpoch == fromEpoch, toEpoch > fromEpoch else {
+                    throw DatabaseWriteError.invalidRemoteIdentity
+                }
+                try withThrowingStatement("""
+                UPDATE sync_state SET key_epoch=?,storage_generation=storage_generation+1,updated_at=?
+                WHERE singleton_id=1 AND space_id=? AND key_epoch=?;
+                """, on: writeDB) { statement in
+                    sqlite3_bind_int64(statement, 1, Int64(toEpoch)); bindText(statement, 2, Self.timestamp(Date()))
+                    bindText(statement, 3, spaceId); sqlite3_bind_int64(statement, 4, Int64(fromEpoch)); try requireDone(statement)
+                }
+                guard sqlite3_changes(writeDB) == 1 else { throw DatabaseWriteError.invalidRemoteIdentity }
+                try withThrowingStatement("""
+                UPDATE sync_peers SET authenticated_epoch=? WHERE revoked_at IS NULL;
+                """, on: writeDB) { statement in
+                    sqlite3_bind_int64(statement, 1, Int64(toEpoch)); try requireDone(statement)
+                }
+                try withThrowingStatement("""
+                INSERT INTO macos_key_rotations_v2(
+                  rotation_id,request_sha256,space_id,from_key_epoch,to_key_epoch,sender_device_id,committed_at
+                ) VALUES(?,?,?,?,?,?,?);
+                """, on: writeDB) { statement in
+                    bindText(statement, 1, rotationId); bindText(statement, 2, requestSHA256)
+                    bindText(statement, 3, spaceId); sqlite3_bind_int64(statement, 4, Int64(fromEpoch))
+                    sqlite3_bind_int64(statement, 5, Int64(toEpoch)); bindText(statement, 6, senderDeviceId)
+                    bindText(statement, 7, Self.timestamp(Date())); try requireDone(statement)
+                }
+                if activatePreparedOutgoing {
+                    try withThrowingStatement("""
+                    UPDATE macos_outgoing_key_rotations_v2 SET state='activated',updated_at=?
+                    WHERE rotation_id=? AND request_sha256=? AND state='prepared';
+                    """, on: writeDB) { statement in
+                        bindText(statement, 1, Self.timestamp(Date())); bindText(statement, 2, rotationId)
+                        bindText(statement, 3, requestSHA256); try requireDone(statement)
+                    }
+                    guard sqlite3_changes(writeDB) == 1 else { throw DatabaseWriteError.invalidRemoteIdentity }
+                }
+            }
+            return replay
+        }
+    }
+
     private func upsertSyncPeerUnlocked(_ peer: StoredSyncPeer) throws {
         try withThrowingStatement("""
             INSERT INTO sync_peers(device_id,device_name,platform,tls_spki_sha256,authenticated_epoch,lan_host,lan_port,last_seen_at,last_lan_cursor,revoked_at)
@@ -2937,17 +3271,195 @@ public final class Database: @unchecked Sendable {
         }
     }
 
-    public func queueSourceIcon(hash: String, localFile: String?, download: Bool) throws {
+    public func queueSourceIconRoute(
+        hash: String, localFile: String?, keyEpoch: Int,
+        targetScope: String, direction: String
+    ) throws {
+        guard hash.count == 64, hash == hash.lowercased(), hash.utf8.allSatisfy({
+            ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
+        }), keyEpoch >= 1, !targetScope.isEmpty,
+           direction == "upload" || direction == "download" else {
+            throw DatabaseWriteError.invalidRemoteIdentity
+        }
         try writeQueue.sync {
             try withThrowingStatement("""
-            INSERT INTO macos_source_icon_queue(icon_hash,local_file,state,last_error,updated_at)
-            VALUES(?,?,?,'跨端图标密文 AAD/body 契约待冻结',?)
-            ON CONFLICT(icon_hash) DO UPDATE SET local_file=COALESCE(excluded.local_file,local_file),
-              state='contract_pending',last_error=excluded.last_error,updated_at=excluded.updated_at;
+            INSERT INTO macos_source_icon_routes_v2(
+              icon_hash,key_epoch,target_scope,direction,local_file,state,last_error,updated_at
+            ) VALUES(?,?,?,?,?,'pending',NULL,?)
+            ON CONFLICT(icon_hash,key_epoch,target_scope) DO UPDATE SET
+              direction=excluded.direction,local_file=COALESCE(excluded.local_file,local_file),
+              state=CASE WHEN macos_source_icon_routes_v2.state='completed' THEN 'completed' ELSE 'pending' END,
+              next_retry_at=NULL,last_error=NULL,updated_at=excluded.updated_at;
             """, on: writeDB) { statement in
-                bindText(statement, 1, hash); bindOptionalText(statement, 2, localFile)
-                bindText(statement, 3, "contract_pending"); bindText(statement, 4, Self.timestamp(Date())); try requireDone(statement)
+                bindText(statement, 1, hash); sqlite3_bind_int64(statement, 2, Int64(keyEpoch))
+                bindText(statement, 3, targetScope); bindText(statement, 4, direction)
+                bindOptionalText(statement, 5, localFile)
+                bindText(statement, 6, Self.timestamp(Date())); try requireDone(statement)
             }
+        }
+    }
+
+    public func expandUnroutedSourceIcon(_ route: PendingSourceIconRoute, targetScopes: [String]) throws {
+        guard route.targetScope == "unrouted", !targetScopes.isEmpty else { return }
+        try writeQueue.sync {
+            try transaction {
+                for scope in Set(targetScopes) where !scope.isEmpty {
+                    try withThrowingStatement("""
+                    INSERT INTO macos_source_icon_routes_v2(
+                      icon_hash,key_epoch,target_scope,direction,local_file,state,last_error,updated_at
+                    ) VALUES(?,?,?,?,?,'pending',NULL,?)
+                    ON CONFLICT(icon_hash,key_epoch,target_scope) DO UPDATE SET
+                      local_file=COALESCE(excluded.local_file,local_file),
+                      direction=excluded.direction,
+                      state=CASE WHEN macos_source_icon_routes_v2.state='completed' THEN 'completed' ELSE 'pending' END,
+                      next_retry_at=NULL,last_error=NULL,updated_at=excluded.updated_at;
+                    """, on: writeDB) { statement in
+                        bindText(statement, 1, route.iconHash); sqlite3_bind_int64(statement, 2, Int64(route.keyEpoch))
+                        bindText(statement, 3, scope); bindText(statement, 4, route.direction)
+                        bindOptionalText(statement, 5, route.localFile)
+                        bindText(statement, 6, Self.timestamp(Date())); try requireDone(statement)
+                    }
+                }
+                try withThrowingStatement("""
+                UPDATE macos_source_icon_routes_v2 SET state='completed',last_error=NULL,next_retry_at=NULL,updated_at=?
+                WHERE icon_hash=? AND key_epoch=? AND target_scope='unrouted';
+                """, on: writeDB) { statement in
+                    bindText(statement, 1, Self.timestamp(Date())); bindText(statement, 2, route.iconHash)
+                    sqlite3_bind_int64(statement, 3, Int64(route.keyEpoch)); try requireDone(statement)
+                }
+            }
+        }
+    }
+
+    /// 按缓存文件的真实摘要协调当前 epoch 路线：有效文件向目标上传，缺失/损坏文件只从可达来源下载。
+    public func reconcileSourceIconRoutes(
+        keyEpoch: Int, uploadTargetScopes: [String], downloadSourceScopes: [String]
+    ) {
+        guard keyEpoch >= 1 else { return }
+        let icons: [(hash: String, relative: String, localValid: Bool)] = listApps().compactMap { app in
+            guard let hash = app.iconHash, hash.count == 64, hash == hash.lowercased(),
+                  hash.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else {
+                return nil
+            }
+            let relative = "app-icons/\(hash).png"
+            let url = dataDir.appendingPathComponent(relative)
+            let valid = (try? Data(contentsOf: url)).map { SyncCrypto.sha256Hex($0) == hash } ?? false
+            if !valid, FileManager.default.fileExists(atPath: url.path) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            return (hash, relative, valid)
+        }
+        writeQueue.sync {
+            for icon in icons {
+                if icon.localValid {
+                    for scope in Set(uploadTargetScopes) where !scope.isEmpty {
+                        withStatement("""
+                        INSERT INTO macos_source_icon_routes_v2(
+                          icon_hash,key_epoch,target_scope,direction,local_file,state,last_error,updated_at
+                        ) VALUES(?,?,?,'upload',?,'pending',NULL,?)
+                        ON CONFLICT(icon_hash,key_epoch,target_scope) DO NOTHING;
+                        """, on: writeDB) { statement in
+                            bindText(statement, 1, icon.hash); sqlite3_bind_int64(statement, 2, Int64(keyEpoch))
+                            bindText(statement, 3, scope); bindText(statement, 4, icon.relative)
+                            bindText(statement, 5, Self.timestamp(Date())); sqlite3_step(statement)
+                        }
+                    }
+                    continue
+                }
+
+                // 旧 epoch 路线保留审计事实；当前 epoch 必须重新下载，不能被旧失败路线饿死。
+                withStatement("DELETE FROM macos_source_icon_routes_v2 WHERE icon_hash=? AND key_epoch=?;", on: writeDB) { statement in
+                    bindText(statement, 1, icon.hash); sqlite3_bind_int64(statement, 2, Int64(keyEpoch)); sqlite3_step(statement)
+                }
+                let sources = Set(downloadSourceScopes).filter { !$0.isEmpty }
+                let effectiveSources = sources.isEmpty ? ["unrouted"] : Array(sources)
+                for scope in effectiveSources {
+                    withStatement("""
+                    INSERT INTO macos_source_icon_routes_v2(
+                      icon_hash,key_epoch,target_scope,direction,local_file,state,last_error,updated_at
+                    ) VALUES(?,?,?,'download',NULL,'pending',NULL,?);
+                    """, on: writeDB) { statement in
+                        bindText(statement, 1, icon.hash); sqlite3_bind_int64(statement, 2, Int64(keyEpoch))
+                        bindText(statement, 3, scope); bindText(statement, 4, Self.timestamp(Date())); sqlite3_step(statement)
+                    }
+                }
+            }
+        }
+    }
+
+    public func pendingSourceIconRoutes(keyEpoch: Int, limit: Int = 32) -> [PendingSourceIconRoute] {
+        readQueue.sync {
+            var values: [PendingSourceIconRoute] = []
+            withStatement("""
+            SELECT icon_hash,key_epoch,target_scope,direction,local_file,state,attempts
+            FROM macos_source_icon_routes_v2
+            WHERE key_epoch=? AND state IN ('pending','failed')
+              AND (next_retry_at IS NULL OR next_retry_at<=?)
+            ORDER BY updated_at LIMIT ?;
+            """, on: readDB) { statement in
+                sqlite3_bind_int64(statement, 1, Int64(keyEpoch)); bindText(statement, 2, Self.timestamp(Date()))
+                sqlite3_bind_int64(statement, 3, Int64(max(1, min(limit, 128))))
+                while sqlite3_step(statement) == SQLITE_ROW {
+                    values.append(.init(
+                        iconHash: colText(statement, 0), keyEpoch: Int(sqlite3_column_int64(statement, 1)),
+                        targetScope: colText(statement, 2), direction: colText(statement, 3),
+                        localFile: colOptionalText(statement, 4), state: colText(statement, 5),
+                        attempts: Int(sqlite3_column_int64(statement, 6))
+                    ))
+                }
+            }
+            return values
+        }
+    }
+
+    public func updateSourceIconRoute(
+        _ route: PendingSourceIconRoute, state: String,
+        localFile: String? = nil, error: String? = nil, retryAfter: Int? = nil
+    ) {
+        guard ["pending", "completed", "failed"].contains(state) else { return }
+        writeQueue.sync {
+            withStatement("""
+            UPDATE macos_source_icon_routes_v2 SET state=?,local_file=COALESCE(?,local_file),
+              attempts=attempts+CASE WHEN ?='failed' THEN 1 ELSE 0 END,
+              next_retry_at=?,last_error=?,updated_at=?
+            WHERE icon_hash=? AND key_epoch=? AND target_scope=?;
+            """, on: writeDB) { statement in
+                bindText(statement, 1, state); bindOptionalText(statement, 2, localFile)
+                bindText(statement, 3, state)
+                bindOptionalText(statement, 4, retryAfter.map { Self.timestamp(Date().addingTimeInterval(TimeInterval($0))) })
+                bindOptionalText(statement, 5, error); bindText(statement, 6, Self.timestamp(Date()))
+                bindText(statement, 7, route.iconHash); sqlite3_bind_int64(statement, 8, Int64(route.keyEpoch))
+                bindText(statement, 9, route.targetScope)
+                sqlite3_step(statement)
+            }
+        }
+    }
+
+    public func completeSourceIconDownloads(hash: String, keyEpoch: Int, localFile: String) {
+        writeQueue.sync {
+            withStatement("""
+            UPDATE macos_source_icon_routes_v2 SET state='completed',local_file=?,next_retry_at=NULL,
+              last_error=NULL,updated_at=? WHERE icon_hash=? AND key_epoch=? AND direction='download';
+            """, on: writeDB) { statement in
+                bindText(statement, 1, localFile); bindText(statement, 2, Self.timestamp(Date()))
+                bindText(statement, 3, hash); sqlite3_bind_int64(statement, 4, Int64(keyEpoch)); sqlite3_step(statement)
+            }
+        }
+    }
+
+    public func nextSourceIconRetryDate(keyEpoch: Int) -> Date? {
+        readQueue.sync {
+            var value: Date?
+            withStatement("""
+            SELECT MIN(next_retry_at) FROM macos_source_icon_routes_v2
+            WHERE key_epoch=? AND state='failed' AND next_retry_at IS NOT NULL;
+            """, on: readDB) { statement in
+                sqlite3_bind_int64(statement, 1, Int64(keyEpoch))
+                if sqlite3_step(statement) == SQLITE_ROW, let raw = colOptionalText(statement, 0) {
+                    value = Self.parseTimestamp(raw)
+                }
+            }
+            return value
         }
     }
 
@@ -3395,6 +3907,33 @@ public final class Database: @unchecked Sendable {
     public func storageBytesBreakdown() -> (dbBytes: Int64, mediaBytes: Int64) {
         let detail = storageBreakdown()
         return (detail.databaseBytes, detail.totalBytes - detail.databaseBytes)
+    }
+
+    /// 仅清理可再生成或可重新下载的缩略图与来源应用图标；不触碰数据库、原图及文件内容。
+    public func clearRegenerableCaches() -> StorageBreakdown {
+        writeQueue.sync {
+            for name in ["thumbnails", "app-icons"] {
+                let directory = dataDir.appendingPathComponent(name, isDirectory: true)
+                if let children = try? FileManager.default.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: nil
+                ) {
+                    for child in children { try? FileManager.default.removeItem(at: child) }
+                }
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            withStatement("UPDATE clipboard_items SET thumbnail_file=NULL WHERE thumbnail_file IS NOT NULL;", on: writeDB) {
+                sqlite3_step($0)
+            }
+            withStatement("""
+            UPDATE macos_source_icon_routes_v2
+            SET direction='download',local_file=NULL,state='pending',attempts=0,
+              next_retry_at=NULL,last_error=NULL,updated_at=?
+            WHERE key_epoch=(SELECT key_epoch FROM sync_state WHERE singleton_id=1);
+            """, on: writeDB) { statement in
+                bindText(statement, 1, Self.timestamp(Date())); sqlite3_step(statement)
+            }
+            return storageBreakdownUnlocked()
+        }
     }
 
     private func storageBreakdownUnlocked() -> StorageBreakdown {
@@ -4237,6 +4776,25 @@ public final class Database: @unchecked Sendable {
             bindText(statement, 4, item.sourceAppAccentStart); bindText(statement, 5, item.sourceAppAccentEnd)
             bindText(statement, 6, item.platform); bindText(statement, 7, now); bindText(statement, 8, now)
             try requireDone(statement)
+        }
+        if let hash = item.sourceAppIconHash, hash.count == 64 {
+            let relative = "app-icons/\(hash).png"
+            let exists = FileManager.default.fileExists(atPath: dataDir.appendingPathComponent(relative).path)
+            try withThrowingStatement("""
+            INSERT INTO macos_source_icon_routes_v2(
+              icon_hash,key_epoch,target_scope,direction,local_file,state,last_error,updated_at
+            )
+            SELECT ?,s.key_epoch,'unrouted','download',?,?,NULL,? FROM sync_state s WHERE s.singleton_id=1
+            ON CONFLICT(icon_hash,key_epoch,target_scope) DO UPDATE SET
+              direction=excluded.direction,
+              state=CASE WHEN macos_source_icon_routes_v2.state='completed' THEN 'completed' ELSE excluded.state END,
+              local_file=COALESCE(macos_source_icon_routes_v2.local_file,excluded.local_file),
+              next_retry_at=NULL,last_error=NULL,updated_at=excluded.updated_at;
+            """, on: writeDB) { statement in
+                bindText(statement, 1, hash); bindOptionalText(statement, 2, exists ? relative : nil)
+                bindText(statement, 3, exists ? "completed" : "pending")
+                bindText(statement, 4, Self.timestamp(Date())); try requireDone(statement)
+            }
         }
     }
 

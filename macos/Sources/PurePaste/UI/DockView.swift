@@ -6,8 +6,10 @@ import SwiftUI
 public final class AppViewModel: ObservableObject {
     @Published public var items: [ClipboardItem] = []
     @Published public var groups: [ClipboardGroup] = []
+    @Published public var sourceApps: [ClipboardAppRecord] = []
     @Published public var selectedTab: ClipboardFilterTab = .all
     @Published public var selectedGroupId: String? = nil
+    @Published public var selectedSourceAppId: String? = nil
     @Published public var selectedItemId: String? = nil
     @Published public var searchOpen: Bool = false
     @Published public var searchFocusToken: Int = 0
@@ -18,12 +20,18 @@ public final class AppViewModel: ObservableObject {
     @Published public var previewItem: ClipboardItem? = nil
     @Published public var editingNoteItem: ClipboardItem? = nil
     @Published public var noteDraft: String = ""
+    @Published public var totalCount: Int = 0
+    @Published public var shortcutGuidePresented = false
+    @Published public var groupCreationRequested = false
+    @Published public var commandPressed = false
 
     public let db: Database
     public let clipboard: ClipboardEngine
     public let sync: SyncEngine
     public let panelController: FloatingPanelController
+    public let updater: UpdateClient
     public let deviceId: String
+    private var cleanupScheduleTask: Task<Void, Never>?
 
     public init() throws {
         let db = try Database()
@@ -47,6 +55,7 @@ public final class AppViewModel: ObservableObject {
 
         let panel = FloatingPanelController()
         self.panelController = panel
+        self.updater = UpdateClient()
 
         let settingsBox = loadedSettings
         let engine = ClipboardEngine(db: db, deviceId: devId) { settingsBox }
@@ -65,6 +74,9 @@ public final class AppViewModel: ObservableObject {
             self.reloadItems()
             self.sync.enqueueItemSync(item)
             self.sync.prepareBlobIfNeeded(item)
+        }
+        engine.onSourceIconCaptured = { [weak self] hash, relativePath in
+            try? self?.sync.queueSourceIcon(hash: hash, localFile: relativePath, download: false)
         }
         syncEngine.onCommittedRemoteItem = { [weak self] item in
             guard let self else { return }
@@ -102,9 +114,14 @@ public final class AppViewModel: ObservableObject {
             self.settings.lanEnabled = true
             self.saveSettings()
         }
+        syncEngine.onRotationHubURLReceived = { [weak self] hubUrl in
+            guard let self else { return }
+            self.settings.hubUrl = hubUrl
+        }
 
         panel.onTogglePanel = { [weak self] in
             guard let self else { return }
+            self.applyWindowOpenDefaults()
             self.reloadItems()
             if self.settings.scrollToTopOnOpen {
                 self.selectedItemId = self.items.first?.id
@@ -134,8 +151,17 @@ public final class AppViewModel: ObservableObject {
         panel.onPanelKeyDown = { [weak self] event in
             self?.handlePanelKeyDown(event) ?? false
         }
+        panel.onModifierFlagsChanged = { [weak self] flags in
+            self?.commandPressed = flags.contains(.command)
+        }
+        panel.onPanelHeightChanged = { [weak self] height in
+            guard let self else { return }
+            self.settings.windowHeight = height
+            self.db.saveSettings(self.settings)
+        }
 
         self.groups = db.listGroups()
+        self.sourceApps = db.listApps()
         self.reloadItems()
         engine.startMonitoring()
         syncEngine.start()
@@ -148,22 +174,33 @@ public final class AppViewModel: ObservableObject {
             clipboard: loadedSettings.openClipboardShortcut,
             preference: loadedSettings.openPreferenceShortcut
         )
+        configureBackgroundSchedules()
     }
 
     public func reloadItems() {
         let fetched = db.queryItems(
             tab: selectedTab,
             groupId: selectedGroupId,
+            sourceAppId: selectedSourceAppId,
             keyword: keyword,
             sort: sort
         )
         self.items = fetched
+        self.sourceApps = db.listApps()
+        self.totalCount = db.countItems(
+            tab: selectedTab, groupId: selectedGroupId,
+            sourceAppId: selectedSourceAppId, keyword: keyword
+        )
         if selectedItemId == nil || !fetched.contains(where: { $0.id == selectedItemId }) {
             selectedItemId = fetched.first?.id
         }
     }
 
     public func saveSettings() {
+        settings.storageCleanupTriggerPercent = max(50, min(100, settings.storageCleanupTriggerPercent))
+        settings.storageCleanupTargetPercent = max(
+            10, min(settings.storageCleanupTriggerPercent - 1, settings.storageCleanupTargetPercent)
+        )
         db.saveSettings(settings)
         FloatingPanelController.applyAutoStart(settings.autoStart)
         panelController.setupTray(
@@ -177,7 +214,57 @@ public final class AppViewModel: ObservableObject {
         )
         NSApp.setActivationPolicy(settings.dockIcon ? .regular : .accessory)
         sync.applySettings()
+        configureBackgroundSchedules()
         reloadItems()
+    }
+
+    private func configureBackgroundSchedules() {
+        let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+        updater.configureAutomaticChecks(
+            settingsProvider: { [weak self] in self?.settings ?? AppSettings() },
+            currentVersion: currentVersion
+        )
+        cleanupScheduleTask?.cancel()
+        cleanupScheduleTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                let minutes = max(1, self.settings.storageFallbackIntervalMinutes)
+                do { try await Task.sleep(for: .seconds(TimeInterval(minutes * 60))) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                let database = self.db
+                let snapshot = self.settings
+                await Task.detached(priority: .utility) { _ = database.runCleanup(settings: snapshot) }.value
+                self.reloadItems()
+            }
+        }
+    }
+
+    private func applyWindowOpenDefaults() {
+        sort = settings.defaultSort
+        switch settings.selectRangeOnOpen {
+        case .preserve: break
+        case .all:
+            if selectedTab == .favorite { selectedTab = .all }
+        case .favorite:
+            selectedTab = .favorite
+            selectedGroupId = nil
+        }
+        if settings.selectRangeOnOpen != .favorite {
+            switch settings.selectCategoryOnOpen {
+            case .preserve: break
+            case .all: selectedTab = .all
+            case .text: selectedTab = .text
+            case .image: selectedTab = .image
+            case .files: selectedTab = .files
+            }
+            if settings.selectGroupOnOpen != "preserve" {
+                if settings.selectGroupOnOpen == "all" {
+                    selectedGroupId = nil
+                } else if groups.contains(where: { $0.id == settings.selectGroupOnOpen && !$0.isHidden }) {
+                    selectedGroupId = settings.selectGroupOnOpen
+                }
+            }
+        }
     }
 
     public func activeItem() -> ClipboardItem? {
@@ -252,6 +339,29 @@ public final class AppViewModel: ObservableObject {
             return true
         }
 
+        if isCmd {
+            switch chars.lowercased() {
+            case "q":
+                selectedTab = selectedTab == .favorite ? .all : .favorite
+                selectedGroupId = nil; reloadItems(); return true
+            case "n": groupCreationRequested.toggle(); return true
+            case "k": shortcutGuidePresented.toggle(); return true
+            case ",": panelController.openSettingsWindow(rootView: SettingsView(vm: self)); return true
+            case "0":
+                if items.count >= 10 { pasteItem(items[9]); return true }
+            default: break
+            }
+        }
+
+        // Tab / Shift+Tab 在可见画板间循环。
+        if keyCode == 48 && !isEditingSearch {
+            let visible: [String?] = [nil] + groups.filter { !$0.isHidden }.map { Optional($0.id) }
+            let current = visible.firstIndex(where: { $0 == selectedGroupId }) ?? 0
+            let step = mods.contains(.shift) ? -1 : 1
+            selectedGroupId = visible[(current + step + visible.count) % visible.count]
+            reloadItems(); return true
+        }
+
         // 3. 搜索框内按 ↓ 切回卡片列表；按 Enter 直接粘贴选中卡片
         if isEditingSearch {
             if keyCode == 125 { // Down
@@ -267,20 +377,23 @@ public final class AppViewModel: ObservableObject {
             return false
         }
 
-        // 4. 卡片态：↑ 跳到搜索框
-        if keyCode == 126 && mods.isEmpty {
-            openSearch(initialText: nil)
-            return true
-        }
-
-        // 5. 左右方向键切换选中卡片
-        if (keyCode == 123 || keyCode == 124) && mods.isEmpty {
+        // 4. 上下方向键切换卡片。
+        if (keyCode == 125 || keyCode == 126) && mods.isEmpty {
             guard !items.isEmpty else { return true }
             let curIdx = items.firstIndex(where: { $0.id == selectedItemId }) ?? 0
-            let nextIdx = keyCode == 123 ? max(0, curIdx - 1) : min(items.count - 1, curIdx + 1)
+            let nextIdx = keyCode == 126 ? max(0, curIdx - 1) : min(items.count - 1, curIdx + 1)
             selectedItemId = items[nextIdx].id
             if previewItem != nil { previewItem = items[nextIdx] }
             return true
+        }
+
+        // 5. 左右方向键切换全部/文本/图片/文件/收藏分类。
+        if (keyCode == 123 || keyCode == 124) && mods.isEmpty {
+            let tabs = ClipboardFilterTab.allCases
+            let current = tabs.firstIndex(of: selectedTab) ?? 0
+            let step = keyCode == 123 ? -1 : 1
+            selectedTab = tabs[(current + step + tabs.count) % tabs.count]
+            selectedGroupId = nil; reloadItems(); return true
         }
 
         // 6. Enter / ⌘Enter 粘贴
@@ -380,6 +493,16 @@ public final class AppViewModel: ObservableObject {
         reloadItems()
     }
 
+    public func performMiddleClick(_ item: ClipboardItem) {
+        switch settings.middleClick {
+        case .disabled: break
+        case .singleClickPaste: pasteItem(item)
+        case .singleClickPastePlain: pasteItem(item, asPlainText: true)
+        case .singleClickCopy: copyItem(item)
+        case .singleClickCopyPlain: copyItem(item, asPlainText: true)
+        }
+    }
+
     public func saveImageToDisk(_ item: ClipboardItem) {
         guard item.kind == .image else { return }
         let src = db.dataDir.appendingPathComponent(item.content)
@@ -406,6 +529,8 @@ public final class AppViewModel: ObservableObject {
     public func canDelete(_ item: ClipboardItem) -> Bool {
         if item.isPinned && !settings.deletePinnedItems { return false }
         if item.isFavorite && !settings.deleteFavoriteItems { return false }
+        let currentRangeIsFavorite = selectedGroupId == nil && selectedTab == .favorite
+        if item.isFavorite && settings.deleteFavoriteItemsOnlyInFavoriteGroup && !currentRangeIsFavorite { return false }
         return true
     }
 
@@ -473,6 +598,18 @@ public final class AppViewModel: ObservableObject {
         reloadItems()
     }
 
+    public func saveGroups(_ updated: [ClipboardGroup]) {
+        for (index, var group) in updated.enumerated() {
+            group.name = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !group.name.isEmpty else { continue }
+            group.sortOrder = index
+            db.upsertGroup(group)
+        }
+        groups = db.listGroups()
+        sync.kickDispatch()
+        reloadItems()
+    }
+
     public func beginEditNote(_ item: ClipboardItem) {
         editingNoteItem = item
         noteDraft = item.note ?? ""
@@ -498,7 +635,17 @@ final class DockUIState: ObservableObject {
     @Published var showLanPopover = false
     @Published var showCloudPopover = false
     @Published var showCreateGroupPopover = false
+    @Published var showGroupManager = false
     @Published var newGroupName = ""
+    @Published var transferDirection = "all"
+    @Published var transferState = "all"
+    @Published var cloudSnapshot = "点击刷新读取 Hub 快照"
+    @Published var hubDevices: [HubDeviceSnapshot] = []
+    @Published var hubRecords: [HubRecordSnapshot] = []
+    @Published var hubStatus: HubStatusSnapshot?
+    @Published var hubRecordsNextBefore: Int64?
+    @Published var hubRecordsHasMore = false
+    @Published var resizeStartHeight: CGFloat?
 }
 
 /// 原生可自动聚焦 NSTextField（完美支持直输文字搜索 + 中文 IME 组合输入）。
@@ -565,8 +712,27 @@ public struct DockView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            Capsule()
+                .fill(Color.secondary.opacity(0.35))
+                .frame(width: 48, height: 4)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 4)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        if ui.resizeStartHeight == nil { ui.resizeStartHeight = CGFloat(vm.settings.windowHeight) }
+                        vm.panelController.resizePanelFromTop(
+                            translationY: value.translation.height,
+                            startingHeight: ui.resizeStartHeight ?? CGFloat(vm.settings.windowHeight)
+                        )
+                    }
+                    .onEnded { _ in
+                        ui.resizeStartHeight = nil
+                        vm.panelController.finishPanelResize()
+                    })
             headerDesktopBar
             cardListStrip
+            footerBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.clear)
@@ -593,6 +759,33 @@ public struct DockView: View {
             .padding(16)
             .frame(width: 360)
         }
+        .onChange(of: vm.groupCreationRequested) { _, _ in
+            ui.showCreateGroupPopover = true
+        }
+    }
+
+    private var footerBar: some View {
+        HStack {
+            Text("共 \(vm.totalCount) 条")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if vm.totalCount > vm.items.count {
+                Text("当前加载前 \(vm.items.count) 条")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer()
+            Button("⌘K 快捷键") { vm.shortcutGuidePresented.toggle() }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .popover(isPresented: $vm.shortcutGuidePresented) {
+                    ShortcutGuideView()
+                }
+        }
+        .padding(.horizontal, 20)
+        .frame(height: 30)
+        .background(.ultraThinMaterial)
     }
 
     private var headerDesktopBar: some View {
@@ -662,6 +855,19 @@ public struct DockView: View {
                         Button("清空历史记录...", role: .destructive) { vm.clearCurrentHistory() }
                     }
 
+                    ForEach([ClipboardFilterTab.text, .image, .files], id: \.self) { tab in
+                        let active = vm.selectedTab == tab && vm.selectedGroupId == nil
+                        Button {
+                            vm.selectedTab = tab; vm.selectedGroupId = nil; vm.reloadItems()
+                        } label: {
+                            Text(tab.title)
+                                .font(.system(size: 13, weight: .medium))
+                                .padding(.horizontal, 9).padding(.vertical, 5)
+                                .background(active ? Color.primary.opacity(0.11) : Color.clear, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     let isFavActive = vm.selectedTab == .favorite && vm.selectedGroupId == nil
                     Button {
                         vm.selectedTab = .favorite
@@ -681,9 +887,35 @@ public struct DockView: View {
                     }
                     .buttonStyle(.plain)
 
+                    Menu {
+                        Button("所有来源") { vm.selectedSourceAppId = nil; vm.reloadItems() }
+                        ForEach(vm.sourceApps) { app in
+                            Button(app.name) { vm.selectedSourceAppId = app.id; vm.reloadItems() }
+                        }
+                    } label: {
+                        Image(systemName: "app.badge")
+                            .frame(width: 24, height: 24)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .help("按来源应用筛选")
+
+                    Menu {
+                        ForEach(ClipboardSort.allCases, id: \.self) { value in
+                            Button(value.title) { vm.sort = value; vm.reloadItems() }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .frame(width: 24, height: 24)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .help("排序：\(vm.sort.title)")
+
                     ForEach(vm.groups.filter { !$0.isHidden }) { grp in
                         let isCur = vm.selectedGroupId == grp.id
                         Button {
+                            vm.selectedTab = .all
                             vm.selectedGroupId = grp.id
                             vm.reloadItems()
                         } label: {
@@ -736,6 +968,16 @@ public struct DockView: View {
                         .padding(12)
                         .frame(width: 230)
                     }
+
+                    Button { ui.showGroupManager.toggle() } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help("管理画板")
+                    .popover(isPresented: $ui.showGroupManager) {
+                        GroupManagerView(vm: vm)
+                    }
                 }
             }
 
@@ -754,10 +996,12 @@ public struct DockView: View {
                         HStack {
                             Text("局域网自动发现与同步").font(.headline)
                             Spacer()
+                            Button("全部重连") { vm.sync.reconnectAllLANPeers() }.font(.caption)
                             Button("扫描") { vm.sync.refreshNearbyDevices() }.font(.caption)
                         }
                         Text(vm.sync.lanStatusText).font(.caption).foregroundStyle(.secondary)
                         Text("本机端口：\(vm.sync.localLanPort) · 附近设备：\(vm.sync.nearbyDevices.count) 台").font(.caption2).foregroundStyle(.tertiary)
+                        Text(vm.sync.lanNetworkDetails).font(.caption2).foregroundStyle(.tertiary)
                         if vm.sync.lanPeers.isEmpty {
                             Text("暂未发现同空间局域网设备").font(.caption).foregroundStyle(.secondary)
                         } else {
@@ -788,13 +1032,65 @@ public struct DockView: View {
                 .buttonStyle(.plain)
                 .popover(isPresented: $ui.showCloudPopover) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("自建 Go Hub").font(.headline)
+                        HStack {
+                            Text("自建 Go Hub").font(.headline)
+                            Spacer()
+                            Button("刷新快照") { Task { await refreshHubSnapshot(resetRecords: true) } }.font(.caption)
+                        }
                         Text(vm.sync.hubConnected ? "已连接 · 最新序号 #\(vm.sync.hubLatestSeq)" : "未连接（纯局域网模式下无需配置）")
                             .font(.caption)
                             .foregroundStyle(vm.sync.hubConnected ? Color(hex: "#22C55E") : .secondary)
+                        if let status = ui.hubStatus {
+                            let formatter = ByteCountFormatter()
+                            Text("存储 \(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · 记录 \(status.eventCount) · Blob \(status.blobCount) · 保留 \(status.retentionDays) 天")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Text(ui.cloudSnapshot).font(.caption2).foregroundStyle(.secondary)
+                        if !ui.hubDevices.isEmpty {
+                            Divider(); Text("Hub 设备").font(.caption.bold())
+                            ForEach(ui.hubDevices) { device in
+                                HStack {
+                                    Circle().fill(device.online ? .green : .secondary).frame(width: 7, height: 7)
+                                    Text(device.deviceName).font(.caption)
+                                    Spacer()
+                                    Text(device.platform).font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        if !ui.hubRecords.isEmpty {
+                            Divider()
+                            HStack {
+                                Text("云端中转记录").font(.caption.bold())
+                                Spacer()
+                                Button("清空当前边界", role: .destructive) {
+                                    Task {
+                                        _ = try? await vm.sync.clearHubRecords(through: vm.sync.hubLatestSeq, deleteBlobs: false)
+                                        await refreshHubSnapshot(resetRecords: true)
+                                    }
+                                }.font(.caption2)
+                            }
+                            ScrollView {
+                                LazyVStack(spacing: 5) {
+                                    ForEach(ui.hubRecords) { record in
+                                        HStack {
+                                            Text("#\(record.sequence) · \(record.opType)").font(.caption2).lineLimit(1)
+                                            Spacer()
+                                            Button("删除", role: .destructive) {
+                                                Task { try? await vm.sync.deleteHubRecord(record.sequence); await refreshHubSnapshot(resetRecords: true) }
+                                            }.font(.caption2)
+                                        }
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: 220)
+                            if ui.hubRecordsHasMore {
+                                Button("加载下一页") { Task { await refreshHubSnapshot(resetRecords: false) } }.font(.caption)
+                            }
+                        }
                     }
                     .padding(12)
-                    .frame(width: 240)
+                    .frame(width: 420)
+                    .onAppear { Task { await refreshHubSnapshot(resetRecords: true) } }
                 }
 
                 Button { ui.showTransferPopover.toggle() } label: {
@@ -807,19 +1103,47 @@ public struct DockView: View {
                 .popover(isPresented: $ui.showTransferPopover) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("传输中心").font(.headline)
-                        if vm.sync.transfers.isEmpty {
+                        Picker("方向", selection: $ui.transferDirection) {
+                            Text("全部").tag("all"); Text("上传").tag("upload"); Text("下载").tag("download")
+                        }.pickerStyle(.segmented)
+                        Picker("状态", selection: $ui.transferState) {
+                            Text("全部").tag("all"); Text("进行中").tag("running"); Text("失败").tag("failed"); Text("完成").tag("completed")
+                        }.pickerStyle(.segmented)
+                        let tasks = vm.sync.transfers.filter {
+                            (ui.transferDirection == "all" || $0.direction == ui.transferDirection)
+                                && (ui.transferState == "all" || $0.state == ui.transferState
+                                    || (ui.transferState == "running" && $0.state == "pending"))
+                        }
+                        let cursor = vm.db.hubCursor()
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("断线回补").font(.caption.bold())
+                            ProgressView(value: vm.sync.hubLatestSeq > 0 ? Double(cursor.applied) / Double(max(1, vm.sync.hubLatestSeq)) : 0)
+                            Text("Hub #\(cursor.applied) / #\(vm.sync.hubLatestSeq) · LAN 对端 \(vm.sync.lanPeers.count) 台")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Divider()
+                        if tasks.isEmpty {
                             Text("当前无进行中的大文件传输").font(.caption).foregroundStyle(.secondary)
                         } else {
-                            ForEach(vm.sync.transfers) { task in
+                            ForEach(tasks) { task in
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(task.title).font(.caption).lineLimit(1)
+                                    HStack {
+                                        Text(task.title).font(.caption).lineLimit(1)
+                                        Spacer()
+                                        if task.state == "failed" {
+                                            Button("重试") { vm.sync.retryTransfer(task.transferId, syncKey: task.syncKey) }.font(.caption2)
+                                        } else if task.state == "running" || task.state == "pending" {
+                                            Button("取消", role: .destructive) { vm.sync.cancelTransfer(task.transferId) }.font(.caption2)
+                                        }
+                                    }
                                     ProgressView(value: task.progress)
+                                    if let error = task.lastError { Text(error).font(.caption2).foregroundStyle(.red) }
                                 }
                             }
                         }
                     }
                     .padding(12)
-                    .frame(width: 260)
+                    .frame(width: 360)
                 }
 
                 Button { vm.toggleWindowPin() } label: {
@@ -868,6 +1192,7 @@ public struct DockView: View {
         }
         .frame(height: 52)
         .padding(.horizontal, 20)
+        .background(.ultraThinMaterial)
     }
 
     private var cardListStrip: some View {
@@ -913,10 +1238,169 @@ public struct DockView: View {
             }
         }
     }
+
+    private func refreshHubSnapshot(resetRecords: Bool) async {
+        guard vm.sync.hubConnected else { ui.cloudSnapshot = "Hub 当前未连接"; return }
+        do {
+            let before = resetRecords ? nil : ui.hubRecordsNextBefore
+            async let devices = vm.sync.hubDeviceSnapshot()
+            async let records = vm.sync.hubRecordSnapshot(before: before, limit: 30)
+            let (deviceValue, recordValue) = try await (devices, records)
+            ui.hubDevices = deviceValue.devices
+            ui.hubStatus = deviceValue.hubStatus
+            ui.hubRecords = resetRecords ? recordValue.records : ui.hubRecords + recordValue.records
+            ui.hubRecordsNextBefore = recordValue.nextBeforeSequence
+            ui.hubRecordsHasMore = recordValue.hasMore
+            ui.cloudSnapshot = "只读快照 · 共 \(recordValue.total) 条；打开与刷新不会推进同步游标"
+        } catch {
+            ui.cloudSnapshot = "读取失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+struct ShortcutGuideView: View {
+    private let rows = [
+        ("⌘Q", "全部 / 收藏切换"), ("Tab / ⇧Tab", "切换画板"),
+        ("↑ / ↓", "选择卡片"), ("← / →", "切换内容分类"),
+        ("Enter / ⌘Enter", "粘贴 / 纯文本粘贴"), ("Space", "预览详情"),
+        ("⌘1…9", "粘贴对应卡片"), ("⌘N", "新建画板"),
+        ("⌘F", "搜索"), ("⌘,", "偏好设置"),
+        ("⌘D / ⌘T", "收藏 / 置顶"), ("Esc", "逐层关闭")
+    ]
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("快捷键速查").font(.headline)
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack {
+                    Text(row.0).font(.system(size: 12, weight: .medium, design: .monospaced))
+                    Spacer()
+                    Text(row.1).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 300)
+    }
+}
+
+final class GroupManagerState: ObservableObject {
+    @Published var draft: [ClipboardGroup] = []
+}
+
+struct GroupManagerView: View {
+    @ObservedObject var vm: AppViewModel
+    @StateObject private var state = GroupManagerState()
+    @Environment(\.dismiss) private var dismiss
+    private let colors = ["#007AFF", "#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#0D9488"]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("画板管理").font(.headline)
+            ForEach(state.draft.indices, id: \.self) { index in
+                HStack {
+                    Menu {
+                        ForEach(colors, id: \.self) { color in
+                            Button(color) { state.draft[index].icon = color }
+                        }
+                    } label: {
+                        Circle().fill(Color(hex: state.draft[index].icon)).frame(width: 16, height: 16)
+                    }
+                    TextField("画板名称", text: $state.draft[index].name)
+                    Toggle("隐藏", isOn: $state.draft[index].isHidden).toggleStyle(.checkbox)
+                    Button { move(index, -1) } label: { Image(systemName: "chevron.up") }.disabled(index == 0)
+                    Button { move(index, 1) } label: { Image(systemName: "chevron.down") }.disabled(index == state.draft.count - 1)
+                    Button(role: .destructive) { state.draft.remove(at: index) } label: { Image(systemName: "trash") }
+                }
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("保存") {
+                    let removed = Set(vm.groups.map(\.id)).subtracting(state.draft.map(\.id))
+                    for id in removed { if let group = vm.groups.first(where: { $0.id == id }) { vm.deleteGroup(group) } }
+                    vm.saveGroups(state.draft)
+                    dismiss()
+                }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(14)
+        .frame(width: 520)
+        .onAppear { state.draft = vm.groups.sorted { $0.sortOrder < $1.sortOrder } }
+    }
+
+    private func move(_ index: Int, _ offset: Int) {
+        let target = index + offset
+        guard state.draft.indices.contains(target) else { return }
+        state.draft.swapAt(index, target)
+    }
 }
 
 final class CardHoverState: ObservableObject {
     @Published var isHovered = false
+    var previewTask: Task<Void, Never>?
+}
+
+struct MiddleClickMonitor: NSViewRepresentable {
+    let action: () -> Void
+    func makeNSView(context: Context) -> MiddleClickNSView {
+        let view = MiddleClickNSView()
+        view.action = action
+        return view
+    }
+    func updateNSView(_ nsView: MiddleClickNSView, context: Context) { nsView.action = action }
+}
+
+final class MiddleClickNSView: NSView {
+    var action: (() -> Void)?
+    private var monitor: Any?
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+        guard window != nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .otherMouseDown) { [weak self] event in
+            guard let self, event.buttonNumber == 2, event.window === self.window,
+                  self.bounds.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
+            self.action?()
+            return nil
+        }
+    }
+    isolated deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
+}
+
+struct SearchHighlightedText: View {
+    let value: String
+    let keyword: String
+    var linkActive = false
+
+    var body: some View {
+        Text(attributed)
+    }
+
+    private var attributed: AttributedString {
+        let result = NSMutableAttributedString(string: value)
+        if linkActive {
+            result.addAttributes([
+                .foregroundColor: NSColor.systemBlue,
+                .underlineStyle: NSUnderlineStyle.single.rawValue
+            ], range: NSRange(location: 0, length: result.length))
+        }
+        let tokens = keyword.split(whereSeparator: \Character.isWhitespace).map(String.init).filter { !$0.isEmpty }
+        let source = value as NSString
+        for token in tokens {
+            var remaining = NSRange(location: 0, length: source.length)
+            while remaining.length > 0 {
+                let found = source.range(of: token, options: [.caseInsensitive, .diacriticInsensitive], range: remaining)
+                guard found.location != NSNotFound, found.length > 0 else { break }
+                result.addAttributes([
+                    .backgroundColor: NSColor.systemYellow.withAlphaComponent(0.42),
+                    .foregroundColor: linkActive ? NSColor.systemBlue : NSColor.labelColor
+                ], range: found)
+                let next = found.location + found.length
+                remaining = NSRange(location: next, length: source.length - next)
+            }
+        }
+        return AttributedString(result)
+    }
 }
 
 struct ClipboardCardView: View {
@@ -985,7 +1469,7 @@ struct ClipboardCardView: View {
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 6) {
                     if let note = item.note, !note.isEmpty, !(hover.isHovered && vm.settings.showOriginalPreview) {
-                        Text(note)
+                        SearchHighlightedText(value: note, keyword: vm.keyword)
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(.primary)
                             .lineLimit(8)
@@ -1023,29 +1507,25 @@ struct ClipboardCardView: View {
                     Spacer(minLength: 4)
 
                     if hover.isHovered || vm.settings.alwaysShowItemActions {
-                        HStack(spacing: 6) {
-                            Button { vm.copyItem(item) } label: { Image(systemName: "doc.on.doc") }
-                                .buttonStyle(.plain).help("复制")
-                            Button { vm.toggleFavorite(item) } label: {
-                                Image(systemName: item.isFavorite ? "star.fill" : "star")
-                                    .foregroundStyle(item.isFavorite ? Color(hex: "#F59E0B") : .secondary)
-                            }.buttonStyle(.plain).help("收藏")
-                            Button { vm.togglePinned(item) } label: {
-                                Image(systemName: item.isPinned ? "pin.fill" : "pin")
-                                    .foregroundStyle(item.isPinned ? Color(hex: "#007AFF") : .secondary)
-                            }.buttonStyle(.plain).help("置顶")
-                            if vm.canDelete(item) {
-                                Button { vm.deleteItemWithGuard(item) } label: {
-                                    Image(systemName: "trash").foregroundStyle(.red.opacity(0.85))
-                                }.buttonStyle(.plain).help("删除")
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(visibleActions) { action in
+                                    Button { perform(action) } label: {
+                                        Image(systemName: icon(for: action))
+                                            .foregroundStyle(tint(for: action))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(action.rawValue)
+                                }
                             }
                         }
+                        .frame(maxWidth: sideLength * 0.62)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    } else if index < 9 {
+                    } else if index < 10 {
                         HStack(spacing: 2) {
                             Text("≡").font(.system(size: 9)).opacity(0.75)
-                            Text("\(index + 1)").font(.system(size: 10.5, design: .monospaced))
+                            Text(index == 9 ? "0" : "\(index + 1)").font(.system(size: 10.5, design: .monospaced))
                         }
                         .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
                     }
@@ -1070,8 +1550,20 @@ struct ClipboardCardView: View {
                     lineWidth: isSelected ? 2.5 : 0.5
                 )
         )
+        .overlay(MiddleClickMonitor { vm.performMiddleClick(item) }.allowsHitTesting(false))
         .shadow(color: .black.opacity(hover.isHovered ? 0.14 : 0.08), radius: hover.isHovered ? 10 : 6, y: 2)
-        .onHover { hovering in hover.isHovered = hovering }
+        .onHover { hovering in
+            hover.isHovered = hovering
+            hover.previewTask?.cancel()
+            hover.previewTask = nil
+            guard hovering, vm.settings.hoverPreview else { return }
+            hover.previewTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(vm.settings.hoverDelayMs))
+                guard !Task.isCancelled, hover.isHovered else { return }
+                vm.selectedItemId = item.id
+                vm.previewItem = item
+            }
+        }
         .onTapGesture(count: 2) {
             vm.selectedItemId = item.id
             if vm.settings.autoPaste == .doubleClickPaste { vm.pasteItem(item) }
@@ -1141,10 +1633,21 @@ struct ClipboardCardView: View {
                         .foregroundStyle(.primary)
                 }
             } else {
-                Text(item.summary)
-                    .font(.system(size: 14))
+                let actionableLink = vm.commandPressed && (item.subKind == .url || item.subKind == .email)
+                Group {
+                    if actionableLink {
+                        Button { perform(item.subKind == .email ? .sendEmail : .openLink) } label: {
+                            SearchHighlightedText(value: item.summary, keyword: vm.keyword, linkActive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .help(item.subKind == .email ? "按住 ⌘ 点击写邮件" : "按住 ⌘ 点击打开链接")
+                    } else {
+                        SearchHighlightedText(value: item.summary, keyword: vm.keyword)
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .font(.system(size: 14))
                     .lineSpacing(3)
-                    .foregroundStyle(.primary)
                     .multilineTextAlignment(.leading)
                     .lineLimit(9)
             }
@@ -1166,7 +1669,7 @@ struct ClipboardCardView: View {
                         Image(nsImage: NSWorkspace.shared.icon(forFile: entry.path))
                             .resizable()
                             .frame(width: 20, height: 20)
-                        Text(entry.name)
+                        SearchHighlightedText(value: entry.name, keyword: vm.keyword)
                             .font(.system(size: 13))
                             .strikethrough(!entry.exists)
                             .foregroundStyle(entry.exists ? .primary : .secondary)
@@ -1192,6 +1695,65 @@ struct ClipboardCardView: View {
             return "\(item.fileEntries.count) 项"
         }
     }
+
+    private var visibleActions: [ItemActionKind] {
+        let enabled = Set(vm.settings.enabledItemActions)
+        return vm.settings.itemActionOrder.filter { action in
+            guard enabled.contains(action) else { return false }
+            switch action {
+            case .pastePlain, .copyPlain: return item.kind == .text
+            case .pastePath, .reveal: return item.kind == .files
+            case .openLink: return item.subKind == .url
+            case .sendEmail: return item.subKind == .email
+            case .delete: return vm.canDelete(item)
+            default: return true
+            }
+        }
+    }
+
+    private func perform(_ action: ItemActionKind) {
+        switch action {
+        case .paste: vm.pasteItem(item)
+        case .pastePlain: vm.pasteItem(item, asPlainText: true)
+        case .pastePath: vm.pasteItem(item, asFilePath: true)
+        case .copy: vm.copyItem(item)
+        case .copyPlain: vm.copyItem(item, asPlainText: true)
+        case .openLink, .reveal: vm.openItemExternal(item)
+        case .sendEmail:
+            let value = item.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let url = URL(string: "mailto:\(value)") { NSWorkspace.shared.open(url) }
+        case .note: vm.beginEditNote(item)
+        case .star: vm.toggleFavorite(item)
+        case .pinItem: vm.togglePinned(item)
+        case .delete: vm.deleteItemWithGuard(item)
+        }
+    }
+
+    private func icon(for action: ItemActionKind) -> String {
+        switch action {
+        case .paste: "arrow.down.doc"
+        case .pastePlain: "text.badge.checkmark"
+        case .pastePath: "point.bottomleft.forward.to.point.topright.scurvepath"
+        case .copy: "doc.on.doc"
+        case .copyPlain: "textformat"
+        case .openLink: "safari"
+        case .sendEmail: "envelope"
+        case .reveal: "folder"
+        case .note: "note.text"
+        case .star: item.isFavorite ? "star.fill" : "star"
+        case .pinItem: item.isPinned ? "pin.fill" : "pin"
+        case .delete: "trash"
+        }
+    }
+
+    private func tint(for action: ItemActionKind) -> Color {
+        switch action {
+        case .star where item.isFavorite: Color(hex: "#F59E0B")
+        case .pinItem where item.isPinned: Color(hex: "#007AFF")
+        case .delete: .red.opacity(0.85)
+        default: .secondary
+        }
+    }
 }
 
 struct CheckerboardBackground: View {
@@ -1213,32 +1775,107 @@ struct CheckerboardBackground: View {
     }
 }
 
+final class PreviewState: ObservableObject { @Published var rendered = true }
+
 struct PreviewSheet: View {
     let item: ClipboardItem
     let db: Database
     @Environment(\.dismiss) private var dismiss
+    @StateObject private var state = PreviewState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("\(item.displayTypeLabel) 预览").font(.headline)
                 Spacer()
+                if item.kind == .text && (item.subKind == .html || item.subKind == .rtf || looksLikeMarkdown) {
+                    Picker("预览模式", selection: $state.rendered) {
+                        Text("渲染").tag(true)
+                        Text("源码").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 150)
+                }
                 Button("关闭 (Esc)") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             Divider()
-            ScrollView {
-                if item.kind == .image, let img = NSImage(contentsOf: db.dataDir.appendingPathComponent(item.content)) {
-                    Image(nsImage: img).resizable().scaledToFit()
-                } else {
-                    Text(db.fetchFullContent(itemId: item.id) ?? item.content)
-                        .font(.system(size: 13.5))
-                        .textSelection(.enabled)
+            if item.kind == .text, state.rendered, let attributed = renderedText {
+                AttributedTextView(attributed: attributed)
+            } else {
+                ScrollView {
+                    if item.kind == .image, let img = NSImage(contentsOf: db.dataDir.appendingPathComponent(item.content)) {
+                        Image(nsImage: img).resizable().scaledToFit()
+                    } else if item.kind == .files {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(fileDetailText)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text(sourceText)
+                            .font(.system(size: 13.5, design: state.rendered ? .default : .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
         }
         .padding(16)
         .frame(width: 600, height: 420)
+    }
+
+    private var payload: StoredTextPayload? { db.fetchTextPayload(itemId: item.id) }
+    private var sourceText: String { payload?.richContent ?? payload?.plainText ?? item.content }
+    private var looksLikeMarkdown: Bool {
+        let text = payload?.plainText ?? item.content
+        return text.contains("# ") || text.contains("**") || text.contains("```(") || text.contains("```\n")
+    }
+    private var renderedText: NSAttributedString? {
+        guard item.kind == .text else { return nil }
+        let plain = payload?.plainText ?? item.content
+        if item.subKind == .html, let rich = payload?.richContent,
+           let data = rich.data(using: .utf8) {
+            return try? NSAttributedString(
+                data: data,
+                options: [.documentType: NSAttributedString.DocumentType.html,
+                          .characterEncoding: String.Encoding.utf8.rawValue],
+                documentAttributes: nil
+            )
+        }
+        if item.subKind == .rtf, let rich = payload?.richContent,
+           let data = rich.data(using: .isoLatin1) ?? rich.data(using: .utf8) {
+            return NSAttributedString(rtf: data, documentAttributes: nil)
+        }
+        if let markdown = try? AttributedString(markdown: plain) {
+            return NSAttributedString(markdown)
+        }
+        return NSAttributedString(string: plain)
+    }
+    private var fileDetailText: String {
+        item.fileEntries.map { entry in
+            "\(entry.isDir ? "文件夹" : "文件") · \(entry.exists ? "本地可用" : "不可用")\n\(entry.name)\n\(entry.path)"
+        }.joined(separator: "\n\n")
+    }
+}
+
+struct AttributedTextView: NSViewRepresentable {
+    let attributed: NSAttributedString
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .noBorder
+        let text = NSTextView()
+        text.isEditable = false
+        text.isSelectable = true
+        text.drawsBackground = false
+        text.textContainerInset = NSSize(width: 12, height: 12)
+        scroll.documentView = text
+        return scroll
+    }
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        (scroll.documentView as? NSTextView)?.textStorage?.setAttributedString(attributed)
     }
 }
 

@@ -47,8 +47,97 @@ public enum ProtocolV2 {
         ].joined(separator: "\n").utf8)
     }
 
+    public static func appIconAAD(
+        spaceId: String, keyEpoch: Int, iconHash: String, flags: UInt8 = 0
+    ) -> Data {
+        Data([
+            "purepaste-app-icon-aad-v2", String(version), String(cryptoProfile),
+            spaceId, String(keyEpoch), iconHash, String(flags)
+        ].joined(separator: "\n").utf8)
+    }
+
+    public static func keyRotateAAD(
+        spaceId: String, fromKeyEpoch: Int, toKeyEpoch: Int,
+        rotationId: String, senderDeviceId: String, createdAt: String, flags: UInt8 = 0
+    ) -> Data {
+        Data([
+            "purepaste-key-rotate-aad-v2", String(version), String(cryptoProfile), spaceId,
+            String(fromKeyEpoch), String(toKeyEpoch), rotationId, senderDeviceId,
+            createdAt, String(flags)
+        ].joined(separator: "\n").utf8)
+    }
+
     public static func protocolError(code: String, message: String) -> Data {
         (try? JSONEncoder.protocolV2.encode(ProtocolErrorEnvelope(error: .init(code: code, message: message)))) ?? Data()
+    }
+}
+
+public struct KeyRotatePayload: Codable, Sendable {
+    public let spaceId: String
+    public let toKeyEpoch: Int
+    public let groupKey: String
+    public let hubURL: String?
+    public let hubToken: String?
+    public let rotatedByDeviceId: String
+
+    enum CodingKeys: String, CodingKey {
+        case spaceId = "space_id"
+        case toKeyEpoch = "to_key_epoch"
+        case groupKey = "group_key"
+        case hubURL = "hub_url"
+        case hubToken = "hub_token"
+        case rotatedByDeviceId = "rotated_by_device_id"
+    }
+}
+
+public struct KeyRotateRequest: Codable, Sendable {
+    public let protocolVersion: Int
+    public let cryptoProfile: Int
+    public let spaceId: String
+    public let fromKeyEpoch: Int
+    public let toKeyEpoch: Int
+    public let senderDeviceId: String
+    public let rotationId: String
+    public let createdAt: String
+    public let encryptedPayload: String
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version"
+        case cryptoProfile = "crypto_profile"
+        case spaceId = "space_id"
+        case fromKeyEpoch = "from_key_epoch"
+        case toKeyEpoch = "to_key_epoch"
+        case senderDeviceId = "sender_device_id"
+        case rotationId = "rotation_id"
+        case createdAt = "created_at"
+        case encryptedPayload = "encrypted_payload"
+    }
+
+    public func validated(authenticatedDeviceId: String, authenticatedSpaceId: String) throws -> KeyRotateRequest {
+        guard protocolVersion == ProtocolV2.version, cryptoProfile == ProtocolV2.cryptoProfile,
+              spaceId == authenticatedSpaceId, spaceId == spaceId.lowercased(), UUID(uuidString: spaceId) != nil,
+              fromKeyEpoch >= 1, toKeyEpoch > fromKeyEpoch,
+              senderDeviceId == authenticatedDeviceId, senderDeviceId == senderDeviceId.lowercased(),
+              UUID(uuidString: senderDeviceId) != nil,
+              rotationId == rotationId.lowercased(), SyncCrypto.isCanonicalUUIDv7(rotationId),
+              createdAt.count == 24, Database.parseTimestamp(createdAt) != nil,
+              let envelope = SyncCrypto.strictBase64UrlDecode(encryptedPayload),
+              (30...131_072).contains(envelope.count), envelope.first == 0x01,
+              envelope.dropFirst().first == 0 else {
+            throw ProtocolV2Error.invalidRecord("key_rotate")
+        }
+        return self
+    }
+}
+
+public struct KeyRotateResponse: Codable, Sendable {
+    public let protocolVersion = ProtocolV2.version
+    public let status: String
+    public let toKeyEpoch: Int
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version"
+        case status
+        case toKeyEpoch = "to_key_epoch"
     }
 }
 
@@ -84,7 +173,6 @@ public enum ProtocolV2Error: LocalizedError, Sendable {
     case eventTooLarge
     case authenticationFailed
     case receiptConflict
-    case pendingContract(String)
 
     public var errorDescription: String? {
         switch self {
@@ -93,7 +181,6 @@ public enum ProtocolV2Error: LocalizedError, Sendable {
         case .eventTooLarge: "实时事件超过 1 MiB 上限"
         case .authenticationFailed: "局域网请求认证失败"
         case .receiptConflict: "入站 sender_seq 与既有收据冲突"
-        case .pendingContract(let feature): "跨端协议尚未冻结：\(feature)"
         }
     }
 }

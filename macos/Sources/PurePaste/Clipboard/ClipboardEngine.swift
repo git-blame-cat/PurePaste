@@ -40,6 +40,7 @@ public final class ClipboardEngine: ObservableObject {
     public let deviceId: String
     public let deviceName: String
     public var onItemCaptured: ((ClipboardItem) -> Void)?
+    public var onSourceIconCaptured: ((String, String) -> Void)?
     public var settingsProvider: () -> AppSettings
 
     public init(db: Database, deviceId: String, settingsProvider: @escaping () -> AppSettings) {
@@ -630,7 +631,7 @@ public final class ClipboardEngine: ObservableObject {
         guard let bundleURL = app.bundleURL else { return rec }
         let database = db
         let directory = db.dataDir
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .utility) { [weak self] in
             guard let iconData = Self.loadBundleIconData(bundleURL: bundleURL),
                   let png = Self.convertImageToPng(iconData) else { return }
             let hash = SyncCrypto.sha256Hex(png)
@@ -648,6 +649,9 @@ public final class ClipboardEngine: ObservableObject {
                 id: bundleId, name: name, iconHash: hash,
                 accentStart: start, accentEnd: end, platform: "macos"
             ))
+            await MainActor.run {
+                self?.onSourceIconCaptured?(hash, "app-icons/\(hash).png")
+            }
         }
         return rec
     }

@@ -41,7 +41,44 @@ public struct KeyRotationPlan: Sendable {
     public let spaceId: String
     public let fromEpoch: Int
     public let toEpoch: Int
-    public let pendingContract: String
+    public let deliveredDeviceNames: [String]
+    public let missedDeviceNames: [String]
+    public let hubTokenRotated: Bool
+
+    public var summary: String {
+        var parts = ["密钥已轮换至 epoch \(toEpoch)"]
+        if !deliveredDeviceNames.isEmpty { parts.append("已送达：\(deliveredDeviceNames.joined(separator: "、"))") }
+        if !missedDeviceNames.isEmpty { parts.append("未送达设备需重新配对：\(missedDeviceNames.joined(separator: "、"))") }
+        if hubTokenRotated { parts.append("请同步将 Go Hub 的 HUB_TOKEN 替换为新值") }
+        return parts.joined(separator: "\n")
+    }
+}
+
+public struct HubCredentialCheckResult: Sendable {
+    public let health: HubHealth
+    public let devices: HubDevicesResponse
+}
+
+public enum HubCredentialCheckError: LocalizedError, Sendable {
+    case invalidToken
+    case spaceMismatch
+    case keyEpochMismatch
+    case invalidIdentity
+    case deviceRevoked
+    case authenticatedEndpointUnavailable
+    case forbidden(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidToken: "Hub 拒绝当前访问凭证，请检查客户端 Token 与服务端 HUB_TOKEN 是否一致"
+        case .spaceMismatch: "当前同步空间与 Hub 配置空间不一致"
+        case .keyEpochMismatch: "当前密钥代次与 Hub 配置不一致；轮换后请同步更新 Hub 配置"
+        case .invalidIdentity: "Hub 拒绝当前空间、设备或密钥代次认证头"
+        case .deviceRevoked: "当前设备已被 Hub 撤销，请由已授权设备重新批准"
+        case .authenticatedEndpointUnavailable: "Hub 可访问但缺少 v2 鉴权设备快照接口，请升级 Hub"
+        case .forbidden(let code): "Hub 拒绝当前空间凭证（\(code)）"
+        }
+    }
 }
 
 private struct HubApplyBody: Encodable {
@@ -78,6 +115,7 @@ public final class SyncEngine: ObservableObject {
     @Published public var hubConnected = false
     @Published public var hubLatestSeq: Int64 = 0
     @Published public var localLanPort: UInt16 = 0
+    @Published public var lanNetworkDetails = "正在读取网络接口…"
 
     private let db: Database
     private let deviceId: String
@@ -122,6 +160,11 @@ public final class SyncEngine: ObservableObject {
     private var pairingConfirmInFlight = Set<String>()
     private var pairingJoinTasks: [String: Task<Void, Never>] = [:]
     private var pairingConfirmRetryTask: Task<Void, Never>?
+    private var sourceIconTask: Task<Void, Never>?
+    private var sourceIconRetryTask: Task<Void, Never>?
+    private var sourceIconMaintenance = false
+    private var rotationInFlight = false
+    private let pathMonitor = NWPathMonitor()
     private var wakeObserver: NSObjectProtocol?
 
     public var settingsProvider: () -> AppSettings {
@@ -132,6 +175,7 @@ public final class SyncEngine: ObservableObject {
     public var onRemoteItemReceived: ((ClipboardItem, String) -> Bool)?
     public var onLanPeerAcked: ((String, String) -> Void)?
     public var onPairingConfigApplied: ((String?) -> Void)?
+    public var onRotationHubURLReceived: ((String) -> Void)?
     /// 严格发生在对应 ACK 已发送成功之后，用于 UI 刷新与可选剪贴板写回。
     public var onCommittedRemoteItem: ((ClipboardItem) -> Void)?
 
@@ -163,6 +207,21 @@ public final class SyncEngine: ObservableObject {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in Task { @MainActor in self?.handleWake() } }
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let interfaces = path.availableInterfaces.compactMap { interface -> String? in
+                switch interface.type {
+                case .wifi: return "Wi‑Fi(\(interface.name))"
+                case .wiredEthernet: return "有线网络(\(interface.name))"
+                default: return nil
+                }
+            }
+            let state = path.status == .satisfied ? "网络可用" : "网络不可用"
+            let attributes = [path.isExpensive ? "计费网络" : nil, path.isConstrained ? "低数据模式" : nil]
+                .compactMap { $0 }
+            let detail = ([state] + interfaces + attributes).joined(separator: " · ")
+            Task { @MainActor in self?.lanNetworkDetails = detail }
+        }
+        pathMonitor.start(queue: .global(qos: .utility))
         Task { [weak self, blobService] in
             await blobService.setProgressHandler { [weak self] in
                 await self?.refreshTransferSnapshot()
@@ -227,31 +286,20 @@ public final class SyncEngine: ObservableObject {
         return (try? JSONEncoder.protocolV2.encode(payload)).map(SyncCrypto.base64UrlEncode) ?? ""
     }
 
-    public func importPairingPayload(_ raw: String) -> String? {
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let qr = try await pairing.parseQRPayload(raw)
-                guard let port = NWEndpoint.Port(rawValue: UInt16(qr.port)) else { throw ProtocolV2Error.invalidRecord("port") }
-                let endpoint = NWEndpoint.hostPort(host: .name(qr.host, nil), port: port)
-                let device = NearbyLanDevice(
-                    deviceId: qr.targetDeviceId, deviceName: qr.host, platform: "unknown", spaceId: "",
-                    port: qr.port, isSameSpace: false, endpoint: endpoint, tlsSPKIPin: qr.targetTLSSPKISHA256
-                )
-                pendingJoinDevice = device
-                joinAttempt = .init(
-                    requestId: qr.requestId, targetDeviceId: device.deviceId, targetDeviceName: device.deviceName,
-                    comparisonCode: "------", state: "space_conflict",
-                    lastError: "二维码目标空间与本地关系未知，请明确选择“切换并加入”后继续"
-                )
-            } catch {
-                joinAttempt = .init(
-                    requestId: UUID().uuidString.lowercased(), targetDeviceId: "", targetDeviceName: "二维码设备",
-                    comparisonCode: "------", state: "failed", lastError: error.localizedDescription
-                )
-            }
-        }
-        return nil
+    public func importPairingPayload(_ raw: String) async throws {
+        let qr = try await pairing.parseQRPayload(raw)
+        guard let port = NWEndpoint.Port(rawValue: UInt16(qr.port)) else { throw ProtocolV2Error.invalidRecord("port") }
+        let endpoint = NWEndpoint.hostPort(host: .name(qr.host, nil), port: port)
+        let device = NearbyLanDevice(
+            deviceId: qr.targetDeviceId, deviceName: qr.host, platform: "unknown", spaceId: "",
+            port: qr.port, isSameSpace: false, endpoint: endpoint, tlsSPKIPin: qr.targetTLSSPKISHA256
+        )
+        pendingJoinDevice = device
+        joinAttempt = .init(
+            requestId: qr.requestId, targetDeviceId: device.deviceId, targetDeviceName: device.deviceName,
+            comparisonCode: "------", state: "space_conflict",
+            lastError: "二维码目标空间与本地关系未知；切换空间只清理旧同步路线，本地历史会完整保留"
+        )
     }
 
     public func start() {
@@ -279,6 +327,8 @@ public final class SyncEngine: ObservableObject {
         restoreIncomingPairingApproval()
         retryPendingPairingConfirmations()
         kickDispatch()
+        reconcileSourceIconRoutesForActiveEpoch()
+        kickSourceIconDispatch()
     }
 
     public func stop() {
@@ -288,12 +338,25 @@ public final class SyncEngine: ObservableObject {
         dispatchRetryTask?.cancel(); dispatchRetryTask = nil; dispatchRetryDeadline = nil
         applyAckRetryTask?.cancel(); applyAckRetryTask = nil; applyAckRetryDeadline = nil
         blobRouteRetryTask?.cancel(); blobRouteRetryTask = nil; blobRouteRetryDeadline = nil
+        sourceIconTask?.cancel(); sourceIconTask = nil
+        sourceIconRetryTask?.cancel(); sourceIconRetryTask = nil
     }
 
     public func reconnectNow() {
         reconnectDelayIndex = 0
         hubReconnectTask?.cancel(); hubReconnectTask = nil
         stop(); start()
+    }
+
+    public func reconnectAllLANPeers() {
+        for (peerId, route) in routes {
+            routeGeneration[peerId, default: 0] &+= 1
+            lanWebSocketClient.closePeer(peerId, resume: false)
+            lanClient.cancelOutstandingRequests(for: peerId)
+            try? db.requeueInflightDeliveries(targetScope: "peer:\(peerId)")
+            startLANSession(peerId: peerId, route: route)
+        }
+        refreshNearbyDevices()
     }
 
     public func refreshNearbyDevices() {
@@ -446,6 +509,11 @@ public final class SyncEngine: ObservableObject {
         retryPendingBlobRouteJobs()
         retryPendingPairingConfirmations()
         kickDispatch()
+        reconcileSourceIconRoutesForActiveEpoch()
+        kickSourceIconDispatch()
+        Task { [weak self] in
+            _ = try? await self?.resumePreparedKeyRotation(finalizeUnavailable: true)
+        }
     }
 
     private func retryPendingPairingConfirmations() {
@@ -563,6 +631,7 @@ public final class SyncEngine: ObservableObject {
                 }
                 startLANBackfill(peerId: peerId, route: route)
                 kickDispatch()
+                kickSourceIconDispatch()
             } catch {
                 guard routeGeneration[peerId, default: 0] == generation else { return }
                 Self.logger.error("LAN WSS 建连失败：\(error.localizedDescription, privacy: .public)")
@@ -995,6 +1064,9 @@ public final class SyncEngine: ObservableObject {
             }
             return await handlePairingRoute(path: path, request: request)
         }
+        if path == "/lan/v2/key-rotate" {
+            return await handleKeyRotationRequest(request)
+        }
         guard let peerId = request.head.headers.first(name: "X-Device-Id"),
               let peer = db.listSyncPeers().first(where: { $0.deviceId == peerId && $0.revokedAt == nil }),
               peer.authenticatedEpoch == activeKeyEpoch,
@@ -1052,13 +1124,172 @@ public final class SyncEngine: ObservableObject {
                 return (await lanBlobStore.handle(request)).authenticated(peerId: peerId)
             }
             if path.hasPrefix("/v2/assets/app-icon/") {
-                return .json(status: .notImplemented, body: ProtocolV2.protocolError(code: "contract_pending", message: "来源图标密文契约尚未冻结"))
+                return handleLANAppIcon(request: request, path: path).authenticated(peerId: peerId)
             }
             if path.hasPrefix("/v2/devices") || path.hasPrefix("/v2/events/records") || path == "/v2/events/clear" || path == "/v2/events/apply-acks" {
                 return .json(status: .badRequest, body: ProtocolV2.protocolError(code: "hub_only", message: "该接口仅由 Hub 提供"))
             }
             return .json(status: .notFound, body: ProtocolV2.protocolError(code: "route_not_found", message: "接口不存在"))
         }
+    }
+
+    private func handleLANAppIcon(request: LANHTTPRequest, path: String) -> LANHTTPResponse {
+        let hash = String(path.dropFirst("/v2/assets/app-icon/".count))
+        guard hash.count == 64, hash == hash.lowercased(), hash.utf8.allSatisfy({
+            ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
+        }) else {
+            return .json(status: .badRequest, body: ProtocolV2.protocolError(code: "invalid_icon_hash", message: "图标摘要无效"))
+        }
+        let relative = "app-icons/\(hash).png"
+        let destination = db.dataDir.appendingPathComponent(relative)
+        do {
+            switch request.head.method {
+            case .GET:
+                guard let plaintext = try? Data(contentsOf: destination), !plaintext.isEmpty,
+                      SyncCrypto.sha256Hex(plaintext) == hash else {
+                    return .json(status: .notFound, body: ProtocolV2.protocolError(code: "app_icon_not_found", message: "来源图标不存在"))
+                }
+                let envelope = try SyncCrypto.sealEnvelope(
+                    plaintext: plaintext, encKey: keys.encKey,
+                    aad: ProtocolV2.appIconAAD(spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, iconHash: hash),
+                    flags: 0
+                )
+                guard envelope.count <= 131_072 else { throw ProtocolV2Error.eventTooLarge }
+                return .init(
+                    status: .ok,
+                    headers: HTTPHeaders([("Content-Type", "application/octet-stream")]),
+                    body: envelope
+                )
+            case .PUT:
+                guard request.head.headers.first(name: "Content-Type")?.lowercased().hasPrefix("application/octet-stream") == true,
+                      (1...131_072).contains(request.body.count) else {
+                    throw ProtocolV2Error.invalidRecord("app_icon_body")
+                }
+                let opened = try SyncCrypto.openEnvelope(
+                    envelope: request.body, encKey: keys.encKey,
+                    aadBuilder: { ProtocolV2.appIconAAD(
+                        spaceId: self.activeSpaceId, keyEpoch: self.activeKeyEpoch,
+                        iconHash: hash, flags: $0
+                    ) }
+                )
+                guard opened.1 == 0, !opened.0.isEmpty, SyncCrypto.sha256Hex(opened.0) == hash else {
+                    throw ProtocolV2Error.invalidRecord("app_icon_envelope")
+                }
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    guard let existing = try? Data(contentsOf: destination), SyncCrypto.sha256Hex(existing) == hash else {
+                        throw ProtocolV2Error.invalidRecord("app_icon_cache_conflict")
+                    }
+                } else {
+                    let partial = destination.appendingPathExtension("\(UUID().uuidString).partial")
+                    try opened.0.write(to: partial, options: [.atomic])
+                    try FileManager.default.moveItem(at: partial, to: destination)
+                }
+                db.completeSourceIconDownloads(hash: hash, keyEpoch: activeKeyEpoch, localFile: relative)
+                reconcileSourceIconRoutesForActiveEpoch()
+                return .init(status: .noContent)
+            default:
+                return .json(status: .methodNotAllowed, body: ProtocolV2.protocolError(code: "method_not_allowed", message: "仅支持 PUT/GET"))
+            }
+        } catch {
+            return .json(status: .badRequest, body: ProtocolV2.protocolError(code: "invalid_app_icon", message: error.localizedDescription))
+        }
+    }
+
+    private func handleKeyRotationRequest(_ request: LANHTTPRequest) async -> LANHTTPResponse {
+        guard request.head.method == .POST else {
+            return .json(status: .methodNotAllowed, body: ProtocolV2.protocolError(code: "method_not_allowed", message: "仅支持 POST"))
+        }
+        do {
+            let value = try JSONDecoder.protocolV2.decode(KeyRotateRequest.self, from: request.body)
+            let peerId = request.head.headers.first(name: "X-Device-Id") ?? ""
+            let valueChecked = try value.validated(authenticatedDeviceId: peerId, authenticatedSpaceId: activeSpaceId)
+            guard request.head.headers.first(name: "X-Key-Epoch") == String(value.fromKeyEpoch),
+                  let peer = db.listSyncPeers().first(where: { $0.deviceId == peerId && $0.revokedAt == nil }),
+                  (peer.authenticatedEpoch == value.fromKeyEpoch || peer.authenticatedEpoch == value.toKeyEpoch),
+                  request.tlsPeerPin == peer.tlsSPKISHA256,
+                  let oldGroupKey = SyncCrypto.loadGroupKey(spaceId: value.spaceId, keyEpoch: value.fromKeyEpoch) else {
+                throw ProtocolV2Error.authenticationFailed
+            }
+            let oldKeys = try SyncCrypto.deriveKeys(
+                groupKey: oldGroupKey, spaceId: value.spaceId, keyEpoch: value.fromKeyEpoch
+            )
+            let auth = LANRequestAuthenticator(
+                deviceId: peerId, spaceId: value.spaceId,
+                keyEpoch: value.fromKeyEpoch, key: oldKeys.lanAuthKey
+            )
+            guard auth.validate(method: .POST, pathAndQuery: request.head.uri, headers: request.head.headers),
+                  let envelope = SyncCrypto.strictBase64UrlDecode(value.encryptedPayload) else {
+                throw ProtocolV2Error.authenticationFailed
+            }
+            let opened = try SyncCrypto.openEnvelope(
+                envelope: envelope, encKey: oldKeys.encKey,
+                aadBuilder: { ProtocolV2.keyRotateAAD(
+                    spaceId: value.spaceId, fromKeyEpoch: value.fromKeyEpoch,
+                    toKeyEpoch: value.toKeyEpoch, rotationId: value.rotationId,
+                    senderDeviceId: value.senderDeviceId, createdAt: value.createdAt, flags: $0
+                ) }
+            )
+            guard opened.1 == 0 else { throw ProtocolV2Error.invalidRecord("key_rotate_flags") }
+            let payload = try JSONDecoder.protocolV2.decode(KeyRotatePayload.self, from: opened.0)
+            guard payload.spaceId == valueChecked.spaceId,
+                  payload.toKeyEpoch == valueChecked.toKeyEpoch,
+                  payload.rotatedByDeviceId == peerId,
+                  let groupKey = SyncCrypto.strictBase64UrlDecode(payload.groupKey), groupKey.count == 32,
+                  payload.hubToken.map({ !$0.isEmpty }) ?? true else {
+                throw ProtocolV2Error.invalidRecord("key_rotate_payload")
+            }
+            let newDerived = try SyncCrypto.deriveKeys(
+                groupKey: groupKey, spaceId: value.spaceId, keyEpoch: value.toKeyEpoch
+            )
+            try SyncCrypto.saveGroupKey(groupKey, spaceId: value.spaceId, keyEpoch: value.toKeyEpoch)
+            if let token = payload.hubToken {
+                try SyncCrypto.saveHubToken(token, spaceId: value.spaceId, keyEpoch: value.toKeyEpoch)
+            }
+            let replay = try db.commitKeyRotation(
+                rotationId: value.rotationId, requestSHA256: SyncCrypto.sha256Hex(request.body),
+                spaceId: value.spaceId, fromEpoch: value.fromKeyEpoch,
+                toEpoch: value.toKeyEpoch, senderDeviceId: peerId
+            )
+            installCommittedRotationInMemory(derivedKeys: newDerived, toEpoch: value.toKeyEpoch)
+            if let hubURL = payload.hubURL {
+                try persistRotationHubURLBeforeResponse(hubURL)
+            }
+            let response = try JSONEncoder.protocolV2.encode(KeyRotateResponse(
+                status: replay ? "already_committed" : "committed", toKeyEpoch: value.toKeyEpoch
+            ))
+            return LANHTTPResponse(
+                status: .ok,
+                headers: HTTPHeaders([("Content-Type", "application/json")]),
+                body: response,
+                afterSend: { [weak self] in
+                    Task { @MainActor in
+                        self?.restartTransportsAfterRotation()
+                    }
+                }
+            ).authenticated(peerId: peerId)
+        } catch let error as DatabaseWriteError {
+            return .json(status: .conflict, body: ProtocolV2.protocolError(code: "key_epoch_conflict", message: String(describing: error)))
+        } catch {
+            let status: HTTPResponseStatus = error is ProtocolV2Error ? .badRequest : .conflict
+            return .json(status: status, body: ProtocolV2.protocolError(code: "invalid_key_rotation", message: error.localizedDescription))
+        }
+    }
+
+    private func installCommittedRotationInMemory(derivedKeys: DerivedKeys, toEpoch: Int) {
+        activeKeyEpoch = toEpoch
+        keys = derivedKeys
+        reconcileSourceIconRoutesForActiveEpoch()
+    }
+
+    private func persistRotationHubURLBeforeResponse(_ hubURL: String) throws {
+        var settings = db.loadSettings()
+        settings.hubUrl = hubURL
+        try db.saveSettingsChecked(settings)
+        onRotationHubURLReceived?(hubURL)
+    }
+
+    private func restartTransportsAfterRotation() {
+        applySettings()
     }
 
     private func handlePairingRoute(path: String, request: LANHTTPRequest) async -> LANHTTPResponse {
@@ -1253,6 +1484,7 @@ public final class SyncEngine: ObservableObject {
             route: route, status: status, committedAt: Database.timestamp(Date()), hubSeq: hubSeq,
             peerDeviceId: peerId
         )
+        if item?.sourceAppIconHash != nil { kickSourceIconDispatch() }
         _ = aad // 保留显式构造，便于审计 flags 与 openEnvelope 的 builder 一致。
         return (ack, item)
     }
@@ -1260,6 +1492,7 @@ public final class SyncEngine: ObservableObject {
     public func enqueueItemSync(_ item: ClipboardItem) {
         retryPendingBlobRouteJobs()
         kickDispatch()
+        kickSourceIconDispatch()
     }
 
     public func kickDispatch() {
@@ -1473,6 +1706,7 @@ public final class SyncEngine: ObservableObject {
                 try? await self.flushApplyAcks(client: client)
             }
             resumePendingBlobPreparation(); kickDispatch()
+            reconcileSourceIconRoutesForActiveEpoch(); kickSourceIconDispatch()
         case .event(let seq, let record):
             bufferedHubEvents[seq] = record
             startBackfill(target: max(hubLatestSeq, seq), generation: generation)
@@ -1622,28 +1856,382 @@ public final class SyncEngine: ObservableObject {
         beginJoin(device, requestId: UUID().uuidString.lowercased(), replaceExistingSpace: false)
     }
 
-    /// 先把新秘密写入独立 Keychain scope，但不切换活动 epoch；缺少跨端分发契约时不会把授权设备锁在空间外。
-    public func prepareKeyRotation() throws -> KeyRotationPlan {
+    public func prepareKeyRotation() async throws -> KeyRotationPlan {
+        if db.preparedOutgoingKeyRotation(spaceId: activeSpaceId) != nil {
+            return try await resumePreparedKeyRotation(finalizeUnavailable: true)
+        }
+        let fromEpoch = activeKeyEpoch
         let nextEpoch = activeKeyEpoch + 1
         let nextGroupKey = SyncCrypto.generateGroupKey()
-        let nextToken = SyncCrypto.base64UrlEncode(SyncCrypto.generateGroupKey())
+        let settings = settingsProvider()
+        let rotatesHubToken = settings.cloudEnabled && !settings.hubUrl.isEmpty
+        let nextToken = rotatesHubToken ? SyncCrypto.base64UrlEncode(SyncCrypto.generateGroupKey()) : nil
+        let rotationId = SyncCrypto.uuidV7()
+        let createdAt = Database.timestamp(Date())
+        let payload = KeyRotatePayload(
+            spaceId: activeSpaceId, toKeyEpoch: nextEpoch,
+            groupKey: SyncCrypto.base64UrlEncode(nextGroupKey),
+            hubURL: settings.hubUrl.isEmpty ? nil : settings.hubUrl,
+            hubToken: nextToken, rotatedByDeviceId: deviceId
+        )
+        let plaintext = try JSONEncoder.protocolV2.encode(payload)
+        let envelope = try SyncCrypto.sealEnvelope(
+            plaintext: plaintext, encKey: keys.encKey,
+            aad: ProtocolV2.keyRotateAAD(
+                spaceId: activeSpaceId, fromKeyEpoch: fromEpoch, toKeyEpoch: nextEpoch,
+                rotationId: rotationId, senderDeviceId: deviceId, createdAt: createdAt
+            ), flags: 0
+        )
+        let request = KeyRotateRequest(
+            protocolVersion: 2, cryptoProfile: 1, spaceId: activeSpaceId,
+            fromKeyEpoch: fromEpoch, toKeyEpoch: nextEpoch, senderDeviceId: deviceId,
+            rotationId: rotationId, createdAt: createdAt,
+            encryptedPayload: SyncCrypto.base64UrlEncode(envelope)
+        )
+        let body = try JSONEncoder.protocolV2.encode(request)
+        let peers = db.listSyncPeers().filter { $0.revokedAt == nil && $0.authenticatedEpoch == fromEpoch }
+        // 新槽先写入但不激活；随后持久化唯一请求体与目标快照，任何重试都复用这些字节。
         try SyncCrypto.saveGroupKey(nextGroupKey, spaceId: activeSpaceId, keyEpoch: nextEpoch)
-        try SyncCrypto.saveHubToken(nextToken, spaceId: activeSpaceId, keyEpoch: nextEpoch)
+        if let nextToken { try SyncCrypto.saveHubToken(nextToken, spaceId: activeSpaceId, keyEpoch: nextEpoch) }
+        try db.prepareOutgoingKeyRotation(
+            rotationId: rotationId, requestBody: body, requestSHA256: SyncCrypto.sha256Hex(body),
+            spaceId: activeSpaceId, fromEpoch: fromEpoch, toEpoch: nextEpoch,
+            hubTokenRotated: rotatesHubToken, targets: peers
+        )
+        return try await resumePreparedKeyRotation(finalizeUnavailable: true)
+    }
+
+    /// 恢复并完成唯一的 prepared 轮换。只有 pending 目标会发送；已提交对端收到完全相同请求并幂等确认。
+    private func resumePreparedKeyRotation(finalizeUnavailable: Bool) async throws -> KeyRotationPlan {
+        guard !rotationInFlight else { throw ProtocolV2Error.invalidRecord("key_rotation_in_progress") }
+        guard let stored = db.preparedOutgoingKeyRotation(spaceId: activeSpaceId) else {
+            throw ProtocolV2Error.invalidRecord("key_rotation_not_prepared")
+        }
+        guard stored.fromEpoch == activeKeyEpoch,
+              SyncCrypto.sha256Hex(stored.requestBody) == stored.requestSHA256,
+              let oldGroupKey = SyncCrypto.loadGroupKey(spaceId: stored.spaceId, keyEpoch: stored.fromEpoch),
+              let nextGroupKey = SyncCrypto.loadGroupKey(spaceId: stored.spaceId, keyEpoch: stored.toEpoch) else {
+            throw ProtocolV2Error.invalidRecord("key_rotation_recovery")
+        }
+        rotationInFlight = true
+        defer { rotationInFlight = false }
+        let oldKeys = try SyncCrypto.deriveKeys(
+            groupKey: oldGroupKey, spaceId: stored.spaceId, keyEpoch: stored.fromEpoch
+        )
+        let authenticator = LANRequestAuthenticator(
+            deviceId: deviceId, spaceId: stored.spaceId,
+            keyEpoch: stored.fromEpoch, key: oldKeys.lanAuthKey
+        )
+        let peers = Dictionary(uniqueKeysWithValues: db.listSyncPeers().map { ($0.deviceId, $0) })
+        for target in stored.targets where target.state == "pending" {
+            guard let peer = peers[target.deviceId], peer.revokedAt == nil,
+                  let route = routes[target.deviceId], let pin = route.tlsSPKIPin,
+                  pin == peer.tlsSPKISHA256 else {
+                if finalizeUnavailable {
+                    db.updateOutgoingKeyRotationTarget(
+                        rotationId: stored.rotationId, deviceId: target.deviceId,
+                        delivered: false, error: "设备不在线或已撤销，必须重新配对"
+                    )
+                }
+                continue
+            }
+            var delivered = false
+            var attempt = target.attempts
+            while !delivered && attempt < 2 {
+                do {
+                    var headers = authenticator.headers(method: .POST, pathAndQuery: "/lan/v2/key-rotate")
+                    headers.replaceOrAdd(name: "Content-Type", value: "application/json")
+                    let response = try await lanClient.request(
+                        endpoint: route.endpoint, pinnedSPKI: pin, method: .POST,
+                        pathAndQuery: "/lan/v2/key-rotate", headers: headers,
+                        body: stored.requestBody, dialKey: target.deviceId
+                    )
+                    guard response.status == .ok else { throw ProtocolV2Error.invalidRecord("key_rotate_response") }
+                    let decoded = try JSONDecoder.protocolV2.decode(KeyRotateResponse.self, from: response.body)
+                    guard decoded.protocolVersion == 2, decoded.toKeyEpoch == stored.toEpoch,
+                          decoded.status == "committed" || decoded.status == "already_committed" else {
+                        throw ProtocolV2Error.invalidRecord("key_rotate_response")
+                    }
+                    db.updateOutgoingKeyRotationTarget(
+                        rotationId: stored.rotationId, deviceId: target.deviceId, delivered: true
+                    )
+                    delivered = true
+                } catch {
+                    attempt += 1
+                    db.updateOutgoingKeyRotationTarget(
+                        rotationId: stored.rotationId, deviceId: target.deviceId,
+                        delivered: false, terminalFailure: attempt >= 2,
+                        error: error.localizedDescription
+                    )
+                }
+            }
+        }
+        guard let finalized = db.preparedOutgoingKeyRotation(spaceId: activeSpaceId),
+              finalized.targets.allSatisfy({ $0.state != "pending" }) else {
+            throw ProtocolV2Error.invalidRecord("key_rotation_waiting_for_routes")
+        }
+        let nextDerived = try SyncCrypto.deriveKeys(
+            groupKey: nextGroupKey, spaceId: finalized.spaceId, keyEpoch: finalized.toEpoch
+        )
+        _ = try db.commitKeyRotation(
+            rotationId: finalized.rotationId, requestSHA256: finalized.requestSHA256,
+            spaceId: finalized.spaceId, fromEpoch: finalized.fromEpoch, toEpoch: finalized.toEpoch,
+            senderDeviceId: deviceId, activatePreparedOutgoing: true
+        )
+        installCommittedRotationInMemory(derivedKeys: nextDerived, toEpoch: finalized.toEpoch)
+        applySettings()
         return .init(
-            spaceId: activeSpaceId, fromEpoch: activeKeyEpoch, toEpoch: nextEpoch,
-            pendingContract: "授权设备新密钥分发 wire format 尚未冻结，未激活新 epoch"
+            spaceId: finalized.spaceId, fromEpoch: finalized.fromEpoch, toEpoch: finalized.toEpoch,
+            deliveredDeviceNames: finalized.targets.filter { $0.state == "delivered" }.map(\.deviceName),
+            missedDeviceNames: finalized.targets.filter { $0.state == "failed" }.map(\.deviceName),
+            hubTokenRotated: finalized.hubTokenRotated
         )
     }
 
     public func hubDevices() async throws -> Data { guard let hub else { throw HubClientError.disconnected }; return try await hub.devices() }
+    public func hubDeviceSnapshot() async throws -> HubDevicesResponse { guard let hub else { throw HubClientError.disconnected }; return try await hub.deviceSnapshot() }
     public func hubRecords(before: Int64?, limit: Int = 30) async throws -> Data { guard let hub else { throw HubClientError.disconnected }; return try await hub.records(before: before, limit: limit) }
+    public func hubRecordSnapshot(before: Int64?, limit: Int = 30) async throws -> HubRecordsResponse { guard let hub else { throw HubClientError.disconnected }; return try await hub.recordSnapshot(before: before, limit: limit) }
     public func deleteHubRecord(_ sequence: Int64) async throws { guard let hub else { throw HubClientError.disconnected }; try await hub.deleteRecord(sequence: sequence) }
     public func clearHubRecords(through sequence: Int64, deleteBlobs: Bool) async throws -> Data { guard let hub else { throw HubClientError.disconnected }; return try await hub.clearRecords(through: sequence, deleteBlobs: deleteBlobs) }
-    public func hubHealth() async throws -> HubHealth { guard let hub else { throw HubClientError.disconnected }; return try await hub.health() }
+    public func hubHealth() async throws -> HubHealth {
+        let probe = try makeHubProbeClient()
+        return try await probe.health()
+    }
+
+    public func testHubCredentials() async throws -> HubCredentialCheckResult {
+        let probe = try makeHubProbeClient()
+        let health = try await probe.health()
+        do {
+            let devices = try await probe.deviceSnapshot()
+            return .init(health: health, devices: devices)
+        } catch HubClientError.http(let status, let code) {
+            switch (status, code) {
+            case (401, _), (_, "invalid_hub_token"): throw HubCredentialCheckError.invalidToken
+            case (_, "space_mismatch"): throw HubCredentialCheckError.spaceMismatch
+            case (_, "key_epoch_mismatch"): throw HubCredentialCheckError.keyEpochMismatch
+            case (_, "invalid_hub_identity"): throw HubCredentialCheckError.invalidIdentity
+            case (_, "device_revoked"): throw HubCredentialCheckError.deviceRevoked
+            case (404, _), (405, _): throw HubCredentialCheckError.authenticatedEndpointUnavailable
+            case (403, _): throw HubCredentialCheckError.forbidden(code)
+            default: throw HubClientError.http(status, code)
+            }
+        }
+    }
+
+    private func makeHubProbeClient() throws -> HubClient {
+        let settings = settingsProvider()
+        guard let url = URL(string: settings.hubUrl), !currentHubToken().isEmpty else {
+            throw HubClientError.disconnected
+        }
+        return try HubClient(
+            baseURL: url, deviceId: deviceId, spaceId: activeSpaceId,
+            keyEpoch: activeKeyEpoch, token: currentHubToken()
+        )
+    }
+
+    public func clearRegenerableCaches() async -> StorageBreakdown {
+        sourceIconMaintenance = true
+        let running = sourceIconTask
+        sourceIconTask?.cancel()
+        if let running { await running.value }
+        sourceIconTask = nil
+        let database = db
+        let result = await Task.detached(priority: .utility) {
+            database.clearRegenerableCaches()
+        }.value
+        reconcileSourceIconRoutesForActiveEpoch()
+        sourceIconMaintenance = false
+        kickSourceIconDispatch()
+        return result
+    }
 
     public func queueSourceIcon(hash: String, localFile: String?, download: Bool) throws {
-        try db.queueSourceIcon(hash: hash, localFile: localFile, download: download)
-        throw ProtocolV2Error.pendingContract("来源图标密文 AAD 与 HTTP body")
+        let scopes = download ? availableSourceIconDownloadScopes() : sourceIconUploadTargetScopes()
+        if scopes.isEmpty {
+            try db.queueSourceIconRoute(
+                hash: hash, localFile: localFile, keyEpoch: activeKeyEpoch,
+                targetScope: "unrouted", direction: download ? "download" : "upload"
+            )
+        } else {
+            for scope in scopes {
+                try db.queueSourceIconRoute(
+                    hash: hash, localFile: localFile, keyEpoch: activeKeyEpoch,
+                    targetScope: scope, direction: download ? "download" : "upload"
+                )
+            }
+        }
+        kickSourceIconDispatch()
+    }
+
+    private func sourceIconUploadTargetScopes() -> [String] {
+        var scopes: [String] = []
+        let settings = settingsProvider()
+        if settings.cloudEnabled, !settings.hubUrl.isEmpty { scopes.append("hub") }
+        scopes.append(contentsOf: db.listSyncPeers().filter { $0.revokedAt == nil }.map { "peer:\($0.deviceId)" })
+        return Array(Set(scopes)).sorted()
+    }
+
+    private func availableSourceIconDownloadScopes() -> [String] {
+        var scopes = routes.keys.map { "peer:\($0)" }
+        if hub != nil { scopes.append("hub") }
+        return Array(Set(scopes)).sorted()
+    }
+
+    private func reconcileSourceIconRoutesForActiveEpoch() {
+        db.reconcileSourceIconRoutes(
+            keyEpoch: activeKeyEpoch,
+            uploadTargetScopes: sourceIconUploadTargetScopes(),
+            downloadSourceScopes: availableSourceIconDownloadScopes()
+        )
+    }
+
+    private func kickSourceIconDispatch() {
+        guard settingsProvider().syncEnabled, !sourceIconMaintenance, sourceIconTask == nil else { return }
+        sourceIconTask = Task { [weak self] in
+            guard let self else { return }
+            await self.processSourceIcons()
+            self.sourceIconTask = nil
+            self.scheduleSourceIconRetry()
+            if !self.db.pendingSourceIconRoutes(keyEpoch: self.activeKeyEpoch, limit: 1).isEmpty {
+                self.kickSourceIconDispatch()
+            }
+        }
+    }
+
+    private func processSourceIcons() async {
+        for job in db.pendingSourceIconRoutes(keyEpoch: activeKeyEpoch) where !Task.isCancelled {
+            do {
+                if job.targetScope == "unrouted" {
+                    let scopes = job.direction == "download"
+                        ? availableSourceIconDownloadScopes() : sourceIconUploadTargetScopes()
+                    guard !scopes.isEmpty else { throw HubClientError.disconnected }
+                    try db.expandUnroutedSourceIcon(job, targetScopes: scopes)
+                } else if job.direction == "download" {
+                    try await downloadSourceIcon(job)
+                } else {
+                    try await uploadSourceIcon(job)
+                }
+            } catch {
+                db.updateSourceIconRoute(
+                    job, state: "failed", error: error.localizedDescription,
+                    retryAfter: backoff(for: job.attempts)
+                )
+            }
+        }
+    }
+
+    private func scheduleSourceIconRetry() {
+        guard settingsProvider().syncEnabled,
+              let deadline = db.nextSourceIconRetryDate(keyEpoch: activeKeyEpoch) else {
+            sourceIconRetryTask?.cancel(); sourceIconRetryTask = nil; return
+        }
+        sourceIconRetryTask?.cancel()
+        sourceIconRetryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(max(0.1, deadline.timeIntervalSinceNow))) }
+            catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.sourceIconRetryTask = nil
+            self.kickSourceIconDispatch()
+        }
+    }
+
+    private func uploadSourceIcon(_ job: PendingSourceIconRoute) async throws {
+        let relative = job.localFile ?? "app-icons/\(job.iconHash).png"
+        let source = db.dataDir.appendingPathComponent(relative)
+        let plaintext = try Data(contentsOf: source)
+        guard !plaintext.isEmpty, SyncCrypto.sha256Hex(plaintext) == job.iconHash else {
+            throw ProtocolV2Error.invalidRecord("app_icon_plaintext")
+        }
+        let envelope = try SyncCrypto.sealEnvelope(
+            plaintext: plaintext, encKey: keys.encKey,
+            aad: ProtocolV2.appIconAAD(
+                spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, iconHash: job.iconHash
+            ), flags: 0
+        )
+        guard envelope.count <= 131_072 else { throw ProtocolV2Error.eventTooLarge }
+        if job.targetScope == "hub" {
+            guard let hub else { throw HubClientError.disconnected }
+            try await hub.putAppIcon(hash: job.iconHash, envelope: envelope)
+        } else if job.targetScope.hasPrefix("peer:") {
+            let peerId = String(job.targetScope.dropFirst("peer:".count))
+            guard let route = routes[peerId], let pin = route.tlsSPKIPin else { throw HubClientError.disconnected }
+            let path = "/v2/assets/app-icon/\(job.iconHash)"
+            let auth = LANRequestAuthenticator(
+                deviceId: deviceId, spaceId: activeSpaceId,
+                keyEpoch: activeKeyEpoch, key: keys.lanAuthKey
+            )
+            var headers = auth.headers(method: .PUT, pathAndQuery: path)
+            headers.replaceOrAdd(name: "Content-Type", value: "application/octet-stream")
+            let response = try await lanClient.request(
+                endpoint: route.endpoint, pinnedSPKI: pin, method: .PUT,
+                pathAndQuery: path, headers: headers, body: envelope, dialKey: peerId
+            )
+            guard (200..<300).contains(response.status.code) else {
+                throw ProtocolV2Error.invalidRecord("app_icon_put")
+            }
+        } else {
+            throw ProtocolV2Error.invalidRecord("app_icon_target")
+        }
+        db.updateSourceIconRoute(job, state: "completed", localFile: relative)
+    }
+
+    private func downloadSourceIcon(_ job: PendingSourceIconRoute) async throws {
+        let relative = "app-icons/\(job.iconHash).png"
+        let destination = db.dataDir.appendingPathComponent(relative)
+        if let existing = try? Data(contentsOf: destination), SyncCrypto.sha256Hex(existing) == job.iconHash {
+            db.updateSourceIconRoute(job, state: "completed", localFile: relative)
+            return
+        }
+        let envelope: Data
+        if job.targetScope == "hub" {
+            guard let hub else { throw HubClientError.disconnected }
+            envelope = try await hub.getAppIcon(hash: job.iconHash)
+        } else if job.targetScope.hasPrefix("peer:") {
+            let peerId = String(job.targetScope.dropFirst("peer:".count))
+            guard let route = routes[peerId], let pin = route.tlsSPKIPin else { throw HubClientError.disconnected }
+            let path = "/v2/assets/app-icon/\(job.iconHash)"
+            let auth = LANRequestAuthenticator(
+                deviceId: deviceId, spaceId: activeSpaceId,
+                keyEpoch: activeKeyEpoch, key: keys.lanAuthKey
+            )
+            let response = try await lanClient.request(
+                endpoint: route.endpoint, pinnedSPKI: pin, method: .GET,
+                pathAndQuery: path, headers: auth.headers(method: .GET, pathAndQuery: path),
+                dialKey: peerId
+            )
+            guard response.status == .ok,
+                  response.headers.first(name: "Content-Type")?.lowercased().hasPrefix("application/octet-stream") == true else {
+                throw ProtocolV2Error.invalidRecord("app_icon_get")
+            }
+            envelope = response.body
+        } else {
+            throw ProtocolV2Error.invalidRecord("app_icon_target")
+        }
+        guard (1...131_072).contains(envelope.count) else {
+            throw HubClientError.disconnected
+        }
+        let opened = try SyncCrypto.openEnvelope(
+            envelope: envelope, encKey: keys.encKey,
+            aadBuilder: { ProtocolV2.appIconAAD(
+                spaceId: self.activeSpaceId, keyEpoch: self.activeKeyEpoch,
+                iconHash: job.iconHash, flags: $0
+            ) }
+        )
+        guard opened.1 == 0, !opened.0.isEmpty, SyncCrypto.sha256Hex(opened.0) == job.iconHash else {
+            throw ProtocolV2Error.invalidRecord("app_icon_envelope")
+        }
+        if FileManager.default.fileExists(atPath: destination.path) {
+            guard let existing = try? Data(contentsOf: destination), SyncCrypto.sha256Hex(existing) == job.iconHash else {
+                throw ProtocolV2Error.invalidRecord("app_icon_cache_conflict")
+            }
+        } else {
+            let partial = destination.appendingPathExtension("\(UUID().uuidString).partial")
+            try opened.0.write(to: partial, options: [.atomic])
+            try FileManager.default.moveItem(at: partial, to: destination)
+        }
+        db.completeSourceIconDownloads(hash: job.iconHash, keyEpoch: job.keyEpoch, localFile: relative)
+        reconcileSourceIconRoutesForActiveEpoch()
     }
 
     /// 本地采集先进入业务表；媒体在 Lane 3 从不可变快照完成至少一条可用路线后，

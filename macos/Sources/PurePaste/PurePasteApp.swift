@@ -10,7 +10,10 @@ final class PurePasteAppDelegate: NSObject, NSApplicationDelegate {
             let vm = try AppViewModel()
             self.viewModel = vm
             NSApp.setActivationPolicy(vm.settings.dockIcon ? .regular : .accessory)
-            vm.panelController.setupPanel(rootView: DockView(vm: vm))
+            vm.panelController.setupPanel(rootView: DockView(vm: vm), initialHeight: vm.settings.windowHeight)
+            if !vm.settings.onboardingCompleted {
+                vm.panelController.openOnboardingWindow(rootView: OnboardingView(vm: vm))
+            }
         } catch {
             let alert = NSAlert()
             alert.messageText = "PurePaste 启动失败"

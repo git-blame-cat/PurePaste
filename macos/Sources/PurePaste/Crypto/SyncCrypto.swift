@@ -714,6 +714,17 @@ public enum SyncCrypto {
         return Data(base64Encoded: base64)
     }
 
+    /// 协议字段使用的规范 Base64URL：只接受 URL 字母表且禁止 `=` 填充与宽松 Base64 字符。
+    public static func strictBase64UrlDecode(_ value: String) -> Data? {
+        guard !value.isEmpty, !value.contains("="), !value.contains("+"), !value.contains("/"),
+              value.utf8.allSatisfy({ byte in
+                  (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+                      || (byte >= 48 && byte <= 57) || byte == 45 || byte == 95
+              }), value.count % 4 != 1,
+              let decoded = base64UrlDecode(value), base64UrlEncode(decoded) == value else { return nil }
+        return decoded
+    }
+
     private static func randomData(count: Int) -> Data {
         var bytes = [UInt8](repeating: 0, count: count)
         precondition(SecRandomCopyBytes(kSecRandomDefault, count, &bytes) == errSecSuccess)

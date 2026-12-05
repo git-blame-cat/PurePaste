@@ -188,6 +188,70 @@ public struct HubHealth: Codable, Sendable {
     }
 }
 
+public struct HubDeviceSnapshot: Codable, Sendable, Identifiable, Hashable {
+    public var id: String { deviceId }
+    public let deviceId: String
+    public let deviceName: String
+    public let platform: String
+    public let appVersion: String
+    public let online: Bool
+    public let current: Bool
+    public let lastSeenAt: String?
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"; case deviceName = "device_name"; case platform
+        case appVersion = "app_version"; case online, current; case lastSeenAt = "last_seen_at"
+    }
+}
+
+public struct HubStatusSnapshot: Codable, Sendable {
+    public let usedBytes: Int64
+    public let maxBytes: Int64
+    public let eventCount: Int64
+    public let blobCount: Int64
+    public let oldestEventAt: String?
+    public let retentionDays: Int
+    enum CodingKeys: String, CodingKey {
+        case usedBytes = "used_bytes"; case maxBytes = "max_bytes"; case eventCount = "event_count"
+        case blobCount = "blob_count"; case oldestEventAt = "oldest_event_at"; case retentionDays = "retention_days"
+    }
+}
+
+public struct HubDevicesResponse: Codable, Sendable {
+    public let protocolVersion: Int
+    public let devices: [HubDeviceSnapshot]
+    public let hubStatus: HubStatusSnapshot
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version"; case devices; case hubStatus = "hub_status"
+    }
+}
+
+public struct HubRecordSnapshot: Codable, Sendable, Identifiable, Hashable {
+    public var id: Int64 { sequence }
+    public let sequence: Int64
+    public let syncKey: String
+    public let opType: String
+    public let deviceId: String
+    public let keyEpoch: Int
+    public let envelope: String
+    public let createdAt: String
+    enum CodingKeys: String, CodingKey {
+        case sequence = "seq"; case syncKey = "sync_key"; case opType = "op_type"
+        case deviceId = "device_id"; case keyEpoch = "key_epoch"; case envelope; case createdAt = "created_at"
+    }
+}
+
+public struct HubRecordsResponse: Codable, Sendable {
+    public let protocolVersion: Int
+    public let records: [HubRecordSnapshot]
+    public let nextBeforeSequence: Int64?
+    public let hasMore: Bool
+    public let total: Int64
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version"; case records
+        case nextBeforeSequence = "next_before_seq"; case hasMore = "has_more"; case total
+    }
+}
+
 public enum HubClientError: LocalizedError {
     case insecureURL
     case invalidResponse
@@ -315,6 +379,24 @@ public actor HubClient {
 
     public func devices() async throws -> Data { try await request(path: "/v2/devices", method: "GET") }
 
+    public func deviceSnapshot() async throws -> HubDevicesResponse {
+        let value = try JSONDecoder.protocolV2.decode(HubDevicesResponse.self, from: try await devices())
+        let ids = value.devices.map(\.deviceId)
+        guard value.protocolVersion == 2,
+              value.hubStatus.usedBytes >= 0, value.hubStatus.maxBytes >= 0,
+              value.hubStatus.eventCount >= 0, value.hubStatus.blobCount >= 0,
+              value.hubStatus.retentionDays >= 0,
+              value.hubStatus.oldestEventAt.map({ Database.parseTimestamp($0) != nil }) ?? true,
+              Set(ids).count == ids.count,
+              value.devices.allSatisfy({ device in
+                  device.deviceId == device.deviceId.lowercased()
+                      && UUID(uuidString: device.deviceId) != nil
+                      && !device.deviceName.isEmpty && !device.platform.isEmpty
+                      && (device.lastSeenAt.map({ Database.parseTimestamp($0) != nil }) ?? true)
+              }) else { throw ProtocolV2Error.unsupportedProtocol }
+        return value
+    }
+
     public func revokeDevice(_ id: String) async throws {
         _ = try await request(path: "/v2/devices/\(id)", method: "DELETE", acceptsNoContent: true)
     }
@@ -322,6 +404,12 @@ public actor HubClient {
     public func records(before: Int64?, limit: Int = 30) async throws -> Data {
         let query = before.map { "?before=\($0)&limit=\(max(1, min(limit, 100)))" } ?? "?limit=\(max(1, min(limit, 100)))"
         return try await request(path: "/v2/events/records\(query)", method: "GET")
+    }
+
+    public func recordSnapshot(before: Int64?, limit: Int = 30) async throws -> HubRecordsResponse {
+        let value = try JSONDecoder.protocolV2.decode(HubRecordsResponse.self, from: try await records(before: before, limit: limit))
+        guard value.protocolVersion == 2 else { throw ProtocolV2Error.unsupportedProtocol }
+        return value
     }
 
     public func deleteRecord(sequence: Int64) async throws {
@@ -340,6 +428,38 @@ public actor HubClient {
             path: "/v2/events/clear", method: "POST",
             body: JSONEncoder.protocolV2.encode(Body(throughSeq: sequence, confirmSpaceId: spaceId, deleteBlobs: deleteBlobs))
         )
+    }
+
+    public func putAppIcon(hash: String, envelope: Data) async throws {
+        guard (1...131_072).contains(envelope.count) else { throw HubClientError.invalidResponse }
+        _ = try await appIconRequest(hash: hash, method: "PUT", body: envelope)
+    }
+
+    public func getAppIcon(hash: String) async throws -> Data {
+        let (data, response) = try await appIconRequest(hash: hash, method: "GET", body: nil)
+        guard response.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("application/octet-stream") == true,
+              (1...131_072).contains(data.count) else { throw HubClientError.invalidResponse }
+        return data
+    }
+
+    private func appIconRequest(hash: String, method: String, body: Data?) async throws -> (Data, HTTPURLResponse) {
+        guard hash.count == 64, hash == hash.lowercased(), hash.utf8.allSatisfy({
+            ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
+        }), let url = URL(string: normalizedBasePath + "/v2/assets/app-icon/\(hash)", relativeTo: baseURL)?.absoluteURL,
+           url.scheme == "https" else { throw HubClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.httpBody = body
+        addAuthentication(to: &request)
+        if body != nil { request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type") }
+        let (data, response) = try await HubBinaryDownloadDelegate(maximumBytes: 131_072).run(request)
+        guard response.value(forHTTPHeaderField: "X-PurePaste-Protocol") == "2" else {
+            throw ProtocolV2Error.unsupportedProtocol
+        }
+        guard (200..<300).contains(response.statusCode) else {
+            throw HubClientError.http(response.statusCode, "app_icon_failed")
+        }
+        return (data, response)
     }
 
     public func rawRequest(path: String, method: String, body: Data? = nil, extraHeaders: [String: String] = [:]) async throws -> (Data, HTTPURLResponse) {

@@ -4,7 +4,7 @@ import ServiceManagement
 import SwiftUI
 
 /// 原生 NSPanel 浮窗控制器（1:1 对齐原 EcoPaste macOS 窗口行为）：
-/// - macOS 26+ 原生 NSGlassEffectView (cornerRadius = 26)；
+/// - 卡片滚动区保持原生实色表面，Glass 仅由 SwiftUI 顶栏/弹层按需使用；
 /// - 动态注册/注销「唤起剪贴板」与「打开偏好设置」双全局快捷键；
 /// - 面板本地键盘监控（支撑直接打字搜索、←/→/↑/↓/Enter/Space/Esc/⌘1~9 全套快捷键）；
 /// - SMAppService 真开机自启 + 辅助功能权限实时检测。
@@ -12,6 +12,7 @@ import SwiftUI
 public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var panel: NSPanel?
     private var settingsWindow: NSWindow?
+    private var onboardingWindow: NSWindow?
     private var statusItem: NSStatusItem?
     private var clipboardHotKeyRef: EventHotKeyRef?
     private var preferenceHotKeyRef: EventHotKeyRef?
@@ -25,14 +26,16 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public var onQuit: (() -> Void)?
     public var onWakeFromSleep: (() -> Void)?
     public var onPanelKeyDown: ((NSEvent) -> Bool)?
+    public var onModifierFlagsChanged: ((NSEvent.ModifierFlags) -> Void)?
     public var onPanelHidden: (() -> Void)?
+    public var onPanelHeightChanged: ((Double) -> Void)?
 
-    public func setupPanel<Content: View>(rootView: Content) {
+    public func setupPanel<Content: View>(rootView: Content, initialHeight: Double = 560) {
         let hosting = NSHostingView(rootView: rootView)
         hosting.autoresizingMask = [.width, .height]
 
         let p = NonActivatingClipboardPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 340),
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: min(680, max(260, initialHeight))),
             styleMask: [.nonactivatingPanel, .borderless, .resizable],
             backing: .buffered,
             defer: false
@@ -40,8 +43,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         p.isFloatingPanel = true
         p.level = .popUpMenu
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        p.isOpaque = false
-        p.backgroundColor = .clear
+        p.isOpaque = true
+        p.backgroundColor = .windowBackgroundColor
         p.hasShadow = true
         p.hidesOnDeactivate = false
         p.isMovableByWindowBackground = true
@@ -55,22 +58,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         container.layer?.masksToBounds = true
         hosting.frame = container.bounds
 
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: container.bounds)
-            glass.style = .regular
-            glass.cornerRadius = 26
-            glass.autoresizingMask = [.width, .height]
-            glass.contentView = hosting
-            container.addSubview(glass)
-        } else {
-            let vfx = NSVisualEffectView(frame: container.bounds)
-            vfx.material = .popover
-            vfx.blendingMode = .behindWindow
-            vfx.state = .active
-            vfx.autoresizingMask = [.width, .height]
-            container.addSubview(vfx)
-            container.addSubview(hosting)
-        }
+        container.addSubview(hosting)
 
         p.contentView = container
         self.panel = p
@@ -91,8 +79,12 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             }
         }
 
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
             guard let self, let panel = self.panel, panel.isVisible, panel.isKeyWindow else {
+                return event
+            }
+            if event.type == .flagsChanged {
+                self.onModifierFlagsChanged?(event.modifierFlags)
                 return event
             }
             if self.onPanelKeyDown?(event) == true {
@@ -163,6 +155,20 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Dock 顶边拖拽：底边固定，只改变顶边与高度。
+    public func resizePanelFromTop(translationY: CGFloat, startingHeight: CGFloat) {
+        guard let panel else { return }
+        let height = min(panel.maxSize.height, max(panel.minSize.height, startingHeight - translationY))
+        var frame = panel.frame
+        frame.size.height = height
+        panel.setFrame(frame, display: true)
+    }
+
+    public func finishPanelResize() {
+        guard let panel else { return }
+        onPanelHeightChanged?(Double(panel.frame.height))
+    }
+
     public func restorePasteTargetFocus() {
         panel?.resignKey()
         if let pid = pasteTargetPID,
@@ -177,7 +183,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
         guard let visible = screen?.visibleFrame else { return }
         let width = visible.width - 24
-        let height: CGFloat = max(340, panel.frame.height)
+        let height: CGFloat = min(visible.height - 24, max(panel.minSize.height, panel.frame.height))
         let x: CGFloat
         let y: CGFloat
         switch mode {
@@ -207,6 +213,25 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.settingsWindow = w
+    }
+
+    public func openOnboardingWindow<Content: View>(rootView: Content) {
+        if let existing = onboardingWindow { existing.makeKeyAndOrderFront(nil); return }
+        let hosting = NSHostingController(rootView: rootView)
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "欢迎使用 PurePaste"
+        window.styleMask = [.titled, .closable]
+        window.setContentSize(NSSize(width: 680, height: 500))
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        onboardingWindow = window
+    }
+
+    public func closeOnboardingWindow() {
+        onboardingWindow?.close()
+        onboardingWindow = nil
     }
 
     // MARK: - 动态全局热键注册（支持随时在设置页录制并立即生效）
