@@ -1,26 +1,81 @@
-name: Build Windows App
+name: Windows Release
 
 on:
   push:
     branches: [master]
-    paths: ["windows/**", "spec/**"]
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows-release.yml"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-windows:
+  package:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
-      - name: Publish single-file WPF exe
-        working-directory: windows
-        run: dotnet publish PurePaste.csproj -c Release -r win-x64 --self-contained true -o ../artifacts/windows
-      - uses: actions/upload-artifact@v4
+
+      - name: Publish single-file win-x64 executable
+        shell: pwsh
+        run: >-
+          dotnet publish windows/PurePaste.csproj
+          -c Release
+          -r win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -o artifacts/windows/publish
+
+      - name: Generate Windows checksum and update manifest
+        id: manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          [xml]$project = Get-Content windows/PurePaste.csproj
+          $version = [string]($project.Project.PropertyGroup.Version | Select-Object -First 1)
+          if ($version -notmatch '^\d+(\.\d+){1,3}$') {
+            throw "PurePaste.csproj 中的 Version 不是 WindowsUpdateClient 可解析的稳定版本号：$version"
+          }
+
+          $source = Get-Item artifacts/windows/publish/PurePaste.exe
+          New-Item -ItemType Directory -Force artifacts/windows/release | Out-Null
+          $fileName = "PurePaste-$version.exe"
+          $target = Join-Path artifacts/windows/release $fileName
+          Copy-Item $source.FullName $target
+
+          $sha256 = (Get-FileHash -Algorithm SHA256 $target).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$target.sha256", "$sha256  $fileName`n", [Text.UTF8Encoding]::new($false))
+          $downloadUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/v$version/$fileName"
+          $manifest = [ordered]@{
+            protocol_version = 2
+            windows = [ordered]@{
+              version = $version
+              download_url = $downloadUrl
+              sha256 = $sha256
+              notes_zh_cn = "PurePaste $version Windows 更新"
+              prerelease = $false
+            }
+          } | ConvertTo-Json -Depth 4
+          [IO.File]::WriteAllText("artifacts/windows/release/windows-update.json", "$manifest`n", [Text.UTF8Encoding]::new($false))
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: purepaste-windows-x64
-          path: artifacts/windows/PurePaste.exe
+          name: purepaste-windows-${{ steps.manifest.outputs.version }}-win-x64
+          path: |
+            artifacts/windows/release/PurePaste-*.exe
+            artifacts/windows/release/PurePaste-*.exe.sha256
+            artifacts/windows/release/windows-update.json
+          if-no-files-found: error

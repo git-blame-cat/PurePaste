@@ -1,22 +1,91 @@
-name: Build macOS App
+name: macOS Release
 
 on:
   push:
     branches: [master]
-    paths: ["macos/**", "spec/**"]
+    paths:
+      - "macos/**"
+      - ".github/workflows/macos-release.yml"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-macos:
-    runs-on: macos-latest
+  package:
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
-      - name: Build and package macOS DMG
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == "arm64" ]] || { echo "::error::macOS 发布必须在 Apple Silicon runner 上执行"; exit 1; }
+
+      - name: Build and package DMG
+        shell: bash
         run: bash macos/scripts/package_macos.sh
-      - uses: actions/upload-artifact@v4
+
+      - name: Generate macOS update manifest
+        id: manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmg_files=(artifacts/macos/PurePaste-*-arm64.dmg)
+          [[ ${#dmg_files[@]} -eq 1 ]] || { echo "::error::预期恰好生成一个 arm64 DMG，实际为 ${#dmg_files[@]} 个"; exit 1; }
+
+          dmg_path="${dmg_files[0]}"
+          dmg_name="$(basename "$dmg_path")"
+          version="${dmg_name#PurePaste-}"
+          version="${version%-arm64.dmg}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]] || { echo "::error::无法从 DMG 文件名解析合法版本号"; exit 1; }
+
+          sha256="$(shasum -a 256 "$dmg_path" | awk '{print $1}')"
+          size="$(stat -f '%z' "$dmg_path")"
+          printf '%s  %s\n' "$sha256" "$dmg_name" > "${dmg_path}.sha256"
+
+          export PUREPASTE_VERSION="$version"
+          export PUREPASTE_FILENAME="$dmg_name"
+          export PUREPASTE_SHA256="$sha256"
+          export PUREPASTE_SIZE="$size"
+          export PUREPASTE_DOWNLOAD_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/v${version}/${dmg_name}"
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          from pathlib import Path
+
+          manifest = {
+              "protocol_version": 2,
+              "version": os.environ["PUREPASTE_VERSION"],
+              "url": os.environ["PUREPASTE_DOWNLOAD_URL"],
+              "sha256": os.environ["PUREPASTE_SHA256"],
+              "size": int(os.environ["PUREPASTE_SIZE"]),
+              "arch": "arm64",
+              "channel": "stable",
+              "notes": f"PurePaste {os.environ['PUREPASTE_VERSION']} macOS 更新",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+          }
+          Path("artifacts/macos/macos-update.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: purepaste-macos-arm64
-          path: artifacts/macos/*.dmg
+          name: purepaste-macos-${{ steps.manifest.outputs.version }}-arm64
+          path: |
+            artifacts/macos/PurePaste-*-arm64.dmg
+            artifacts/macos/PurePaste-*-arm64.dmg.sha256
+            artifacts/macos/macos-update.json
+          if-no-files-found: error

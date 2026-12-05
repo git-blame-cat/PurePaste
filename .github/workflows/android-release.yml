@@ -1,28 +1,163 @@
-name: Build Android APK
+name: Android Release
 
 on:
   push:
     branches: [master]
-    paths: ["android/**", "spec/**"]
+    paths:
+      - "android/**"
+      - ".github/workflows/android-release.yml"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-android:
+  package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: "21"
           cache: gradle
-      - name: Build Android Release APK
-        working-directory: android
-        run: gradle assembleRelease
-      - uses: actions/upload-artifact@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android 36 SDK
+        shell: bash
+        run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
         with:
-          name: purepaste-android-arm64
-          path: android/app/build/outputs/apk/release/*.apk
+          gradle-version: "8.11.1"
+
+      - name: Build signed Release or Debug fallback APK
+        id: build
+        working-directory: android
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ ! -x ./gradlew ]]; then
+            echo "::notice::仓库未提交 Gradle Wrapper，CI 将临时生成 Gradle 8.11.1 Wrapper"
+            gradle wrapper --gradle-version 8.11.1
+            chmod +x ./gradlew
+          fi
+
+          signing_values=(ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD)
+          signing_count=0
+          for variable in "${signing_values[@]}"; do
+            if [[ -n "${!variable}" ]]; then
+              signing_count=$((signing_count + 1))
+            fi
+          done
+
+          if [[ $signing_count -eq 0 ]]; then
+            echo "::notice::未配置 Android 签名密钥，按约定回退构建 Debug APK"
+            ./gradlew --no-daemon :app:assembleDebug
+            variant=debug
+          elif [[ $signing_count -ne ${#signing_values[@]} ]]; then
+            echo "::error::Android 签名配置不完整，必须同时配置 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD"
+            exit 1
+          else
+            keystore_path="$RUNNER_TEMP/purepaste-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+            [[ -s "$keystore_path" ]] || { echo "::error::ANDROID_KEYSTORE_BASE64 解码后为空"; exit 1; }
+            ./gradlew --no-daemon :app:assembleRelease \
+              "-Pandroid.injected.signing.store.file=$keystore_path" \
+              "-Pandroid.injected.signing.store.password=$ANDROID_KEYSTORE_PASSWORD" \
+              "-Pandroid.injected.signing.key.alias=$ANDROID_KEY_ALIAS" \
+              "-Pandroid.injected.signing.key.password=$ANDROID_KEY_PASSWORD"
+            variant=release
+          fi
+          echo "variant=$variant" >> "$GITHUB_OUTPUT"
+
+      - name: Generate Android checksum and update manifest
+        id: manifest
+        shell: bash
+        env:
+          APK_VARIANT: ${{ steps.build.outputs.variant }}
+        run: |
+          set -euo pipefail
+          mapfile -t apk_files < <(find "android/app/build/outputs/apk/$APK_VARIANT" -maxdepth 1 -type f -name '*.apk' -print)
+          [[ ${#apk_files[@]} -eq 1 ]] || { echo "::error::预期恰好生成一个 $APK_VARIANT APK，实际为 ${#apk_files[@]} 个"; exit 1; }
+
+          read -r version_name version_code < <(python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          source = Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
+          version_name = re.search(r'\bversionName\s*=\s*"([0-9A-Za-z._+-]{1,64})"', source)
+          version_code = re.search(r'\bversionCode\s*=\s*([0-9]+)', source)
+          if not version_name or not version_code or int(version_code.group(1)) <= 0:
+              raise SystemExit("无法从 android/app/build.gradle.kts 解析合法版本")
+          print(version_name.group(1), version_code.group(1))
+          PY
+          )
+
+          mkdir -p artifacts/android
+          apk_name="PurePaste-${version_name}-arm64-v8a.apk"
+          apk_path="artifacts/android/$apk_name"
+          cp "${apk_files[0]}" "$apk_path"
+
+          unexpected_abis="$(zipinfo -1 "$apk_path" | awk -F/ '/^lib\// {print $2}' | sort -u | grep -v '^arm64-v8a$' || true)"
+          [[ -z "$unexpected_abis" ]] || { echo "::error::APK 包含非 arm64-v8a 原生库：$unexpected_abis"; exit 1; }
+
+          sha256="$(sha256sum "$apk_path" | awk '{print $1}')"
+          printf '%s  %s\n' "$sha256" "$apk_name" > "${apk_path}.sha256"
+          export PUREPASTE_VERSION_NAME="$version_name"
+          export PUREPASTE_VERSION_CODE="$version_code"
+          export PUREPASTE_APK_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/v${version_name}/${apk_name}"
+          export PUREPASTE_SHA256="$sha256"
+          export PUREPASTE_PRERELEASE="$([[ "$APK_VARIANT" == "release" ]] && echo false || echo true)"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          version_name = os.environ["PUREPASTE_VERSION_NAME"]
+          is_prerelease = os.environ["PUREPASTE_PRERELEASE"] == "true"
+          notes = f"PurePaste {version_name} Android 更新"
+          if is_prerelease:
+              notes += "（CI Debug 回退包）"
+          manifest = {
+              "protocol_version": 2,
+              "android": {
+                  "version_name": version_name,
+                  "version_code": int(os.environ["PUREPASTE_VERSION_CODE"]),
+                  "apk_url": os.environ["PUREPASTE_APK_URL"],
+                  "sha256": os.environ["PUREPASTE_SHA256"],
+                  "release_notes_zh": notes,
+                  "prerelease": is_prerelease,
+              },
+          }
+          Path("artifacts/android/android-update.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          echo "version=$version_name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Android release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: purepaste-android-${{ steps.manifest.outputs.version }}-arm64-v8a-${{ steps.build.outputs.variant }}
+          path: |
+            artifacts/android/PurePaste-*-arm64-v8a.apk
+            artifacts/android/PurePaste-*-arm64-v8a.apk.sha256
+            artifacts/android/android-update.json
+          if-no-files-found: error
