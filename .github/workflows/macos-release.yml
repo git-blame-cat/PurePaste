@@ -18,8 +18,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: macos-release-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-macos-publish
+  cancel-in-progress: false
 
 jobs:
   package:

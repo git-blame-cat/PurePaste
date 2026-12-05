@@ -18,8 +18,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: windows-release-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-windows-publish
+  cancel-in-progress: false
 
 jobs:
   package:

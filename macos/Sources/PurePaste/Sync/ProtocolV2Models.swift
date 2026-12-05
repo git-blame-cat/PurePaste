@@ -436,12 +436,6 @@ public struct SyncGroupPayload: Codable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        guard container.contains(.deletedAt) else {
-            throw DecodingError.keyNotFound(
-                CodingKeys.deletedAt,
-                .init(codingPath: decoder.codingPath, debugDescription: "deleted_at 必须显式存在")
-            )
-        }
         payloadVersion = try container.decode(Int.self, forKey: .payloadVersion)
         group = try container.decode(ClipboardGroupWire.self, forKey: .group)
         deletedAt = try container.decodeIfPresent(String.self, forKey: .deletedAt)
@@ -671,6 +665,42 @@ public struct ClipboardItemWire: Codable, Sendable {
             case plaintextBytes = "plaintext_bytes"; case chunkSize = "chunk_size"
             case chunkCount = "chunk_count"; case isZip = "is_zip"
         }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        kind = try container.decode(String.self, forKey: .kind)
+        subKind = try container.decodeIfPresent(String.self, forKey: .subKind)
+        groupId = try container.decodeIfPresent(String.self, forKey: .groupId)
+        sourceApp = try container.decodeIfPresent(SourceApp.self, forKey: .sourceApp)
+        contentDeviceId = try container.decode(String.self, forKey: .contentDeviceId)
+        contentDeviceName = try container.decode(String.self, forKey: .contentDeviceName)
+        updatedByDeviceId = try container.decode(String.self, forKey: .updatedByDeviceId)
+        content = try container.decode(String.self, forKey: .content)
+        richContent = try container.decodeIfPresent(String.self, forKey: .richContent)
+        contentHash = try container.decode(String.self, forKey: .contentHash)
+        perceptualHash = try container.decodeIfPresent(String.self, forKey: .perceptualHash)
+        summary = try container.decode(String.self, forKey: .summary)
+        // Early v2 payloads could encode these required counters as null. Treat
+        // only null/missing historical values as zero; type errors still fail.
+        textCharCount = try container.decodeIfPresent(Int.self, forKey: .textCharCount) ?? 0
+        searchText = try container.decodeIfPresent(String.self, forKey: .searchText)
+        fileTypes = try container.decodeIfPresent(String.self, forKey: .fileTypes)
+        sizeBytes = try container.decodeIfPresent(Int64.self, forKey: .sizeBytes) ?? 0
+        width = try container.decodeIfPresent(Int.self, forKey: .width)
+        height = try container.decodeIfPresent(Int.self, forKey: .height)
+        useCount = try container.decode(Int.self, forKey: .useCount)
+        isFavorite = try container.decode(Bool.self, forKey: .isFavorite)
+        isPinned = try container.decode(Bool.self, forKey: .isPinned)
+        isSensitive = try container.decode(Bool.self, forKey: .isSensitive)
+        note = try container.decodeIfPresent(String.self, forKey: .note)
+        blob = try container.decodeIfPresent(BlobReference.self, forKey: .blob)
+        platform = try container.decode(String.self, forKey: .platform)
+        createdAt = try container.decode(String.self, forKey: .createdAt)
+        updatedAt = try container.decode(String.self, forKey: .updatedAt)
+        metaUpdatedAt = try container.decode(String.self, forKey: .metaUpdatedAt)
+        deletedAt = try container.decodeIfPresent(String.self, forKey: .deletedAt)
     }
 
     public init(_ item: ClipboardItem, blob: BlobReference? = nil, contentOverride: String? = nil) {

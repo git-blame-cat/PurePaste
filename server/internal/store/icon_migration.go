@@ -1,23 +1,11 @@
 package store
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"database/sql"
-	"encoding/binary"
-	"encoding/hex"
-	"errors"
 	"fmt"
-	"io"
+	"log"
 	"os"
 	"path/filepath"
 )
-
-type migratedAppIcon struct {
-	spaceID, iconHash, ciphertextSHA256, createdAt, lastAccessAt string
-	keyEpoch                                                     int
-	byteLength                                                   int64
-}
 
 func (s *Store) migrateAppIconEpochSchema() error {
 	var hasKeyEpoch int
@@ -25,60 +13,13 @@ func (s *Store) migrateAppIconEpochSchema() error {
 		return fmt.Errorf("inspect app icon schema: %w", err)
 	}
 	if hasKeyEpoch == 1 {
-		return s.removeLegacyAppIconFiles()
+		s.removeLegacyAppIconFiles()
+		return nil
 	}
 
-	rows, err := s.db.Query(`SELECT i.space_id,i.icon_hash,i.ciphertext_sha256,i.byte_length,i.created_at,i.last_access_at,m.key_epoch
-		FROM hub_app_icons_v2 i LEFT JOIN hub_space_meta_v2 m ON m.space_id=i.space_id ORDER BY i.space_id,i.icon_hash`)
-	if err != nil {
-		return fmt.Errorf("read legacy app icons: %w", err)
-	}
-	var legacy []migratedAppIcon
-	for rows.Next() {
-		var item migratedAppIcon
-		var keyEpoch sql.NullInt64
-		if err := rows.Scan(&item.spaceID, &item.iconHash, &item.ciphertextSHA256, &item.byteLength, &item.createdAt, &item.lastAccessAt, &keyEpoch); err != nil {
-			return errors.Join(err, rows.Close())
-		}
-		if !keyEpoch.Valid || keyEpoch.Int64 < 1 || keyEpoch.Int64 > 1<<31-1 {
-			return errors.Join(fmt.Errorf("legacy app icon has no valid space epoch: %s/%s", item.spaceID, item.iconHash), rows.Close())
-		}
-		item.keyEpoch = int(keyEpoch.Int64)
-		legacy = append(legacy, item)
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	for index := range legacy {
-		item := &legacy[index]
-		legacyPath := filepath.Join(s.dataDir, "icons-v2", safeSegment(item.spaceID), safeSegment(item.iconHash)+".enc")
-		data, err := os.ReadFile(legacyPath)
-		if err != nil {
-			return fmt.Errorf("read legacy app icon %s/%s: %w", item.spaceID, item.iconHash, err)
-		}
-		digest := sha256.Sum256(data)
-		if int64(len(data)) != item.byteLength || hex.EncodeToString(digest[:]) != item.ciphertextSHA256 {
-			return fmt.Errorf("legacy app icon content changed: %s/%s", item.spaceID, item.iconHash)
-		}
-		if len(data) < 30 || len(data) > 131068 || data[0] != 0x01 || data[1] != 0x00 {
-			return fmt.Errorf("legacy app icon envelope is invalid: %s/%s", item.spaceID, item.iconHash)
-		}
-		migrated := make([]byte, len(data)+4)
-		copy(migrated[:2], data[:2])
-		binary.BigEndian.PutUint32(migrated[2:6], uint32(item.keyEpoch))
-		copy(migrated[6:], data[2:])
-		newDigest := sha256.Sum256(migrated)
-		item.byteLength = int64(len(migrated))
-		item.ciphertextSHA256 = hex.EncodeToString(newDigest[:])
-		if err := writeMigratedAppIcon(s.iconPath(item.spaceID, item.keyEpoch, item.iconHash), migrated); err != nil {
-			return err
-		}
-	}
-
+	// Legacy icon envelopes did not carry their original key epoch. The current
+	// space epoch cannot authenticate ciphertext produced before a rotation, so
+	// these derivative caches must be invalidated instead of being relabelled.
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -99,12 +40,6 @@ func (s *Store) migrateAppIconEpochSchema() error {
 	)`); err != nil {
 		return err
 	}
-	for _, item := range legacy {
-		if _, err := tx.Exec(`INSERT INTO hub_app_icons_v2_epoch(space_id,key_epoch,icon_hash,ciphertext_sha256,byte_length,created_at,last_access_at)
-			VALUES(?,?,?,?,?,?,?)`, item.spaceID, item.keyEpoch, item.iconHash, item.ciphertextSHA256, item.byteLength, item.createdAt, item.lastAccessAt); err != nil {
-			return err
-		}
-	}
 	if _, err := tx.Exec(`DELETE FROM hub_upload_reservations_v2 WHERE resource_kind='icon'`); err != nil {
 		return err
 	}
@@ -117,60 +52,39 @@ func (s *Store) migrateAppIconEpochSchema() error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	return s.removeLegacyAppIconFiles()
+
+	// Files use a layout distinct from epoch-scoped icons, so cleanup failures
+	// cannot block valid uploads and must not prevent the Hub from starting.
+	s.removeLegacyAppIconFiles()
+	return nil
 }
 
-func writeMigratedAppIcon(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	if existing, err := os.ReadFile(path); err == nil {
-		if bytes.Equal(existing, data) {
-			return nil
-		}
-		return fmt.Errorf("migrated app icon target conflicts: %s", path)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	temporary := path + ".migrate"
-	file, err := os.OpenFile(temporary, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+func (s *Store) removeLegacyAppIconFiles() {
+	root := filepath.Join(s.dataDir, "icons-v2")
+	spaces, err := os.ReadDir(root)
 	if err != nil {
-		return err
-	}
-	written, writeErr := file.Write(data)
-	if writeErr == nil && written != len(data) {
-		writeErr = io.ErrShortWrite
-	}
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
-		return err
-	}
-	return os.Rename(temporary, path)
-}
-
-func (s *Store) removeLegacyAppIconFiles() error {
-	spaces, err := os.ReadDir(filepath.Join(s.dataDir, "icons-v2"))
-	if err != nil {
-		return err
+		log.Printf("warning: cannot inspect legacy app icon cache %s: %v", root, err)
+		return
 	}
 	for _, space := range spaces {
 		if !space.IsDir() {
-			return fmt.Errorf("unexpected entry in icon storage: %s", space.Name())
+			log.Printf("warning: ignoring unexpected entry in app icon cache: %s", filepath.Join(root, space.Name()))
+			continue
 		}
-		spacePath := filepath.Join(s.dataDir, "icons-v2", space.Name())
+		spacePath := filepath.Join(root, space.Name())
 		entries, err := os.ReadDir(spacePath)
 		if err != nil {
-			return err
+			log.Printf("warning: cannot inspect legacy app icon cache %s: %v", spacePath, err)
+			continue
 		}
 		for _, entry := range entries {
 			if entry.IsDir() {
 				continue
 			}
-			if err := os.Remove(filepath.Join(spacePath, entry.Name())); err != nil {
-				return err
+			path := filepath.Join(spacePath, entry.Name())
+			if err := os.Remove(path); err != nil {
+				log.Printf("warning: cannot remove invalid legacy app icon cache %s: %v", path, err)
 			}
 		}
 	}
-	return nil
 }

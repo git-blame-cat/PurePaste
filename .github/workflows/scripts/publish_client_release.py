@@ -111,6 +111,34 @@ def download_release_asset(tag: str, name: str, directory: Path) -> Path:
     return path
 
 
+def verify_release_asset(
+    tag: str, path: Path, expected_digest: str, directory: Path
+) -> None:
+    if path.name not in release_assets(tag):
+        raise SystemExit(f"远端 Release 缺少预期资产：{tag}/{path.name}")
+    remote_path = download_release_asset(tag, path.name, directory)
+    remote_digest = sha256(remote_path)
+    if remote_digest != expected_digest:
+        raise SystemExit(
+            f"远端资产 SHA-256 不一致：{tag}/{path.name} "
+            f"local={expected_digest} remote={remote_digest}"
+        )
+
+
+def ensure_immutable_release_asset(tag: str, path: Path, directory: Path) -> str:
+    local_digest = sha256(path)
+    if path.name in release_assets(tag):
+        verify_release_asset(tag, path, local_digest, directory)
+        print(f"复用摘要一致的既有版本资产：{tag}/{path.name}")
+        return local_digest
+
+    # Versioned assets are immutable. A conflicting concurrent upload fails
+    # instead of deleting or replacing an already published binary.
+    run("gh", "release", "upload", tag, str(path))
+    verify_release_asset(tag, path, local_digest, directory)
+    return local_digest
+
+
 def manifest_values(platform: str, manifest: dict[str, object]) -> tuple[str, int | None, str]:
     if platform == "macos":
         return str(manifest["version"]), None, str(manifest["sha256"])
@@ -149,19 +177,15 @@ def main() -> None:
 
     version_tag = f"v{arguments.version}"
     ensure_release(version_tag, f"PurePaste {arguments.version}")
-    run(
-        "gh", "release", "upload", version_tag,
-        str(arguments.asset), str(arguments.checksum), "--clobber",
-    )
 
     with tempfile.TemporaryDirectory(prefix="purepaste-release-") as temporary:
         temp = Path(temporary)
-        remote_asset = download_release_asset(version_tag, arguments.asset.name, temp)
-        remote_digest = sha256(remote_asset)
-        if remote_digest != local_digest:
-            raise SystemExit(
-                f"远端资产 SHA-256 不一致：local={local_digest} remote={remote_digest}"
-            )
+        installer_digest = ensure_immutable_release_asset(version_tag, arguments.asset, temp)
+        ensure_immutable_release_asset(version_tag, arguments.checksum, temp)
+
+        # Re-fetch immediately before touching either manifest. This proves the
+        # target package is still remotely accessible and byte-for-byte intact.
+        verify_release_asset(version_tag, arguments.asset, installer_digest, temp)
 
         manifest_tag = "updates"
         ensure_release(manifest_tag, "PurePaste 稳定更新清单", prerelease=True)
@@ -177,12 +201,24 @@ def main() -> None:
                     raise SystemExit(
                         f"拒绝用旧 Android 版本覆盖更新清单：{arguments.version_code} < {old_code}"
                     )
-            elif compare_semver(arguments.version, old_version) < 0:
-                raise SystemExit(
-                    f"拒绝用旧版本覆盖更新清单：{arguments.version} < {old_version}"
-                )
+                if arguments.version_code == old_code and arguments.version != old_version:
+                    raise SystemExit(
+                        "拒绝用不同 version_name 复用当前 Android version_code："
+                        f"{arguments.version} != {old_version}"
+                    )
+            else:
+                version_order = compare_semver(arguments.version, old_version)
+                if version_order < 0:
+                    raise SystemExit(
+                        f"拒绝用旧版本覆盖更新清单：{arguments.version} < {old_version}"
+                    )
+                if version_order == 0 and arguments.version != old_version:
+                    raise SystemExit(
+                        "拒绝用不同版本字符串复用当前语义化版本优先级："
+                        f"{arguments.version} != {old_version}"
+                    )
 
-        # 只有远端安装包摘要和单调版本均通过后，才发布/覆盖正式更新清单。
+        # 只有不可变安装包的远端摘要和锁内单调版本复核均通过后，才更新清单。
         run("gh", "release", "upload", version_tag, str(arguments.manifest), "--clobber")
         run("gh", "release", "upload", manifest_tag, str(arguments.manifest), "--clobber")
 
