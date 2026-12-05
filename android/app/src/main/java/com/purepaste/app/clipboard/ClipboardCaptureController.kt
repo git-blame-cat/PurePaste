@@ -1,0 +1,310 @@
+package com.purepaste.app.clipboard
+
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
+import android.net.Uri
+import android.os.PersistableBundle
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
+import com.purepaste.app.crypto.ProtocolCrypto
+import com.purepaste.app.crypto.ProtocolTime
+import com.purepaste.app.crypto.UuidV7
+import com.purepaste.app.storage.ClipboardItemEntity
+import com.purepaste.app.storage.ClipboardAppEntity
+import com.purepaste.app.sync.SafeZip
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.FileOutputStream
+import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
+import org.json.JSONArray
+
+data class CapturedClipboardItem(
+    val entity: ClipboardItemEntity,
+    val contentFile: File? = null,
+    val inlineContent: ByteArray? = null,
+    val sourceUri: Uri? = null,
+    val isZip: Boolean = false,
+    val sourceApp: ClipboardAppEntity? = null,
+    val sourceIconFile: File? = null,
+    val quotaLeaseId: String? = null,
+    val reservedBytes: Long = 0,
+)
+
+class ClipboardCaptureController(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val deviceId: String,
+    private val policy: () -> ClipboardPolicy,
+    private val loopGuard: ClipboardLoopGuard,
+    private val quotaLeases: ContentQuotaLeaseStore,
+    private val onCaptured: suspend (CapturedClipboardItem) -> Unit,
+) : ClipboardManager.OnPrimaryClipChangedListener {
+    companion object {
+        const val ORIGIN_EXTRA = "com.purepaste.origin"
+        const val SOURCE_PACKAGE_EXTRA = "com.purepaste.source_package"
+    }
+
+    private val clipboard = context.getSystemService(ClipboardManager::class.java)
+    private val contentRoot = File(context.filesDir, "clipboard-content").apply { mkdirs() }
+    @Volatile private var running = false
+
+    fun start() {
+        if (running) return
+        running = true; clipboard.addPrimaryClipChangedListener(this); capture()
+    }
+    fun stop() { if (running) { running = false; clipboard.removePrimaryClipChangedListener(this) } }
+    override fun onPrimaryClipChanged() = capture()
+
+    fun capture() {
+        if (!running) return
+        val clip = clipboard.primaryClip ?: return; val description = clip.description
+        if (description.extras?.getString(ORIGIN_EXTRA) != null || clip.itemCount == 0) return
+        val sourcePackage = description.extras?.getString(SOURCE_PACKAGE_EXTRA)
+        val systemSensitive = SensitiveContentClassifier.isSystemSensitive(description)
+        if (policy().ignorePasswordManagersAndSystemSensitive && (systemSensitive || SensitiveContentClassifier.isPasswordManager(sourcePackage))) return
+        val item = clip.getItemAt(0)
+        val text = item.text?.toString() ?: item.coerceToText(context)?.toString()
+        if (!text.isNullOrBlank()) {
+            if (!loopGuard.shouldSuppressText(text)) scope.launch { saveText(text, systemSensitive || SensitiveContentClassifier.contentLooksSensitive(text), sourcePackage) }
+            return
+        }
+        val uri = item.uri ?: return
+        if (!description.hasMimeType("image/*")) return
+        scope.launch { saveImage(uri, systemSensitive, sourcePackage) }
+    }
+
+    suspend fun importSharedText(text: String) = saveText(text, SensitiveContentClassifier.contentLooksSensitive(text), null)
+
+    suspend fun importSharedUris(uris: List<Uri>) {
+        val values = uris.distinct().take(1_000)
+        if (values.isEmpty()) return
+        if (values.size == 1 && context.contentResolver.getType(values.first())?.startsWith("image/") == true) {
+            saveImage(values.first(), false, null)
+            return
+        }
+        val id = UuidV7.create(); val revision = UuidV7.create(); val now = ProtocolTime.now()
+        val leaseId = UuidV7.create(); quotaLeases.begin(leaseId)
+        val staging = File(context.cacheDir, "share-import/$id").apply { mkdirs() }
+        var committed = false
+        try {
+            val counters = SnapshotCounters()
+            val snapshots = values.mapIndexed { index, uri -> snapshotUri(uri, staging, index, counters, leaseId) }
+            val multiple = snapshots.size > 1 || snapshots.single().isDirectory
+            val destination = File(contentRoot, "$id-$revision.${if (multiple) "zip" else "blob"}")
+            if (multiple) {
+                val zipSnapshot = File(staging, ".snapshot.zip")
+                SafeZip.create(snapshots, staging, zipSnapshot)
+                quotaLeases.reserve(leaseId, maxOf(counters.bytes, zipSnapshot.length()))
+                java.nio.file.Files.move(zipSnapshot.toPath(), destination.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } else {
+                java.nio.file.Files.move(snapshots.single().toPath(), destination.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            }
+            quotaLeases.commit(leaseId, destination, multiple)
+            val names = JSONArray().apply { snapshots.forEach { put(it.name.substringAfter('-')) } }.toString()
+            val types = values.mapNotNull(context.contentResolver::getType).distinct().joinToString(",").takeIf(String::isNotBlank)
+            val entity = ClipboardItemEntity(
+                id = id, syncKey = id, kind = "files", sourceRevision = revision,
+                contentDeviceId = deviceId, contentDeviceName = android.os.Build.MODEL, updatedByDeviceId = deviceId,
+                content = names, contentHash = sha256File(destination), summary = if (multiple) "${snapshots.size} 个文件" else snapshots.single().name.substringAfter('-'),
+                fileTypes = types, sizeBytes = destination.length(), createdAt = now, updatedAt = now, metaUpdatedAt = now,
+            )
+            onCaptured(CapturedClipboardItem(entity, destination, isZip = multiple, quotaLeaseId = leaseId, reservedBytes = destination.length()))
+            committed = true
+        } finally {
+            staging.deleteRecursively()
+            if (committed) quotaLeases.release(leaseId)
+        }
+    }
+
+    private data class SnapshotCounters(var entries: Int = 0, var bytes: Long = 0)
+
+    /** ACTION_SEND 的授权可能不可持久化，因此在冷启动处理链内立即复制为应用私有不可变快照。 */
+    private fun snapshotUri(uri: Uri, staging: File, index: Int, counters: SnapshotCounters, leaseId: String): File {
+        runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        val resolver = context.contentResolver
+        val isDirectory = resolver.getType(uri) == DocumentsContract.Document.MIME_TYPE_DIR || DocumentsContract.isTreeUri(uri)
+        val name = safeFileName(queryDisplayName(uri), "file-$index")
+        val target = File(staging, "${index.toString().padStart(4, '0')}-$name")
+        if (!isDirectory) { copyUriFile(uri, target, counters, leaseId); return target }
+        require(++counters.entries <= 100_000) { "share_entry_limit" }
+        target.mkdirs()
+        val rootId = if (DocumentsContract.isTreeUri(uri)) DocumentsContract.getTreeDocumentId(uri) else DocumentsContract.getDocumentId(uri)
+        snapshotDocumentChildren(uri, rootId, target, counters, leaseId)
+        return target
+    }
+
+    private fun snapshotDocumentChildren(treeUri: Uri, parentDocumentId: String, directory: File, counters: SnapshotCounters, leaseId: String) {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocumentId)
+        val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE)
+        context.contentResolver.query(children, columns, null, null, null)?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(columns[0]); val nameColumn = cursor.getColumnIndexOrThrow(columns[1]); val mimeColumn = cursor.getColumnIndexOrThrow(columns[2])
+            while (cursor.moveToNext()) {
+                val documentId = cursor.getString(idColumn)
+                val child = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)
+                val target = File(directory, safeFileName(cursor.getString(nameColumn), "entry-${counters.entries}"))
+                require(target.canonicalFile.toPath().startsWith(directory.canonicalFile.toPath()))
+                require(!target.exists()) { "duplicate_share_entry" }
+                if (cursor.getString(mimeColumn) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    require(++counters.entries <= 100_000) { "share_entry_limit" }
+                    target.mkdirs(); snapshotDocumentChildren(treeUri, documentId, target, counters, leaseId)
+                } else copyUriFile(child, target, counters, leaseId)
+            }
+        } ?: throw IllegalArgumentException("share_directory_unreadable")
+    }
+
+    private fun copyUriFile(uri: Uri, target: File, counters: SnapshotCounters, leaseId: String) {
+        require(++counters.entries <= 100_000) { "share_entry_limit" }
+        target.parentFile?.mkdirs()
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(target).use { output ->
+                val buffer = ByteArray(128 * 1024)
+                while (true) {
+                    val count = input.read(buffer); if (count < 0) break
+                    counters.bytes = Math.addExact(counters.bytes, count.toLong())
+                    quotaLeases.reserve(leaseId, counters.bytes)
+                    output.write(buffer, 0, count)
+                }
+                output.fd.sync()
+            }
+        } ?: throw IllegalArgumentException("share_uri_unreadable")
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) cursor.getString(0) else null
+    }
+
+    private fun safeFileName(raw: String?, fallback: String): String = raw.orEmpty().take(160)
+        .replace(Regex("[\\x00/\\\\]"), "_").takeIf { it.isNotBlank() && it != "." && it != ".." } ?: fallback
+
+    suspend fun writeText(item: ClipboardItemEntity, origin: LoopOrigin = LoopOrigin.WRITEBACK): Boolean {
+        val token = marker(item.syncKey, loopGuard.registerText(item.content, origin))
+        val clip = ClipData.newPlainText("PurePaste", item.content).also { it.description.extras = PersistableBundle().apply { putString(ORIGIN_EXTRA, token) } }
+        return setOrRevoke(clip)
+    }
+
+    suspend fun writeImage(item: ClipboardItemEntity, origin: LoopOrigin = LoopOrigin.WRITEBACK): Boolean {
+        val file = File(context.filesDir, item.content); if (!file.isFile) return false
+        val bitmap = BitmapFactory.decodeFile(file.absolutePath) ?: return false
+        val generation = try { loopGuard.registerImage(bitmap, origin) } finally { bitmap.recycle() }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val clip = ClipData.newUri(context.contentResolver, "PurePaste", uri).also {
+            it.description.extras = PersistableBundle().apply { putString(ORIGIN_EXTRA, marker(item.syncKey, generation)) }
+        }
+        return setOrRevoke(clip)
+    }
+
+    suspend fun writeFiles(item: ClipboardItemEntity, snapshot: File): Boolean {
+        val files = if (snapshot.isDirectory) snapshot.walkTopDown().filter(File::isFile).take(1_000).toList() else listOf(snapshot).filter(File::isFile)
+        if (files.isEmpty()) return false
+        val first = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", files.first())
+        val clip = ClipData.newUri(context.contentResolver, "PurePaste", first)
+        files.drop(1).forEach { file -> clip.addItem(ClipData.Item(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file))) }
+        clip.description.extras = PersistableBundle().apply { putString(ORIGIN_EXTRA, marker(item.syncKey, System.nanoTime())) }
+        return setOrRevoke(clip)
+    }
+
+    private fun marker(syncKey: String, generation: Long) = "$deviceId:$syncKey:$generation:${System.currentTimeMillis() + 5_000}"
+    private fun setOrRevoke(clip: ClipData): Boolean = runCatching { clipboard.setPrimaryClip(clip); true }.getOrElse { loopGuard.revokeLatest(); false }
+
+    private suspend fun saveText(text: String, sensitive: Boolean, sourcePackage: String?): ClipboardItemEntity {
+        val id = UuidV7.create(); val revision = UuidV7.create(); val now = ProtocolTime.now()
+        val summary = text.codePoints().limit(256).toArray().let { String(it, 0, it.size) }
+        val entity = ClipboardItemEntity(
+            id = id, syncKey = id, kind = "text", sourceAppId = sourcePackage, sourceRevision = revision,
+            contentDeviceId = deviceId, contentDeviceName = android.os.Build.MODEL, updatedByDeviceId = deviceId,
+            content = text, contentHash = ProtocolCrypto.sha256Hex("text:$text".toByteArray()), summary = summary,
+            textCharCount = text.codePointCount(0, text.length), searchText = text,
+            sizeBytes = text.toByteArray().size.toLong(), isSensitive = sensitive,
+            createdAt = now, updatedAt = now, metaUpdatedAt = now,
+        )
+        val source = sourceApp(sourcePackage)
+        onCaptured(CapturedClipboardItem(entity, sourceApp = source?.first, sourceIconFile = source?.second)); return entity
+    }
+
+    private suspend fun saveImage(uri: Uri, sensitive: Boolean, sourcePackage: String?) {
+        val bitmap = context.contentResolver.openInputStream(uri)?.use(BitmapFactory::decodeStream) ?: return
+        if (loopGuard.shouldSuppressImage(bitmap)) {
+            bitmap.recycle()
+            return
+        }
+        val id = UuidV7.create(); val revision = UuidV7.create(); val now = ProtocolTime.now()
+        val relative = "$id-$revision.image"; val target = File(contentRoot, relative)
+        val temporary = File(context.cacheDir, "clipboard-staging/.$relative.tmp").also { it.parentFile?.mkdirs() }
+        val leaseId = UuidV7.create(); quotaLeases.begin(leaseId)
+        var stored = false
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input -> FileOutputStream(temporary).use { output ->
+                val buffer = ByteArray(128 * 1024); var written = 0L
+                while (true) {
+                    val count = input.read(buffer); if (count < 0) break
+                    written = Math.addExact(written, count.toLong()); quotaLeases.reserve(leaseId, written)
+                    output.write(buffer, 0, count)
+                }
+                output.fd.sync()
+            } } ?: return
+            java.nio.file.Files.move(temporary.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            quotaLeases.commit(leaseId, target, false)
+            val digest = sha256File(target); val fingerprint = loopGuard.fingerprint(bitmap).hex()
+            val entity = ClipboardItemEntity(
+                id = id, syncKey = id, kind = "image", sourceAppId = sourcePackage, sourceRevision = revision,
+                contentDeviceId = deviceId, contentDeviceName = android.os.Build.MODEL, updatedByDeviceId = deviceId,
+                content = "clipboard-content/$relative", contentHash = digest, perceptualHash = fingerprint,
+                summary = "图片 ${bitmap.width}×${bitmap.height}", sizeBytes = target.length(), width = bitmap.width, height = bitmap.height,
+                isSensitive = sensitive, createdAt = now, updatedAt = now, metaUpdatedAt = now,
+            )
+            val inline = if (target.length() <= 512 * 1024) target.readBytes() else null
+            val source = sourceApp(sourcePackage)
+            onCaptured(CapturedClipboardItem(entity, target, inline, uri, sourceApp = source?.first, sourceIconFile = source?.second,
+                quotaLeaseId = leaseId, reservedBytes = target.length()))
+            stored = true
+        } finally {
+            temporary.delete(); bitmap.recycle()
+            if (stored) quotaLeases.release(leaseId)
+        }
+    }
+
+    private fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input -> val buffer = ByteArray(128 * 1024); while (true) { val count = input.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) } }
+        return ProtocolCrypto.hex(digest.digest())
+    }
+
+    private fun sourceApp(packageName: String?): Pair<ClipboardAppEntity, File>? {
+        val id = packageName?.takeIf(String::isNotBlank) ?: return null
+        return runCatching {
+            val info = context.packageManager.getApplicationInfo(id, 0)
+            val name = context.packageManager.getApplicationLabel(info).toString().take(80).ifBlank { id }
+            val drawable = context.packageManager.getApplicationIcon(info)
+            val ownsSource = drawable !is BitmapDrawable
+            val source = (drawable as? BitmapDrawable)?.bitmap ?: Bitmap.createBitmap(
+                drawable.intrinsicWidth.coerceAtLeast(1), drawable.intrinsicHeight.coerceAtLeast(1), Bitmap.Config.ARGB_8888
+            ).also { bitmap -> drawable.setBounds(0, 0, bitmap.width, bitmap.height); drawable.draw(Canvas(bitmap)) }
+            val bitmap = if (source.width > 128 || source.height > 128) {
+                val scale = minOf(128f / source.width, 128f / source.height)
+                Bitmap.createScaledBitmap(source, (source.width * scale).toInt().coerceAtLeast(1), (source.height * scale).toInt().coerceAtLeast(1), true)
+            } else source
+            val bytes = ByteArrayOutputStream().use { output -> check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)); output.toByteArray() }
+            if (bitmap !== source) bitmap.recycle()
+            if (ownsSource) source.recycle()
+            val hash = ProtocolCrypto.sha256Hex(bytes)
+            val directory = File(context.filesDir, "app-icons").apply { mkdirs() }
+            val target = File(directory, "$hash.png")
+            if (!target.isFile) {
+                val temporary = File(directory, ".$hash.tmp"); temporary.writeBytes(bytes)
+                java.nio.file.Files.move(temporary.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+            val now = ProtocolTime.now()
+            ClipboardAppEntity(id, name, hash, "#2B8FF7", "#1B80F4", "android", now, now) to target
+        }.getOrNull()
+    }
+}

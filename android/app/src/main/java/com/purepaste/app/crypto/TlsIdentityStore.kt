@@ -1,0 +1,76 @@
+package com.purepaste.app.crypto
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.security.keystore.StrongBoxUnavailableException
+import android.util.Base64
+import java.math.BigInteger
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.security.ProviderException
+import java.security.cert.X509Certificate
+import java.security.spec.ECGenParameterSpec
+import java.util.Date
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+import javax.security.auth.x500.X500Principal
+
+class TlsIdentityStore(context: Context) {
+    private val alias = "purepaste.lan.identity.p256.v2"
+    private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    private val secureRandom = SecureRandom()
+
+    init { ensureIdentity() }
+
+    fun certificate(): X509Certificate = keyStore.getCertificate(alias) as X509Certificate
+    fun spkiSha256Base64Url(): String = ProtocolCrypto.base64Url(ProtocolCrypto.sha256(certificate().publicKey.encoded))
+    fun okHttpPin(): String = "sha256/" + Base64.encodeToString(ProtocolCrypto.sha256(certificate().publicKey.encoded), Base64.NO_WRAP)
+
+    fun serverSslContext(): SSLContext {
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+        kmf.init(keyStore, null)
+        // TLS 层只负责请求并取得自签客户端证书；业务层随后按已配对 SPKI 常量时间固定。
+        val captureTrust = object : X509TrustManager {
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+        }
+        return SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, arrayOf(captureTrust), secureRandom) }
+    }
+
+    fun clientKeyManagers() = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).run {
+        init(keyStore, null)
+        keyManagers
+    }
+
+    private fun ensureIdentity() {
+        if (keyStore.containsAlias(alias)) return
+        try {
+            generate(strongBox = true)
+        } catch (_: StrongBoxUnavailableException) {
+            generate(strongBox = false)
+        } catch (_: ProviderException) {
+            generate(strongBox = false)
+        }
+    }
+
+    private fun generate(strongBox: Boolean) {
+        val now = System.currentTimeMillis()
+        val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
+        val builder = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_AGREE_KEY)
+            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+            .setDigests(KeyProperties.DIGEST_SHA256)
+            .setCertificateSubject(X500Principal("CN=PurePaste LAN Device"))
+            .setCertificateSerialNumber(BigInteger(160, secureRandom).abs().max(BigInteger.ONE))
+            .setCertificateNotBefore(Date(now - 86_400_000L))
+            .setCertificateNotAfter(Date(now + 10L * 365 * 86_400_000L))
+            .setUserAuthenticationRequired(false)
+        if (strongBox) builder.setIsStrongBoxBacked(true)
+        generator.initialize(builder.build())
+        generator.generateKeyPair()
+    }
+}

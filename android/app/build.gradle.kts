@@ -2,6 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("org.jetbrains.kotlin.plugin.serialization")
     id("com.google.devtools.ksp")
 }
 
@@ -59,11 +60,14 @@ dependencies {
     // Room SQLite + FTS5
     implementation("androidx.room:room-runtime:2.7.1")
     implementation("androidx.room:room-ktx:2.7.1")
+    implementation("androidx.sqlite:sqlite-bundled:2.5.1")
     ksp("androidx.room:room-compiler:2.7.1")
 
     // OkHttp (HTTP + WebSocket + 4 MiB 流式分块)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.github.luben:zstd-jni:1.5.7-4@aar")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
+    implementation("androidx.exifinterface:exifinterface:1.4.1")
 
     // ML Kit 高密度配对二维码扫码
     implementation("com.google.mlkit:barcode-scanning:17.3.0")

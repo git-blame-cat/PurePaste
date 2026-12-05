@@ -1,0 +1,780 @@
+package com.purepaste.app.sync
+
+import android.content.Context
+import android.net.Uri
+import com.purepaste.app.BuildConfig
+import com.purepaste.app.clipboard.CapturedClipboardItem
+import com.purepaste.app.clipboard.ClipboardCaptureController
+import com.purepaste.app.clipboard.ClipboardLoopGuard
+import com.purepaste.app.clipboard.ClipboardPolicy
+import com.purepaste.app.clipboard.ClipboardPolicyStore
+import com.purepaste.app.clipboard.ContentQuotaLeaseStore
+import com.purepaste.app.crypto.KeystoreSecretStore
+import com.purepaste.app.crypto.ProtocolCrypto
+import com.purepaste.app.crypto.ProtocolTime
+import com.purepaste.app.crypto.SecretPurpose
+import com.purepaste.app.crypto.TlsIdentityStore
+import com.purepaste.app.crypto.UuidV7
+import com.purepaste.app.storage.ClipboardListItem
+import com.purepaste.app.storage.ClipboardRepository
+import com.purepaste.app.storage.AndroidHubAckRetryEntity
+import com.purepaste.app.storage.AndroidContentResourceEntity
+import com.purepaste.app.storage.PurePasteDatabase
+import com.purepaste.app.storage.SyncBlobTransferEntity
+import com.purepaste.app.storage.SyncStateEntity
+import com.purepaste.app.storage.ThumbnailStore
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.TreeMap
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import okhttp3.OkHttpClient
+import org.json.JSONObject
+
+private sealed interface HubInput {
+    data class Boundary(val latest: Long, val minimum: Long) : HubInput
+    data class Event(val sequence: Long, val record: EventRecord) : HubInput
+    data class Ack(val ack: EventAck) : HubInput
+    data object ResumeRequired : HubInput
+    data object Reset : HubInput
+}
+
+private data class RouteLease(val generation: Long, val dialJob: Job? = null, val host: String? = null, val port: Int? = null)
+
+/** Application/FGS 持有的 Android 底座；Activity 只观察和发起用户操作。 */
+class PurePasteRuntime(private val context: Context, private val scope: CoroutineScope) {
+    private val preferences = context.getSharedPreferences("purepaste_meta", Context.MODE_PRIVATE)
+    val deviceId: String = preferences.getString("device_id", null)
+        ?: UUID.randomUUID().toString().also { preferences.edit().putString("device_id", it).apply() }
+    private val deviceName = android.os.Build.MODEL.take(80)
+    val database = PurePasteDatabase.get(context)
+    val clipboardRepository = ClipboardRepository(database, context.filesDir, File(context.cacheDir, "thumbnails"))
+    private val policyStore = ClipboardPolicyStore(context)
+    private val loopGuard = ClipboardLoopGuard()
+    private val secrets = KeystoreSecretStore(context)
+    private val tlsIdentity = TlsIdentityStore(context)
+    private val contentRoot = File(context.filesDir, "clipboard-content").apply { mkdirs() }
+    private val quotaLeases = ContentQuotaLeaseStore(context, contentRoot)
+    private val syncRepository = SyncRepository(database, secrets, deviceId, contentRoot, quotaLeases)
+    private val stateSnapshot = AtomicReference(SyncStateEntity(updatedAt = ProtocolTime.now()))
+    private val startMutex = Mutex()
+    private val rotationMutex = Mutex()
+    private val routeLock = Any()
+    private val routes = ConcurrentHashMap<String, RouteLease>()
+    private val hubInputs = Channel<HubInput>(512)
+    private val hubOverflow = AtomicBoolean(false)
+    private val hubBuffer = TreeMap<Long, EventRecord>()
+    private var hubConsumerJob: Job? = null
+    private var hubBackfillJob: Job? = null
+    private var hubAckRetryJob: Job? = null
+    private val thumbnailStore = ThumbnailStore(context.contentResolver, File(context.cacheDir, "thumbnails"), database.clipboardDao())
+    private val blobEngine = BlobTransferEngine(database)
+    private val blobHttp = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).writeTimeout(30, TimeUnit.SECONDS).build()
+    private val pinnedLan = PinnedLanClient(tlsIdentity)
+    private val blobStore = LanBlobStore(File(context.noBackupFilesDir, "lan-blobs"))
+    private val iconDirectory = File(context.noBackupFilesDir, "app-icons-encrypted").apply { mkdirs() }
+    private val appIcons = AppIconClient()
+    private lateinit var lanAuthenticator: LanRequestAuthenticator
+    private lateinit var hub: HubClient
+    lateinit var hubManagement: HubManagementClient
+        private set
+    private lateinit var scheduler: SyncScheduler
+    private lateinit var blobDispatcher: BlobDispatcher
+    private lateinit var iconDispatcher: SourceIconDispatcher
+    private val pairCommitStore = PairCommitStore(context)
+    private val pairRequestGuards = PairRequestGuardStore(context)
+    private lateinit var pairing: PairingEngine
+    private lateinit var pairingOrchestrator: PairingOrchestrator
+    private lateinit var keyRotation: KeyRotationEngine
+    private lateinit var lanServer: LanTlsServer
+    private lateinit var discovery: LanDiscovery
+    private lateinit var networkMonitor: LanNetworkMonitor
+    @Volatile private var started = false
+    @Volatile private var lanEnabled = false
+
+    val clipboard = ClipboardCaptureController(context, scope, deviceId, policyStore::load, loopGuard, quotaLeases) { captured ->
+        persistCapture(captured)
+    }
+    private val inbound = InboundProcessor(syncRepository, clipboard, policyStore::load, deviceId)
+
+    init {
+        hub = HubClient(
+            scope = scope,
+            onEvent = { record, sequence -> enqueueHubInput(HubInput.Event(sequence, record)) },
+            onAck = { ack -> enqueueHubInput(HubInput.Ack(ack)) },
+            onBoundary = { latest, minimum -> enqueueHubInput(HubInput.Boundary(latest, minimum)) },
+            onResumeRequired = { enqueueHubInput(HubInput.ResumeRequired) },
+        )
+        hubManagement = HubManagementClient(hub)
+        scheduler = SyncScheduler(scope, syncRepository,
+            deliverHub = { record ->
+                val accepted = hub.submit(record)
+                require(accepted.size == 1) { "invalid_hub_ack_count" }
+                val ack = accepted.single()
+                syncRepository.recordAck(record, ack, "hub_ingest", null)
+            },
+            deliverPeer = ::deliverPeer,
+        )
+        blobDispatcher = BlobDispatcher(scope, database, secrets, blobEngine, ::lanBlobTransports, ::blobRouteTransport, ::hubBlobTransport, ::onBlobDownloaded) {
+            scheduler.wake()
+        }
+        iconDispatcher = SourceIconDispatcher(scope, database, File(context.filesDir, "app-icons"), ::publishAppIcon, ::fetchAppIcon)
+        pairing = PairingEngine(deviceId, deviceName, tlsIdentity.spkiSha256Base64Url(), pairCommitStore, pairRequestGuards, database, ::bootstrapPayload)
+        val applicant = PairingApplicantEngine(deviceId, deviceName, tlsIdentity.spkiSha256Base64Url(), syncRepository) { url ->
+            preferences.edit().apply { if (url == null) remove("hub_url") else putString("hub_url", url) }.apply()
+        }
+        pairingOrchestrator = PairingOrchestrator(tlsIdentity, applicant, PairApplicantConfirmStore(context))
+        keyRotation = KeyRotationEngine(database, secrets, File(context.noBackupFilesDir, "key-rotations")) { url, _ ->
+            if (url != null) preferences.edit().putString("hub_url", url).apply()
+        }
+        lanAuthenticator = LanRequestAuthenticator(database, secrets, keyRotation::isExactReplay)
+        lanServer = LanTlsServer(
+            tlsIdentity, lanAuthenticator,
+            onAuthenticatedInbound = { peer, host, advertisedPort -> refreshPeerRoute(peer.deviceId, host, advertisedPort) },
+            handler = ::handleLanRequest,
+            webSocketHandler = ::handleLanWebSocket,
+        )
+        discovery = LanDiscovery(context, deviceId, deviceName, { stateSnapshot.get().spaceId }) { peer ->
+            scope.launch { if (database.syncDao().activePeer(peer.deviceId) != null) refreshPeerRoute(peer.deviceId, peer.host, peer.port) }
+        }
+        networkMonitor = LanNetworkMonitor(context) {
+            discovery.refreshLease()
+            hub.networkChanged()
+            blobDispatcher.wake()
+            scope.launch { if (pairingOrchestrator.resumePending()) refreshAfterStateChange() }
+        }
+    }
+
+    private fun enqueueHubInput(input: HubInput) {
+        if (hubInputs.trySend(input).isFailure) {
+            hubOverflow.set(true)
+            if (::hub.isInitialized) hub.requestResume()
+        }
+    }
+
+    suspend fun start() = startMutex.withLock {
+        if (started) return
+        syncRepository.initialize()
+        refreshActiveSnapshot()
+        database.syncDao().requeueLocalIcons(ProtocolTime.now())
+        pairCommitStore.cleanup()
+        pairRequestGuards.cleanup()
+        startHubConsumer()
+        scheduleHubAckRetries()
+        clipboard.start()
+        scheduler.start()
+        blobDispatcher.start()
+        iconDispatcher.start()
+        clipboardRepository.evictExpired(100)
+        setLanEnabled(preferences.getBoolean("lan_enabled", true))
+        connectHubIfConfigured()
+        if (pairingOrchestrator.resumePending()) refreshAfterStateChange()
+        resumePendingRotation()
+        started = true
+    }
+
+    fun stop() {
+        clipboard.stop()
+        setLanEnabled(false)
+        scheduler.stop()
+        blobDispatcher.stop()
+        iconDispatcher.stop()
+        hub.stop()
+        hubBackfillJob?.cancel()
+        hubAckRetryJob?.cancel(); hubAckRetryJob = null
+        hubConsumerJob?.cancel()
+        hubConsumerJob = null
+        synchronized(routeLock) { routes.values.forEach { it.dialJob?.cancel() }; routes.clear() }
+        started = false
+    }
+
+    fun policy(): ClipboardPolicy = policyStore.load()
+
+    suspend fun copyItem(id: String): Boolean {
+        val item = clipboardRepository.item(id) ?: return false
+        return when (item.kind) {
+            "image" -> clipboard.writeImage(item)
+            "files" -> clipboardRepository.resource(item.syncKey, item.sourceRevision)?.let { clipboard.writeFiles(item, File(it.snapshotFile)) } ?: false
+            else -> clipboard.writeText(item)
+        }
+    }
+
+    suspend fun toggleFavorite(id: String) {
+        syncRepository.toggleFavorite(id)
+        scheduler.wake()
+    }
+
+    suspend fun requestSourceIcon(hash: String) = withContext(Dispatchers.IO) {
+        if (!ProtocolValidation.lowerHex(hash, 32)) return@withContext
+        val task = database.syncDao().iconTask(hash)
+        val local = task?.localFile?.let(::File)
+        if (task?.state == "completed" && local?.isFile == true && ProtocolCrypto.sha256Hex(local.readBytes()) == hash) return@withContext
+        database.syncDao().upsertIconTask((task ?: com.purepaste.app.storage.AndroidSourceIconTaskEntity(hash, updatedAt = ProtocolTime.now())).copy(
+            state = "pending", nextRetryAt = null, lastError = null, updatedAt = ProtocolTime.now(),
+        ))
+        iconDispatcher.wake()
+    }
+
+    suspend fun deleteItem(item: ClipboardListItem, isFavoriteGroup: Boolean): Boolean {
+        val deleted = syncRepository.deleteItem(item, policyStore.load().deletePolicy, isFavoriteGroup)
+        if (deleted) scheduler.wake()
+        return deleted
+    }
+
+    fun setLanEnabled(enabled: Boolean) {
+        if (enabled == lanEnabled) return
+        lanEnabled = enabled
+        preferences.edit().putBoolean("lan_enabled", enabled).apply()
+        if (enabled) {
+            val port = lanServer.start(ProtocolCrypto.stableLanPort(deviceId))
+            discovery.start(port)
+            networkMonitor.start()
+        } else {
+            networkMonitor.stop(); discovery.stop(); lanServer.stop()
+        }
+    }
+
+    fun approvePairing(requestId: String, approved: Boolean): String? = pairing.setLocalApproval(requestId, approved)
+
+    suspend fun beginPairing(target: PairingQrTarget, replaceExistingSpace: Boolean): PendingPairing =
+        pairingOrchestrator.begin(target, replaceExistingSpace)
+
+    suspend fun confirmPairing(requestId: String, sasConfirmed: Boolean): Boolean {
+        val committed = pairingOrchestrator.confirm(requestId, sasConfirmed)
+        if (committed) refreshAfterStateChange()
+        return committed
+    }
+
+    /** 同一 rotation plan 跨重启复用；在线 peer 先交付，离线 peer 保留 pending 并在路由恢复后续传。 */
+    suspend fun rotateKeys(newHubToken: String? = null): Long = rotationMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val state = syncRepository.activeState()
+            require(state.spaceId.isNotBlank() && state.keyEpoch >= 1)
+            val existing = keyRotation.activePlan()
+            val plan = existing ?: run {
+                val targetToken = newHubToken ?: secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.HUB_TOKEN)?.decodeToString()
+                keyRotation.preparePlan(
+                    state.spaceId, state.keyEpoch, state.keyEpoch + 1, deviceId,
+                    database.syncDao().activePeers().map { it.deviceId },
+                    preferences.getString("hub_url", null)?.takeIf(String::isNotBlank), targetToken,
+                )
+            }
+            require(plan.spaceId == state.spaceId && state.keyEpoch in setOf(plan.fromEpoch, plan.toEpoch)) { "key_epoch_conflict" }
+            deliverRotationPlan(plan)
+            if (state.keyEpoch == plan.fromEpoch) {
+                val newGroup = secrets.get(plan.spaceId, plan.toEpoch, SecretPurpose.GROUP_KEY) ?: throw ProtocolFailure("key_unavailable")
+                val token = secrets.get(plan.spaceId, plan.toEpoch, SecretPurpose.HUB_TOKEN)?.decodeToString()
+                keyRotation.commitLocal(plan.spaceId, plan.fromEpoch, plan.toEpoch, plan.rotationId, plan.requestBody, newGroup, plan.hubUrl, token)
+                keyRotation.markLocalCommitted()
+                refreshAfterStateChange()
+            } else keyRotation.markLocalCommitted()
+            plan.toEpoch
+        }
+    }
+
+    private suspend fun resumePendingRotation() {
+        val plan = keyRotation.activePlan() ?: return
+        rotationMutex.withLock {
+            val state = syncRepository.activeState()
+            if (state.spaceId != plan.spaceId || state.keyEpoch !in setOf(plan.fromEpoch, plan.toEpoch)) throw ProtocolFailure("key_epoch_conflict")
+            deliverRotationPlan(plan)
+            if (state.keyEpoch == plan.fromEpoch) {
+                val group = secrets.get(plan.spaceId, plan.toEpoch, SecretPurpose.GROUP_KEY) ?: throw ProtocolFailure("key_unavailable")
+                val token = secrets.get(plan.spaceId, plan.toEpoch, SecretPurpose.HUB_TOKEN)?.decodeToString()
+                keyRotation.commitLocal(plan.spaceId, plan.fromEpoch, plan.toEpoch, plan.rotationId, plan.requestBody, group, plan.hubUrl, token)
+                keyRotation.markLocalCommitted()
+                refreshAfterStateChange()
+            } else keyRotation.markLocalCommitted()
+        }
+    }
+
+    private suspend fun deliverRotationPlan(plan: RotationPlan) {
+        val oldGroup = secrets.get(plan.spaceId, plan.fromEpoch, SecretPurpose.GROUP_KEY) ?: throw ProtocolFailure("key_unavailable")
+        val oldKeys = ProtocolCrypto.deriveKeys(oldGroup, plan.spaceId, plan.fromEpoch)
+        plan.peerStates.filterValues { it != "delivered" }.keys.forEach { peerId ->
+            val peer = database.syncDao().activePeer(peerId)
+            if (peer == null) { keyRotation.markPeerDelivered(peerId); return@forEach } // 已撤销 peer 不再获新密钥。
+            val host = peer.lanHost ?: return@forEach
+            val port = peer.lanPort ?: return@forEach
+            runCatching {
+                pinnedLan.request(pinnedLan.client(host, peer.tlsSpkiSha256), "POST", "https://$host:$port/lan/v2/key-rotate", deviceId, plan.spaceId, plan.fromEpoch, oldKeys, plan.requestBody, lanServer.boundPort).use { response ->
+                    if (!response.isSuccessful) throw ProtocolFailure("key_rotate_${response.code}")
+                    val json = JSONObject(response.body?.string().orEmpty())
+                    require(json.getInt("protocol_version") == 2 && json.getLong("to_key_epoch") == plan.toEpoch)
+                    require(json.getString("status") in setOf("committed", "already_committed"))
+                }
+                keyRotation.markPeerDelivered(peerId)
+            }
+        }
+        keyRotation.finishIfDelivered()
+    }
+
+    private suspend fun persistCapture(captured: CapturedClipboardItem) {
+        val item = captured.entity
+        val allowSync = !item.isSensitive || !policyStore.load().preventSensitiveSync
+        var blob: BlobWire? = null
+        var transfer: SyncBlobTransferEntity? = null
+        val leaseId = captured.quotaLeaseId ?: UuidV7.create()
+        if (allowSync && captured.contentFile != null && captured.inlineContent == null) {
+            val state = syncRepository.activeState()
+            if (state.spaceId.isNotBlank() && state.keyEpoch >= 1) {
+                val group = secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.GROUP_KEY) ?: throw ProtocolFailure("key_unavailable")
+                val keys = ProtocolCrypto.deriveKeys(group, state.spaceId, state.keyEpoch)
+                val blobId = ProtocolCrypto.blobId(keys.blobIdKey, item.contentHash)
+                val count = if (captured.contentFile.length() == 0L) 1 else ((captured.contentFile.length() + BLOB_CHUNK_BYTES - 1) / BLOB_CHUNK_BYTES).toInt()
+                blob = BlobWire(blobId, item.contentHash, captured.contentFile.length(), BLOB_CHUNK_BYTES, count, captured.isZip)
+                transfer = SyncBlobTransferEntity(
+                    UuidV7.create(), state.spaceId, state.keyEpoch, item.syncKey, blobId, item.contentHash,
+                    "upload", "lan", captured.contentFile.absolutePath, leaseId, captured.contentFile.length(), 0,
+                    BLOB_CHUNK_BYTES, count, state = "pending", updatedAt = ProtocolTime.now(),
+                )
+            }
+        }
+        val contentOverride = captured.inlineContent?.takeIf { allowSync }?.let(ProtocolCrypto::base64Url)
+        val resource = captured.contentFile?.let { file -> AndroidContentResourceEntity(
+            resourceId = UuidV7.create(), syncKey = item.syncKey, sourceRevision = item.sourceRevision,
+            snapshotFile = file.absolutePath, isZip = captured.isZip, quotaLeaseId = leaseId,
+            reservedBytes = maxOf(captured.reservedBytes, file.length()), state = "published", updatedAt = ProtocolTime.now(),
+        ) }
+        syncRepository.createItem(item, allowSync, blob, contentOverride, transfer, captured.sourceApp, captured.sourceIconFile, resource)
+        if (item.kind == "image") {
+            val uri = captured.contentFile?.let(Uri::fromFile) ?: captured.sourceUri
+            if (uri != null) runCatching { thumbnailStore.ensureImageThumbnail(item, uri) }
+        }
+        clipboardRepository.evictExpired(25)
+        scheduler.wake()
+        blobDispatcher.wake()
+        iconDispatcher.wake()
+    }
+
+    private fun startHubConsumer() {
+        if (hubConsumerJob?.isActive == true) return
+        hubConsumerJob = scope.launch {
+            var current = database.syncDao().state()?.hubAppliedSeq ?: 0L
+            suspend fun drain() {
+                while (true) {
+                    val sequence = current + 1
+                    val record = hubBuffer[sequence] ?: break
+                    try {
+                        val committed = inbound.commit(record, "hub_apply", sequence)
+                        try {
+                            hub.applyAck(committed.ack)
+                        } catch (error: Throwable) {
+                            persistHubAckRetry(committed, sequence, error)
+                            break
+                        }
+                        inbound.afterAckFlushed(committed)
+                        check(database.syncDao().advanceHubApplied(sequence, ProtocolTime.now()) == 1)
+                        blobDispatcher.wake()
+                        iconDispatcher.wake()
+                        hubBuffer.remove(sequence)
+                        current = sequence
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        break
+                    }
+                }
+            }
+            for (input in hubInputs) {
+                when (input) {
+                    is HubInput.Boundary -> {
+                        if (input.latest < 0 || input.minimum !in 0..input.latest) continue
+                        if (current < input.minimum) {
+                            database.syncDao().applyHubRetentionBoundary(input.latest, input.minimum, ProtocolTime.now())
+                            current = database.syncDao().state()?.hubAppliedSeq ?: current
+                            hubBuffer.headMap(current + 1).clear()
+                        } else database.syncDao().observeHubBoundary(input.latest, input.minimum, ProtocolTime.now())
+                        requestHubBackfill(current, input.latest)
+                    }
+                    is HubInput.Event -> if (input.sequence > current) {
+                        if (hubBuffer.size >= 512 && !hubBuffer.containsKey(input.sequence)) {
+                            requestHubBackfill(current, database.syncDao().state()?.hubObservedLatestSeq ?: input.sequence, force = true)
+                        } else hubBuffer.putIfAbsent(input.sequence, input.record)
+                    }
+                    is HubInput.Ack -> runCatching {
+                        require(input.ack.route == "hub_ingest" || input.ack.route == "hub_apply")
+                        val expected = syncRepository.recordForEvent(input.ack.eventId) ?: throw ProtocolFailure("ack_event_not_found")
+                        syncRepository.recordAck(expected, input.ack, input.ack.route, input.ack.peerDeviceId)
+                    }
+                    HubInput.ResumeRequired -> {
+                        val state = database.syncDao().state()
+                        requestHubBackfill(current, state?.hubObservedLatestSeq ?: current, force = true)
+                    }
+                    HubInput.Reset -> { hubBuffer.clear(); current = database.syncDao().state()?.hubAppliedSeq ?: 0L }
+                }
+                if (hubOverflow.getAndSet(false)) {
+                    requestHubBackfill(current, database.syncDao().state()?.hubObservedLatestSeq ?: current, force = true)
+                }
+                drain()
+            }
+        }
+    }
+
+    private suspend fun persistHubAckRetry(value: CommittedInbound, hubSeq: Long, error: Throwable) {
+        val dao = database.syncDao()
+        val previous = dao.hubAckRetry(value.ack.eventId)
+        val attempts = (previous?.attempts ?: 0) + 1
+        val schedule = longArrayOf(2, 5, 15, 30, 60, 300)
+        val now = ProtocolTime.now()
+        dao.upsertHubAckRetry(AndroidHubAckRetryEntity(
+            eventId = value.ack.eventId, hubSeq = hubSeq, ackJson = ProtocolJson.codec.encodeToString(value.ack),
+            syncKey = value.ack.syncKey, contentChanged = value.commit.contentChanged, attempts = attempts,
+            nextRetryAt = ProtocolTime.plusSeconds(now, schedule[minOf(attempts - 1, schedule.lastIndex)]),
+            lastError = error.message?.take(512) ?: "hub_apply_ack_failed", updatedAt = now,
+        ))
+        scheduleHubAckRetries()
+    }
+
+    private suspend fun scheduleHubAckRetries() {
+        hubAckRetryJob?.cancel()
+        val next = database.syncDao().nextHubAckRetryAt() ?: return
+        val waitMillis = (java.time.Instant.parse(next).toEpochMilli() - System.currentTimeMillis()).coerceAtLeast(0)
+        hubAckRetryJob = scope.launch {
+            delay(waitMillis)
+            val retry = database.syncDao().dueHubAckRetry(ProtocolTime.now()) ?: return@launch
+            val ack = ProtocolJson.codec.decodeFromJsonElement<EventAck>(ProtocolJson.codec.parseToJsonElement(retry.ackJson))
+            runCatching { hub.applyAck(ack) }.onSuccess {
+                database.syncDao().deleteHubAckRetry(retry.eventId)
+                val state = database.syncDao().state()
+                if (state != null && state.hubAppliedSeq < retry.hubSeq) {
+                    check(state.hubAppliedSeq + 1 == retry.hubSeq)
+                    check(database.syncDao().advanceHubApplied(retry.hubSeq, ProtocolTime.now()) == 1)
+                }
+                inbound.afterPersistedAck(retry.syncKey, retry.contentChanged)
+                hubInputs.send(HubInput.Reset)
+                hubInputs.send(HubInput.ResumeRequired)
+            }.onFailure { error ->
+                val attempts = retry.attempts + 1
+                val schedule = longArrayOf(2, 5, 15, 30, 60, 300)
+                val now = ProtocolTime.now()
+                database.syncDao().upsertHubAckRetry(retry.copy(
+                    attempts = attempts, nextRetryAt = ProtocolTime.plusSeconds(now, schedule[minOf(attempts - 1, schedule.lastIndex)]),
+                    lastError = error.message?.take(512) ?: "hub_apply_ack_failed", updatedAt = now,
+                ))
+            }
+            hubAckRetryJob = null
+            scheduleHubAckRetries()
+        }
+    }
+
+    private fun requestHubBackfill(after: Long, latest: Long, force: Boolean = false) {
+        if ((!force && latest <= after) || hubBackfillJob?.isActive == true) return
+        hubBackfillJob = scope.launch {
+            var cursor = after
+            while (true) {
+                val page = runCatching { hub.backfill(cursor) }.getOrNull() ?: return@launch
+                hubInputs.send(HubInput.Boundary(page.latestSeq, page.minAvailableSeq))
+                page.events.sortedBy { it.hubSeq }.forEach { hubInputs.send(HubInput.Event(it.hubSeq, it.record)) }
+                if (!page.hasMore || page.nextSeq <= cursor) return@launch
+                cursor = page.nextSeq
+            }
+        }
+    }
+
+    private suspend fun handleLanRequest(request: LanHttpRequest, peer: AuthenticatedPeer?): LanHttpResponse {
+        if (request.path.startsWith("/lan/v2/pair/")) return pairing.handle(request)
+        if (request.path == "/lan/v2/key-rotate") {
+            val response = keyRotation.receive(request, requireNotNull(peer))
+            return response.copy(afterFlush = { refreshAfterStateChange() })
+        }
+        blobStore.handle(request, requireNotNull(peer))?.let { return it }
+        if (request.path.startsWith("/v2/assets/app-icon/")) return handleIcon(request, requireNotNull(peer))
+        return when (request.path) {
+            "/v2/health" -> LanHttpResponse(200, "{\"protocol_version\":2,\"crypto_profile\":1,\"event_plaintext_max\":1048576,\"ws_read_max\":2097152,\"blob_chunk_bytes\":4194304}".toByteArray())
+            "/v2/events" -> handleEvents(request)
+            else -> ProtocolValidator.error(404, "route_not_found")
+        }
+    }
+
+    private suspend fun handleEvents(request: LanHttpRequest): LanHttpResponse {
+        require(request.method == "POST")
+        val root = ProtocolJson.codec.parseToJsonElement(request.body.decodeToString()).jsonObject
+        require(root["protocol_version"]?.toString() == "2")
+        val events = root["events"]?.jsonArray ?: throw ProtocolFailure("invalid_event_record")
+        require(events.size <= 100)
+        val committed = events.map { inbound.commit(ProtocolJson.codec.decodeFromJsonElement<EventRecord>(it), "peer_lan") }
+        val body = "{\"protocol_version\":2,\"accepted\":${ProtocolJson.codec.encodeToString(committed.map { it.ack })},\"rejected\":[]}".toByteArray()
+        return LanHttpResponse(200, body, afterFlush = {
+            committed.forEach { inbound.afterAckFlushed(it) }
+            blobDispatcher.wake()
+            iconDispatcher.wake()
+        })
+    }
+
+    private suspend fun handleLanWebSocket(message: String, peer: AuthenticatedPeer): WebSocketReply? {
+        val root = ProtocolJson.codec.parseToJsonElement(message).jsonObject
+        require(root["protocol_version"]?.toString() == "2")
+        return when (root["type"]?.toString()?.trim('"')) {
+            "event" -> {
+                val value = inbound.commit(ProtocolJson.codec.decodeFromJsonElement(requireNotNull(root["record"])), "peer_lan")
+                WebSocketReply("{\"type\":\"ack\",\"protocol_version\":2,\"ack\":${ProtocolJson.codec.encodeToString(value.ack)}}") {
+                    inbound.afterAckFlushed(value)
+                    blobDispatcher.wake()
+                    iconDispatcher.wake()
+                }
+            }
+            else -> null
+        }
+    }
+
+    private suspend fun handleIcon(request: LanHttpRequest, peer: AuthenticatedPeer): LanHttpResponse {
+        val hash = request.path.substringAfterLast('/')
+        require(hash.matches(Regex("[0-9a-f]{64}")))
+        val file = iconEnvelopeFile(peer.spaceId, peer.keyEpoch, hash)
+        return when (request.method) {
+            "PUT" -> {
+                require(request.body.size in 30..131_072)
+                val key = secrets.get(peer.spaceId, peer.keyEpoch, SecretPurpose.DERIVED_ENC) ?: throw ProtocolFailure("key_unavailable")
+                appIcons.decrypt(request.body, hash, peer.spaceId, peer.keyEpoch, key)
+                val temporary = File(iconDirectory, ".$hash.${System.nanoTime()}.tmp")
+                temporary.writeBytes(request.body)
+                Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                LanHttpResponse(204)
+            }
+            "GET" -> if (file.isFile) LanHttpResponse(200, file.readBytes(), "application/octet-stream") else LanHttpResponse(404)
+            else -> ProtocolValidator.error(404, "route_not_found")
+        }
+    }
+
+    suspend fun publishAppIcon(png: ByteArray): String = withContext(Dispatchers.IO) {
+        val state = syncRepository.activeState()
+        val key = secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.DERIVED_ENC) ?: throw ProtocolFailure("key_unavailable")
+        val (hash, envelope) = appIcons.encrypt(png, state.spaceId, state.keyEpoch, key)
+        val local = iconEnvelopeFile(state.spaceId, state.keyEpoch, hash)
+        if (!local.isFile) {
+            val temporary = File(iconDirectory, ".$hash.${System.nanoTime()}.tmp")
+            temporary.writeBytes(envelope)
+            Files.move(temporary.toPath(), local.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        }
+        val group = secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.GROUP_KEY) ?: throw ProtocolFailure("key_unavailable")
+        val keys = ProtocolCrypto.deriveKeys(group, state.spaceId, state.keyEpoch)
+        database.syncDao().activePeers().forEach { peer ->
+            val host = peer.lanHost ?: return@forEach
+            val port = peer.lanPort ?: return@forEach
+            runCatching {
+                pinnedLan.request(pinnedLan.client(host, peer.tlsSpkiSha256), "PUT", "https://$host:$port/v2/assets/app-icon/$hash", deviceId, state.spaceId, state.keyEpoch, keys, envelope, lanServer.boundPort, contentType = "application/octet-stream").use {
+                    if (!it.isSuccessful) throw ProtocolFailure("icon_put_${it.code}")
+                }
+            }
+        }
+        hubConfiguration(state)?.let { appIcons.put(blobHttp, it.baseUrl, hash, envelope, hubHeaders(it)) }
+        hash
+    }
+
+    suspend fun fetchAppIcon(hash: String): ByteArray = withContext(Dispatchers.IO) {
+        require(hash.matches(Regex("[0-9a-f]{64}")))
+        val state = syncRepository.activeState()
+        val key = secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.DERIVED_ENC) ?: throw ProtocolFailure("key_unavailable")
+        val local = iconEnvelopeFile(state.spaceId, state.keyEpoch, hash)
+        val envelope = if (local.isFile) local.readBytes() else fetchEncryptedIconFromRoutes(hash, state).also { bytes ->
+            val temporary = File(iconDirectory, ".$hash.${System.nanoTime()}.tmp")
+            temporary.writeBytes(bytes)
+            Files.move(temporary.toPath(), local.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        }
+        appIcons.decrypt(envelope, hash, state.spaceId, state.keyEpoch, key)
+    }
+
+    private suspend fun fetchEncryptedIconFromRoutes(hash: String, state: SyncStateEntity): ByteArray {
+        val group = secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.GROUP_KEY) ?: throw ProtocolFailure("key_unavailable")
+        val keys = ProtocolCrypto.deriveKeys(group, state.spaceId, state.keyEpoch)
+        for (peer in database.syncDao().activePeers()) {
+            val host = peer.lanHost ?: continue; val port = peer.lanPort ?: continue
+            val bytes = runCatching {
+                pinnedLan.request(pinnedLan.client(host, peer.tlsSpkiSha256), "GET", "https://$host:$port/v2/assets/app-icon/$hash", deviceId, state.spaceId, state.keyEpoch, keys, lanPort = lanServer.boundPort).use {
+                    if (!it.isSuccessful) throw ProtocolFailure("icon_get_${it.code}")
+                    it.body?.bytes() ?: throw ProtocolFailure("empty_icon")
+                }
+            }.getOrNull()
+            if (bytes != null) return bytes
+        }
+        val config = hubConfiguration(state) ?: throw ProtocolFailure("icon_route_unavailable")
+        return appIcons.get(blobHttp, config.baseUrl, hash, hubHeaders(config))
+    }
+
+    private suspend fun deliverPeer(peerId: String, record: EventRecord): Unit = withContext(Dispatchers.IO) {
+        val peer = database.syncDao().activePeer(peerId) ?: throw ProtocolFailure("peer_not_found")
+        val currentJob = currentCoroutineContext()[Job] ?: throw ProtocolFailure("delivery_job_missing")
+        val endpoint = synchronized(routeLock) {
+            val current = routes[peerId] ?: RouteLease(0, host = peer.lanHost, port = peer.lanPort)
+            val host = current.host ?: throw ProtocolFailure("peer_route_unavailable")
+            val port = current.port ?: throw ProtocolFailure("peer_route_unavailable")
+            routes[peerId] = current.copy(dialJob = currentJob)
+            Triple(current.generation, host, port)
+        }
+        val generation = endpoint.first
+        val host = endpoint.second
+        val port = endpoint.third
+        try {
+            val group = secrets.get(record.spaceId, record.keyEpoch, SecretPurpose.GROUP_KEY) ?: throw ProtocolFailure("key_unavailable")
+            val keys = ProtocolCrypto.deriveKeys(group, record.spaceId, record.keyEpoch)
+            val body = "{\"protocol_version\":2,\"events\":[${ProtocolJson.codec.encodeToString(record)}]}".toByteArray()
+            pinnedLan.request(pinnedLan.client(host, peer.tlsSpkiSha256), "POST", "https://$host:$port/v2/events", deviceId, record.spaceId, record.keyEpoch, keys, body, lanServer.boundPort).use { response ->
+                if (!response.isSuccessful) throw ProtocolFailure("peer_${response.code}")
+                if (synchronized(routeLock) { routes[peerId]?.generation } != generation) throw ProtocolFailure("peer_route_changed")
+                val root = ProtocolJson.codec.parseToJsonElement(response.body?.string().orEmpty()).jsonObject
+                val ack = root["accepted"]?.jsonArray?.firstOrNull()?.let { ProtocolJson.codec.decodeFromJsonElement<EventAck>(it) }
+                    ?: throw ProtocolFailure("missing_peer_ack")
+                syncRepository.recordAck(record, ack, "peer_lan", peerId)
+            }
+        } finally {
+            synchronized(routeLock) {
+                val lease = routes[peerId]
+                if (lease?.generation == generation && lease.dialJob === currentJob) routes[peerId] = lease.copy(dialJob = null)
+            }
+        }
+    }
+
+    private suspend fun refreshPeerRoute(peerId: String, host: String, advertisedPort: Int?) {
+        val stored = database.syncDao().activePeer(peerId) ?: return
+        val port = advertisedPort ?: stored.lanPort ?: return
+        synchronized(routeLock) {
+            val old = routes[peerId] ?: RouteLease(0)
+            old.dialJob?.cancel(CancellationException("peer_route_refreshed"))
+            routes[peerId] = RouteLease(old.generation + 1, host = host, port = port)
+        }
+        database.syncDao().refreshPeerRoute(peerId, host, port, ProtocolTime.now())
+        syncRepository.addPeerBackfillRoute(peerId)
+        runCatching { resumePendingRotation() }
+        scheduler.wake(); blobDispatcher.wake()
+    }
+
+    private suspend fun lanBlobTransports(spaceId: String, keyEpoch: Long): List<BlobTransport> {
+        val group = secrets.get(spaceId, keyEpoch, SecretPurpose.GROUP_KEY) ?: return emptyList()
+        val keys = ProtocolCrypto.deriveKeys(group, spaceId, keyEpoch)
+        return database.syncDao().activePeers().mapNotNull { peer ->
+            val endpoint = synchronized(routeLock) { routes[peer.deviceId]?.let { it.host to it.port } }
+            val host = endpoint?.first ?: peer.lanHost ?: return@mapNotNull null
+            val port = endpoint?.second ?: peer.lanPort ?: return@mapNotNull null
+            SignedLanBlobTransport(pinnedLan, pinnedLan.client(host, peer.tlsSpkiSha256), "https://$host:$port", deviceId, spaceId, keyEpoch, keys, lanServer.boundPort)
+        }
+    }
+
+    private suspend fun hubBlobTransport(spaceId: String, keyEpoch: Long): BlobTransport? {
+        val state = syncRepository.activeState()
+        if (state.spaceId != spaceId || state.keyEpoch != keyEpoch) return null
+        val config = hubConfiguration(state) ?: return null
+        return HttpBlobTransport(blobHttp, config.baseUrl, { hubHeaders(config) }, spaceId, keyEpoch)
+    }
+
+    private suspend fun blobRouteTransport(targetScope: String, spaceId: String, keyEpoch: Long): BlobTransport? {
+        if (targetScope == "hub") return hubBlobTransport(spaceId, keyEpoch)
+        val peerId = targetScope.removePrefix("peer:").takeIf { targetScope.startsWith("peer:") } ?: return null
+        val peer = database.syncDao().activePeer(peerId) ?: return null
+        val endpoint = synchronized(routeLock) { routes[peerId]?.let { it.host to it.port } }
+        val host = endpoint?.first ?: peer.lanHost ?: return null
+        val port = endpoint?.second ?: peer.lanPort ?: return null
+        val group = secrets.get(spaceId, keyEpoch, SecretPurpose.GROUP_KEY) ?: return null
+        return SignedLanBlobTransport(
+            pinnedLan, pinnedLan.client(host, peer.tlsSpkiSha256), "https://$host:$port", deviceId, spaceId, keyEpoch,
+            ProtocolCrypto.deriveKeys(group, spaceId, keyEpoch), lanServer.boundPort,
+        )
+    }
+
+    private suspend fun onBlobDownloaded(syncKey: String) {
+        val item = clipboardRepository.item(syncKey) ?: return
+        val resource = clipboardRepository.resource(item.syncKey, item.sourceRevision)
+        var publishedResource: File? = null
+        if (resource != null) {
+            var published = File(resource.snapshotFile)
+            if (resource.isZip) {
+                val destination = File(contentRoot, "published/${item.syncKey}-${item.sourceRevision}")
+                destination.parentFile?.mkdirs()
+                if (!destination.isDirectory) SafeZip.extract(published, destination)
+                if (destination.isDirectory) published.delete()
+                published = destination
+            }
+            require(published.exists()) { "content_publish_missing" }
+            database.syncDao().publishContentResource(resource.resourceId, published.absolutePath, "published", ProtocolTime.now())
+            quotaLeases.release(resource.quotaLeaseId)
+            publishedResource = published
+        }
+        if (item.kind == "image") {
+            val file = File(context.filesDir, item.content)
+            if (file.isFile) {
+                runCatching { thumbnailStore.ensureImageThumbnail(item, Uri.fromFile(file)) }
+                if (policyStore.load().autoWriteClipboard) clipboard.writeImage(item)
+            }
+        } else if (item.kind == "files" && policyStore.load().autoWriteClipboard) {
+            publishedResource?.let { clipboard.writeFiles(item, it) }
+        }
+    }
+
+    private suspend fun connectHubIfConfigured() {
+        val state = syncRepository.activeState()
+        val config = hubConfiguration(state) ?: run { hub.stop(); return }
+        database.syncDao().addHubBlobRoutes(state.spaceId, ProtocolTime.now())
+        hub.connect(config)
+        blobDispatcher.wake()
+        scope.launch { runCatching { hubManagement.refreshCurrentDevice(deviceName, BuildConfig.VERSION_NAME) } }
+    }
+
+    private fun hubConfiguration(state: SyncStateEntity): HubConfig? {
+        if (state.spaceId.isBlank() || state.keyEpoch < 1) return null
+        val url = preferences.getString("hub_url", null)?.takeIf(String::isNotBlank) ?: return null
+        val token = secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.HUB_TOKEN)?.decodeToString()?.takeIf(String::isNotBlank) ?: return null
+        return HubConfig(url, token, deviceId, state.spaceId, state.keyEpoch)
+    }
+
+    private fun hubHeaders(config: HubConfig) = mapOf(
+        "X-PurePaste-Protocol" to "2", "X-Device-Id" to deviceId,
+        "X-Space-Id" to config.spaceId, "X-Key-Epoch" to config.keyEpoch.toString(),
+        "Authorization" to "Bearer ${config.token}",
+    )
+
+    private suspend fun refreshActiveSnapshot() { stateSnapshot.set(syncRepository.activeState()) }
+
+    private suspend fun refreshAfterStateChange() {
+        scheduler.stop()
+        blobDispatcher.stop()
+        iconDispatcher.stop()
+        hubBackfillJob?.cancel()
+        synchronized(routeLock) { routes.values.forEach { it.dialJob?.cancel() }; routes.clear() }
+        refreshActiveSnapshot()
+        database.syncDao().requeueLocalIcons(ProtocolTime.now())
+        hubInputs.send(HubInput.Reset)
+        if (lanEnabled) { discovery.stop(); discovery.start(lanServer.boundPort) }
+        connectHubIfConfigured()
+        scheduler.start()
+        blobDispatcher.start()
+        iconDispatcher.start()
+        scheduler.wake(); blobDispatcher.wake()
+        iconDispatcher.wake()
+    }
+
+    private fun iconEnvelopeFile(spaceId: String, keyEpoch: Long, hash: String): File =
+        File(iconDirectory, "$spaceId-$keyEpoch-$hash.bin")
+
+    private suspend fun bootstrapPayload(): ByteArray {
+        val state = syncRepository.activeState()
+        require(state.spaceId.isNotBlank() && state.keyEpoch >= 1)
+        val group = secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.GROUP_KEY) ?: throw ProtocolFailure("key_unavailable")
+        val token = secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.HUB_TOKEN)?.decodeToString()
+        val json = JSONObject().put("space_id", state.spaceId).put("space_name", state.spaceName).put("key_epoch", state.keyEpoch)
+            .put("group_key", ProtocolCrypto.base64Url(group)).put("device_id", deviceId).put("device_name", deviceName).put("platform", "android")
+            .put("tls_spki_sha256", tlsIdentity.spkiSha256Base64Url())
+        preferences.getString("hub_url", null)?.takeIf(String::isNotBlank)?.let { json.put("hub_url", it) }
+        token?.takeIf(String::isNotBlank)?.let { json.put("hub_token", it) }
+        return json.toString().toByteArray()
+    }
+}

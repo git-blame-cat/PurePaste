@@ -1,0 +1,52 @@
+package com.purepaste.app.sync
+
+import com.purepaste.app.clipboard.ClipboardCaptureController
+import com.purepaste.app.clipboard.ClipboardPolicy
+import com.purepaste.app.clipboard.LoopOrigin
+import com.purepaste.app.crypto.ProtocolTime
+
+data class CommittedInbound(val commit: InboundCommit, val ack: EventAck)
+
+class InboundProcessor(
+    private val repository: SyncRepository,
+    private val clipboard: ClipboardCaptureController,
+    private val policy: () -> ClipboardPolicy,
+    private val localDeviceId: String,
+) {
+    suspend fun commit(record: EventRecord, route: String, hubSeq: Long? = null): CommittedInbound {
+        val committed = repository.acceptInbound(record)
+        val ack = EventAck(
+            eventId = record.eventId, senderDeviceId = record.senderDeviceId, senderSeq = record.senderSeq,
+            syncKey = record.syncKey, sourceRevision = record.sourceRevision, route = route,
+            status = if (committed.alreadyCommitted) "already_committed" else "committed",
+            committedAt = ProtocolTime.now(), hubSeq = hubSeq,
+            peerDeviceId = if (route == "peer_lan" || route == "hub_apply") localDeviceId else null,
+        )
+        return CommittedInbound(committed, ack)
+    }
+
+    suspend fun process(record: EventRecord, route: String, hubSeq: Long? = null, flushAck: suspend (EventAck) -> Unit): EventAck {
+        val value = commit(record, route, hubSeq)
+        flushAck(value.ack)
+        afterAckFlushed(value)
+        return value.ack
+    }
+
+    suspend fun afterAckFlushed(value: CommittedInbound) {
+        val item = value.commit.item ?: return
+        if (!value.commit.contentChanged || item.deletedAt != null || !policy().autoWriteClipboard) return
+        when (item.kind) {
+            "text" -> clipboard.writeText(item, LoopOrigin.SYNC)
+            "image" -> clipboard.writeImage(item, LoopOrigin.SYNC)
+        }
+    }
+
+    suspend fun afterPersistedAck(syncKey: String, contentChanged: Boolean) {
+        if (!contentChanged || !policy().autoWriteClipboard) return
+        val item = repository.item(syncKey)?.takeIf { it.deletedAt == null } ?: return
+        when (item.kind) {
+            "text" -> clipboard.writeText(item, LoopOrigin.SYNC)
+            "image" -> clipboard.writeImage(item, LoopOrigin.SYNC)
+        }
+    }
+}

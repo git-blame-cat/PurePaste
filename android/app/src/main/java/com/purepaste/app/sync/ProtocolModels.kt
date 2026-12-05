@@ -1,0 +1,281 @@
+package com.purepaste.app.sync
+
+import com.purepaste.app.crypto.EventIdentity
+import com.purepaste.app.crypto.ProtocolCrypto
+import com.purepaste.app.crypto.ProtocolTime
+import com.purepaste.app.storage.ClipboardAppEntity
+import com.purepaste.app.storage.ClipboardGroupEntity
+import com.purepaste.app.storage.ClipboardItemEntity
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+const val MAX_DECRYPTED_EVENT_BYTES = 1_048_576
+const val MAX_ENVELOPE_BYTES = 1_048_606
+const val MAX_EVENT_JSON_BYTES = 1_500_000
+const val MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024
+const val BLOB_CHUNK_BYTES = 4 * 1024 * 1024
+
+enum class OperationType(val wire: String) {
+    UPSERT_ITEM("upsert_item"), UPDATE_META("update_meta"), DELETE_ITEM("delete_item"),
+    UPSERT_GROUP("upsert_group"), DELETE_GROUP("delete_group");
+    companion object { fun parse(value: String): OperationType = entries.firstOrNull { it.wire == value } ?: throw ProtocolFailure("invalid_event_record") }
+}
+
+@Serializable
+data class EventRecord(
+    @SerialName("protocol_version") val protocolVersion: Int = 2,
+    @SerialName("crypto_profile") val cryptoProfile: Int = 1,
+    @SerialName("event_id") val eventId: String,
+    @SerialName("space_id") val spaceId: String,
+    @SerialName("key_epoch") val keyEpoch: Long,
+    @SerialName("sender_device_id") val senderDeviceId: String,
+    @SerialName("sender_seq") val senderSeq: Long,
+    @SerialName("sync_key") val syncKey: String,
+    @SerialName("op_type") val opType: String,
+    @SerialName("source_revision") val sourceRevision: String,
+    @SerialName("created_at") val createdAt: String,
+    val envelope: String,
+    @SerialName("envelope_sha256") val envelopeSha256: String,
+) {
+    fun identity() = EventIdentity(spaceId, keyEpoch, eventId, syncKey, opType, senderDeviceId, senderSeq, sourceRevision, createdAt)
+    fun validateOuter(): ByteArray {
+        require(protocolVersion == 2 && cryptoProfile == 1) { "unsupported_protocol_version" }
+        OperationType.parse(opType)
+        require(ProtocolValidation.uuidV7(eventId) && ProtocolValidation.uuidV4or7(spaceId) && ProtocolValidation.uuidV4(senderDeviceId)) { "invalid_event_record" }
+        require(ProtocolValidation.uuidV4or7(syncKey) && ProtocolValidation.uuidV7(sourceRevision)) { "invalid_event_record" }
+        require(keyEpoch in 1..Int.MAX_VALUE && senderSeq >= 1) { "invalid_event_record" }
+        ProtocolTime.requireValid(createdAt)
+        require(envelopeSha256.matches(Regex("[0-9a-f]{64}"))) { "invalid_event_record" }
+        val bytes = ProtocolCrypto.decodeBase64Url(envelope)
+        require(bytes.size in 30..MAX_ENVELOPE_BYTES && ProtocolCrypto.sha256Hex(bytes) == envelopeSha256) { "invalid_envelope" }
+        require(ProtocolJson.codec.encodeToString(this).toByteArray().size <= MAX_EVENT_JSON_BYTES) { "event_too_large" }
+        return bytes
+    }
+}
+
+@Serializable
+data class EventAck(
+    @SerialName("protocol_version") val protocolVersion: Int = 2,
+    @SerialName("event_id") val eventId: String,
+    @SerialName("sender_device_id") val senderDeviceId: String,
+    @SerialName("sender_seq") val senderSeq: Long,
+    @SerialName("sync_key") val syncKey: String,
+    @SerialName("source_revision") val sourceRevision: String,
+    val route: String,
+    val status: String,
+    @SerialName("committed_at") val committedAt: String,
+    @SerialName("hub_seq") val hubSeq: Long? = null,
+    @SerialName("peer_device_id") val peerDeviceId: String? = null,
+) {
+    fun validate() {
+        require(protocolVersion == 2 && ProtocolValidation.uuidV7(eventId) && ProtocolValidation.uuidV4(senderDeviceId))
+        require(senderSeq >= 1 && ProtocolValidation.uuidV4or7(syncKey) && ProtocolValidation.uuidV7(sourceRevision))
+        require(route in setOf("hub_ingest", "hub_apply", "peer_lan") && status in setOf("committed", "already_committed"))
+        ProtocolTime.requireValid(committedAt)
+        when (route) {
+            "hub_ingest" -> require(hubSeq != null && hubSeq >= 1 && peerDeviceId == null)
+            "hub_apply" -> require(hubSeq != null && hubSeq >= 1 && peerDeviceId?.let(ProtocolValidation::uuidV4) == true)
+            "peer_lan" -> require(hubSeq == null && peerDeviceId?.let(ProtocolValidation::uuidV4) == true)
+        }
+        require(ProtocolJson.codec.encodeToString(this).toByteArray().size <= 4096)
+    }
+}
+
+sealed interface BusinessPayload { val payloadVersion: Int }
+
+@Serializable
+data class UpsertItemPayload(@SerialName("payload_version") override val payloadVersion: Int = 2, val item: ClipboardWireItem) : BusinessPayload
+
+@Serializable
+data class UpdateMetaPayload(
+    @SerialName("payload_version") override val payloadVersion: Int = 2,
+    @SerialName("updated_by_device_id") val updatedByDeviceId: String,
+    @SerialName("meta_updated_at") val metaUpdatedAt: String,
+    val changes: MetaChanges,
+) : BusinessPayload
+
+@Serializable
+data class DeleteItemPayload(
+    @SerialName("payload_version") override val payloadVersion: Int = 2,
+    @SerialName("updated_by_device_id") val updatedByDeviceId: String,
+    @SerialName("meta_updated_at") val metaUpdatedAt: String,
+    @SerialName("deleted_at") val deletedAt: String,
+) : BusinessPayload
+
+@Serializable
+data class GroupPayload(
+    @SerialName("payload_version") override val payloadVersion: Int = 2,
+    val group: GroupWire,
+    @SerialName("deleted_at") val deletedAt: String? = null,
+) : BusinessPayload
+
+@Serializable
+data class MetaChanges(
+    @SerialName("group_id") val groupId: String? = null,
+    @SerialName("use_count") val useCount: Int,
+    @SerialName("is_favorite") val isFavorite: Boolean,
+    @SerialName("is_pinned") val isPinned: Boolean,
+    @SerialName("is_sensitive") val isSensitive: Boolean,
+    val note: String? = null,
+)
+
+@Serializable
+data class SourceAppWire(
+    val id: String, val name: String,
+    @SerialName("icon_hash") val iconHash: String? = null,
+    @SerialName("accent_start") val accentStart: String,
+    @SerialName("accent_end") val accentEnd: String,
+) {
+    fun toEntity(platform: String, now: String) = ClipboardAppEntity(id, name, iconHash, accentStart, accentEnd, platform, now, now)
+    companion object { fun from(entity: ClipboardAppEntity?) = entity?.let { SourceAppWire(it.id, it.name, it.iconHash, it.accentStart ?: "#2B8FF7", it.accentEnd ?: "#1B80F4") } }
+}
+
+@Serializable
+data class BlobWire(
+    @SerialName("blob_id") val blobId: String,
+    @SerialName("plaintext_sha256_hex") val plaintextSha256Hex: String,
+    @SerialName("plaintext_bytes") val plaintextBytes: Long,
+    @SerialName("chunk_size") val chunkSize: Int,
+    @SerialName("chunk_count") val chunkCount: Int,
+    @SerialName("is_zip") val isZip: Boolean,
+)
+
+@Serializable
+data class ClipboardWireItem(
+    val id: String,
+    val kind: String,
+    @SerialName("sub_kind") val subKind: String? = null,
+    @SerialName("group_id") val groupId: String? = null,
+    @SerialName("source_app") val sourceApp: SourceAppWire? = null,
+    @SerialName("content_device_id") val contentDeviceId: String,
+    @SerialName("content_device_name") val contentDeviceName: String,
+    @SerialName("updated_by_device_id") val updatedByDeviceId: String,
+    val content: String,
+    @SerialName("search_text") val searchText: String? = null,
+    @SerialName("rich_content") val richContent: String? = null,
+    @SerialName("content_hash") val contentHash: String,
+    @SerialName("perceptual_hash") val perceptualHash: String? = null,
+    val summary: String,
+    @SerialName("text_char_count") val textCharCount: Int,
+    @SerialName("file_types") val fileTypes: String? = null,
+    @SerialName("size_bytes") val sizeBytes: Long,
+    val width: Int? = null,
+    val height: Int? = null,
+    val blob: BlobWire? = null,
+    @SerialName("use_count") val useCount: Int = 0,
+    @SerialName("is_favorite") val isFavorite: Boolean = false,
+    @SerialName("is_pinned") val isPinned: Boolean = false,
+    @SerialName("is_sensitive") val isSensitive: Boolean = false,
+    val note: String? = null,
+    val platform: String,
+    @SerialName("created_at") val createdAt: String,
+    @SerialName("updated_at") val updatedAt: String,
+    @SerialName("meta_updated_at") val metaUpdatedAt: String,
+    @SerialName("deleted_at") val deletedAt: String? = null,
+) {
+    fun validate(syncKey: String, sourceRevision: String, localContent: String? = null): ClipboardItemEntity {
+        require(ProtocolValidation.uuidV4or7(id) && id == syncKey && ProtocolValidation.uuidV7(sourceRevision))
+        require(kind in setOf("text", "image", "files") && platform in setOf("macos", "windows", "android"))
+        require(subKind == null || subKind in setOf("html", "rtf", "url", "email", "color", "path"))
+        require(if (kind == "text" && subKind in setOf("html", "rtf")) !richContent.isNullOrEmpty() else richContent == null)
+        require(ProtocolValidation.uuidV4(contentDeviceId) && ProtocolValidation.uuidV4(updatedByDeviceId))
+        require(contentDeviceName.codePointCount(0, contentDeviceName.length) <= 80)
+        require(groupId == null || ProtocolValidation.uuidV4or7(groupId))
+        require(ProtocolValidation.lowerHex(contentHash, 32) && (perceptualHash == null || ProtocolValidation.lowerHex(perceptualHash, 32)))
+        require(textCharCount >= 0 && sizeBytes >= 0 && useCount >= 0 && (width == null || width > 0) && (height == null || height > 0))
+        val boundedFields = listOf(content, searchText, richContent, note).map { it?.toByteArray()?.size ?: 0 }
+        require(boundedFields.all { it <= 512 * 1024 } && boundedFields.sum() <= MAX_DECRYPTED_EVENT_BYTES)
+        listOf(createdAt, updatedAt, metaUpdatedAt).forEach(ProtocolTime::requireValid)
+        deletedAt?.let(ProtocolTime::requireValid)
+        sourceApp?.let {
+            require(it.id.isNotBlank() && it.id.toByteArray().size <= 255 && it.name.isNotBlank() && it.name.codePointCount(0, it.name.length) <= 80)
+            require(it.iconHash == null || ProtocolValidation.lowerHex(it.iconHash, 32))
+            require(ProtocolValidation.hexColor(it.accentStart) && ProtocolValidation.hexColor(it.accentEnd))
+        }
+        blob?.let {
+            val expected = if (it.plaintextBytes == 0L) 1 else ((it.plaintextBytes - 1) / BLOB_CHUNK_BYTES + 1).toInt()
+            require(it.plaintextBytes >= 0 && it.chunkSize == BLOB_CHUNK_BYTES && it.chunkCount == expected && it.chunkCount in 1..1_000_000)
+            require(ProtocolValidation.lowerHex(it.blobId, 32) && ProtocolValidation.lowerHex(it.plaintextSha256Hex, 32))
+            require(!it.isZip || kind == "files")
+        }
+        return ClipboardItemEntity(id, syncKey, kind, subKind, groupId, sourceApp?.id, sourceRevision,
+            contentDeviceId, contentDeviceName, updatedByDeviceId, localContent ?: content, richContent, contentHash,
+            perceptualHash, summary, textCharCount, searchText, fileTypes, sizeBytes, width, height, null,
+            useCount, isFavorite, isPinned, isSensitive, note, blob?.blobId, if (blob == null) null else "downloading",
+            platform, createdAt, updatedAt, metaUpdatedAt, deletedAt)
+    }
+    companion object {
+        fun from(entity: ClipboardItemEntity, sourceApp: ClipboardAppEntity?, blob: BlobWire?, contentOverride: String? = null) = ClipboardWireItem(
+            entity.id, entity.kind, entity.subKind, entity.groupId, SourceAppWire.from(sourceApp),
+            entity.contentDeviceId, entity.contentDeviceName, entity.updatedByDeviceId,
+            contentOverride ?: if (entity.kind == "text") entity.content else if (blob != null) "附件" else "图片",
+            entity.searchText, entity.richContent, entity.contentHash, entity.perceptualHash, entity.summary.orEmpty(),
+            entity.textCharCount ?: 0, entity.fileTypes, entity.sizeBytes ?: 0, entity.width, entity.height, blob,
+            entity.useCount, entity.isFavorite, entity.isPinned, entity.isSensitive, entity.note,
+            entity.platform, entity.createdAt, entity.updatedAt, entity.metaUpdatedAt, entity.deletedAt)
+    }
+}
+
+@Serializable
+data class GroupWire(
+    val id: String, val name: String, val icon: String,
+    @SerialName("is_hidden") val isHidden: Boolean,
+    @SerialName("sort_order") val sortOrder: Int,
+    @SerialName("created_at") val createdAt: String,
+    @SerialName("updated_at") val updatedAt: String,
+    @SerialName("deleted_at") val deletedAt: String? = null,
+) {
+    fun toEntity(): ClipboardGroupEntity {
+        require(ProtocolValidation.uuidV4or7(id) && name.isNotBlank() && name.codePointCount(0, name.length) <= 80)
+        require(icon.isNotBlank() && icon.toByteArray().size <= 255 && sortOrder >= 0)
+        ProtocolTime.requireValid(createdAt); ProtocolTime.requireValid(updatedAt); deletedAt?.let(ProtocolTime::requireValid)
+        return ClipboardGroupEntity(id, name, icon, isHidden, sortOrder, createdAt, updatedAt, deletedAt)
+    }
+    companion object { fun from(value: ClipboardGroupEntity) = GroupWire(value.id, value.name, value.icon, value.isHidden, value.sortOrder, value.createdAt, value.updatedAt, value.deletedAt) }
+}
+
+object ProtocolPayloadCodec {
+    fun encode(type: OperationType, payload: BusinessPayload): ByteArray {
+        require(payload.payloadVersion == 2 && matches(type, payload)) { "invalid_event_payload" }
+        return when (payload) {
+            is UpsertItemPayload -> ProtocolJson.codec.encodeToString(payload)
+            is UpdateMetaPayload -> ProtocolJson.codec.encodeToString(payload)
+            is DeleteItemPayload -> ProtocolJson.codec.encodeToString(payload)
+            is GroupPayload -> ProtocolJson.codec.encodeToString(payload)
+        }.toByteArray()
+    }
+    fun decode(type: OperationType, bytes: ByteArray): BusinessPayload = try {
+        val payload: BusinessPayload = when (type) {
+            OperationType.UPSERT_ITEM -> ProtocolJson.codec.decodeFromString<UpsertItemPayload>(bytes.decodeToString())
+            OperationType.UPDATE_META -> ProtocolJson.codec.decodeFromString<UpdateMetaPayload>(bytes.decodeToString())
+            OperationType.DELETE_ITEM -> ProtocolJson.codec.decodeFromString<DeleteItemPayload>(bytes.decodeToString())
+            OperationType.UPSERT_GROUP -> ProtocolJson.codec.decodeFromString<GroupPayload>(bytes.decodeToString())
+            OperationType.DELETE_GROUP -> ProtocolJson.codec.decodeFromString<GroupPayload>(bytes.decodeToString())
+        }
+        require(payload.payloadVersion == 2 && matches(type, payload)); payload
+    } catch (_: Throwable) { throw ProtocolFailure("invalid_event_payload") }
+    private fun matches(type: OperationType, payload: BusinessPayload): Boolean = when (type) {
+        OperationType.UPSERT_ITEM -> payload is UpsertItemPayload
+        OperationType.UPDATE_META -> payload is UpdateMetaPayload
+        OperationType.DELETE_ITEM -> payload is DeleteItemPayload
+        OperationType.UPSERT_GROUP -> payload is GroupPayload && payload.deletedAt == null
+        OperationType.DELETE_GROUP -> payload is GroupPayload && payload.deletedAt != null
+    }
+}
+
+object ProtocolValidation {
+    private val uuid = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    private val uuid4 = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    private val uuid7 = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    fun canonicalUuid(value: String) = uuid.matches(value)
+    fun uuidV4(value: String) = uuid4.matches(value)
+    fun uuidV4or7(value: String) = uuid.matches(value)
+    fun uuidV7(value: String) = uuid7.matches(value)
+    fun lowerHex(value: String, bytes: Int) = value.length == bytes * 2 && value.all { it in '0'..'9' || it in 'a'..'f' }
+    fun hexColor(value: String) = Regex("^#[0-9A-Fa-f]{6}$").matches(value)
+}
+
+object ProtocolJson { val codec = Json { ignoreUnknownKeys = true; explicitNulls = true; encodeDefaults = true } }
