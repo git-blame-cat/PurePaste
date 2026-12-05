@@ -38,7 +38,8 @@ public sealed record BackfillPage(
     [property: JsonPropertyName("next_seq")] long NextSeq,
     [property: JsonPropertyName("has_more")] bool HasMore,
     [property: JsonPropertyName("latest_seq")] long LatestSeq,
-    [property: JsonPropertyName("min_available_seq")] long MinAvailableSeq);
+    [property: JsonPropertyName("min_available_seq")] long MinAvailableSeq,
+    [property: JsonPropertyName("trimmed")] bool Trimmed = false);
 
 public sealed record BackfillEvent([property: JsonPropertyName("hub_seq")] long HubSeq, [property: JsonPropertyName("record")] EventRecord Record);
 
@@ -55,8 +56,13 @@ public sealed record HealthResponse(
     [property: JsonPropertyName("tls_min")] string TlsMin,
     [property: JsonPropertyName("transports")] string[] Transports,
     [property: JsonPropertyName("limits")] object Limits,
-    [property: JsonPropertyName("capabilities")] object Capabilities,
+    [property: JsonPropertyName("capabilities")] HealthCapabilities Capabilities,
     [property: JsonPropertyName("server_time")] string ServerTime);
+
+public sealed record HealthCapabilities(
+    [property: JsonPropertyName("hub_apply_ack")] bool HubApplyAck,
+    [property: JsonPropertyName("frozen_blob_complete")] bool FrozenBlobComplete,
+    [property: JsonPropertyName("pairing_commit_reveal")] bool PairingCommitReveal);
 
 public sealed record HubConfiguration
 {

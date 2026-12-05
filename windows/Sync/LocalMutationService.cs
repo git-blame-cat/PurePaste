@@ -26,7 +26,7 @@ public sealed class LocalMutationService
 
     public async Task<bool> DeleteGroupAsync(string groupId,CancellationToken ct=default)
     {
-        var state=await _database.GetSyncStateAsync(ct);var key=RequireKey(state);var targets=await TargetsAsync(ct);var result=await _database.DeleteGroupAsync(groupId,_identity.DeviceId,(seq,revision,now)=>EventEnvelopeFactory.Create(new DeleteGroupPayload(_identity.DeviceId,now,now),"delete_group",groupId,revision,now,state,_identity.DeviceId,seq,key,targets),ct);if(result)_wake();return result;
+        var state=await _database.GetSyncStateAsync(ct);var key=RequireKey(state);var targets=await TargetsAsync(ct);var result=await _database.DeleteGroupAsync(groupId,(group,seq,revision)=>EventEnvelopeFactory.Create(new DeleteGroupPayload(group,group.DeletedAt!),"delete_group",groupId,revision,group.UpdatedAt,state,_identity.DeviceId,seq,key,targets),ct);if(result)_wake();return result;
     }
 
     private byte[] RequireKey(SyncState state)=>_vault.TryGet(state.SpaceId,state.KeyEpoch,"enc_key")??throw new InvalidOperationException("missing_epoch_key");

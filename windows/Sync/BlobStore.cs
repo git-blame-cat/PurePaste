@@ -12,6 +12,7 @@ namespace PurePaste.Sync;
 
 public sealed record BlobChunkManifest(int Index,long Length,string Sha256);
 public sealed record BlobCompleteRequest(int ProtocolVersion,string SpaceId,long KeyEpoch,int ChunkCount,IReadOnlyList<BlobChunkManifest> Chunks,long CiphertextTotalBytes);
+public sealed record StoredBlobHead(bool Exists,bool Frozen,string Ranges,long Total,int Count,string? ManifestHash,long KeyEpoch);
 
 public sealed class BlobStore
 {
@@ -21,7 +22,7 @@ public sealed class BlobStore
 
     public async Task PutChunkAsync(string spaceId,long keyEpoch,string blobId,int index,int count,long expectedLength,string expectedHash,Stream body,CancellationToken ct)
     {
-        Validate(blobId,index,count);if(expectedLength is < 30 or > ChunkPlaintextBytes+30)throw new InvalidDataException("invalid_chunk_length");
+        Validate(blobId,index,count);ValidateHash(expectedHash);if(expectedLength is < 30 or > ChunkPlaintextBytes+30)throw new InvalidDataException("invalid_chunk_length");
         var dir=DirectoryFor(blobId);await EnsureInboundLeaseAsync(spaceId,keyEpoch,blobId,count,dir,ct);Directory.CreateDirectory(dir);if(File.Exists(Path.Combine(dir,"frozen.json")))throw new InvalidOperationException("blob_frozen");
         var target=Path.Combine(dir,index+".chunk");var metadata=target+".json";
         if(File.Exists(target)&&File.Exists(metadata))
@@ -38,26 +39,28 @@ public sealed class BlobStore
         File.Move(temp,target,true);var metaTemp=metadata+".tmp";await File.WriteAllTextAsync(metaTemp,JsonSerializer.Serialize(new BlobChunkManifest(index,length,actual)),ct);File.Move(metaTemp,metadata,true);
     }
 
-    public (bool Exists,bool Frozen,string Ranges,long Total,int Count,string? ManifestHash) Head(string blobId)
+    public async Task<StoredBlobHead> HeadAsync(string spaceId,long keyEpoch,string blobId,CancellationToken ct)
     {
-        ValidateBlobId(blobId);var dir=DirectoryFor(blobId);if(!Directory.Exists(dir))return(false,false,"",0,0,null);
-        var frozen=Path.Combine(dir,"frozen.json");if(File.Exists(frozen)){var m=JsonSerializer.Deserialize<FrozenManifest>(File.ReadAllText(frozen))!;return(true,true,CompressRanges(m.Chunks.Select(c=>c.Index)),m.Total,m.Chunks.Count,m.Hash);}
-        var chunks=Directory.EnumerateFiles(dir,"*.json").Where(p=>Path.GetFileName(p)!="frozen.json").Select(p=>JsonSerializer.Deserialize<BlobChunkManifest>(File.ReadAllText(p))).Where(x=>x is not null).Cast<BlobChunkManifest>().ToArray();return(true,false,CompressRanges(chunks.Select(c=>c.Index)),chunks.Sum(c=>c.Length),chunks.Length,null);
+        ValidateBlobId(blobId);var dir=DirectoryFor(blobId);if(!Directory.Exists(dir))return new(false,false,"",0,0,null,keyEpoch);
+        await using var connection=new SqliteConnection(_connectionString);await connection.OpenAsync(ct);await using var command=connection.CreateCommand();command.CommandText="SELECT chunk_count FROM sync_blob_transfers WHERE space_id=$space AND key_epoch=$epoch AND blob_id=$blob ORDER BY updated_at DESC LIMIT 1";command.Parameters.AddWithValue("$space",spaceId);command.Parameters.AddWithValue("$epoch",keyEpoch);command.Parameters.AddWithValue("$blob",blobId);var storedCount=await command.ExecuteScalarAsync(ct);if(storedCount is null)return new(false,false,"",0,0,null,keyEpoch);var count=Convert.ToInt32(storedCount);
+        var frozen=Path.Combine(dir,"frozen.json");if(File.Exists(frozen)){var m=JsonSerializer.Deserialize<FrozenManifest>(await File.ReadAllTextAsync(frozen,ct))??throw new InvalidDataException("invalid_blob_manifest");if(m.Chunks.Count!=count)throw new InvalidDataException("chunk_count_mismatch");return new(true,true,CompressRanges(m.Chunks.Select(c=>c.Index)),m.Total,count,m.Hash,keyEpoch);}
+        var chunks=Directory.EnumerateFiles(dir,"*.chunk.json").Select(path=>JsonSerializer.Deserialize<BlobChunkManifest>(File.ReadAllText(path))).Where(value=>value is not null).Cast<BlobChunkManifest>().ToArray();return new(true,false,CompressRanges(chunks.Select(c=>c.Index)),chunks.Sum(c=>c.Length),count,null,keyEpoch);
     }
 
-    public FileStream OpenChunk(string blobId,int index){ValidateBlobId(blobId);var path=Path.Combine(DirectoryFor(blobId),index+".chunk");return new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,81920,FileOptions.Asynchronous);}
+    public (FileStream Stream,BlobChunkManifest Manifest) OpenChunk(string blobId,int index){ValidateBlobId(blobId);var path=Path.Combine(DirectoryFor(blobId),index+".chunk");var metadata=JsonSerializer.Deserialize<BlobChunkManifest>(File.ReadAllText(path+".json"))??throw new InvalidDataException("invalid_blob_manifest");if(metadata.Index!=index||metadata.Length!=new FileInfo(path).Length){throw new InvalidDataException("invalid_blob_manifest");}ValidateHash(metadata.Sha256);return(new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,81920,FileOptions.Asynchronous),metadata);}
 
     public async Task CompleteAsync(string authenticatedSpaceId,long authenticatedKeyEpoch,string blobId,BlobCompleteRequest request,CancellationToken ct)
     {
         ValidateBlobId(blobId);if(request.ProtocolVersion!=2||request.SpaceId!=authenticatedSpaceId||request.KeyEpoch!=authenticatedKeyEpoch||request.ChunkCount!=request.Chunks.Count||request.Chunks.Select(x=>x.Index).Order().Where((x,i)=>x!=i).Any())throw new InvalidDataException("invalid_manifest");
-        var dir=DirectoryFor(blobId);long total=0;foreach(var expected in request.Chunks.OrderBy(x=>x.Index))
+        var dir=DirectoryFor(blobId);Directory.CreateDirectory(dir);long total=0;foreach(var expected in request.Chunks.OrderBy(x=>x.Index))
         {
+            ValidateHash(expected.Sha256);if(expected.Length<30)throw new InvalidDataException("invalid_manifest");
             var path=Path.Combine(dir,expected.Index+".chunk");if(!File.Exists(path)||new FileInfo(path).Length!=expected.Length)throw new InvalidDataException("missing_chunk");
             await using var stream=File.OpenRead(path);var hash=Convert.ToHexStringLower(await SHA256.HashDataAsync(stream,ct));if(hash!=expected.Sha256)throw new InvalidDataException("chunk_digest_mismatch");total+=expected.Length;
         }
         if(total!=request.CiphertextTotalBytes)throw new InvalidDataException("ciphertext_length_mismatch");
         var canonical=JsonSerializer.SerializeToUtf8Bytes(request.Chunks.OrderBy(x=>x.Index));var manifestHash=Convert.ToHexStringLower(SHA256.HashData(canonical));
-        var destination=Path.Combine(dir,"frozen.json");var temp=destination+".tmp";await File.WriteAllTextAsync(temp,JsonSerializer.Serialize(new FrozenManifest(manifestHash,total,request.Chunks.OrderBy(x=>x.Index).ToArray())),ct);File.Move(temp,destination,true);
+        var destination=Path.Combine(dir,"frozen.json");if(File.Exists(destination)){var existing=JsonSerializer.Deserialize<FrozenManifest>(await File.ReadAllTextAsync(destination,ct));if(existing?.Hash==manifestHash&&existing.Total==total)return;throw new InvalidOperationException("blob_frozen");}var temp=destination+".tmp";await File.WriteAllTextAsync(temp,JsonSerializer.Serialize(new FrozenManifest(manifestHash,total,request.Chunks.OrderBy(x=>x.Index).ToArray())),ct);File.Move(temp,destination,false);
     }
 
     private async Task EnsureInboundLeaseAsync(string spaceId,long keyEpoch,string blobId,int count,string directory,CancellationToken ct)
@@ -79,6 +82,7 @@ public sealed class BlobStore
     private string DirectoryFor(string id)=>Path.Combine(_root,id);
     private static void Validate(string id,int index,int count){ValidateBlobId(id);if(index<0||count<1||index>=count)throw new InvalidDataException("invalid_chunk_index");}
     private static void ValidateBlobId(string id){if(id.Length!=64||id.Any(c=>!(c is >= '0' and <= '9' or >= 'a' and <= 'f')))throw new InvalidDataException("invalid_blob_id");}
+    private static void ValidateHash(string hash){if(hash.Length!=64||hash.Any(c=>!(c is >= '0' and <= '9' or >= 'a' and <= 'f')))throw new InvalidDataException("invalid_chunk_sha256");}
     public static string CompressRanges(IEnumerable<int> values){var sorted=values.Distinct().Order().ToArray();if(sorted.Length==0)return"";var parts=new List<string>();for(var i=0;i<sorted.Length;){var start=sorted[i];var end=start;while(++i<sorted.Length&&sorted[i]==end+1)end=sorted[i];parts.Add(start==end?$"{start}":$"{start}-{end}");}return string.Join(',',parts);}
 }
 

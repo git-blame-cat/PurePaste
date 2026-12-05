@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -65,6 +66,20 @@ public static class SyncCrypto
         return Aad("purepaste-app-icon-aad-v2", ProtocolVersion, CryptoProfile, NormalizeUuid(spaceId), keyEpoch, iconHash, flags);
     }
 
+    public static byte[] SealAppIconEnvelope(ReadOnlySpan<byte> plaintext,ReadOnlySpan<byte> encKey,string spaceId,long keyEpoch,string iconHash)
+    {
+        if(keyEpoch is <1 or >int.MaxValue)throw new ArgumentOutOfRangeException(nameof(keyEpoch));
+        if(encKey.Length!=32)throw new ArgumentException("AES-256 key must be 32 bytes",nameof(encKey));
+        var nonce=RandomNumberGenerator.GetBytes(12);var ciphertext=new byte[plaintext.Length];var tag=new byte[16];using var aes=new AesGcm(encKey,16);aes.Encrypt(nonce,plaintext,ciphertext,tag,AppIconAadBytes(spaceId,keyEpoch,iconHash,0));var output=new byte[34+plaintext.Length];if(output.Length>131072)throw new ArgumentException("app icon payload too large",nameof(plaintext));output[0]=EnvelopeVersion;output[1]=0;BinaryPrimitives.WriteUInt32BigEndian(output.AsSpan(2,4),(uint)keyEpoch);nonce.CopyTo(output.AsSpan(6,12));ciphertext.CopyTo(output.AsSpan(18));tag.CopyTo(output.AsSpan(18+ciphertext.Length));return output;
+    }
+
+    public static byte[] OpenAppIconEnvelope(ReadOnlySpan<byte> envelope,ReadOnlySpan<byte> encKey,string spaceId,long expectedKeyEpoch,string iconHash)
+    {
+        if(encKey.Length!=32||expectedKeyEpoch is <1 or >int.MaxValue)throw new CryptographicException("invalid app icon key");
+        if(envelope.Length is <34 or >131072||envelope[0]!=EnvelopeVersion||envelope[1]!=0)throw new CryptographicException("invalid app icon envelope");
+        var keyEpoch=BinaryPrimitives.ReadUInt32BigEndian(envelope.Slice(2,4));if(keyEpoch!=(uint)expectedKeyEpoch)throw new CryptographicException("app icon key epoch mismatch");var cipherLength=envelope.Length-34;var plaintext=new byte[cipherLength];using var aes=new AesGcm(encKey,16);aes.Decrypt(envelope.Slice(6,12),envelope.Slice(18,cipherLength),envelope.Slice(18+cipherLength,16),plaintext,AppIconAadBytes(spaceId,expectedKeyEpoch,iconHash,0));return plaintext;
+    }
+
     public static byte[] KeyRotateAadBytes(string spaceId, long fromEpoch, long toEpoch, string rotationId, string senderDeviceId, string createdAt, byte flags = 0) => Aad(
         "purepaste-key-rotate-aad-v2", ProtocolVersion, CryptoProfile, NormalizeUuid(spaceId), fromEpoch, toEpoch,
         NormalizeUuid(rotationId), NormalizeUuid(senderDeviceId), Rfc3339Milliseconds.Require(createdAt), flags);
@@ -108,11 +123,27 @@ public static class SyncCrypto
         aes.Decrypt(envelope.Slice(2, 12), envelope.Slice(14, cipherLength), envelope.Slice(14 + cipherLength, 16), plaintext, aadBuilder(flags));
         if ((flags & ZstdFlag) != 0)
         {
-            using var decompressor = new Decompressor();
-            plaintext = decompressor.Unwrap(plaintext).ToArray();
-            if (plaintext.Length > maxPlaintextBytes) throw new CryptographicException("decompressed payload too large");
+            plaintext = DecompressBounded(plaintext, maxPlaintextBytes);
         }
         return (plaintext, flags);
+    }
+
+    private static byte[] DecompressBounded(byte[] compressed, int maxPlaintextBytes)
+    {
+        using var source = new MemoryStream(compressed, writable: false);
+        using var decompressor = new DecompressionStream(source);
+        using var output = new MemoryStream(Math.Min(maxPlaintextBytes, Math.Max(compressed.Length, 4096)));
+        var buffer = new byte[65536];
+        var total = 0;
+        while (true)
+        {
+            var read = decompressor.Read(buffer, 0, buffer.Length);
+            if (read == 0) break;
+            total = checked(total + read);
+            if (total > maxPlaintextBytes) throw new CryptographicException("decompressed payload too large");
+            output.Write(buffer, 0, read);
+        }
+        return output.ToArray();
     }
 
     public static (byte[] Payload, byte Flags) PrepareCompressiblePayload(ReadOnlySpan<byte> plaintext, string? fileName = null, bool multiFileZip = false)
@@ -184,7 +215,7 @@ public static class Rfc3339Milliseconds
     public static string Now() => DateTimeOffset.UtcNow.ToString(Format, CultureInfo.InvariantCulture);
     public static string Require(string value)
     {
-        if (value.Length != 24 || !DateTimeOffset.TryParseExact(value, Format, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out _))
+        if (string.IsNullOrEmpty(value) || value.Length != 24 || !DateTimeOffset.TryParseExact(value, Format, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out _))
             throw new FormatException("时间必须是 UTC RFC3339 毫秒格式");
         return value;
     }

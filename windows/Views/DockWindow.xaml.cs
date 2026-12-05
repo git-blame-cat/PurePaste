@@ -8,6 +8,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using PurePaste.Clipboard;
@@ -114,6 +115,7 @@ public partial class DockWindow : Window
     public void ToggleVisibility()
     {
         if (IsVisible) { HideDock(); return; }
+        CaptureReturnForeground();
         PositionWindow();
         Show();
         if (_settings.FocusSearchOnOpen) BeginEditing(SearchBox);
@@ -121,7 +123,7 @@ public partial class DockWindow : Window
 
     public void ShowDock()
     {
-        if (!IsVisible) { PositionWindow(); Show(); }
+        if (!IsVisible) { CaptureReturnForeground(); PositionWindow(); Show(); }
         _ = ReloadAsync();
     }
 
@@ -163,6 +165,7 @@ public partial class DockWindow : Window
         var hwnd = new WindowInteropHelper(this).Handle;
         SetNoActivate(hwnd, true);
         _materialEnabled = WindowMaterialService.Apply(hwnd);
+        ApplyMaterialBackground();
         Win32Native.RegisterClipboardFormat(ClipboardCaptureService.OriginFormat);
         Win32Native.AddClipboardFormatListener(hwnd);
         HwndSource.FromHwnd(hwnd)?.AddHook(WndProc);
@@ -192,6 +195,25 @@ public partial class DockWindow : Window
         Width = Math.Min(area.Width - 32, 1260);
         if (_settings.WindowPosition == "屏幕居中") { Left = area.Left + (area.Width - Width) / 2; Top = area.Top + (area.Height - Height) / 2; }
         else if (_settings.WindowPosition != "记住上次位置") { Left = area.Left + (area.Width - Width) / 2; Top = area.Bottom - Height - 14; }
+    }
+
+    private void CaptureReturnForeground()
+    {
+        var self = new WindowInteropHelper(this).Handle;
+        var foreground = Win32Native.GetForegroundWindow();
+        _returnForeground = foreground != IntPtr.Zero && foreground != self ? foreground : IntPtr.Zero;
+    }
+
+    private void ApplyMaterialBackground()
+    {
+        if (_materialEnabled)
+        {
+            Background = Brushes.Transparent;
+            RootSurface.Background = Brushes.Transparent;
+            return;
+        }
+        SetResourceReference(BackgroundProperty, "ApplicationPageBackgroundThemeBrush");
+        RootSurface.SetResourceReference(Border.BackgroundProperty, "ApplicationPageBackgroundThemeBrush");
     }
 
     private void BeginEditing(Control target)
@@ -281,7 +303,11 @@ public partial class DockWindow : Window
 
     private async Task PasteAsync(ClipboardDetailRow detail, bool plain, bool paths)
     {
-        if (_returnForeground == IntPtr.Zero) _returnForeground = Win32Native.GetForegroundWindow();
+        if (_returnForeground == IntPtr.Zero)
+        {
+            MessageBox.Show(this, "未找到可恢复的目标窗口，请重新唤出 PurePaste 后再粘贴。", "无法粘贴", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
         if (UacHandoffService.TargetNeedsElevation(_returnForeground))
         {
             var answer = MessageBox.Show(this, "目标窗口正在以管理员权限运行。Windows 会阻止当前权限的 PurePaste 向其发送粘贴按键。是否以管理员权限重启 PurePaste？", "需要权限交接", MessageBoxButton.YesNo, MessageBoxImage.Information);
@@ -290,10 +316,25 @@ public partial class DockWindow : Window
         }
         await WriteClipboardAsync(detail, plain, paths);
         EndEditing(false);
-        if (_returnForeground != IntPtr.Zero) Win32Native.SetForegroundWindow(_returnForeground);
-        await Task.Delay(60);
-        Win32Native.SendPasteShortcut();
         Hide();
+        if (!await RestoreForegroundAsync(_returnForeground))
+        {
+            Show();
+            MessageBox.Show(this, "Windows 未能在限定时间内恢复目标窗口焦点，已取消按键注入。", "无法粘贴", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        Win32Native.SendPasteShortcut();
+    }
+
+    private static async Task<bool> RestoreForegroundAsync(IntPtr target)
+    {
+        for (var attempt = 0; attempt < 6; attempt++)
+        {
+            Win32Native.SetForegroundWindow(target);
+            await Task.Delay(20);
+            if (Win32Native.GetForegroundWindow() == target) return true;
+        }
+        return false;
     }
 
     private void PlayCopySound()
