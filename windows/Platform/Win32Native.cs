@@ -91,7 +91,7 @@ public static partial class Win32Native
     [LibraryImport("dwmapi.dll")]
     public static partial int DwmIsCompositionEnabled([MarshalAs(UnmanagedType.Bool)] out bool enabled);
 
-    [LibraryImport("user32.dll")]
+    [LibraryImport("user32.dll", SetLastError = true)]
     public static partial uint SendInput(uint count, [In] INPUT[] inputs, int size);
 
     [LibraryImport("kernel32.dll")]
@@ -124,10 +124,29 @@ public static partial class Win32Native
     public struct INPUT { public uint Type; public InputUnion Data; }
 
     [StructLayout(LayoutKind.Explicit)]
-    public struct InputUnion { [FieldOffset(0)] public KEYBDINPUT Keyboard; }
+    public struct InputUnion
+    {
+        [FieldOffset(0)] public MOUSEINPUT Mouse;
+        [FieldOffset(0)] public KEYBDINPUT Keyboard;
+        [FieldOffset(0)] public HARDWAREINPUT Hardware;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MOUSEINPUT
+    {
+        public int Dx;
+        public int Dy;
+        public uint MouseData;
+        public uint Flags;
+        public uint Time;
+        public IntPtr ExtraInfo;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct KEYBDINPUT { public ushort Vk; public ushort Scan; public uint Flags; public uint Time; public IntPtr ExtraInfo; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HARDWAREINPUT { public uint Msg; public ushort ParamL; public ushort ParamH; }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct TOKEN_ELEVATION { public int TokenIsElevated; }
@@ -159,7 +178,7 @@ public static partial class Win32Native
         {
             Key(VK_CONTROL, false), Key(VK_V, false), Key(VK_V, true), Key(VK_CONTROL, true)
         };
-        if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>()) != inputs.Length)
+        if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>()) != (uint)inputs.Length)
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     }
 

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -45,7 +46,7 @@ public sealed class SourceAppIconService:IAsyncDisposable
 
     private async Task CreateUploadSeedAsync(string path,string hash,byte[] png,CancellationToken ct)
     {
-        var state=await _database.GetSyncStateAsync(ct);var enc=_vault.TryGet(state.SpaceId,state.KeyEpoch,"enc_key");if(enc is null)return;var id=$"upload-{state.SpaceId}-{state.KeyEpoch}-{hash}";if(File.Exists(JobPath(id))){Signal();return;}var envelope=SyncCrypto.SealEnvelope(png,enc,SyncCrypto.AppIconAadBytes(state.SpaceId,state.KeyEpoch,hash));var encrypted=Path.Combine(_root,id+".bin");await AtomicWriteAsync(encrypted,envelope,ct);Persist(new AppIconJob(id,"upload_seed",hash,path,null,"local",state.SpaceId,state.KeyEpoch,0,null,[],encrypted,State:"seed"));Signal();
+        var state=await _database.GetSyncStateAsync(ct);var enc=_vault.TryGet(state.SpaceId,state.KeyEpoch,"enc_key");if(enc is null)return;var id=$"upload-{state.SpaceId}-{state.KeyEpoch}-{hash}";if(File.Exists(JobPath(id))){Signal();return;}var envelope=SyncCrypto.SealAppIconEnvelope(png,enc,state.SpaceId,state.KeyEpoch,hash);var encrypted=EnvelopeCachePath(state.SpaceId,state.KeyEpoch,hash);await AtomicWriteAsync(encrypted,envelope,ct);Persist(new AppIconJob(id,"upload_seed",hash,path,null,"local",state.SpaceId,state.KeyEpoch,0,null,[],encrypted,State:"seed"));Signal();
     }
 
     private async Task RunAsync(CancellationToken ct)
@@ -120,7 +121,7 @@ public sealed class SourceAppIconService:IAsyncDisposable
 
     private async Task CommitDownloadedIconAsync(AppIconJob seed,byte[] envelope,CancellationToken ct)
     {
-        var enc=_vault.TryGet(seed.SpaceId,seed.KeyEpoch,"enc_key")??throw new InvalidDataException("missing_epoch_key");var opened=SyncCrypto.OpenEnvelope(envelope,enc,flags=>SyncCrypto.AppIconAadBytes(seed.SpaceId,seed.KeyEpoch,seed.Hash,flags),131072);if(opened.Flags!=0||Convert.ToHexStringLower(SHA256.HashData(opened.Plaintext))!=seed.Hash)throw new InvalidDataException("icon_hash_mismatch");await AtomicWriteAsync(Path.Combine(_root,seed.Hash+".bin"),envelope,ct);await AtomicWriteAsync(Path.Combine(_root,seed.Hash+".png"),opened.Plaintext,ct);
+        var enc=_vault.TryGet(seed.SpaceId,seed.KeyEpoch,"enc_key")??throw new InvalidDataException("missing_epoch_key");var plaintext=SyncCrypto.OpenAppIconEnvelope(envelope,enc,seed.SpaceId,seed.KeyEpoch,seed.Hash);if(Convert.ToHexStringLower(SHA256.HashData(plaintext))!=seed.Hash)throw new InvalidDataException("icon_hash_mismatch");await AtomicWriteAsync(EnvelopeCachePath(seed.SpaceId,seed.KeyEpoch,seed.Hash),envelope,ct);await AtomicWriteAsync(Path.Combine(_root,seed.Hash+".png"),plaintext,ct);
     }
 
     private void CompleteDownloadRoutes(AppIconJob seed,string satisfiedBy)
@@ -134,8 +135,8 @@ public sealed class SourceAppIconService:IAsyncDisposable
     }
 
     private void Schedule(TimeSpan delay,CancellationToken ct)=>_=Task.Run(async()=>{try{await Task.Delay(delay,ct);Signal();}catch(OperationCanceledException){}},ct);
-    private static async Task PutAsync(HttpClient client,IRequestAuthenticator auth,string hash,byte[] envelope,long epoch,CancellationToken ct){var path=$"/v2/assets/app-icon/{hash}";using var request=new HttpRequestMessage(HttpMethod.Put,path){Content=new ByteArrayContent(envelope)};await auth.ApplyAsync(request,path,epoch,ct);using var response=await client.SendAsync(request,ct);response.EnsureSuccessStatusCode();}
-    private static async Task<byte[]> GetAsync(HttpClient client,IRequestAuthenticator auth,string hash,long epoch,CancellationToken ct){var path=$"/v2/assets/app-icon/{hash}";using var request=new HttpRequestMessage(HttpMethod.Get,path);await auth.ApplyAsync(request,path,epoch,ct);using var response=await client.SendAsync(request,ct);response.EnsureSuccessStatusCode();var bytes=await response.Content.ReadAsByteArrayAsync(ct);if(bytes.Length is <30 or >131072)throw new InvalidDataException("invalid_icon_length");return bytes;}
+    private static async Task PutAsync(HttpClient client,IRequestAuthenticator auth,string hash,byte[] envelope,long epoch,CancellationToken ct){var path=$"/v2/assets/app-icon/{hash}";using var content=new ByteArrayContent(envelope);content.Headers.ContentType=new MediaTypeHeaderValue("application/octet-stream");using var request=new HttpRequestMessage(HttpMethod.Put,path){Content=content};await auth.ApplyAsync(request,path,epoch,ct);using var response=await client.SendAsync(request,ct);response.EnsureSuccessStatusCode();}
+    private static async Task<byte[]> GetAsync(HttpClient client,IRequestAuthenticator auth,string hash,long epoch,CancellationToken ct){var path=$"/v2/assets/app-icon/{hash}";using var request=new HttpRequestMessage(HttpMethod.Get,path);await auth.ApplyAsync(request,path,epoch,ct);using var response=await client.SendAsync(request,ct);response.EnsureSuccessStatusCode();if(!response.Headers.TryGetValues("X-Key-Epoch",out var epochs)||epochs.SingleOrDefault()!=epoch.ToString())throw new InvalidDataException("key_epoch_mismatch");if(response.Content.Headers.ContentType?.MediaType!="application/octet-stream")throw new InvalidDataException("invalid_icon_content_type");var bytes=await response.Content.ReadAsByteArrayAsync(ct);if(bytes.Length is <34 or >131072)throw new InvalidDataException("invalid_icon_length");return bytes;}
 
     private static byte[]? Extract(string path){var info=new Win32Native.SHFILEINFO();if(Win32Native.SHGetFileInfo(path,0,ref info,(uint)System.Runtime.InteropServices.Marshal.SizeOf<Win32Native.SHFILEINFO>(),Win32Native.SHGFI_ICON|Win32Native.SHGFI_LARGEICON)==IntPtr.Zero||info.hIcon==IntPtr.Zero)return null;try{var image=Imaging.CreateBitmapSourceFromHIcon(info.hIcon,Int32Rect.Empty,BitmapSizeOptions.FromWidthAndHeight(64,64));image.Freeze();var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(image));using var stream=new MemoryStream();encoder.Save(stream);return stream.ToArray();}finally{Win32Native.DestroyIcon(info.hIcon);}}
     private async Task UpdateDatabaseAsync(string path,string hash,CancellationToken ct){await using var c=new SqliteConnection(_database.ConnectionString);await c.OpenAsync(ct);await using var command=c.CreateCommand();command.CommandText="UPDATE clipboard_apps SET icon_hash=$hash,updated_at=$now WHERE id=$id";command.Parameters.AddWithValue("$hash",hash);command.Parameters.AddWithValue("$now",Rfc3339Milliseconds.Now());command.Parameters.AddWithValue("$id",path);await command.ExecuteNonQueryAsync(ct);}
@@ -153,6 +154,7 @@ public sealed class SourceAppIconService:IAsyncDisposable
     private static string RequirePeer(string? target)=>target is not null&&target.StartsWith("peer:",StringComparison.Ordinal)&&target.Length>5?target[5..]:throw new InvalidDataException("invalid_icon_route");
     private static TimeSpan Max(TimeSpan left,TimeSpan right)=>left>=right?left:right;
     private static async Task AtomicWriteAsync(string path,byte[] bytes,CancellationToken ct){var temp=path+".tmp";await File.WriteAllBytesAsync(temp,bytes,ct);File.Move(temp,path,true);}
+    private string EnvelopeCachePath(string spaceId,long epoch,string hash){var directory=Path.Combine(_root,"envelopes",spaceId,epoch.ToString());Directory.CreateDirectory(directory);return Path.Combine(directory,hash+".bin");}
     private static string FormatHost(string host)=>host.Contains(':')?$"[{host}]":host;
     public async ValueTask DisposeAsync(){_shutdown.Cancel();Signal();try{await _worker;}catch(OperationCanceledException){} _wake.Dispose();_shutdown.Dispose();}
 }

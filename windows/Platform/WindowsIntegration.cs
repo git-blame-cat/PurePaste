@@ -16,8 +16,13 @@ public static class WindowMaterialService
         _ = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkValue, sizeof(int));
         var acrylicAllowed = Environment.OSVersion.Version.Build >= 22621 && !SystemParameters.HighContrast && IsTransparencyEnabled() && Win32Native.DwmIsCompositionEnabled(out var composition) == 0 && composition;
         var backdrop = acrylicAllowed ? Win32Native.DWMSBT_TRANSIENTWINDOW : Win32Native.DWMSBT_NONE;
-        _ = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
-        return acrylicAllowed;
+        var result = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
+        if (acrylicAllowed && result != 0)
+        {
+            backdrop = Win32Native.DWMSBT_NONE;
+            _ = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
+        }
+        return acrylicAllowed && result == 0;
     }
 
     private static bool IsTransparencyEnabled()

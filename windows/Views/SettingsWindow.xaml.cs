@@ -208,7 +208,7 @@ public partial class SettingsWindow : Window
     private void PeerManager_Click(object sender, RoutedEventArgs e) => _app.ShowLanStatus(this);
     private async void RotateKey_Click(object sender, RoutedEventArgs e)
     {
-        if (MessageBox.Show(this, "将通过 POST /lan/v2/key-rotate 向所有已配对局域网设备分发新密钥，然后原子切换本机密钥纪元。继续吗？", "轮换空间密钥", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        if (MessageBox.Show(this, "将通过 POST /lan/v2/key-rotate 向所有已配对局域网设备分发新密钥，然后原子切换本机密钥纪元。已启用 Hub 时，未填写新 Token 将自动生成强随机 Token，且需同步更新 Hub 配置。继续吗？", "轮换空间密钥", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
         try { var epoch = await _app.RotateKeysAsync(EmptyToNull(HubToken.Password)); MessageBox.Show(this, $"密钥轮换完成，当前纪元：{epoch}。", "轮换完成"); await RefreshPairingPayloadAsync(); }
         catch (Exception ex) { Error(ex.Message); }
     }
@@ -221,12 +221,12 @@ public partial class SettingsWindow : Window
                 UpdateProgress.Visibility = Visibility.Visible;
                 var progress = new Progress<UpdateDownloadProgress>(value => { if (value.Percent is { } percent) UpdateProgress.Value = percent; UpdateStatus.Text = $"正在下载 {FormatBytes(value.ReceivedBytes)}"; });
                 var file = await _app.UpdateClient.DownloadAsync(_availableUpdate, progress);
-                WindowsUpdateClient.Launch(file);
+                if (_app.UpdateClient.Launch(_availableUpdate, file)) _app.ExitApplication();
                 return;
             }
             var manifest = EmptyToNull(ManifestUrl.Text) ?? throw new InvalidDataException("请填写 Windows v2 更新清单 HTTPS 地址。");
             _availableUpdate = await _app.UpdateClient.CheckAsync(new Uri(manifest), Checked(Prerelease));
-            UpdateStatus.Text = _availableUpdate is null ? "当前已是最新版本。" : $"发现版本 {_availableUpdate.VersionText}\n{_availableUpdate.Notes}\n再次点击将下载、校验 SHA-256 并打开单文件安装程序。";
+            UpdateStatus.Text = _availableUpdate is null ? "当前已是最新版本。" : $"发现版本 {_availableUpdate.VersionText}\n{_availableUpdate.Notes}\n再次点击将下载、校验 SHA-256，并交给安装器或安全替换当前单文件程序。";
         }
         catch (Exception ex) { Error(ex.Message); }
     }

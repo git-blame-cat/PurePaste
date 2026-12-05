@@ -75,9 +75,9 @@ public sealed class SyncRuntimeCoordinator : IAsyncDisposable
         await _transition.WaitAsync(ct);
         try
         {
-            var oldPort=LocalPort;Interlocked.Increment(ref _generation);
+            var oldPort=LocalPort;var hubConfigured=_settings.HubEnabled&&!string.IsNullOrWhiteSpace(_settings.HubUrl);Interlocked.Increment(ref _generation);
             await StopClientsLockedAsync();
-            var epoch=await _rotation.RotateAndDistributeAsync(_store,_certificate,oldPort,_settings.HubUrl,newHubToken,ct);
+            var epoch=await _rotation.RotateAndDistributeAsync(_store,_certificate,oldPort,hubConfigured,hubConfigured?_settings.HubUrl:null,newHubToken,ct);
             if(_lanServer is not null){await _lanServer.DisposeAsync();_lanServer=null;}
             await BuildLockedAsync(ct);return epoch;
         }

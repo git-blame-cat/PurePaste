@@ -7,7 +7,7 @@
         Background="{DynamicResource ApplicationPageBackgroundThemeBrush}"
         Topmost="True" ShowInTaskbar="False"
         PreviewKeyDown="Window_PreviewKeyDown" Deactivated="Window_Deactivated">
-    <Border CornerRadius="14" Background="{DynamicResource ApplicationPageBackgroundThemeBrush}"
+    <Border x:Name="RootSurface" CornerRadius="14" Background="{DynamicResource ApplicationPageBackgroundThemeBrush}"
             BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="1">
         <Grid>
             <Grid.RowDefinitions>
