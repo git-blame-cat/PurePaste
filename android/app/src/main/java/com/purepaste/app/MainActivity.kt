@@ -22,7 +22,9 @@ import com.purepaste.app.service.PurePasteKeepAliveService
 import com.purepaste.app.service.PurePasteOverlayService
 import com.purepaste.app.ui.PurePasteApp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val runtime get() = (application as PurePasteApplication).runtime
@@ -82,11 +84,15 @@ class MainActivity : ComponentActivity() {
 
     private fun importSaf(uris: List<Uri>, persist: Boolean = false) {
         if (uris.isEmpty()) return
-        if (persist) uris.forEach { uri -> runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
         lifecycleScope.launch {
             try {
                 (application as PurePasteApplication).ensureRuntimeStarted().join()
-                runtime.clipboard.importSharedUris(uris)
+                withContext(Dispatchers.IO) {
+                    if (persist) uris.forEach { uri ->
+                        runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                    }
+                    runtime.clipboard.importSharedUris(uris)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {

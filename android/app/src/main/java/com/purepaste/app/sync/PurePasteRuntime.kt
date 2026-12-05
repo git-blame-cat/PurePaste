@@ -98,17 +98,23 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private val routes = ConcurrentHashMap<String, RouteLease>()
     private val hubInputs = Channel<HubInput>(512)
     private val hubOverflow = AtomicBoolean(false)
+    private val hubBackfillFollowUp = AtomicBoolean(false)
     private val hubBuffer = TreeMap<Long, EventRecord>()
     private val hubBackfillSafeSequences = java.util.TreeSet<Long>()
     private var hubConsumerJob: Job? = null
     private var hubBackfillJob: Job? = null
     private var hubAckRetryJob: Job? = null
     private val thumbnailStore = ThumbnailStore(context.contentResolver, File(context.cacheDir, "thumbnails"), database.clipboardDao())
-    private val blobEngine = BlobTransferEngine(database, File(context.noBackupFilesDir, "blob-upload-ciphertext"))
+    private val blobCiphertextRoot = File(context.noBackupFilesDir, "lan-blobs")
+    private val blobEngine = BlobTransferEngine(
+        database,
+        blobCiphertextRoot,
+        File(context.noBackupFilesDir, "blob-upload-ciphertext"),
+    )
     private val blobHttp = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).writeTimeout(30, TimeUnit.SECONDS).build()
     private val pinnedLan = PinnedLanClient(tlsIdentity)
-    private val blobStore = LanBlobStore(File(context.noBackupFilesDir, "lan-blobs"))
+    private val blobStore = LanBlobStore(blobCiphertextRoot)
     private val iconDirectory = File(context.noBackupFilesDir, "app-icons-encrypted").apply { mkdirs() }
     private val appIcons = AppIconClient()
     private lateinit var lanAuthenticator: LanRequestAuthenticator
@@ -211,6 +217,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     suspend fun start() = startMutex.withLock {
         if (started) return
         syncRepository.initialize()
+        blobEngine.recoverLegacyCiphertext()
         quotaLeases.reconcile(
             database.syncDao().activeQuotaLeaseIds().toSet(),
             listOf(File(context.cacheDir, "share-import"), File(context.cacheDir, "clipboard-staging")),
@@ -642,7 +649,10 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                 while (true) {
                     val entry = hubBuffer.firstEntry() ?: break
                     val sequence = entry.key
-                    if (sequence != current + 1 && sequence !in hubBackfillSafeSequences) break
+                    if (sequence != current + 1 && sequence !in hubBackfillSafeSequences) {
+                        requestHubBackfill(current, sequence, force = true)
+                        break
+                    }
                     val record = entry.value
                     try {
                         val committed = inbound.commit(record, "hub_apply", sequence)
@@ -702,9 +712,12 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                         requestHubBackfill(current, input.latest, force = true)
                     }
                     is HubInput.Event -> if (input.sequence > current) {
+                        check(database.syncDao().observeHubEvent(input.sequence, ProtocolTime.now()) == 1)
                         if (hubBuffer.size >= 512 && !hubBuffer.containsKey(input.sequence)) {
-                            requestHubBackfill(current, database.syncDao().state()?.hubObservedLatestSeq ?: input.sequence, force = true)
-                        } else hubBuffer.putIfAbsent(input.sequence, input.record)
+                            requestHubBackfill(current, input.sequence, force = true)
+                        } else {
+                            hubBuffer.putIfAbsent(input.sequence, input.record)
+                        }
                     }
                     is HubInput.Ack -> runCatching {
                         require(input.ack.route == "hub_ingest" || input.ack.route == "hub_apply")
@@ -772,14 +785,22 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     }
 
     private fun requestHubBackfill(after: Long, latest: Long, force: Boolean = false) {
-        if ((!force && latest <= after) || hubBackfillJob?.isActive == true) return
+        if (!force && latest <= after) return
+        if (hubBackfillJob?.isActive == true) {
+            hubBackfillFollowUp.set(true)
+            return
+        }
         hubBackfillJob = scope.launch {
-            var cursor = after
-            while (true) {
-                val page = runCatching { hub.backfill(cursor) }.getOrNull() ?: return@launch
-                hubInputs.send(HubInput.BackfillPage(page))
-                if (!page.hasMore || page.nextSeq <= cursor) return@launch
-                cursor = page.nextSeq
+            try {
+                var cursor = after
+                while (true) {
+                    val page = runCatching { hub.backfill(cursor) }.getOrNull() ?: return@launch
+                    hubInputs.send(HubInput.BackfillPage(page))
+                    if (!page.hasMore || page.nextSeq <= cursor) return@launch
+                    cursor = page.nextSeq
+                }
+            } finally {
+                if (hubBackfillFollowUp.getAndSet(false)) hubInputs.send(HubInput.ResumeRequired)
             }
         }
     }
