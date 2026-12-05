@@ -25,8 +25,7 @@ if [[ ${#resource_bundles[@]} -eq 0 ]]; then
 fi
 
 EXPECTED_RESOURCE_BUNDLE="${SWIFT_BIN_DIR}/PurePaste_PurePaste.bundle"
-EXPECTED_SCHEMA="${EXPECTED_RESOURCE_BUNDLE}/Contents/Resources/schema.sql"
-if [[ ! -d "${EXPECTED_RESOURCE_BUNDLE}" || ! -f "${EXPECTED_SCHEMA}" ]]; then
+if [[ ! -d "${EXPECTED_RESOURCE_BUNDLE}" || ( ! -f "${EXPECTED_RESOURCE_BUNDLE}/Contents/Resources/schema.sql" && ! -f "${EXPECTED_RESOURCE_BUNDLE}/schema.sql" ) ]]; then
   echo "Error: 缺少 PurePaste_PurePaste.bundle 或其中的 schema.sql。" >&2
   exit 1
 fi
@@ -35,8 +34,8 @@ for resource_bundle in "${resource_bundles[@]}"; do
   cp -R "${resource_bundle}" "${APP_DIR}/Contents/Resources/"
 done
 
-PACKAGED_SCHEMA="${APP_DIR}/Contents/Resources/PurePaste_PurePaste.bundle/Contents/Resources/schema.sql"
-if [[ ! -f "${PACKAGED_SCHEMA}" ]]; then
+PACKAGED_BUNDLE="${APP_DIR}/Contents/Resources/PurePaste_PurePaste.bundle"
+if [[ ! -f "${PACKAGED_BUNDLE}/Contents/Resources/schema.sql" && ! -f "${PACKAGED_BUNDLE}/schema.sql" ]]; then
   echo "Error: 资源复制后仍未找到 PurePaste_PurePaste.bundle/schema.sql。" >&2
   exit 1
 fi

@@ -92,6 +92,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PUREPASTE_VERSION: ${{ steps.manifest.outputs.version }}
+          PYTHONUTF8: "1"
         run: |
           set -euo pipefail
           exe_path="artifacts/windows/release/PurePaste-${PUREPASTE_VERSION}.exe"

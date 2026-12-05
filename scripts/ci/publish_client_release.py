@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 
@@ -25,6 +26,8 @@ def run(*args: str, capture: bool = False, check: bool = True) -> subprocess.Com
         args,
         check=check,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
     )
@@ -175,6 +178,10 @@ def manifest_values(platform: str, manifest: dict[str, object]) -> tuple[str, in
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--platform", choices=("macos", "windows", "android"), required=True)
     parser.add_argument("--version", required=True)
