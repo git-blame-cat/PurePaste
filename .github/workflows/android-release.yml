@@ -6,12 +6,12 @@ on:
     paths:
       - "android/**"
       - ".github/workflows/android-release.yml"
-      - ".github/workflows/scripts/publish_client_release.py"
+      - "scripts/ci/publish_client_release.py"
   pull_request:
     paths:
       - "android/**"
       - ".github/workflows/android-release.yml"
-      - ".github/workflows/scripts/publish_client_release.py"
+      - "scripts/ci/publish_client_release.py"
   workflow_dispatch:
 
 permissions:
@@ -34,6 +34,9 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle/wrapper/gradle-wrapper.properties
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -159,10 +162,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: purepaste-android-${{ steps.manifest.outputs.version }}-arm64-v8a-${{ steps.build.outputs.variant }}
-          path: |
-            artifacts/android/PurePaste-*-arm64-v8a.apk
-            artifacts/android/PurePaste-*-arm64-v8a.apk.sha256
-            artifacts/android/android-update.json
+          path: artifacts/android
           if-no-files-found: error
 
       - name: Publish signed Android GitHub Release and stable manifest
@@ -175,7 +175,7 @@ jobs:
           PUREPASTE_APK_PATH: ${{ steps.manifest.outputs.apk_path }}
         run: |
           set -euo pipefail
-          python3 .github/workflows/scripts/publish_client_release.py \
+          python3 scripts/ci/publish_client_release.py \
             --platform android \
             --version "$PUREPASTE_VERSION" \
             --version-code "$PUREPASTE_VERSION_CODE" \

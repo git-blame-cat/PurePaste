@@ -6,12 +6,12 @@ on:
     paths:
       - "windows/**"
       - ".github/workflows/windows-release.yml"
-      - ".github/workflows/scripts/publish_client_release.py"
+      - "scripts/ci/publish_client_release.py"
   pull_request:
     paths:
       - "windows/**"
       - ".github/workflows/windows-release.yml"
-      - ".github/workflows/scripts/publish_client_release.py"
+      - "scripts/ci/publish_client_release.py"
   workflow_dispatch:
 
 permissions:
@@ -95,7 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           exe_path="artifacts/windows/release/PurePaste-${PUREPASTE_VERSION}.exe"
-          python .github/workflows/scripts/publish_client_release.py \
+          python scripts/ci/publish_client_release.py \
             --platform windows \
             --version "$PUREPASTE_VERSION" \
             --asset "$exe_path" \

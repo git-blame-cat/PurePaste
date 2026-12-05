@@ -6,12 +6,12 @@ on:
     paths:
       - "macos/**"
       - ".github/workflows/macos-release.yml"
-      - ".github/workflows/scripts/publish_client_release.py"
+      - "scripts/ci/publish_client_release.py"
   pull_request:
     paths:
       - "macos/**"
       - ".github/workflows/macos-release.yml"
-      - ".github/workflows/scripts/publish_client_release.py"
+      - "scripts/ci/publish_client_release.py"
   workflow_dispatch:
 
 permissions:
@@ -105,7 +105,7 @@ jobs:
         run: |
           set -euo pipefail
           dmg_path="artifacts/macos/PurePaste-${PUREPASTE_VERSION}-arm64.dmg"
-          python3 .github/workflows/scripts/publish_client_release.py \
+          python3 scripts/ci/publish_client_release.py \
             --platform macos \
             --version "$PUREPASTE_VERSION" \
             --asset "$dmg_path" \
