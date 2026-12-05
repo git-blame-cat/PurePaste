@@ -28,7 +28,7 @@ class LanBlobStore(private val root: File, private val maxBytes: Long = 20L * 10
             return LanHttpResponse(200, headers = mapOf("X-Chunk-Count" to manifest.getInt("chunk_count").toString(), "X-Ciphertext-Length" to manifest.getLong("ciphertext_total_bytes").toString(), "X-Manifest-Sha256" to ProtocolCrypto.sha256Hex(frozen.readBytes())))
         }
         val values = directory.listFiles { file -> file.extension == "chunk" }?.mapNotNull { it.nameWithoutExtension.toIntOrNull() }?.toSet().orEmpty()
-        if (values.isEmpty()) return LanHttpResponse(404)
+        if (values.isEmpty()) return ProtocolValidator.error(404, "blob_not_found")
         return LanHttpResponse(206, headers = mapOf("X-Uploaded-Ranges" to RangeCodec.encode(values)))
     }
 
@@ -51,7 +51,7 @@ class LanBlobStore(private val root: File, private val maxBytes: Long = 20L * 10
 
     private fun get(request: LanHttpRequest, directory: File, index: Int): LanHttpResponse {
         val target = File(directory, "$index.chunk")
-        if (!target.exists()) return LanHttpResponse(404)
+        if (!target.exists()) return ProtocolValidator.error(404, "chunk_not_found")
         val bytes = target.readBytes()
         return LanHttpResponse(200, bytes, "application/octet-stream", mapOf("X-Chunk-Length" to bytes.size.toString(), "X-Chunk-Sha256" to ProtocolCrypto.sha256Hex(bytes)))
     }

@@ -1,7 +1,10 @@
 package com.purepaste.app.crypto
 
 import android.util.Base64
-import com.github.luben.zstd.Zstd
+import io.airlift.compress.zstd.ZstdCompressor
+import io.airlift.compress.zstd.ZstdInputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -66,8 +69,8 @@ object ProtocolCrypto {
     fun blobAad(spaceId: String, keyEpoch: Long, blobId: String, chunkIndex: Int, chunkCount: Int, flags: Byte): ByteArray =
         listOf("purepaste-blob-aad-v2", "2", "1", spaceId, keyEpoch.toString(), blobId, chunkIndex.toString(), chunkCount.toString(), (flags.toInt() and 0xff).toString()).joinToString("\n").toByteArray()
 
-    fun appIconAad(spaceId: String, keyEpoch: Long, iconHash: String): ByteArray =
-        listOf("purepaste-app-icon-aad-v2", "2", "1", spaceId, keyEpoch.toString(), iconHash, "0").joinToString("\n").toByteArray()
+    fun appIconAad(spaceId: String, keyEpoch: Long, iconHash: String, flags: Byte = 0): ByteArray =
+        listOf("purepaste-app-icon-aad-v2", "2", "1", spaceId, keyEpoch.toString(), iconHash, (flags.toInt() and 0xff).toString()).joinToString("\n").toByteArray()
 
     fun keyRotateAad(spaceId: String, fromEpoch: Long, toEpoch: Long, rotationId: String, senderDeviceId: String, createdAt: String): ByteArray =
         listOf("purepaste-key-rotate-aad-v2", "2", "1", spaceId, fromEpoch.toString(), toEpoch.toString(), rotationId, senderDeviceId, createdAt, "0").joinToString("\n").toByteArray()
@@ -97,11 +100,42 @@ object ProtocolCrypto {
         return cipher.doFinal(envelope, 14, envelope.size - 14) to flags
     }
 
+    /** 来源图标专用 envelope：version + flags + uint32_be(key_epoch) + nonce + ciphertext/tag。 */
+    fun sealAppIcon(plaintext: ByteArray, encKey: ByteArray, spaceId: String, keyEpoch: Long, iconHash: String, nonce: ByteArray? = null): ByteArray {
+        require(keyEpoch in 1..Int.MAX_VALUE && encKey.size == 32)
+        val actualNonce = nonce?.copyOf() ?: ByteArray(12).also(random::nextBytes)
+        require(actualNonce.size == 12)
+        val header = ByteBuffer.allocate(6).put(ENVELOPE_VERSION).put(0).putInt(keyEpoch.toInt()).array()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(encKey, "AES"), GCMParameterSpec(128, actualNonce))
+        cipher.updateAAD(appIconAad(spaceId, keyEpoch, iconHash))
+        return header + actualNonce + cipher.doFinal(plaintext)
+    }
+
+    fun openAppIcon(envelope: ByteArray, encKey: ByteArray, spaceId: String, expectedEpoch: Long, iconHash: String): ByteArray {
+        require(envelope.size >= 34 && envelope[0] == ENVELOPE_VERSION && envelope[1].toInt() == 0) { "invalid_icon_envelope" }
+        val headerEpoch = ByteBuffer.wrap(envelope, 2, 4).int.toLong() and 0xffff_ffffL
+        require(headerEpoch == expectedEpoch && headerEpoch in 1..Int.MAX_VALUE) { "key_epoch_mismatch" }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(encKey, "AES"), GCMParameterSpec(128, envelope.copyOfRange(6, 18)))
+        cipher.updateAAD(appIconAad(spaceId, headerEpoch, iconHash))
+        return cipher.doFinal(envelope, 18, envelope.size - 18)
+    }
+
+    fun appIconEpoch(envelope: ByteArray): Long {
+        require(envelope.size >= 34 && envelope[0] == ENVELOPE_VERSION && envelope[1].toInt() == 0) { "invalid_icon_envelope" }
+        return (ByteBuffer.wrap(envelope, 2, 4).int.toLong() and 0xffff_ffffL).also {
+            require(it in 1..Int.MAX_VALUE) { "invalid_key_epoch" }
+        }
+    }
+
     fun preparePayload(data: ByteArray, kind: CompressionKind): Pair<ByteArray, Byte> {
         val compressible = kind == CompressionKind.TEXT || kind == CompressionKind.HTML || kind == CompressionKind.RTF || kind == CompressionKind.SINGLE_FILE
         if (data.size <= 1024 || !compressible) return data to 0
-        val compressed = Zstd.compress(data, 3)
-        return if (compressed.size < data.size) compressed to FLAG_ZSTD else data to 0
+        val compressor = ZstdCompressor()
+        val output = ByteArray(compressor.maxCompressedLength(data.size))
+        val size = compressor.compress(data, 0, data.size, output, 0, output.size)
+        return if (size < data.size) output.copyOf(size) to FLAG_ZSTD else data to 0
     }
 
     fun restorePayload(data: ByteArray, flags: Byte, maxBytes: Int = 1_048_576): ByteArray {
@@ -109,9 +143,20 @@ object ProtocolCrypto {
             require(data.size <= maxBytes) { "payload_too_large" }
             return data
         }
-        val declared = Zstd.decompressedSize(data)
-        require(declared in 0..maxBytes.toLong()) { "invalid_zstd_size" }
-        return Zstd.decompress(data, declared.toInt())
+        require(maxBytes >= 0)
+        val output = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+        ZstdInputStream(ByteArrayInputStream(data)).use { input ->
+            val buffer = ByteArray(64 * 1024)
+            var total = 0
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                total = Math.addExact(total, count)
+                require(total <= maxBytes) { "payload_too_large" }
+                output.write(buffer, 0, count)
+            }
+        }
+        return output.toByteArray()
     }
 
     fun blobId(blobIdKey: ByteArray, plaintextSha256Hex: String): String {
@@ -125,6 +170,7 @@ object ProtocolCrypto {
     }
 
     fun verifyLanTimestamp(timestamp: String, nowSeconds: Long = Instant.now().epochSecond): Boolean {
+        if (!timestamp.matches(Regex("[1-9][0-9]*"))) return false
         val value = timestamp.toLongOrNull() ?: return false
         return kotlin.math.abs(nowSeconds - value) <= 30
     }

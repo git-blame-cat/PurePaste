@@ -8,15 +8,15 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 class AppIconClient {
     fun encrypt(png: ByteArray, spaceId: String, keyEpoch: Long, encKey: ByteArray): Pair<String, ByteArray> {
-        require(png.isNotEmpty() && png.size <= 131_042)
+        require(png.isNotEmpty() && png.size <= 131_038)
         val hash = ProtocolCrypto.sha256Hex(png)
-        return hash to ProtocolCrypto.seal(png, encKey, ProtocolCrypto.appIconAad(spaceId, keyEpoch, hash))
+        return hash to ProtocolCrypto.sealAppIcon(png, encKey, spaceId, keyEpoch, hash)
     }
 
     fun decrypt(envelope: ByteArray, expectedHash: String, spaceId: String, keyEpoch: Long, encKey: ByteArray): ByteArray {
-        require(envelope.size in 30..131_072)
-        val (png, flags) = ProtocolCrypto.open(envelope, encKey) { ProtocolCrypto.appIconAad(spaceId, keyEpoch, expectedHash) }
-        require(flags.toInt() == 0 && ProtocolCrypto.sha256Hex(png) == expectedHash)
+        require(envelope.size in 34..131_072)
+        val png = ProtocolCrypto.openAppIcon(envelope, encKey, spaceId, keyEpoch, expectedHash)
+        require(ProtocolCrypto.sha256Hex(png) == expectedHash) { "icon_hash_mismatch" }
         return png
     }
 
@@ -31,7 +31,9 @@ class AppIconClient {
         return client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw ProtocolFailure("icon_get_${response.code}")
             val bytes = response.body?.bytes() ?: throw ProtocolFailure("empty_icon")
-            require(bytes.size in 30..131_072); bytes
+            require(response.header("X-Key-Epoch") == headers["X-Key-Epoch"]) { "key_epoch_mismatch" }
+            require(response.body?.contentType()?.let { it.type == "application" && it.subtype == "octet-stream" } == true) { "invalid_content_type" }
+            require(bytes.size in 34..131_072); bytes
         }
     }
 }

@@ -293,6 +293,15 @@ interface SyncDao {
     @Query("SELECT * FROM sync_outbox WHERE event_id=:eventId LIMIT 1")
     suspend fun outboxByEvent(eventId: String): SyncOutboxEntity?
 
+    @Query("SELECT * FROM sync_outbox WHERE space_id=:spaceId AND key_epoch=:keyEpoch AND sender_seq>:after ORDER BY sender_seq LIMIT :limit")
+    suspend fun localBackfill(spaceId: String, keyEpoch: Long, after: Long, limit: Int): List<SyncOutboxEntity>
+
+    @Query("SELECT MIN(sender_seq) FROM sync_outbox WHERE space_id=:spaceId AND key_epoch=:keyEpoch")
+    suspend fun localMinimumRetainedSeq(spaceId: String, keyEpoch: Long): Long?
+
+    @Query("SELECT quota_lease_id FROM android_content_resources UNION SELECT quota_lease_id FROM sync_blob_transfers WHERE quota_lease_id IS NOT NULL")
+    suspend fun activeQuotaLeaseIds(): List<String>
+
     @Query("SELECT * FROM sync_item_facts WHERE space_id=:spaceId AND key_epoch=:keyEpoch AND sync_key=:syncKey LIMIT 1")
     suspend fun itemFact(spaceId: String, keyEpoch: Long, syncKey: String): SyncItemFactEntity?
 

@@ -50,14 +50,18 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import okhttp3.OkHttpClient
+import org.json.JSONArray
 import org.json.JSONObject
 
 private sealed interface HubInput {
     data class Boundary(val latest: Long, val minimum: Long) : HubInput
+    data class BackfillPage(val page: HubBackfill) : HubInput
+    data class RecordsCleared(val latest: Long, val minimum: Long) : HubInput
     data class Event(val sequence: Long, val record: EventRecord) : HubInput
     data class Ack(val ack: EventAck) : HubInput
     data object ResumeRequired : HubInput
@@ -65,6 +69,9 @@ private sealed interface HubInput {
 }
 
 private data class RouteLease(val generation: Long, val dialJob: Job? = null, val host: String? = null, val port: Int? = null)
+
+enum class ClipboardPasteMode { NORMAL, PLAIN_TEXT, PATH }
+data class KeyRotationResult(val keyEpoch: Long, val hubToken: String?)
 
 /** Application/FGS 持有的 Android 底座；Activity 只观察和发起用户操作。 */
 class PurePasteRuntime(private val context: Context, private val scope: CoroutineScope) {
@@ -92,11 +99,12 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private val hubInputs = Channel<HubInput>(512)
     private val hubOverflow = AtomicBoolean(false)
     private val hubBuffer = TreeMap<Long, EventRecord>()
+    private val hubBackfillSafeSequences = java.util.TreeSet<Long>()
     private var hubConsumerJob: Job? = null
     private var hubBackfillJob: Job? = null
     private var hubAckRetryJob: Job? = null
     private val thumbnailStore = ThumbnailStore(context.contentResolver, File(context.cacheDir, "thumbnails"), database.clipboardDao())
-    private val blobEngine = BlobTransferEngine(database)
+    private val blobEngine = BlobTransferEngine(database, File(context.noBackupFilesDir, "blob-upload-ciphertext"))
     private val blobHttp = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).writeTimeout(30, TimeUnit.SECONDS).build()
     private val pinnedLan = PinnedLanClient(tlsIdentity)
@@ -141,6 +149,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             onEvent = { record, sequence -> enqueueHubInput(HubInput.Event(sequence, record)) },
             onAck = { ack -> enqueueHubInput(HubInput.Ack(ack)) },
             onBoundary = { latest, minimum -> enqueueHubInput(HubInput.Boundary(latest, minimum)) },
+            onRecordsCleared = { latest, minimum -> enqueueHubInput(HubInput.RecordsCleared(latest, minimum)) },
             onResumeRequired = { enqueueHubInput(HubInput.ResumeRequired) },
         )
         hubManagement = HubManagementClient(hub)
@@ -162,7 +171,10 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             preferences.edit().apply { if (url == null) remove("hub_url") else putString("hub_url", url) }.apply()
         }
         pairingOrchestrator = PairingOrchestrator(tlsIdentity, applicant, PairApplicantConfirmStore(context))
-        keyRotation = KeyRotationEngine(database, secrets, File(context.noBackupFilesDir, "key-rotations")) { url, _ ->
+        keyRotation = KeyRotationEngine(
+            database, secrets, File(context.noBackupFilesDir, "key-rotations"),
+            isHubConfigured = { !preferences.getString("hub_url", null).isNullOrBlank() },
+        ) { url, _ ->
             if (url != null) preferences.edit().putString("hub_url", url).apply()
         }
         lanAuthenticator = LanRequestAuthenticator(database, secrets, keyRotation::isExactReplay)
@@ -170,6 +182,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             tlsIdentity, lanAuthenticator,
             onAuthenticatedInbound = { peer, host, advertisedPort -> refreshPeerRoute(peer.deviceId, host, advertisedPort) },
             handler = ::handleLanRequest,
+            webSocketHello = ::lanWebSocketHello,
             webSocketHandler = ::handleLanWebSocket,
         )
         discovery = LanDiscovery(context, deviceId, deviceName, { stateSnapshot.get().spaceId }) { peer ->
@@ -198,6 +211,10 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     suspend fun start() = startMutex.withLock {
         if (started) return
         syncRepository.initialize()
+        quotaLeases.reconcile(
+            database.syncDao().activeQuotaLeaseIds().toSet(),
+            listOf(File(context.cacheDir, "share-import"), File(context.cacheDir, "clipboard-staging")),
+        )
         refreshActiveSnapshot()
         database.syncDao().requeueLocalIcons(ProtocolTime.now())
         pairCommitStore.cleanup()
@@ -276,12 +293,18 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         }
     }
 
-    suspend fun copyItem(id: String): Boolean {
+    suspend fun copyItem(id: String, mode: ClipboardPasteMode = ClipboardPasteMode.NORMAL): Boolean {
         val item = clipboardRepository.item(id) ?: return false
-        return when (item.kind) {
-            "image" -> clipboard.writeImage(item)
-            "files" -> clipboardRepository.resource(item.syncKey, item.sourceRevision)?.let { clipboard.writeFiles(item, File(it.snapshotFile)) } ?: false
-            else -> clipboard.writeText(item)
+        val resource = if (item.kind == "files") clipboardRepository.resource(item.syncKey, item.sourceRevision)?.snapshotFile?.let(::File) else null
+        return when (mode) {
+            ClipboardPasteMode.NORMAL -> when (item.kind) {
+                "image" -> clipboard.writeImage(item)
+                "files" -> resource?.let { clipboard.writeFiles(item, it) } ?: false
+                else -> clipboard.writeText(item)
+            }
+            ClipboardPasteMode.PLAIN_TEXT -> clipboard.writePlainText(item, if (item.kind == "text") item.content else item.summary.orEmpty())
+            ClipboardPasteMode.PATH -> if (item.kind == "files") resource?.let { clipboard.writeFilePaths(item, it) } ?: false
+                else clipboard.writePlainText(item)
         }
     }
 
@@ -472,20 +495,29 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     }
 
     /** 同一 rotation plan 跨重启复用；在线 peer 先交付，离线 peer 保留 pending 并在路由恢复后续传。 */
-    suspend fun rotateKeys(newHubToken: String? = null): Long = rotationMutex.withLock {
+    suspend fun rotateKeys(newHubToken: String? = null): KeyRotationResult = rotationMutex.withLock {
         withContext(Dispatchers.IO) {
             val state = syncRepository.activeState()
             require(state.spaceId.isNotBlank() && state.keyEpoch >= 1)
+            val configuredHubUrl = preferences.getString("hub_url", null)?.takeIf(String::isNotBlank)
+            val currentHubToken = secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.HUB_TOKEN)?.decodeToString()
+            val hubEnabled = configuredHubUrl != null && !currentHubToken.isNullOrBlank()
             val existing = keyRotation.activePlan()
             val plan = existing ?: run {
-                val targetToken = newHubToken ?: secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.HUB_TOKEN)?.decodeToString()
+                val targetToken = if (hubEnabled) {
+                    val candidate = newHubToken?.trim()?.takeIf(String::isNotEmpty)
+                        ?: ProtocolCrypto.base64Url(ByteArray(32).also(SecureRandom()::nextBytes))
+                    require(candidate != currentHubToken) { "hub_token_must_change" }
+                    candidate
+                } else null
                 keyRotation.preparePlan(
                     state.spaceId, state.keyEpoch, state.keyEpoch + 1, deviceId,
                     database.syncDao().activePeers().map { it.deviceId },
-                    preferences.getString("hub_url", null)?.takeIf(String::isNotBlank), targetToken,
+                    configuredHubUrl, targetToken,
                 )
             }
             require(plan.spaceId == state.spaceId && state.keyEpoch in setOf(plan.fromEpoch, plan.toEpoch)) { "key_epoch_conflict" }
+            requireRotatedHubToken(plan)
             deliverRotationPlan(plan)
             if (state.keyEpoch == plan.fromEpoch) {
                 val newGroup = secrets.get(plan.spaceId, plan.toEpoch, SecretPurpose.GROUP_KEY) ?: throw ProtocolFailure("key_unavailable")
@@ -494,7 +526,11 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                 keyRotation.markLocalCommitted()
                 refreshAfterStateChange()
             } else keyRotation.markLocalCommitted()
-            plan.toEpoch
+            markHubTokenHandoff(plan)
+            KeyRotationResult(
+                plan.toEpoch,
+                plan.hubUrl?.let { secrets.get(plan.spaceId, plan.toEpoch, SecretPurpose.HUB_TOKEN)?.decodeToString() },
+            )
         }
     }
 
@@ -503,6 +539,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         rotationMutex.withLock {
             val state = syncRepository.activeState()
             if (state.spaceId != plan.spaceId || state.keyEpoch !in setOf(plan.fromEpoch, plan.toEpoch)) throw ProtocolFailure("key_epoch_conflict")
+            requireRotatedHubToken(plan)
             deliverRotationPlan(plan)
             if (state.keyEpoch == plan.fromEpoch) {
                 val group = secrets.get(plan.spaceId, plan.toEpoch, SecretPurpose.GROUP_KEY) ?: throw ProtocolFailure("key_unavailable")
@@ -511,6 +548,29 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                 keyRotation.markLocalCommitted()
                 refreshAfterStateChange()
             } else keyRotation.markLocalCommitted()
+            markHubTokenHandoff(plan)
+        }
+    }
+
+    private fun markHubTokenHandoff(plan: RotationPlan) {
+        if (!plan.hubUrl.isNullOrBlank()) preferences.edit().putLong("hub_token_handoff_epoch", plan.toEpoch).commit()
+    }
+
+    suspend fun pendingHubTokenHandoff(): String? {
+        val state = syncRepository.activeState()
+        val epoch = preferences.getLong("hub_token_handoff_epoch", 0)
+        if (epoch != state.keyEpoch) return null
+        return secrets.get(state.spaceId, epoch, SecretPurpose.HUB_TOKEN)?.decodeToString()?.takeIf(String::isNotBlank)
+    }
+
+    fun clearHubTokenHandoff() { preferences.edit().remove("hub_token_handoff_epoch").apply() }
+
+    private fun requireRotatedHubToken(plan: RotationPlan) {
+        if (plan.hubUrl.isNullOrBlank()) return
+        val oldToken = secrets.get(plan.spaceId, plan.fromEpoch, SecretPurpose.HUB_TOKEN)?.decodeToString()
+        val newToken = secrets.get(plan.spaceId, plan.toEpoch, SecretPurpose.HUB_TOKEN)?.decodeToString()
+        require(!oldToken.isNullOrBlank() && !newToken.isNullOrBlank() && newToken != oldToken) {
+            "hub_token_rotation_required"
         }
     }
 
@@ -567,7 +627,8 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             val uri = captured.contentFile?.let(Uri::fromFile) ?: captured.sourceUri
             if (uri != null) runCatching { thumbnailStore.ensureImageThumbnail(item, uri) }
         }
-        cleanupAccordingToPreferences(25)
+        // DB 引用已提交；后续维护失败不得让导入层删除已被引用的快照。
+        runCatching { cleanupAccordingToPreferences(25) }
         scheduler.wake()
         blobDispatcher.wake()
         iconDispatcher.wake()
@@ -579,8 +640,10 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             var current = database.syncDao().state()?.hubAppliedSeq ?: 0L
             suspend fun drain() {
                 while (true) {
-                    val sequence = current + 1
-                    val record = hubBuffer[sequence] ?: break
+                    val entry = hubBuffer.firstEntry() ?: break
+                    val sequence = entry.key
+                    if (sequence != current + 1 && sequence !in hubBackfillSafeSequences) break
+                    val record = entry.value
                     try {
                         val committed = inbound.commit(record, "hub_apply", sequence)
                         try {
@@ -594,6 +657,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                         blobDispatcher.wake()
                         iconDispatcher.wake()
                         hubBuffer.remove(sequence)
+                        hubBackfillSafeSequences.remove(sequence)
                         current = sequence
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -613,6 +677,30 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                         } else database.syncDao().observeHubBoundary(input.latest, input.minimum, ProtocolTime.now())
                         requestHubBackfill(current, input.latest)
                     }
+                    is HubInput.BackfillPage -> {
+                        val page = input.page
+                        if (page.latestSeq < 0 || page.minAvailableSeq !in 0..page.latestSeq) continue
+                        if (page.trimmed && current < page.minAvailableSeq) {
+                            database.syncDao().applyHubRetentionBoundary(page.latestSeq, page.minAvailableSeq, ProtocolTime.now())
+                            current = database.syncDao().state()?.hubAppliedSeq ?: current
+                            hubBuffer.headMap(current + 1).clear()
+                            hubBackfillSafeSequences.headSet(current + 1).clear()
+                        } else database.syncDao().observeHubBoundary(page.latestSeq, page.minAvailableSeq, ProtocolTime.now())
+                        page.events.sortedBy { it.hubSeq }.forEach { event ->
+                            if (event.hubSeq > current) {
+                                hubBuffer.putIfAbsent(event.hubSeq, event.record)
+                                hubBackfillSafeSequences.add(event.hubSeq)
+                            }
+                        }
+                    }
+                    is HubInput.RecordsCleared -> {
+                        if (input.latest < 0 || input.minimum !in 0..input.latest) continue
+                        database.syncDao().applyHubRetentionBoundary(input.latest, input.minimum, ProtocolTime.now())
+                        current = database.syncDao().state()?.hubAppliedSeq ?: current
+                        hubBuffer.headMap(current + 1).clear()
+                        hubBackfillSafeSequences.headSet(current + 1).clear()
+                        requestHubBackfill(current, input.latest, force = true)
+                    }
                     is HubInput.Event -> if (input.sequence > current) {
                         if (hubBuffer.size >= 512 && !hubBuffer.containsKey(input.sequence)) {
                             requestHubBackfill(current, database.syncDao().state()?.hubObservedLatestSeq ?: input.sequence, force = true)
@@ -627,7 +715,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                         val state = database.syncDao().state()
                         requestHubBackfill(current, state?.hubObservedLatestSeq ?: current, force = true)
                     }
-                    HubInput.Reset -> { hubBuffer.clear(); current = database.syncDao().state()?.hubAppliedSeq ?: 0L }
+                    HubInput.Reset -> { hubBuffer.clear(); hubBackfillSafeSequences.clear(); current = database.syncDao().state()?.hubAppliedSeq ?: 0L }
                 }
                 if (hubOverflow.getAndSet(false)) {
                     requestHubBackfill(current, database.syncDao().state()?.hubObservedLatestSeq ?: current, force = true)
@@ -664,7 +752,6 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                 database.syncDao().deleteHubAckRetry(retry.eventId)
                 val state = database.syncDao().state()
                 if (state != null && state.hubAppliedSeq < retry.hubSeq) {
-                    check(state.hubAppliedSeq + 1 == retry.hubSeq)
                     check(database.syncDao().advanceHubApplied(retry.hubSeq, ProtocolTime.now()) == 1)
                 }
                 inbound.afterPersistedAck(retry.syncKey, retry.contentChanged)
@@ -690,8 +777,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             var cursor = after
             while (true) {
                 val page = runCatching { hub.backfill(cursor) }.getOrNull() ?: return@launch
-                hubInputs.send(HubInput.Boundary(page.latestSeq, page.minAvailableSeq))
-                page.events.sortedBy { it.hubSeq }.forEach { hubInputs.send(HubInput.Event(it.hubSeq, it.record)) }
+                hubInputs.send(HubInput.BackfillPage(page))
                 if (!page.hasMore || page.nextSeq <= cursor) return@launch
                 cursor = page.nextSeq
             }
@@ -700,6 +786,28 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
 
     private suspend fun handleLanRequest(request: LanHttpRequest, peer: AuthenticatedPeer?): LanHttpResponse {
         if (request.path.startsWith("/lan/v2/pair/")) return pairing.handle(request)
+        if (request.path == "/v2/health") {
+            val health = JSONObject()
+                .put("protocol_version", 2)
+                .put("supported_protocol_versions", JSONArray().put(2))
+                .put("crypto_profile", 1)
+                .put("envelope_version", 1)
+                .put("tls_min", "1.2")
+                .put("transports", JSONArray().put("https").put("wss"))
+                .put("limits", JSONObject()
+                    .put("event_plaintext_bytes", MAX_DECRYPTED_EVENT_BYTES)
+                    .put("event_record_json_bytes", MAX_EVENT_JSON_BYTES)
+                    .put("event_batch_json_bytes", 8 * 1024 * 1024)
+                    .put("event_batch_count", 100)
+                    .put("ws_read_limit_min_bytes", MAX_WS_MESSAGE_BYTES)
+                    .put("blob_chunk_bytes", BLOB_CHUNK_BYTES))
+                .put("capabilities", JSONObject()
+                    .put("hub_apply_ack", true)
+                    .put("frozen_blob_complete", true)
+                    .put("pairing_commit_reveal", true))
+                .put("server_time", ProtocolTime.now())
+            return LanHttpResponse(200, health.toString().toByteArray())
+        }
         if (request.path == "/lan/v2/key-rotate") {
             val response = keyRotation.receive(request, requireNotNull(peer))
             return response.copy(afterFlush = { refreshAfterStateChange() })
@@ -707,20 +815,40 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         blobStore.handle(request, requireNotNull(peer))?.let { return it }
         if (request.path.startsWith("/v2/assets/app-icon/")) return handleIcon(request, requireNotNull(peer))
         return when (request.path) {
-            "/v2/health" -> LanHttpResponse(200, "{\"protocol_version\":2,\"crypto_profile\":1,\"event_plaintext_max\":1048576,\"ws_read_max\":2097152,\"blob_chunk_bytes\":4194304}".toByteArray())
-            "/v2/events" -> handleEvents(request)
+            "/v2/events", "/lan/v2/events" -> when (request.method) {
+                "POST" -> handleEvents(request, requireNotNull(peer))
+                "GET" -> handleLanBackfill(request, requireNotNull(peer))
+                else -> ProtocolValidator.error(404, "route_not_found")
+            }
             else -> ProtocolValidator.error(404, "route_not_found")
         }
     }
 
-    private suspend fun handleEvents(request: LanHttpRequest): LanHttpResponse {
-        require(request.method == "POST")
+    private suspend fun handleEvents(request: LanHttpRequest, peer: AuthenticatedPeer): LanHttpResponse {
         val root = ProtocolJson.codec.parseToJsonElement(request.body.decodeToString()).jsonObject
-        require(root["protocol_version"]?.toString() == "2")
+        if (root["protocol_version"]?.toString() != "2") throw ProtocolFailure("unsupported_protocol_version")
         val events = root["events"]?.jsonArray ?: throw ProtocolFailure("invalid_event_record")
         require(events.size <= 100)
-        val committed = events.map { inbound.commit(ProtocolJson.codec.decodeFromJsonElement<EventRecord>(it), "peer_lan") }
-        val body = "{\"protocol_version\":2,\"accepted\":${ProtocolJson.codec.encodeToString(committed.map { it.ack })},\"rejected\":[]}".toByteArray()
+        val records = events.map { ProtocolJson.codec.decodeFromJsonElement<EventRecord>(it) }
+        val committed = mutableListOf<CommittedInbound>()
+        val rejected = mutableListOf<EventRejection>()
+        records.forEach { record ->
+            try {
+                committed += inbound.commit(record, "peer_lan", authenticatedPeer = peer)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                val rejectionCode = ((error as? ProtocolFailure)?.code ?: error.message)
+                    ?.takeIf { it.matches(Regex("[a-z][a-z0-9_]{0,63}")) }
+                    ?: "invalid_event_payload"
+                rejected += EventRejection(
+                    record.eventId, record.senderDeviceId, record.senderSeq,
+                    rejectionCode,
+                    "事件未提交",
+                )
+            }
+        }
+        val body = ProtocolJson.codec.encodeToString(EventSubmitResponse(2, committed.map { it.ack }, rejected)).toByteArray()
         return LanHttpResponse(200, body, afterFlush = {
             committed.forEach { inbound.afterAckFlushed(it) }
             blobDispatcher.wake()
@@ -728,17 +856,42 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         })
     }
 
+    private suspend fun handleLanBackfill(request: LanHttpRequest, peer: AuthenticatedPeer): LanHttpResponse {
+        val values = request.target.substringAfter('?', "").split('&').filter(String::isNotBlank).associate { part ->
+            part.substringBefore('=') to part.substringAfter('=', "")
+        }
+        val after = values["after"]?.toLongOrNull() ?: 0L
+        val limit = values["limit"]?.toIntOrNull() ?: 100
+        if (after < 0 || limit !in 1..100) throw ProtocolFailure("invalid_cursor")
+        val page = syncRepository.localBackfill(after, limit)
+        require(page.events.all { it.record.senderDeviceId == deviceId && it.record.spaceId == peer.spaceId && it.record.keyEpoch == peer.keyEpoch })
+        return LanHttpResponse(200, ProtocolJson.codec.encodeToString(page).toByteArray())
+    }
+
+    private suspend fun lanWebSocketHello(peer: AuthenticatedPeer): String {
+        val page = syncRepository.localBackfill(0, 1)
+        require(peer.spaceId == stateSnapshot.get().spaceId && peer.keyEpoch == stateSnapshot.get().keyEpoch)
+        return "{\"type\":\"hello\",\"protocol_version\":2,\"crypto_profile\":1,\"latest_seq\":${page.latestSeq},\"min_available_seq\":${page.minAvailableSeq},\"server_time\":\"${ProtocolTime.now()}\"}"
+    }
+
     private suspend fun handleLanWebSocket(message: String, peer: AuthenticatedPeer): WebSocketReply? {
         val root = ProtocolJson.codec.parseToJsonElement(message).jsonObject
         require(root["protocol_version"]?.toString() == "2")
         return when (root["type"]?.toString()?.trim('"')) {
             "event" -> {
-                val value = inbound.commit(ProtocolJson.codec.decodeFromJsonElement(requireNotNull(root["record"])), "peer_lan")
+                val value = inbound.commit(ProtocolJson.codec.decodeFromJsonElement(requireNotNull(root["record"])), "peer_lan", authenticatedPeer = peer)
                 WebSocketReply("{\"type\":\"ack\",\"protocol_version\":2,\"ack\":${ProtocolJson.codec.encodeToString(value.ack)}}") {
                     inbound.afterAckFlushed(value)
                     blobDispatcher.wake()
                     iconDispatcher.wake()
                 }
+            }
+            "ack" -> {
+                val ack = ProtocolJson.codec.decodeFromJsonElement<EventAck>(requireNotNull(root["ack"]))
+                val expected = syncRepository.recordForEvent(ack.eventId) ?: throw ProtocolFailure("ack_event_not_found")
+                ack.requireMatches(expected, "peer_lan", peer.deviceId)
+                syncRepository.recordAck(expected, ack, "peer_lan", peer.deviceId)
+                WebSocketReply("{\"type\":\"ack_received\",\"protocol_version\":2,\"event_id\":\"${ack.eventId}\"}")
             }
             else -> null
         }
@@ -750,15 +903,27 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         val file = iconEnvelopeFile(peer.spaceId, peer.keyEpoch, hash)
         return when (request.method) {
             "PUT" -> {
-                require(request.body.size in 30..131_072)
+                val contentType = request.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+                if (contentType != "application/octet-stream") return ProtocolValidator.error(415, "unsupported_media_type")
+                require(request.body.size in 34..131_072)
+                if (ProtocolCrypto.appIconEpoch(request.body) != peer.keyEpoch) throw ProtocolFailure("key_epoch_mismatch")
                 val key = secrets.get(peer.spaceId, peer.keyEpoch, SecretPurpose.DERIVED_ENC) ?: throw ProtocolFailure("key_unavailable")
                 appIcons.decrypt(request.body, hash, peer.spaceId, peer.keyEpoch, key)
-                val temporary = File(iconDirectory, ".$hash.${System.nanoTime()}.tmp")
-                temporary.writeBytes(request.body)
-                Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                LanHttpResponse(204)
+                val status = if (file.isFile) "already_committed" else {
+                    val temporary = File(iconDirectory, ".$hash.${System.nanoTime()}.tmp")
+                    temporary.writeBytes(request.body)
+                    try {
+                        Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                        "committed"
+                    } catch (_: java.nio.file.FileAlreadyExistsException) {
+                        "already_committed"
+                    } finally { temporary.delete() }
+                }
+                LanHttpResponse(200, "{\"protocol_version\":2,\"status\":\"$status\"}".toByteArray())
             }
-            "GET" -> if (file.isFile) LanHttpResponse(200, file.readBytes(), "application/octet-stream") else LanHttpResponse(404)
+            "GET" -> if (file.isFile) LanHttpResponse(
+                200, file.readBytes(), "application/octet-stream", mapOf("X-Key-Epoch" to peer.keyEpoch.toString()),
+            ) else ProtocolValidator.error(404, "icon_not_found")
             else -> ProtocolValidator.error(404, "route_not_found")
         }
     }
@@ -793,12 +958,19 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         val state = syncRepository.activeState()
         val key = secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.DERIVED_ENC) ?: throw ProtocolFailure("key_unavailable")
         val local = iconEnvelopeFile(state.spaceId, state.keyEpoch, hash)
-        val envelope = if (local.isFile) local.readBytes() else fetchEncryptedIconFromRoutes(hash, state).also { bytes ->
-            val temporary = File(iconDirectory, ".$hash.${System.nanoTime()}.tmp")
-            temporary.writeBytes(bytes)
-            Files.move(temporary.toPath(), local.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        if (local.isFile) {
+            runCatching { appIcons.decrypt(local.readBytes(), hash, state.spaceId, state.keyEpoch, key) }
+                .onSuccess { return@withContext it }
+            local.delete()
         }
-        appIcons.decrypt(envelope, hash, state.spaceId, state.keyEpoch, key)
+        val envelope = fetchEncryptedIconFromRoutes(hash, state)
+        val plain = appIcons.decrypt(envelope, hash, state.spaceId, state.keyEpoch, key)
+        val temporary = File(iconDirectory, ".$hash.${System.nanoTime()}.tmp")
+        try {
+            temporary.writeBytes(envelope)
+            Files.move(temporary.toPath(), local.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally { temporary.delete() }
+        plain
     }
 
     private suspend fun fetchEncryptedIconFromRoutes(hash: String, state: SyncStateEntity): ByteArray {
@@ -809,7 +981,9 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             val bytes = runCatching {
                 pinnedLan.request(pinnedLan.client(host, peer.tlsSpkiSha256), "GET", "https://$host:$port/v2/assets/app-icon/$hash", deviceId, state.spaceId, state.keyEpoch, keys, lanPort = lanServer.boundPort).use {
                     if (!it.isSuccessful) throw ProtocolFailure("icon_get_${it.code}")
-                    it.body?.bytes() ?: throw ProtocolFailure("empty_icon")
+                    require(it.header("X-Key-Epoch") == state.keyEpoch.toString()) { "key_epoch_mismatch" }
+                    require(it.body?.contentType()?.let { type -> type.type == "application" && type.subtype == "octet-stream" } == true) { "invalid_content_type" }
+                    (it.body?.bytes() ?: throw ProtocolFailure("empty_icon")).also { bytes -> require(bytes.size in 34..131_072) }
                 }
             }.getOrNull()
             if (bytes != null) return bytes
@@ -838,9 +1012,11 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             pinnedLan.request(pinnedLan.client(host, peer.tlsSpkiSha256), "POST", "https://$host:$port/v2/events", deviceId, record.spaceId, record.keyEpoch, keys, body, lanServer.boundPort).use { response ->
                 if (!response.isSuccessful) throw ProtocolFailure("peer_${response.code}")
                 if (synchronized(routeLock) { routes[peerId]?.generation } != generation) throw ProtocolFailure("peer_route_changed")
-                val root = ProtocolJson.codec.parseToJsonElement(response.body?.string().orEmpty()).jsonObject
-                val ack = root["accepted"]?.jsonArray?.firstOrNull()?.let { ProtocolJson.codec.decodeFromJsonElement<EventAck>(it) }
-                    ?: throw ProtocolFailure("missing_peer_ack")
+                val result = ProtocolJson.codec.decodeFromString<EventSubmitResponse>(response.body?.string().orEmpty())
+                require(result.protocolVersion == 2 && result.acks.size + result.rejected.size == 1)
+                result.rejected.singleOrNull()?.let { rejected -> require(rejected.matches(record)); throw ProtocolFailure(rejected.code) }
+                val ack = result.acks.singleOrNull() ?: throw ProtocolFailure("missing_peer_ack")
+                ack.requireMatches(record, "peer_lan", peerId)
                 syncRepository.recordAck(record, ack, "peer_lan", peerId)
             }
         } finally {

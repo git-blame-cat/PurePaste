@@ -21,11 +21,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.purepaste.app.platform.PurePastePreferences
-import com.purepaste.app.service.PurePasteAccessibilityService
 import com.purepaste.app.storage.ClipboardQuery
+import com.purepaste.app.sync.ClipboardPasteMode
 import com.purepaste.app.sync.PurePasteRuntime
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.delay
 
 private enum class OverlaySheet { NONE, NOTE, GROUP, PREVIEW, GROUPS }
 
@@ -37,6 +36,7 @@ fun OverlayClipboardPanel(
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
     onClose: () -> Unit,
+    onPasteRequest: (String, ClipboardPasteMode) -> Unit,
 ) {
     if (!expanded) {
         val leftEdge = preferences.string(PurePastePreferences.TRIGGER_EDGE, "right") == "left"
@@ -89,18 +89,14 @@ fun OverlayClipboardPanel(
                         delete = { scope.launch { if (!runtime.deleteItem(item, category == "favorite")) feedback = "收藏或置顶保护阻止了删除" } },
                         feedback = { feedback = it },
                     )
-                    fun pasteFromOverlay(message: String) {
-                        scope.launch {
-                            if (!runtime.copyItem(item.id)) { feedback = "当前内容尚未就绪"; return@launch }
-                            onExpandedChange(false)
-                            delay(220)
-                            feedback = if (PurePasteAccessibilityService.pasteIntoFocusedField()) message else "已复制；启用无障碍快捷粘贴后可自动粘贴"
-                        }
-                    }
                     SharedClipboardCard(
                         item, keyword, runtime.policy().redactSensitiveDisplay, actions,
                         preferences.boolean(PurePastePreferences.CARD_ACTIONS_ALWAYS, true),
-                        callbacks.copy(onPaste = { pasteFromOverlay("已粘贴") }, onPastePlain = { pasteFromOverlay("已按纯文本粘贴") }, onPastePath = { pasteFromOverlay("已粘贴文件/路径") }),
+                        callbacks.copy(
+                            onPaste = { onPasteRequest(item.id, ClipboardPasteMode.NORMAL) },
+                            onPastePlain = { onPasteRequest(item.id, ClipboardPasteMode.PLAIN_TEXT) },
+                            onPastePath = { onPasteRequest(item.id, ClipboardPasteMode.PATH) },
+                        ),
                         transfer = transfers.firstOrNull { it.syncKey == item.syncKey },
                         fileItemLimit = preferences.int(PurePastePreferences.FILE_CARD_LIMIT, 3),
                         sourceIcon = sourceIcon,

@@ -3,6 +3,7 @@ package com.purepaste.app.sync
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.zip.CRC32
@@ -14,13 +15,24 @@ import java.util.zip.ZipOutputStream
 object SafeZip {
     data class Limits(val maxEntries: Int = 100_000, val maxEntryBytes: Long = 16L * 1024 * 1024 * 1024, val maxTotalBytes: Long = 64L * 1024 * 1024 * 1024, val maxCompressionRatio: Long = 1_000)
 
-    fun create(inputs: List<File>, root: File, destination: File, limits: Limits = Limits()) {
+    fun create(inputs: List<File>, root: File, destination: File, limits: Limits = Limits(), onArchiveBytes: (Long) -> Unit = {}) {
         require(inputs.size <= limits.maxEntries)
         val canonicalRoot = root.canonicalFile
         val temporary = File(destination.parentFile, ".${destination.name}.${System.nanoTime()}.tmp")
         var total = 0L
         try {
-            ZipOutputStream(BufferedOutputStream(temporary.outputStream())).use { zip ->
+            val counted = object : OutputStream() {
+                private val delegate = temporary.outputStream()
+                private var written = 0L
+                override fun write(value: Int) { onArchiveBytes(Math.addExact(written, 1)); delegate.write(value); written++ }
+                override fun write(buffer: ByteArray, offset: Int, length: Int) {
+                    val next = Math.addExact(written, length.toLong()); onArchiveBytes(next)
+                    delegate.write(buffer, offset, length); written = next
+                }
+                override fun flush() = delegate.flush()
+                override fun close() = delegate.close()
+            }
+            ZipOutputStream(BufferedOutputStream(counted)).use { zip ->
                 inputs.flatMap { input -> if (input.isDirectory) input.walkTopDown().toList() else listOf(input) }
                     .distinctBy { it.canonicalPath }
                     .sortedBy { it.relativeTo(canonicalRoot).invariantSeparatorsPath }

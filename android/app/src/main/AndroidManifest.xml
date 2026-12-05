@@ -43,11 +43,7 @@
         <service
             android:name=".service.PurePasteKeepAliveService"
             android:exported="false"
-            android:foregroundServiceType="dataSync|specialUse">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="用户启用的剪贴板采集、局域网发现与端到端同步" />
-        </service>
+            android:foregroundServiceType="dataSync" />
 
         <service
             android:name=".service.PurePasteOverlayService"

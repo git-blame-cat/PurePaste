@@ -31,6 +31,14 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.purepaste.app.PurePasteApplication
 import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.ui.OverlayClipboardPanel
+import com.purepaste.app.sync.ClipboardPasteMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import android.widget.Toast
 
 class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
     companion object { const val ACTION_SHOW = "com.purepaste.app.action.SHOW_OVERLAY"; const val ACTION_HIDE = "com.purepaste.app.action.HIDE_OVERLAY" }
@@ -43,6 +51,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     private var view: ComposeView? = null
     private var params: WindowManager.LayoutParams? = null
     private var expandedMutable: MutableState<Boolean>? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onCreate() {
         super.onCreate()
@@ -78,7 +87,10 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
             value.setContent {
                 val colors = if (isSystemInDarkTheme()) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
                 MaterialTheme(colorScheme = colors) {
-                    OverlayClipboardPanel((application as PurePasteApplication).runtime, preferences, expanded.value, { setExpanded(it, heightPercent) }, ::hide)
+                    OverlayClipboardPanel(
+                        (application as PurePasteApplication).runtime, preferences, expanded.value,
+                        { setExpanded(it, heightPercent) }, ::hide, ::pasteFromOverlay,
+                    )
                 }
             }
         }
@@ -99,7 +111,28 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         view?.let { windowManager.updateViewLayout(it, layout) }
     }
 
+    private fun pasteFromOverlay(itemId: String, mode: ClipboardPasteMode) {
+        serviceScope.launch {
+            val runtime = (application as PurePasteApplication).runtime
+            if (!runtime.copyItem(itemId, mode)) {
+                Toast.makeText(this@PurePasteOverlayService, "当前内容尚未就绪", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val heightPercent = PurePastePreferences(this@PurePasteOverlayService)
+                .int(PurePastePreferences.OVERLAY_HEIGHT, 76).coerceIn(40, 95)
+            setExpanded(false, heightPercent)
+            delay(220)
+            val pasted = PurePasteAccessibilityService.pasteIntoFocusedField()
+            val message = if (pasted) when (mode) {
+                ClipboardPasteMode.NORMAL -> "已粘贴"
+                ClipboardPasteMode.PLAIN_TEXT -> "已按纯文本粘贴"
+                ClipboardPasteMode.PATH -> "已粘贴路径"
+            } else "已复制；启用无障碍快捷粘贴后可自动粘贴"
+            Toast.makeText(this@PurePasteOverlayService, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun hide() { view?.let { runCatching { windowManager.removeView(it) } }; view = null; lifecycleRegistry.currentState = Lifecycle.State.CREATED; stopSelf() }
-    override fun onDestroy() { hide(); lifecycleRegistry.currentState = Lifecycle.State.DESTROYED; viewModelStore.clear(); super.onDestroy() }
+    override fun onDestroy() { serviceScope.cancel(); hide(); lifecycleRegistry.currentState = Lifecycle.State.DESTROYED; viewModelStore.clear(); super.onDestroy() }
     override fun onBind(intent: Intent?): IBinder? = null
 }

@@ -19,6 +19,7 @@ class KeyRotationEngine(
     private val db: PurePasteDatabase,
     private val secrets: KeystoreSecretStore,
     private val idempotencyDir: File,
+    private val isHubConfigured: () -> Boolean,
     private val updateHubConfiguration: (String?, String?) -> Unit,
 ) {
     init { idempotencyDir.mkdirs() }
@@ -63,8 +64,14 @@ class KeyRotationEngine(
         val groupKey = ProtocolCrypto.decodeBase64Url(payload.getString("group_key")); require(groupKey.size == 32)
         val hubToken = if (payload.has("hub_token") && !payload.isNull("hub_token")) payload.getString("hub_token").also { require(it.isNotBlank()) } else null
         val hubUrl = if (payload.has("hub_url") && !payload.isNull("hub_url")) payload.getString("hub_url").also { require(it.isNotBlank()) } else null
+        val oldHubToken = secrets.get(spaceId, from, SecretPurpose.HUB_TOKEN)?.decodeToString()
+        if (isHubConfigured()) {
+            if (oldHubToken.isNullOrBlank() || hubUrl.isNullOrBlank() || hubToken.isNullOrBlank() || hubToken == oldHubToken) {
+                throw ProtocolFailure("hub_token_rotation_required")
+            }
+        }
         writeMarker(marker, markerValue(request.body, rotationId, from, to, encryptedPayload, "prepared"))
-        val effectiveToken = hubToken ?: secrets.get(spaceId, from, SecretPurpose.HUB_TOKEN)?.decodeToString()
+        val effectiveToken = hubToken ?: oldHubToken
         secrets.putEpochSecrets(spaceId, to, groupKey, effectiveToken)
         db.withTransaction {
             val state = db.syncDao().state() ?: throw ProtocolFailure("space_not_initialized")

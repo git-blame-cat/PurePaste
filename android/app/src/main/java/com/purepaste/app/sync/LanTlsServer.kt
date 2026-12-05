@@ -9,6 +9,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
@@ -24,6 +25,7 @@ class LanTlsServer(
     private val authenticator: LanRequestAuthenticator,
     private val onAuthenticatedInbound: suspend (AuthenticatedPeer, String, Int?) -> Unit,
     private val handler: suspend (LanHttpRequest, AuthenticatedPeer?) -> LanHttpResponse,
+    private val webSocketHello: suspend (AuthenticatedPeer) -> String,
     private val webSocketHandler: suspend (String, AuthenticatedPeer) -> WebSocketReply?,
 ) {
     private val running = AtomicBoolean(false)
@@ -81,25 +83,26 @@ class LanTlsServer(
         val requestLine = head.first().split(' ')
         if (requestLine.size != 3 || requestLine[2] != "HTTP/1.1") return write(output, ProtocolValidator.error(400, "invalid_request"))
         val headers = head.drop(1).associate { line -> line.substringBefore(':').trim().lowercase() to line.substringAfter(':').trim() }
+        val preliminary = LanHttpRequest(requestLine[0], requestLine[1], headers, ByteArray(0), socket.inetAddress.hostAddress.orEmpty(), peerPin)
+        ProtocolValidator.preflight(preliminary)?.let { return write(output, it) }
         val length = headers["content-length"]?.toIntOrNull() ?: 0
         if (length !in 0..(8 * 1024 * 1024)) return write(output, ProtocolValidator.error(413, "body_too_large"))
         val body = input.readNBytes(length)
         if (body.size != length) return write(output, ProtocolValidator.error(400, "truncated_body"))
-        val preliminary = LanHttpRequest(requestLine[0], requestLine[1], headers, body, socket.inetAddress.hostAddress.orEmpty(), peerPin)
-        ProtocolValidator.preflight(preliminary)?.let { return write(output, it) }
-        val pairing = preliminary.path.startsWith("/lan/v2/pair/")
-        val peer = if (pairing) null else runCatching { runBlocking { authenticator.authenticate(preliminary) } }.getOrElse {
+        val request = preliminary.copy(body = body)
+        val unauthenticatedRoute = request.path.startsWith("/lan/v2/pair/") || request.path == "/v2/health"
+        val peer = if (unauthenticatedRoute) null else runCatching { runBlocking { authenticator.authenticate(request) } }.getOrElse {
             return write(output, ProtocolValidator.error(401, (it as? ProtocolFailure)?.code ?: "authentication_failed"))
         }
         if (peer != null) {
-            val advertisedPort = preliminary.header("X-Lan-Port")?.toIntOrNull()?.takeIf { it in 1..65535 }
-            runBlocking { onAuthenticatedInbound(peer, preliminary.remoteHost, advertisedPort) }
+            val advertisedPort = request.header("X-Lan-Port")?.toIntOrNull()?.takeIf { it in 1..65535 }
+            runBlocking { onAuthenticatedInbound(peer, request.remoteHost, advertisedPort) }
         }
         if (headers["upgrade"]?.equals("websocket", true) == true) {
-            if (peer == null || preliminary.path != "/v2/ws") return write(output, ProtocolValidator.error(403, "pairing_websocket_forbidden"))
+            if (peer == null || request.path != "/v2/ws") return write(output, ProtocolValidator.error(403, "pairing_websocket_forbidden"))
             return upgradeWebSocket(input, output, headers, peer)
         }
-        val response = runCatching { runBlocking { handler(preliminary, peer) } }
+        val response = runCatching { runBlocking { handler(request, peer) } }
             .getOrElse { ProtocolValidator.error(400, (it as? ProtocolFailure)?.code ?: "invalid_request") }
         write(output, response)
         response.afterFlush?.let { runBlocking { it() } }
@@ -120,7 +123,7 @@ class LanTlsServer(
     }
 
     private fun write(output: BufferedOutputStream, response: LanHttpResponse) {
-        val reason = mapOf(200 to "OK", 201 to "Created", 202 to "Accepted", 204 to "No Content", 206 to "Partial Content", 400 to "Bad Request", 401 to "Unauthorized", 403 to "Forbidden", 404 to "Not Found", 409 to "Conflict", 413 to "Payload Too Large", 426 to "Upgrade Required", 429 to "Too Many Requests")[response.status] ?: "Error"
+        val reason = mapOf(200 to "OK", 201 to "Created", 202 to "Accepted", 204 to "No Content", 206 to "Partial Content", 400 to "Bad Request", 401 to "Unauthorized", 403 to "Forbidden", 404 to "Not Found", 409 to "Conflict", 413 to "Payload Too Large", 415 to "Unsupported Media Type", 426 to "Upgrade Required", 429 to "Too Many Requests")[response.status] ?: "Error"
         val headers = linkedMapOf("Content-Length" to response.body.size.toString(), "Content-Type" to response.contentType, "Connection" to "close", "X-PurePaste-Protocol" to "2") + response.headers
         output.write("HTTP/1.1 ${response.status} $reason\r\n".toByteArray())
         headers.forEach { (key, value) -> output.write("$key: $value\r\n".toByteArray()) }
@@ -134,28 +137,56 @@ class LanTlsServer(
         val accept = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-1").digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray()))
         output.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nX-PurePaste-Protocol: 2\r\n\r\n".toByteArray())
         output.flush()
+        val hello = runCatching { runBlocking { webSocketHello(peer) } }.getOrElse { return }
+        sendFrame(output, 1, hello.toByteArray())
         while (running.get()) {
-            val first = input.read()
-            val second = input.read()
-            if (first < 0 || second < 0) break
-            val opcode = first and 0x0f
-            var length = (second and 0x7f).toLong()
-            if (length == 126L) length = ((input.read() shl 8) or input.read()).toLong()
-            if (length == 127L) {
-                length = 0
-                repeat(8) { length = (length shl 8) or input.read().toLong() }
-            }
-            if (length !in 0..MAX_WS_MESSAGE_BYTES.toLong()) break
-            val mask = if (second and 0x80 != 0) input.readNBytes(4) else ByteArray(0)
-            val payload = input.readNBytes(length.toInt())
-            if (mask.size == 4) payload.indices.forEach { payload[it] = (payload[it].toInt() xor mask[it % 4].toInt()).toByte() }
-            if (opcode == 8) break
-            if (opcode == 9) { sendFrame(output, 10, payload); continue }
-            if (opcode != 1) continue
-            val response = runBlocking { webSocketHandler(payload.decodeToString(), peer) } ?: continue
+            val payload = readTextMessage(input, output) ?: break
+            val response = runBlocking { webSocketHandler(payload, peer) } ?: continue
             sendFrame(output, 1, response.message.toByteArray())
             response.afterFlush?.let { runBlocking { it() } }
         }
+    }
+
+    private fun readTextMessage(input: BufferedInputStream, output: BufferedOutputStream): String? {
+        val message = ByteArrayOutputStream()
+        var expectingContinuation = false
+        while (true) {
+            val first = input.read(); val second = input.read()
+            if (first < 0 || second < 0) return null
+            val finalFrame = first and 0x80 != 0
+            val opcode = first and 0x0f
+            val masked = second and 0x80 != 0
+            if (!masked) { sendClose(output, 1002, "mask_required"); return null }
+            var length = (second and 0x7f).toLong()
+            if (length == 126L) {
+                val high = input.read(); val low = input.read(); if (high < 0 || low < 0) return null
+                length = ((high shl 8) or low).toLong()
+            } else if (length == 127L) {
+                length = 0
+                repeat(8) { val value = input.read(); if (value < 0) return null; length = (length shl 8) or value.toLong() }
+            }
+            if (length !in 0..MAX_WS_MESSAGE_BYTES.toLong() || message.size().toLong() + length > MAX_WS_MESSAGE_BYTES) {
+                sendClose(output, 1009, "message_too_large"); return null
+            }
+            val mask = input.readNBytes(4); if (mask.size != 4) return null
+            val payload = input.readNBytes(length.toInt()); if (payload.size != length.toInt()) return null
+            payload.indices.forEach { payload[it] = (payload[it].toInt() xor mask[it % 4].toInt()).toByte() }
+            when (opcode) {
+                8 -> return null
+                9 -> { if (!finalFrame || payload.size > 125) { sendClose(output, 1002, "invalid_control_frame"); return null }; sendFrame(output, 10, payload); continue }
+                10 -> continue
+                1 -> if (expectingContinuation) { sendClose(output, 1002, "unexpected_text_frame"); return null } else expectingContinuation = !finalFrame
+                0 -> if (!expectingContinuation) { sendClose(output, 1002, "unexpected_continuation"); return null } else expectingContinuation = !finalFrame
+                else -> { sendClose(output, 1003, "unsupported_frame"); return null }
+            }
+            message.write(payload)
+            if (finalFrame) return message.toByteArray().decodeToString()
+        }
+    }
+
+    private fun sendClose(output: BufferedOutputStream, code: Int, reason: String) {
+        val payload = byteArrayOf((code ushr 8).toByte(), code.toByte()) + reason.toByteArray().take(123).toByteArray()
+        sendFrame(output, 8, payload)
     }
 
     private fun sendFrame(output: BufferedOutputStream, opcode: Int, payload: ByteArray) {

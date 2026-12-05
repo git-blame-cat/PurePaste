@@ -2,6 +2,8 @@ package com.purepaste.app.update
 
 import android.content.Context
 import android.content.Intent
+import android.provider.Settings
+import android.net.Uri
 import androidx.core.content.FileProvider
 import com.purepaste.app.BuildConfig
 import java.io.File
@@ -24,6 +26,8 @@ data class AndroidRelease(
 ) {
     val isNewer: Boolean get() = versionCode > BuildConfig.VERSION_CODE
 }
+
+enum class InstallerLaunchResult { STARTED, PERMISSION_REQUIRED, UNAVAILABLE }
 
 /** Android 独立更新清单客户端：只接受 v2/HTTPS，下载完成并校验摘要后才向 FileProvider 发布。 */
 class AndroidUpdateClient(private val context: Context) {
@@ -87,10 +91,20 @@ class AndroidUpdateClient(private val context: Context) {
         target
     }
 
-    fun launchInstaller(apk: File) {
+    fun launchInstaller(apk: File): InstallerLaunchResult = runCatching {
         require(apk.isFile && apk.canonicalPath.startsWith(updateDir.canonicalPath + File.separator))
+        if (!context.packageManager.canRequestPackageInstalls()) {
+            val settings = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (settings.resolveActivity(context.packageManager) == null) return@runCatching InstallerLaunchResult.UNAVAILABLE
+            context.startActivity(settings)
+            return@runCatching InstallerLaunchResult.PERMISSION_REQUIRED
+        }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apk)
-        context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
-    }
+        val installer = Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (installer.resolveActivity(context.packageManager) == null) return@runCatching InstallerLaunchResult.UNAVAILABLE
+        context.startActivity(installer)
+        InstallerLaunchResult.STARTED
+    }.getOrDefault(InstallerLaunchResult.UNAVAILABLE)
 }

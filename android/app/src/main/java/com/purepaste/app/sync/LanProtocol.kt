@@ -5,6 +5,7 @@ import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.SecretPurpose
 import com.purepaste.app.storage.PurePasteDatabase
 import java.net.URLDecoder
+import org.json.JSONObject
 
 data class LanHttpRequest(
     val method: String,
@@ -29,7 +30,7 @@ data class LanHttpResponse(
 object ProtocolValidator {
     fun preflight(request: LanHttpRequest): LanHttpResponse? {
         if (request.path.startsWith("/v1/") || request.path.startsWith("/lan/v1/")) return error(426, "unsupported_protocol_version")
-        if (!request.path.startsWith("/v2/") && !request.path.startsWith("/lan/v2/")) return LanHttpResponse(404)
+        if (!request.path.startsWith("/v2/") && !request.path.startsWith("/lan/v2/")) return error(404, "route_not_found")
         return when (request.header("X-PurePaste-Protocol")) {
             null -> error(426, "protocol_version_required")
             "2" -> null
@@ -37,11 +38,24 @@ object ProtocolValidator {
         }
     }
 
-    fun error(status: Int, code: String): LanHttpResponse = LanHttpResponse(
-        status,
-        "{\"protocol_version\":2,\"error\":\"$code\"}".toByteArray(),
-        headers = mapOf("X-PurePaste-Protocol" to "2"),
-    )
+    fun error(status: Int, code: String, message: String = messageFor(code)): LanHttpResponse {
+        val body = JSONObject().put("protocol_version", 2).put(
+            "error",
+            JSONObject().put("code", code).put("message", message),
+        ).toString().toByteArray()
+        return LanHttpResponse(status, body, headers = mapOf("X-PurePaste-Protocol" to "2"))
+    }
+
+    private fun messageFor(code: String): String = when (code) {
+        "protocol_version_required" -> "需要 X-PurePaste-Protocol: 2"
+        "unsupported_protocol_version" -> "仅支持协议套件 v2"
+        "authentication_failed" -> "LAN 认证失败"
+        "route_not_found" -> "请求路由不存在"
+        "body_too_large" -> "请求正文超过上限"
+        "truncated_body" -> "请求正文不完整"
+        "unsupported_media_type" -> "请求媒体类型不受支持"
+        else -> "请求处理失败"
+    }
 }
 
 class LanRequestAuthenticator(
@@ -61,6 +75,7 @@ class LanRequestAuthenticator(
         if (spaceId != state.spaceId) throw ProtocolFailure("epoch_mismatch")
         if (epoch != state.keyEpoch && !allowRetainedRotation(request, state.keyEpoch)) throw ProtocolFailure("epoch_mismatch")
         val peer = db.syncDao().activePeer(deviceId) ?: throw ProtocolFailure("peer_not_trusted")
+        if (epoch == state.keyEpoch && peer.authenticatedEpoch != epoch) throw ProtocolFailure("epoch_mismatch")
         val presentedPin = request.peerSpkiSha256 ?: throw ProtocolFailure("client_certificate_required")
         if (!ProtocolCrypto.constantTimeEquals(
                 ProtocolCrypto.decodeBase64Url(peer.tlsSpkiSha256),

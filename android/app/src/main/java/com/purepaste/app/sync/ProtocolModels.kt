@@ -8,6 +8,19 @@ import com.purepaste.app.storage.ClipboardGroupEntity
 import com.purepaste.app.storage.ClipboardItemEntity
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.buildClassSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -26,8 +39,8 @@ enum class OperationType(val wire: String) {
 
 @Serializable
 data class EventRecord(
-    @SerialName("protocol_version") val protocolVersion: Int = 2,
-    @SerialName("crypto_profile") val cryptoProfile: Int = 1,
+    @SerialName("protocol_version") val protocolVersion: Int,
+    @SerialName("crypto_profile") val cryptoProfile: Int,
     @SerialName("event_id") val eventId: String,
     @SerialName("space_id") val spaceId: String,
     @SerialName("key_epoch") val keyEpoch: Long,
@@ -58,7 +71,7 @@ data class EventRecord(
 
 @Serializable
 data class EventAck(
-    @SerialName("protocol_version") val protocolVersion: Int = 2,
+    @SerialName("protocol_version") val protocolVersion: Int,
     @SerialName("event_id") val eventId: String,
     @SerialName("sender_device_id") val senderDeviceId: String,
     @SerialName("sender_seq") val senderSeq: Long,
@@ -82,16 +95,43 @@ data class EventAck(
         }
         require(ProtocolJson.codec.encodeToString(this).toByteArray().size <= 4096)
     }
+
+    fun requireMatches(record: EventRecord, expectedRoute: String, expectedPeer: String? = null) {
+        validate()
+        require(
+            eventId == record.eventId && senderDeviceId == record.senderDeviceId && senderSeq == record.senderSeq &&
+                syncKey == record.syncKey && sourceRevision == record.sourceRevision && route == expectedRoute
+        ) { "ack_identity_mismatch" }
+        if (expectedPeer != null) require(peerDeviceId == expectedPeer) { "ack_peer_mismatch" }
+    }
 }
+
+@Serializable
+data class EventRejection(
+    @SerialName("event_id") val eventId: String,
+    @SerialName("sender_device_id") val senderDeviceId: String,
+    @SerialName("sender_seq") val senderSeq: Long,
+    val code: String,
+    val message: String,
+) {
+    fun matches(record: EventRecord): Boolean = eventId == record.eventId && senderDeviceId == record.senderDeviceId && senderSeq == record.senderSeq
+}
+
+@Serializable
+data class EventSubmitResponse(
+    @SerialName("protocol_version") val protocolVersion: Int,
+    val acks: List<EventAck>,
+    val rejected: List<EventRejection>,
+)
 
 sealed interface BusinessPayload { val payloadVersion: Int }
 
 @Serializable
-data class UpsertItemPayload(@SerialName("payload_version") override val payloadVersion: Int = 2, val item: ClipboardWireItem) : BusinessPayload
+data class UpsertItemPayload(@SerialName("payload_version") override val payloadVersion: Int, val item: ClipboardWireItem) : BusinessPayload
 
 @Serializable
 data class UpdateMetaPayload(
-    @SerialName("payload_version") override val payloadVersion: Int = 2,
+    @SerialName("payload_version") override val payloadVersion: Int,
     @SerialName("updated_by_device_id") val updatedByDeviceId: String,
     @SerialName("meta_updated_at") val metaUpdatedAt: String,
     val changes: MetaChanges,
@@ -99,7 +139,7 @@ data class UpdateMetaPayload(
 
 @Serializable
 data class DeleteItemPayload(
-    @SerialName("payload_version") override val payloadVersion: Int = 2,
+    @SerialName("payload_version") override val payloadVersion: Int,
     @SerialName("updated_by_device_id") val updatedByDeviceId: String,
     @SerialName("meta_updated_at") val metaUpdatedAt: String,
     @SerialName("deleted_at") val deletedAt: String,
@@ -107,20 +147,77 @@ data class DeleteItemPayload(
 
 @Serializable
 data class GroupPayload(
-    @SerialName("payload_version") override val payloadVersion: Int = 2,
+    @SerialName("payload_version") override val payloadVersion: Int,
     val group: GroupWire,
-    @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("deleted_at") val deletedAt: String?,
 ) : BusinessPayload
 
-@Serializable
+sealed interface SparseField<out T> {
+    data object Absent : SparseField<Nothing>
+    data object Null : SparseField<Nothing>
+    data class Value<T>(val value: T) : SparseField<T>
+}
+
+@Serializable(with = MetaChangesSerializer::class)
 data class MetaChanges(
-    @SerialName("group_id") val groupId: String? = null,
-    @SerialName("use_count") val useCount: Int,
-    @SerialName("is_favorite") val isFavorite: Boolean,
-    @SerialName("is_pinned") val isPinned: Boolean,
-    @SerialName("is_sensitive") val isSensitive: Boolean,
-    val note: String? = null,
-)
+    val isFavorite: SparseField<Boolean> = SparseField.Absent,
+    val isPinned: SparseField<Boolean> = SparseField.Absent,
+    val isSensitive: SparseField<Boolean> = SparseField.Absent,
+    val note: SparseField<String> = SparseField.Absent,
+    val groupId: SparseField<String> = SparseField.Absent,
+) {
+    fun isEmpty(): Boolean = listOf(isFavorite, isPinned, isSensitive, note, groupId).all { it === SparseField.Absent }
+}
+
+object MetaChangesSerializer : KSerializer<MetaChanges> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("MetaChanges")
+
+    override fun serialize(encoder: Encoder, value: MetaChanges) {
+        require(!value.isEmpty()) { "empty_meta_changes" }
+        val json = encoder as? JsonEncoder ?: error("json_required")
+        json.encodeJsonElement(buildJsonObject {
+            putSparseBoolean("is_favorite", value.isFavorite)
+            putSparseBoolean("is_pinned", value.isPinned)
+            putSparseBoolean("is_sensitive", value.isSensitive)
+            putSparseString("note", value.note)
+            putSparseString("group_id", value.groupId)
+        })
+    }
+
+    override fun deserialize(decoder: Decoder): MetaChanges {
+        val json = decoder as? JsonDecoder ?: error("json_required")
+        val objectValue = json.decodeJsonElement() as? JsonObject ?: error("invalid_meta_changes")
+        val allowed = setOf("is_favorite", "is_pinned", "is_sensitive", "note", "group_id")
+        require(objectValue.isNotEmpty() && objectValue.keys.all { it in allowed }) { "invalid_meta_changes" }
+        fun boolean(name: String): SparseField<Boolean> = when (val element = objectValue[name]) {
+            null -> SparseField.Absent
+            JsonNull -> error("invalid_meta_changes")
+            else -> SparseField.Value((element as? JsonPrimitive)?.booleanOrNull ?: error("invalid_meta_changes"))
+        }
+        fun string(name: String): SparseField<String> = when (val element = objectValue[name]) {
+            null -> SparseField.Absent
+            JsonNull -> SparseField.Null
+            else -> {
+                val primitive = element as? JsonPrimitive ?: error("invalid_meta_changes")
+                require(primitive.isString) { "invalid_meta_changes" }
+                SparseField.Value(primitive.content)
+            }
+        }
+        return MetaChanges(boolean("is_favorite"), boolean("is_pinned"), boolean("is_sensitive"), string("note"), string("group_id"))
+    }
+
+    private fun kotlinx.serialization.json.JsonObjectBuilder.putSparseBoolean(name: String, field: SparseField<Boolean>) = when (field) {
+        SparseField.Absent -> Unit
+        SparseField.Null -> error("invalid_meta_changes")
+        is SparseField.Value -> put(name, field.value)
+    }
+
+    private fun kotlinx.serialization.json.JsonObjectBuilder.putSparseString(name: String, field: SparseField<String>) = when (field) {
+        SparseField.Absent -> Unit
+        SparseField.Null -> put(name, JsonNull)
+        is SparseField.Value -> put(name, field.value)
+    }
+}
 
 @Serializable
 data class SourceAppWire(
@@ -185,7 +282,7 @@ data class ClipboardWireItem(
         require(contentDeviceName.codePointCount(0, contentDeviceName.length) <= 80)
         require(groupId == null || ProtocolValidation.uuidV4or7(groupId))
         require(ProtocolValidation.lowerHex(contentHash, 32) && (perceptualHash == null || ProtocolValidation.lowerHex(perceptualHash, 32)))
-        require(textCharCount >= 0 && sizeBytes >= 0 && useCount >= 0 && (width == null || width > 0) && (height == null || height > 0))
+        require(textCharCount >= 0 && (kind == "text" || textCharCount == 0) && sizeBytes >= 0 && useCount >= 0 && (width == null || width > 0) && (height == null || height > 0))
         val boundedFields = listOf(content, searchText, richContent, note).map { it?.toByteArray()?.size ?: 0 }
         require(boundedFields.all { it <= 512 * 1024 } && boundedFields.sum() <= MAX_DECRYPTED_EVENT_BYTES)
         listOf(createdAt, updatedAt, metaUpdatedAt).forEach(ProtocolTime::requireValid)
@@ -261,8 +358,9 @@ object ProtocolPayloadCodec {
         OperationType.UPSERT_ITEM -> payload is UpsertItemPayload
         OperationType.UPDATE_META -> payload is UpdateMetaPayload
         OperationType.DELETE_ITEM -> payload is DeleteItemPayload
-        OperationType.UPSERT_GROUP -> payload is GroupPayload && payload.deletedAt == null
-        OperationType.DELETE_GROUP -> payload is GroupPayload && payload.deletedAt != null
+        OperationType.UPSERT_GROUP -> payload is GroupPayload && payload.deletedAt == null && payload.group.deletedAt == null
+        OperationType.DELETE_GROUP -> payload is GroupPayload && payload.deletedAt != null &&
+            payload.group.deletedAt == payload.deletedAt && payload.group.updatedAt == payload.deletedAt
     }
 }
 
