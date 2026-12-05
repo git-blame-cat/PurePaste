@@ -431,14 +431,19 @@ public actor HubClient {
     }
 
     public func putAppIcon(hash: String, envelope: Data) async throws {
-        guard (1...131_072).contains(envelope.count) else { throw HubClientError.invalidResponse }
+        guard (34...131_072).contains(envelope.count),
+              SyncCrypto.appIconEnvelopeKeyEpoch(envelope) == keyEpoch else {
+            throw HubClientError.invalidResponse
+        }
         _ = try await appIconRequest(hash: hash, method: "PUT", body: envelope)
     }
 
     public func getAppIcon(hash: String) async throws -> Data {
         let (data, response) = try await appIconRequest(hash: hash, method: "GET", body: nil)
         guard response.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("application/octet-stream") == true,
-              (1...131_072).contains(data.count) else { throw HubClientError.invalidResponse }
+              response.value(forHTTPHeaderField: "X-Key-Epoch") == String(keyEpoch),
+              (34...131_072).contains(data.count),
+              SyncCrypto.appIconEnvelopeKeyEpoch(data) == keyEpoch else { throw HubClientError.invalidResponse }
         return data
     }
 
@@ -451,6 +456,7 @@ public actor HubClient {
         request.httpMethod = method
         request.httpBody = body
         addAuthentication(to: &request)
+        request.setValue(String(keyEpoch), forHTTPHeaderField: "X-Key-Epoch")
         if body != nil { request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type") }
         let (data, response) = try await HubBinaryDownloadDelegate(maximumBytes: 131_072).run(request)
         guard response.value(forHTTPHeaderField: "X-PurePaste-Protocol") == "2" else {
@@ -621,9 +627,12 @@ public enum HubMessage: Sendable {
             return .ack(try JSONDecoder.protocolV2.decode(EventAck.self, from: JSONSerialization.data(withJSONObject: value)))
         case "pong": return .pong
         case "records_cleared":
+            guard let minimum = (object["min_available_seq"] as? NSNumber)?.int64Value,
+                  let latest = (object["latest_seq"] as? NSNumber)?.int64Value,
+                  minimum >= 0, latest >= minimum else { throw HubClientError.invalidResponse }
             return .recordsCleared(
-                minimum: (object["min_available_seq"] as? NSNumber)?.int64Value ?? 0,
-                latest: (object["latest_seq"] as? NSNumber)?.int64Value ?? 0
+                minimum: minimum,
+                latest: latest
             )
         default: return .ignored
         }

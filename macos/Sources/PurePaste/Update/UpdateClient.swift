@@ -145,6 +145,7 @@ public final class UpdateClient: ObservableObject {
     private func validate(_ manifest: UpdateManifest, includeBeta: Bool) throws {
         guard manifest.protocolVersion == 2,
               !manifest.version.isEmpty, manifest.version.utf8.count <= 32,
+              Self.parseSemanticVersion(manifest.version) != nil,
               manifest.sha256.count == 64, manifest.sha256 == manifest.sha256.lowercased(),
               manifest.sha256.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }),
               let url = URL(string: manifest.url), url.scheme?.lowercased() == "https",
@@ -173,14 +174,83 @@ public final class UpdateClient: ObservableObject {
     }
 
     private static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        let left = lhs.split(separator: "-").first?.split(separator: ".").map { Int($0) ?? 0 } ?? []
-        let right = rhs.split(separator: "-").first?.split(separator: ".").map { Int($0) ?? 0 } ?? []
-        for index in 0..<max(left.count, right.count) {
-            let l = index < left.count ? left[index] : 0
-            let r = index < right.count ? right[index] : 0
-            if l != r { return l < r ? .orderedAscending : .orderedDescending }
+        guard let left = parseSemanticVersion(lhs), let right = parseSemanticVersion(rhs) else {
+            return .orderedSame
         }
-        return .orderedSame
+        for index in 0..<3 where left.core[index] != right.core[index] {
+            return left.core[index] < right.core[index] ? .orderedAscending : .orderedDescending
+        }
+        switch (left.prerelease, right.prerelease) {
+        case (nil, nil):
+            return .orderedSame
+        case (nil, _):
+            return .orderedDescending
+        case (_, nil):
+            return .orderedAscending
+        case (.some(let leftParts), .some(let rightParts)):
+            for index in 0..<min(leftParts.count, rightParts.count) {
+                let leftPart = leftParts[index]
+                let rightPart = rightParts[index]
+                if leftPart == rightPart { continue }
+                let leftNumeric = leftPart.allSatisfy(\.isNumber)
+                let rightNumeric = rightPart.allSatisfy(\.isNumber)
+                if leftNumeric && rightNumeric {
+                    if leftPart.count != rightPart.count {
+                        return leftPart.count < rightPart.count ? .orderedAscending : .orderedDescending
+                    }
+                    return leftPart < rightPart ? .orderedAscending : .orderedDescending
+                }
+                if leftNumeric != rightNumeric { return leftNumeric ? .orderedAscending : .orderedDescending }
+                return leftPart < rightPart ? .orderedAscending : .orderedDescending
+            }
+            if leftParts.count == rightParts.count { return .orderedSame }
+            return leftParts.count < rightParts.count ? .orderedAscending : .orderedDescending
+        }
+    }
+
+    private static func parseSemanticVersion(_ raw: String) -> SemanticVersion? {
+        let buildSplit = raw.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)
+        guard !buildSplit[0].isEmpty,
+              buildSplit.count == 1 || validIdentifiers(buildSplit[1], rejectNumericLeadingZero: false) else {
+            return nil
+        }
+        let precedenceSplit = buildSplit[0].split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let coreParts = precedenceSplit[0].split(separator: ".", omittingEmptySubsequences: false)
+        guard coreParts.count == 3 else { return nil }
+        var core: [UInt64] = []
+        for part in coreParts {
+            guard !part.isEmpty, (part.count == 1 || part.first != "0"), let value = UInt64(part) else { return nil }
+            core.append(value)
+        }
+        let prerelease: [String]?
+        if precedenceSplit.count == 2 {
+            guard validIdentifiers(precedenceSplit[1], rejectNumericLeadingZero: true) else { return nil }
+            prerelease = precedenceSplit[1].split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        } else {
+            prerelease = nil
+        }
+        return SemanticVersion(core: core, prerelease: prerelease)
+    }
+
+    private static func validIdentifiers(_ raw: Substring, rejectNumericLeadingZero: Bool) -> Bool {
+        let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return false }
+        return parts.allSatisfy { part in
+            guard !part.isEmpty,
+                  part.utf8.allSatisfy({ byte in
+                      (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+                        || (byte >= 97 && byte <= 122) || byte == 45
+                  }) else { return false }
+            return !rejectNumericLeadingZero
+                || !part.allSatisfy(\.isNumber)
+                || part.count == 1
+                || part.first != "0"
+        }
+    }
+
+    private struct SemanticVersion {
+        let core: [UInt64]
+        let prerelease: [String]?
     }
 }
 

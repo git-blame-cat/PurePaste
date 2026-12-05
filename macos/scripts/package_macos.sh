@@ -16,11 +16,30 @@ SWIFT_BIN_DIR="$(swift build --package-path "${MACOS_DIR}" -c release --arch arm
 cp "${SWIFT_BIN_DIR}/PurePaste" "${APP_DIR}/Contents/MacOS/PurePaste"
 
 # SwiftPM 资源 bundle 必须随可执行文件进入 App Resources，Bundle.module 才能找到 schema.sql。
-for resource_bundle in "${SWIFT_BIN_DIR}"/*.bundle; do
-  if [[ -d "${resource_bundle}" ]]; then
-    cp -R "${resource_bundle}" "${APP_DIR}/Contents/Resources/"
-  fi
+shopt -s nullglob
+resource_bundles=("${SWIFT_BIN_DIR}"/*.bundle)
+shopt -u nullglob
+if [[ ${#resource_bundles[@]} -eq 0 ]]; then
+  echo "Error: SwiftPM 构建目录中没有资源 bundle，拒绝生成缺少 schema.sql 的应用包。" >&2
+  exit 1
+fi
+
+EXPECTED_RESOURCE_BUNDLE="${SWIFT_BIN_DIR}/PurePaste_PurePaste.bundle"
+EXPECTED_SCHEMA="${EXPECTED_RESOURCE_BUNDLE}/Contents/Resources/schema.sql"
+if [[ ! -d "${EXPECTED_RESOURCE_BUNDLE}" || ! -f "${EXPECTED_SCHEMA}" ]]; then
+  echo "Error: 缺少 PurePaste_PurePaste.bundle 或其中的 schema.sql。" >&2
+  exit 1
+fi
+
+for resource_bundle in "${resource_bundles[@]}"; do
+  cp -R "${resource_bundle}" "${APP_DIR}/Contents/Resources/"
 done
+
+PACKAGED_SCHEMA="${APP_DIR}/Contents/Resources/PurePaste_PurePaste.bundle/Contents/Resources/schema.sql"
+if [[ ! -f "${PACKAGED_SCHEMA}" ]]; then
+  echo "Error: 资源复制后仍未找到 PurePaste_PurePaste.bundle/schema.sql。" >&2
+  exit 1
+fi
 
 # 若后续提供正式 icns，沿用稳定的 App bundle 资源位置。
 if [[ -f "${MACOS_DIR}/Resources/PurePaste.icns" ]]; then

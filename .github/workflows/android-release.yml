@@ -6,10 +6,16 @@ on:
     paths:
       - "android/**"
       - ".github/workflows/android-release.yml"
+      - ".github/workflows/scripts/publish_client_release.py"
+  pull_request:
+    paths:
+      - "android/**"
+      - ".github/workflows/android-release.yml"
+      - ".github/workflows/scripts/publish_client_release.py"
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: android-release-${{ github.ref }}
@@ -36,11 +42,6 @@ jobs:
         shell: bash
         run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Set up Gradle 8.11.1
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.11.1"
-
       - name: Build signed Release or Debug fallback APK
         id: build
         working-directory: android
@@ -52,11 +53,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [[ ! -x ./gradlew ]]; then
-            echo "::notice::仓库未提交 Gradle Wrapper，CI 将临时生成 Gradle 8.11.1 Wrapper"
-            gradle wrapper --gradle-version 8.11.1
-            chmod +x ./gradlew
-          fi
+          [[ -x ./gradlew ]] || { echo "::error::已提交的 android/gradlew 不存在或不可执行"; exit 1; }
 
           signing_values=(ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD)
           signing_count=0
@@ -110,7 +107,11 @@ jobs:
           )
 
           mkdir -p artifacts/android
-          apk_name="PurePaste-${version_name}-arm64-v8a.apk"
+          if [[ "$APK_VARIANT" == "release" ]]; then
+            apk_name="PurePaste-${version_name}-arm64-v8a.apk"
+          else
+            apk_name="PurePaste-${version_name}-debug-arm64-v8a.apk"
+          fi
           apk_path="artifacts/android/$apk_name"
           cp "${apk_files[0]}" "$apk_path"
 
@@ -123,17 +124,14 @@ jobs:
           export PUREPASTE_VERSION_CODE="$version_code"
           export PUREPASTE_APK_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/v${version_name}/${apk_name}"
           export PUREPASTE_SHA256="$sha256"
-          export PUREPASTE_PRERELEASE="$([[ "$APK_VARIANT" == "release" ]] && echo false || echo true)"
-          python3 - <<'PY'
+          if [[ "$APK_VARIANT" == "release" ]]; then
+            python3 - <<'PY'
           import json
           import os
           from pathlib import Path
 
           version_name = os.environ["PUREPASTE_VERSION_NAME"]
-          is_prerelease = os.environ["PUREPASTE_PRERELEASE"] == "true"
           notes = f"PurePaste {version_name} Android 更新"
-          if is_prerelease:
-              notes += "（CI Debug 回退包）"
           manifest = {
               "protocol_version": 2,
               "android": {
@@ -142,7 +140,7 @@ jobs:
                   "apk_url": os.environ["PUREPASTE_APK_URL"],
                   "sha256": os.environ["PUREPASTE_SHA256"],
                   "release_notes_zh": notes,
-                  "prerelease": is_prerelease,
+                  "prerelease": False,
               },
           }
           Path("artifacts/android/android-update.json").write_text(
@@ -150,7 +148,12 @@ jobs:
               encoding="utf-8",
           )
           PY
+          else
+            echo "::notice::Debug APK 只作为 workflow artifact，不生成或发布正式升级清单"
+          fi
           echo "version=$version_name" >> "$GITHUB_OUTPUT"
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
+          echo "apk_path=$apk_path" >> "$GITHUB_OUTPUT"
 
       - name: Upload Android release artifacts
         uses: actions/upload-artifact@v4
@@ -161,3 +164,21 @@ jobs:
             artifacts/android/PurePaste-*-arm64-v8a.apk.sha256
             artifacts/android/android-update.json
           if-no-files-found: error
+
+      - name: Publish signed Android GitHub Release and stable manifest
+        if: steps.build.outputs.variant == 'release' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUREPASTE_VERSION: ${{ steps.manifest.outputs.version }}
+          PUREPASTE_VERSION_CODE: ${{ steps.manifest.outputs.version_code }}
+          PUREPASTE_APK_PATH: ${{ steps.manifest.outputs.apk_path }}
+        run: |
+          set -euo pipefail
+          python3 .github/workflows/scripts/publish_client_release.py \
+            --platform android \
+            --version "$PUREPASTE_VERSION" \
+            --version-code "$PUREPASTE_VERSION_CODE" \
+            --asset "$PUREPASTE_APK_PATH" \
+            --checksum "${PUREPASTE_APK_PATH}.sha256" \
+            --manifest artifacts/android/android-update.json

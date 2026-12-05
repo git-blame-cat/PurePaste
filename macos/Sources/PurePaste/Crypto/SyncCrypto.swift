@@ -147,6 +147,7 @@ public enum SyncCrypto {
     public static func openEnvelope(
         envelope: Data,
         encKey: SymmetricKey,
+        maximumPlaintextBytes: Int? = nil,
         aadBuilder: (UInt8) -> Data
     ) throws -> (Data, UInt8) {
         guard envelope.count >= 30, envelope[0] == envelopeVersion else {
@@ -161,7 +162,65 @@ public enum SyncCrypto {
             tag: envelope.subdata(in: tagStart..<envelope.count)
         )
         let payload = try AES.GCM.open(box, using: encKey, authenticating: aadBuilder(flags))
-        return (flags & compressionFlag == 0 ? payload : try zstdDecompress(payload), flags)
+        let maximum = maximumPlaintextBytes ?? Int.max
+        guard maximum >= 0 else { throw SyncCryptoError.invalidEnvelope }
+        if flags & compressionFlag == 0 {
+            guard payload.count <= maximum else { throw SyncCryptoError.invalidEnvelope }
+            return (payload, flags)
+        }
+        return (try zstdDecompress(payload, maximumOutputBytes: maximum), flags)
+    }
+
+    /// 图标专用格式：version | flags | key_epoch(4B BE) | nonce | ciphertext | tag。
+    public static func sealAppIconEnvelope(
+        plaintext: Data,
+        keyEpoch: Int,
+        encKey: SymmetricKey,
+        aad: Data,
+        nonceData: Data? = nil
+    ) throws -> Data {
+        guard (1...Int(Int32.max)).contains(keyEpoch) else { throw SyncCryptoError.invalidEnvelope }
+        let nonce = try nonceData.map(AES.GCM.Nonce.init(data:)) ?? AES.GCM.Nonce()
+        let sealed = try AES.GCM.seal(plaintext, using: encKey, nonce: nonce, authenticating: aad)
+        let epoch = UInt32(keyEpoch).bigEndian
+        var output = Data([envelopeVersion, 0])
+        withUnsafeBytes(of: epoch) { output.append(contentsOf: $0) }
+        output.append(contentsOf: nonce)
+        output.append(sealed.ciphertext)
+        output.append(sealed.tag)
+        return output
+    }
+
+    public static func appIconEnvelopeKeyEpoch(_ envelope: Data) -> Int? {
+        guard envelope.count >= 34, envelope[0] == envelopeVersion, envelope[1] == 0 else { return nil }
+        let value = UInt32(envelope[2]) << 24
+            | UInt32(envelope[3]) << 16
+            | UInt32(envelope[4]) << 8
+            | UInt32(envelope[5])
+        guard value >= 1, value <= UInt32(Int32.max) else { return nil }
+        return Int(value)
+    }
+
+    public static func openAppIconEnvelope(
+        envelope: Data,
+        expectedKeyEpoch: Int,
+        encKey: SymmetricKey,
+        aad: Data,
+        maximumPlaintextBytes: Int = 131_038
+    ) throws -> Data {
+        guard appIconEnvelopeKeyEpoch(envelope) == expectedKeyEpoch,
+              envelope.count <= 131_072, maximumPlaintextBytes >= 0 else {
+            throw SyncCryptoError.invalidEnvelope
+        }
+        let tagStart = envelope.count - 16
+        let box = try AES.GCM.SealedBox(
+            nonce: AES.GCM.Nonce(data: envelope.subdata(in: 6..<18)),
+            ciphertext: envelope.subdata(in: 18..<tagStart),
+            tag: envelope.subdata(in: tagStart..<envelope.count)
+        )
+        let plaintext = try AES.GCM.open(box, using: encKey, authenticating: aad)
+        guard plaintext.count <= maximumPlaintextBytes else { throw SyncCryptoError.invalidEnvelope }
+        return plaintext
     }
 
     public static func zstdCompress(_ input: Data) throws -> Data {
@@ -179,11 +238,13 @@ public enum SyncCrypto {
         return output
     }
 
-    public static func zstdDecompress(_ input: Data) throws -> Data {
+    public static func zstdDecompress(_ input: Data, maximumOutputBytes: Int = Int.max) throws -> Data {
+        guard maximumOutputBytes >= 0 else { throw SyncCryptoError.invalidZstdFrame }
         let frameSize = input.withUnsafeBytes { bytes in
             ZSTD_getFrameContentSize(bytes.baseAddress, input.count)
         }
-        guard frameSize != UInt64.max, frameSize != UInt64.max - 1, frameSize <= UInt64(Int.max) else {
+        guard frameSize != UInt64.max, frameSize != UInt64.max - 1,
+              frameSize <= UInt64(Int.max), frameSize <= UInt64(maximumOutputBytes) else {
             throw SyncCryptoError.invalidZstdFrame
         }
         var output = Data(count: Int(frameSize))

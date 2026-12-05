@@ -333,10 +333,11 @@ public struct HubEventPage: Codable, Sendable {
     public let hasMore: Bool
     public let latestSeq: Int64
     public let minAvailableSeq: Int64
+    public let trimmed: Bool
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"; case events
         case nextSeq = "next_seq"; case hasMore = "has_more"
-        case latestSeq = "latest_seq"; case minAvailableSeq = "min_available_seq"
+        case latestSeq = "latest_seq"; case minAvailableSeq = "min_available_seq"; case trimmed
     }
 }
 
@@ -346,27 +347,236 @@ public struct SyncItemPayload: Codable, Sendable {
     enum CodingKeys: String, CodingKey { case payloadVersion = "payload_version"; case item }
 }
 
+public struct ClipboardGroupWire: Codable, Sendable {
+    public let id: String
+    public let name: String
+    public let icon: String
+    public let isHidden: Bool
+    public let sortOrder: Int
+    public let createdAt: String
+    public let updatedAt: String
+    public let deletedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, icon
+        case isHidden = "is_hidden"
+        case sortOrder = "sort_order"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case deletedAt = "deleted_at"
+    }
+
+    public init(
+        group: ClipboardGroup, createdAt: String, updatedAt: String, deletedAt: String?
+    ) {
+        id = group.id
+        name = group.name
+        icon = group.icon
+        isHidden = group.isHidden
+        sortOrder = group.sortOrder
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.deletedAt = deletedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard container.contains(.deletedAt) else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.deletedAt,
+                .init(codingPath: decoder.codingPath, debugDescription: "group.deleted_at 必须显式存在")
+            )
+        }
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        icon = try container.decode(String.self, forKey: .icon)
+        isHidden = try container.decode(Bool.self, forKey: .isHidden)
+        sortOrder = try container.decode(Int.self, forKey: .sortOrder)
+        createdAt = try container.decode(String.self, forKey: .createdAt)
+        updatedAt = try container.decode(String.self, forKey: .updatedAt)
+        deletedAt = try container.decodeIfPresent(String.self, forKey: .deletedAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(icon, forKey: .icon)
+        try container.encode(isHidden, forKey: .isHidden)
+        try container.encode(sortOrder, forKey: .sortOrder)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(updatedAt, forKey: .updatedAt)
+        if let deletedAt {
+            try container.encode(deletedAt, forKey: .deletedAt)
+        } else {
+            try container.encodeNil(forKey: .deletedAt)
+        }
+    }
+
+    public var group: ClipboardGroup {
+        ClipboardGroup(id: id, name: name, icon: icon, isHidden: isHidden, sortOrder: sortOrder)
+    }
+}
+
 public struct SyncGroupPayload: Codable, Sendable {
     public let payloadVersion: Int
-    public let group: ClipboardGroup
+    public let group: ClipboardGroupWire
     public let deletedAt: String?
     enum CodingKeys: String, CodingKey {
         case payloadVersion = "payload_version"
         case group
         case deletedAt = "deleted_at"
     }
+
+    public init(payloadVersion: Int, group: ClipboardGroupWire, deletedAt: String?) {
+        self.payloadVersion = payloadVersion
+        self.group = group
+        self.deletedAt = deletedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard container.contains(.deletedAt) else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.deletedAt,
+                .init(codingPath: decoder.codingPath, debugDescription: "deleted_at 必须显式存在")
+            )
+        }
+        payloadVersion = try container.decode(Int.self, forKey: .payloadVersion)
+        group = try container.decode(ClipboardGroupWire.self, forKey: .group)
+        deletedAt = try container.decodeIfPresent(String.self, forKey: .deletedAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(payloadVersion, forKey: .payloadVersion)
+        try container.encode(group, forKey: .group)
+        if let deletedAt {
+            try container.encode(deletedAt, forKey: .deletedAt)
+        } else {
+            try container.encodeNil(forKey: .deletedAt)
+        }
+    }
+}
+
+public enum SparseNullableString: Sendable, Equatable {
+    case unchanged
+    case value(String?)
+
+    public static func replacing(with value: String?) -> SparseNullableString { .value(value) }
+    public var isPresent: Bool {
+        if case .value = self { return true }
+        return false
+    }
+    public var replacement: String? {
+        guard case .value(let value) = self else { return nil }
+        return value
+    }
 }
 
 public struct SyncMetadataChanges: Codable, Sendable {
-    public let groupId: String?
-    public let useCount: Int
-    public let isFavorite: Bool
-    public let isPinned: Bool
-    public let isSensitive: Bool
-    public let note: String?
+    public let isFavorite: Bool?
+    public let isPinned: Bool?
+    public let isSensitive: Bool?
+    public let note: SparseNullableString
+    public let groupId: SparseNullableString
+
     enum CodingKeys: String, CodingKey {
-        case groupId = "group_id"; case useCount = "use_count"; case isFavorite = "is_favorite"
-        case isPinned = "is_pinned"; case isSensitive = "is_sensitive"; case note
+        case isFavorite = "is_favorite"
+        case isPinned = "is_pinned"
+        case isSensitive = "is_sensitive"
+        case note
+        case groupId = "group_id"
+    }
+
+    public init(
+        isFavorite: Bool? = nil,
+        isPinned: Bool? = nil,
+        isSensitive: Bool? = nil,
+        note: SparseNullableString = .unchanged,
+        groupId: SparseNullableString = .unchanged
+    ) {
+        self.isFavorite = isFavorite
+        self.isPinned = isPinned
+        self.isSensitive = isSensitive
+        self.note = note
+        self.groupId = groupId
+    }
+
+    public var isEmpty: Bool {
+        isFavorite == nil && isPinned == nil && isSensitive == nil && !note.isPresent && !groupId.isPresent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.container(keyedBy: AnyCodingKey.self)
+        let allowed = Set(CodingKeys.allCases.map(\.rawValue))
+        let unknown = raw.allKeys.map(\.stringValue).filter { !allowed.contains($0) }
+        guard unknown.isEmpty else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "changes 含未知字段：\(unknown.joined(separator: ","))")
+            )
+        }
+        guard !raw.allKeys.isEmpty else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "changes 不能为空")
+            )
+        }
+
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        isFavorite = container.contains(.isFavorite) ? try container.decode(Bool.self, forKey: .isFavorite) : nil
+        isPinned = container.contains(.isPinned) ? try container.decode(Bool.self, forKey: .isPinned) : nil
+        isSensitive = container.contains(.isSensitive) ? try container.decode(Bool.self, forKey: .isSensitive) : nil
+        note = try Self.decodeNullableString(.note, from: container)
+        groupId = try Self.decodeNullableString(.groupId, from: container)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        guard !isEmpty else {
+            throw EncodingError.invalidValue(
+                self,
+                .init(codingPath: encoder.codingPath, debugDescription: "changes 不能为空")
+            )
+        }
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(isFavorite, forKey: .isFavorite)
+        try container.encodeIfPresent(isPinned, forKey: .isPinned)
+        try container.encodeIfPresent(isSensitive, forKey: .isSensitive)
+        try Self.encodeNullableString(note, key: .note, to: &container)
+        try Self.encodeNullableString(groupId, key: .groupId, to: &container)
+    }
+
+    private static func decodeNullableString(
+        _ key: CodingKeys, from container: KeyedDecodingContainer<CodingKeys>
+    ) throws -> SparseNullableString {
+        guard container.contains(key) else { return .unchanged }
+        if try container.decodeNil(forKey: key) { return .value(nil) }
+        return .value(try container.decode(String.self, forKey: key))
+    }
+
+    private static func encodeNullableString(
+        _ value: SparseNullableString,
+        key: CodingKeys,
+        to container: inout KeyedEncodingContainer<CodingKeys>
+    ) throws {
+        guard case .value(let replacement) = value else { return }
+        if let replacement {
+            try container.encode(replacement, forKey: key)
+        } else {
+            try container.encodeNil(forKey: key)
+        }
+    }
+}
+
+private struct AnyCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int?
+    init?(stringValue: String) { self.stringValue = stringValue; intValue = nil }
+    init?(intValue: Int) { stringValue = String(intValue); self.intValue = intValue }
+}
+
+private extension SyncMetadataChanges.CodingKeys {
+    static var allCases: [SyncMetadataChanges.CodingKeys] {
+        [.isFavorite, .isPinned, .isSensitive, .note, .groupId]
     }
 }
 
@@ -474,7 +684,8 @@ public struct ClipboardItemWire: Codable, Sendable {
         contentDeviceId = item.contentDeviceId; contentDeviceName = item.contentDeviceName
         updatedByDeviceId = item.updatedByDeviceId; content = contentOverride ?? item.content; richContent = item.richContent
         contentHash = item.contentHash; perceptualHash = item.perceptualHash; summary = item.summary
-        textCharCount = item.textCharCount; searchText = item.searchText; fileTypes = item.fileTypes
+        textCharCount = item.kind == .text ? item.textCharCount : 0
+        searchText = item.searchText; fileTypes = item.fileTypes
         sizeBytes = item.sizeBytes; width = item.width; height = item.height
         useCount = item.useCount; isFavorite = item.isFavorite; isPinned = item.isPinned
         isSensitive = item.isSensitive; note = item.note; self.blob = blob; platform = item.platform
@@ -502,7 +713,7 @@ public struct ClipboardItemWire: Codable, Sendable {
               groupId == nil || Self.isCanonicalUUID(groupId!),
               Self.isLowerHex(contentHash, bytes: 32),
               perceptualHash == nil || Self.isLowerHex(perceptualHash!, bytes: 32),
-              textCharCount >= 0, sizeBytes >= 0, useCount >= 0,
+              textCharCount >= 0, (kind == .text || textCharCount == 0), sizeBytes >= 0, useCount >= 0,
               width.map({ $0 > 0 }) ?? true, height.map({ $0 > 0 }) ?? true,
               createdAt.count == 24, updatedAt.count == 24, metaUpdatedAt.count == 24,
               deletedAt == nil || (deletedAt!.count == 24 && Database.parseTimestamp(deletedAt!) != nil),

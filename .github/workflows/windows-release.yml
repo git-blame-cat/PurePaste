@@ -6,10 +6,16 @@ on:
     paths:
       - "windows/**"
       - ".github/workflows/windows-release.yml"
+      - ".github/workflows/scripts/publish_client_release.py"
+  pull_request:
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows-release.yml"
+      - ".github/workflows/scripts/publish_client_release.py"
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: windows-release-${{ github.ref }}
@@ -44,7 +50,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           [xml]$project = Get-Content windows/PurePaste.csproj
           $version = [string]($project.Project.PropertyGroup.Version | Select-Object -First 1)
-          if ($version -notmatch '^\d+(\.\d+){1,3}$') {
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
             throw "PurePaste.csproj 中的 Version 不是 WindowsUpdateClient 可解析的稳定版本号：$version"
           }
 
@@ -79,3 +85,19 @@ jobs:
             artifacts/windows/release/PurePaste-*.exe.sha256
             artifacts/windows/release/windows-update.json
           if-no-files-found: error
+
+      - name: Publish Windows GitHub Release and stable manifest
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUREPASTE_VERSION: ${{ steps.manifest.outputs.version }}
+        run: |
+          set -euo pipefail
+          exe_path="artifacts/windows/release/PurePaste-${PUREPASTE_VERSION}.exe"
+          python .github/workflows/scripts/publish_client_release.py \
+            --platform windows \
+            --version "$PUREPASTE_VERSION" \
+            --asset "$exe_path" \
+            --checksum "${exe_path}.sha256" \
+            --manifest artifacts/windows/release/windows-update.json

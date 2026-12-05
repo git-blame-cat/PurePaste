@@ -1137,7 +1137,7 @@ public final class SyncEngine: ObservableObject {
         let hash = String(path.dropFirst("/v2/assets/app-icon/".count))
         guard hash.count == 64, hash == hash.lowercased(), hash.utf8.allSatisfy({
             ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
-        }) else {
+        }), request.head.headers.first(name: "X-Key-Epoch") == String(activeKeyEpoch) else {
             return .json(status: .badRequest, body: ProtocolV2.protocolError(code: "invalid_icon_hash", message: "图标摘要无效"))
         }
         let relative = "app-icons/\(hash).png"
@@ -1149,41 +1149,32 @@ public final class SyncEngine: ObservableObject {
                       SyncCrypto.sha256Hex(plaintext) == hash else {
                     return .json(status: .notFound, body: ProtocolV2.protocolError(code: "app_icon_not_found", message: "来源图标不存在"))
                 }
-                let envelope = try SyncCrypto.sealEnvelope(
-                    plaintext: plaintext, encKey: keys.encKey,
-                    aad: ProtocolV2.appIconAAD(spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, iconHash: hash),
-                    flags: 0
-                )
-                guard envelope.count <= 131_072 else { throw ProtocolV2Error.eventTooLarge }
+                let envelope = try cachedAppIconEnvelope(hash: hash, plaintext: plaintext)
                 return .init(
                     status: .ok,
-                    headers: HTTPHeaders([("Content-Type", "application/octet-stream")]),
+                    headers: HTTPHeaders([
+                        ("Content-Type", "application/octet-stream"),
+                        ("X-Key-Epoch", String(activeKeyEpoch))
+                    ]),
                     body: envelope
                 )
             case .PUT:
                 guard request.head.headers.first(name: "Content-Type")?.lowercased().hasPrefix("application/octet-stream") == true,
-                      (1...131_072).contains(request.body.count) else {
+                      (34...131_072).contains(request.body.count),
+                      SyncCrypto.appIconEnvelopeKeyEpoch(request.body) == activeKeyEpoch else {
                     throw ProtocolV2Error.invalidRecord("app_icon_body")
                 }
-                let opened = try SyncCrypto.openEnvelope(
-                    envelope: request.body, encKey: keys.encKey,
-                    aadBuilder: { ProtocolV2.appIconAAD(
-                        spaceId: self.activeSpaceId, keyEpoch: self.activeKeyEpoch,
-                        iconHash: hash, flags: $0
-                    ) }
+                let plaintext = try SyncCrypto.openAppIconEnvelope(
+                    envelope: request.body, expectedKeyEpoch: activeKeyEpoch,
+                    encKey: keys.encKey,
+                    aad: ProtocolV2.appIconAAD(
+                        spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, iconHash: hash
+                    )
                 )
-                guard opened.1 == 0, !opened.0.isEmpty, SyncCrypto.sha256Hex(opened.0) == hash else {
+                guard !plaintext.isEmpty, SyncCrypto.sha256Hex(plaintext) == hash else {
                     throw ProtocolV2Error.invalidRecord("app_icon_envelope")
                 }
-                if FileManager.default.fileExists(atPath: destination.path) {
-                    guard let existing = try? Data(contentsOf: destination), SyncCrypto.sha256Hex(existing) == hash else {
-                        throw ProtocolV2Error.invalidRecord("app_icon_cache_conflict")
-                    }
-                } else {
-                    let partial = destination.appendingPathExtension("\(UUID().uuidString).partial")
-                    try opened.0.write(to: partial, options: [.atomic])
-                    try FileManager.default.moveItem(at: partial, to: destination)
-                }
+                try plaintext.write(to: destination, options: .atomic)
                 db.completeSourceIconDownloads(hash: hash, keyEpoch: activeKeyEpoch, localFile: relative)
                 reconcileSourceIconRoutesForActiveEpoch()
                 return .init(status: .noContent)
@@ -1435,14 +1426,17 @@ public final class SyncEngine: ObservableObject {
             syncKey: record.syncKey, opType: record.opType, senderDeviceId: record.senderDeviceId,
             senderSeq: record.senderSeq, sourceRevision: record.sourceRevision, createdAt: record.createdAt, flags: flags
         )
-        let plaintext = try SyncCrypto.openEnvelope(envelope: envelope, encKey: keys.encKey, aadBuilder: { value in
-            ProtocolV2.eventAAD(
-                spaceId: record.spaceId, keyEpoch: record.keyEpoch, eventId: record.eventId,
-                syncKey: record.syncKey, opType: record.opType, senderDeviceId: record.senderDeviceId,
-                senderSeq: record.senderSeq, sourceRevision: record.sourceRevision, createdAt: record.createdAt, flags: value
-            )
-        }).0
-        guard plaintext.count <= ProtocolV2.eventPlaintextLimit else { throw ProtocolV2Error.eventTooLarge }
+        let plaintext = try SyncCrypto.openEnvelope(
+            envelope: envelope, encKey: keys.encKey,
+            maximumPlaintextBytes: ProtocolV2.eventPlaintextLimit,
+            aadBuilder: { value in
+                ProtocolV2.eventAAD(
+                    spaceId: record.spaceId, keyEpoch: record.keyEpoch, eventId: record.eventId,
+                    syncKey: record.syncKey, opType: record.opType, senderDeviceId: record.senderDeviceId,
+                    senderSeq: record.senderSeq, sourceRevision: record.sourceRevision, createdAt: record.createdAt, flags: value
+                )
+            }
+        ).0
         var item: ClipboardItem?
         let commit: InboundCommitResult
         switch record.opType {
@@ -1466,12 +1460,19 @@ public final class SyncEngine: ObservableObject {
             commit = try db.commitInboundDelete(record: record, payload: payload, hubSeq: hubSeq)
         case .upsertGroup, .deleteGroup:
             let payload = try JSONDecoder.protocolV2.decode(SyncGroupPayload.self, from: plaintext)
+            let group = payload.group
             guard payload.payloadVersion == 2, payload.group.id == record.syncKey,
-                  !payload.group.name.isEmpty, payload.group.name.count <= 80,
-                  !payload.group.icon.isEmpty, payload.group.icon.utf8.count <= 64,
-                  payload.group.sortOrder >= 0,
-                  payload.deletedAt.map({ $0.count == 24 && Database.parseTimestamp($0) != nil }) ?? true,
-                  (record.opType == .deleteGroup) == (payload.deletedAt != nil) else {
+                  !group.name.isEmpty, group.name.count <= 80,
+                  !group.icon.isEmpty, group.icon.utf8.count <= 64,
+                  group.sortOrder >= 0,
+                  group.createdAt.count == 24, Database.parseTimestamp(group.createdAt) != nil,
+                  group.updatedAt.count == 24, Database.parseTimestamp(group.updatedAt) != nil,
+                  group.createdAt <= group.updatedAt,
+                  (record.opType == .upsertGroup
+                    ? (payload.deletedAt == nil && group.deletedAt == nil)
+                    : (payload.deletedAt != nil
+                        && group.deletedAt == payload.deletedAt
+                        && group.updatedAt == payload.deletedAt)) else {
                 throw ProtocolV2Error.invalidRecord("group")
             }
             commit = try db.commitInboundGroup(record: record, payload: payload, hubSeq: hubSeq)
@@ -1694,7 +1695,9 @@ public final class SyncEngine: ObservableObject {
         guard generation == hubGeneration else { return }
         switch message {
         case .hello(let hello):
-            guard hello.protocolVersion == 2, hello.cryptoProfile == 1, Database.parseTimestamp(hello.serverTime) != nil else {
+            guard hello.protocolVersion == 2, hello.cryptoProfile == 1,
+                  hello.minAvailableSeq >= 0, hello.latestSeq >= hello.minAvailableSeq,
+                  Database.parseTimestamp(hello.serverTime) != nil else {
                 disconnectHub(scheduleReconnect: true); return
             }
             hubConnected = true; reconnectDelayIndex = 0; hubLatestSeq = hello.latestSeq
@@ -1713,7 +1716,15 @@ public final class SyncEngine: ObservableObject {
         case .ack(let ack): try? db.applyOutboundAck(ack)
         case .pong: hubConnected = true
         case .recordsCleared(let minimum, let latest):
-            let cursor = db.hubCursor(); try? db.updateHubCursor(observed: latest, applied: max(cursor.applied, minimum), minimum: minimum)
+            bufferedHubEvents = bufferedHubEvents.filter { $0.key > minimum }
+            let cursor = db.hubCursor()
+            try? db.updateHubCursor(
+                observed: latest,
+                applied: cursor.applied < minimum ? minimum : cursor.applied,
+                minimum: minimum
+            )
+            hubBackfillTarget = max(hubBackfillTarget, latest)
+            if db.hubCursor().applied < latest { startBackfill(target: latest, generation: generation) }
         case .disconnected:
             disconnectHub(scheduleReconnect: true)
         case .ignored: break
@@ -1743,29 +1754,44 @@ public final class SyncEngine: ObservableObject {
                     try await applyHubEvent(record: record, sequence: cursor.applied + 1, client: client)
                     continue
                 }
-                let page = try await client.fetchEvents(after: cursor.applied)
+                let requestedAfter = cursor.applied
+                let page = try await client.fetchEvents(after: requestedAfter)
                 guard page.protocolVersion == 2, page.minAvailableSeq >= 0,
-                      page.latestSeq >= page.minAvailableSeq, page.nextSeq >= cursor.applied,
-                      page.nextSeq <= page.latestSeq else { throw ProtocolV2Error.invalidRecord("hub_backfill_page") }
+                      page.latestSeq >= page.minAvailableSeq,
+                      page.trimmed == (requestedAfter < page.minAvailableSeq),
+                      page.nextSeq >= 0, page.nextSeq <= page.latestSeq else {
+                    throw ProtocolV2Error.invalidRecord("hub_backfill_page")
+                }
                 hubBackfillTarget = max(hubBackfillTarget, page.latestSeq)
-                if page.events.isEmpty {
-                    if cursor.applied < page.minAvailableSeq {
-                        try db.updateHubCursor(observed: page.latestSeq, applied: page.minAvailableSeq, minimum: page.minAvailableSeq)
-                        continue
+                if page.trimmed {
+                    try db.updateHubCursor(
+                        observed: page.latestSeq,
+                        applied: page.minAvailableSeq,
+                        minimum: page.minAvailableSeq
+                    )
+                }
+                let entries = page.events.sorted(by: { $0.hubSeq < $1.hubSeq })
+                let effectiveAfter = max(requestedAfter, page.minAvailableSeq)
+                guard page.nextSeq == (entries.last?.hubSeq ?? requestedAfter),
+                      entries.allSatisfy({ $0.hubSeq > effectiveAfter && $0.hubSeq <= page.latestSeq }),
+                      zip(entries, entries.dropFirst()).allSatisfy({ pair in
+                          pair.0.hubSeq < pair.1.hubSeq
+                      }),
+                      !page.hasMore || (!entries.isEmpty && page.nextSeq < page.latestSeq) else {
+                    throw ProtocolV2Error.invalidRecord("hub_backfill_cursor")
+                }
+                for entry in entries {
+                    let current = db.hubCursor().applied
+                    guard entry.hubSeq > current else { throw ProtocolV2Error.invalidRecord("hub_backfill_sequence") }
+                    try await applyHubEvent(record: entry.record, sequence: entry.hubSeq, client: client)
+                    bufferedHubEvents.removeValue(forKey: entry.hubSeq)
+                }
+                if entries.isEmpty || !page.hasMore {
+                    if hubBackfillTarget <= page.latestSeq {
+                        hubBackfillTarget = db.hubCursor().applied
                     }
                     break
                 }
-                let entries = page.events.sorted(by: { $0.hubSeq < $1.hubSeq })
-                for entry in entries {
-                    let current = db.hubCursor().applied
-                    guard entry.hubSeq == current + 1 else { throw ProtocolV2Error.invalidRecord("hub_backfill_sequence") }
-                    try await applyHubEvent(record: entry.record, sequence: entry.hubSeq, client: client)
-                }
-                guard page.nextSeq == (entries.last?.hubSeq ?? cursor.applied),
-                      page.hasMore ? page.nextSeq < page.latestSeq : page.nextSeq == page.latestSeq else {
-                    throw ProtocolV2Error.invalidRecord("hub_backfill_cursor")
-                }
-                if !page.hasMore && db.hubCursor().applied >= page.latestSeq { break }
             }
         } catch {
             Self.logger.error("Hub 回补失败：\(error.localizedDescription, privacy: .public)")
@@ -2137,19 +2163,14 @@ public final class SyncEngine: ObservableObject {
     }
 
     private func uploadSourceIcon(_ job: PendingSourceIconRoute) async throws {
+        guard job.keyEpoch == activeKeyEpoch else { throw ProtocolV2Error.invalidRecord("app_icon_epoch") }
         let relative = job.localFile ?? "app-icons/\(job.iconHash).png"
         let source = db.dataDir.appendingPathComponent(relative)
         let plaintext = try Data(contentsOf: source)
         guard !plaintext.isEmpty, SyncCrypto.sha256Hex(plaintext) == job.iconHash else {
             throw ProtocolV2Error.invalidRecord("app_icon_plaintext")
         }
-        let envelope = try SyncCrypto.sealEnvelope(
-            plaintext: plaintext, encKey: keys.encKey,
-            aad: ProtocolV2.appIconAAD(
-                spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, iconHash: job.iconHash
-            ), flags: 0
-        )
-        guard envelope.count <= 131_072 else { throw ProtocolV2Error.eventTooLarge }
+        let envelope = try cachedAppIconEnvelope(hash: job.iconHash, plaintext: plaintext)
         if job.targetScope == "hub" {
             guard let hub else { throw HubClientError.disconnected }
             try await hub.putAppIcon(hash: job.iconHash, envelope: envelope)
@@ -2177,6 +2198,7 @@ public final class SyncEngine: ObservableObject {
     }
 
     private func downloadSourceIcon(_ job: PendingSourceIconRoute) async throws {
+        guard job.keyEpoch == activeKeyEpoch else { throw ProtocolV2Error.invalidRecord("app_icon_epoch") }
         let relative = "app-icons/\(job.iconHash).png"
         let destination = db.dataDir.appendingPathComponent(relative)
         if let existing = try? Data(contentsOf: destination), SyncCrypto.sha256Hex(existing) == job.iconHash {
@@ -2201,6 +2223,7 @@ public final class SyncEngine: ObservableObject {
                 dialKey: peerId
             )
             guard response.status == .ok,
+                  response.headers.first(name: "X-Key-Epoch") == String(job.keyEpoch),
                   response.headers.first(name: "Content-Type")?.lowercased().hasPrefix("application/octet-stream") == true else {
                 throw ProtocolV2Error.invalidRecord("app_icon_get")
             }
@@ -2208,30 +2231,48 @@ public final class SyncEngine: ObservableObject {
         } else {
             throw ProtocolV2Error.invalidRecord("app_icon_target")
         }
-        guard (1...131_072).contains(envelope.count) else {
+        guard (34...131_072).contains(envelope.count),
+              SyncCrypto.appIconEnvelopeKeyEpoch(envelope) == job.keyEpoch else {
             throw HubClientError.disconnected
         }
-        let opened = try SyncCrypto.openEnvelope(
-            envelope: envelope, encKey: keys.encKey,
-            aadBuilder: { ProtocolV2.appIconAAD(
-                spaceId: self.activeSpaceId, keyEpoch: self.activeKeyEpoch,
-                iconHash: job.iconHash, flags: $0
-            ) }
+        let plaintext = try SyncCrypto.openAppIconEnvelope(
+            envelope: envelope, expectedKeyEpoch: job.keyEpoch,
+            encKey: keys.encKey,
+            aad: ProtocolV2.appIconAAD(
+                spaceId: activeSpaceId, keyEpoch: job.keyEpoch, iconHash: job.iconHash
+            )
         )
-        guard opened.1 == 0, !opened.0.isEmpty, SyncCrypto.sha256Hex(opened.0) == job.iconHash else {
+        guard !plaintext.isEmpty, SyncCrypto.sha256Hex(plaintext) == job.iconHash else {
             throw ProtocolV2Error.invalidRecord("app_icon_envelope")
         }
-        if FileManager.default.fileExists(atPath: destination.path) {
-            guard let existing = try? Data(contentsOf: destination), SyncCrypto.sha256Hex(existing) == job.iconHash else {
-                throw ProtocolV2Error.invalidRecord("app_icon_cache_conflict")
-            }
-        } else {
-            let partial = destination.appendingPathExtension("\(UUID().uuidString).partial")
-            try opened.0.write(to: partial, options: [.atomic])
-            try FileManager.default.moveItem(at: partial, to: destination)
-        }
+        try plaintext.write(to: destination, options: .atomic)
         db.completeSourceIconDownloads(hash: job.iconHash, keyEpoch: job.keyEpoch, localFile: relative)
         reconcileSourceIconRoutesForActiveEpoch()
+    }
+
+    private func cachedAppIconEnvelope(hash: String, plaintext: Data) throws -> Data {
+        let directory = db.dataDir
+            .appendingPathComponent("files/app-icon-envelopes", isDirectory: true)
+            .appendingPathComponent(activeSpaceId, isDirectory: true)
+            .appendingPathComponent(String(activeKeyEpoch), isDirectory: true)
+        let destination = directory.appendingPathComponent("\(hash).envelope")
+        let aad = ProtocolV2.appIconAAD(
+            spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, iconHash: hash
+        )
+        if let cached = try? Data(contentsOf: destination),
+           SyncCrypto.appIconEnvelopeKeyEpoch(cached) == activeKeyEpoch,
+           let opened = try? SyncCrypto.openAppIconEnvelope(
+               envelope: cached, expectedKeyEpoch: activeKeyEpoch, encKey: keys.encKey, aad: aad
+           ), opened == plaintext, SyncCrypto.sha256Hex(opened) == hash {
+            return cached
+        }
+        let envelope = try SyncCrypto.sealAppIconEnvelope(
+            plaintext: plaintext, keyEpoch: activeKeyEpoch, encKey: keys.encKey, aad: aad
+        )
+        guard (34...131_072).contains(envelope.count) else { throw ProtocolV2Error.eventTooLarge }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try envelope.write(to: destination, options: .atomic)
+        return envelope
     }
 
     /// 本地采集先进入业务表；媒体在 Lane 3 从不可变快照完成至少一条可用路线后，

@@ -76,24 +76,32 @@ public struct HubBlobTransport: BlobTransport {
     public func uploadStatus(blobId: String, keyEpoch: Int) async throws -> BlobUploadStatus {
         do {
             let (_, response) = try await client.rawRequest(path: "/v2/blobs/\(blobId)", method: "HEAD")
-            guard response.value(forHTTPHeaderField: "X-Key-Epoch").flatMap(Int.init) == keyEpoch else {
-                throw HubClientError.invalidResponse
-            }
-            if let count = response.value(forHTTPHeaderField: "X-Chunk-Count").flatMap(Int.init),
-               count > 0, count <= 1_000_000 {
-                guard response.statusCode == 200,
+            switch response.statusCode {
+            case 200:
+                guard response.value(forHTTPHeaderField: "X-Key-Epoch").flatMap(Int.init) == keyEpoch,
+                      let count = response.value(forHTTPHeaderField: "X-Chunk-Count").flatMap(Int.init),
+                      count > 0, count <= 1_000_000,
                       let manifestDigest = response.value(forHTTPHeaderField: "X-Blob-Manifest-Sha256"),
                       Self.validDigest(manifestDigest),
                       response.value(forHTTPHeaderField: "X-Ciphertext-Total-Bytes").flatMap(Int64.init).map({ $0 >= 0 }) == true else {
                     throw HubClientError.invalidResponse
                 }
                 return .init(verified: Set(0..<count), frozen: true, chunkCount: count)
+            case 206:
+                guard response.value(forHTTPHeaderField: "X-Key-Epoch").flatMap(Int.init) == keyEpoch else {
+                    throw HubClientError.invalidResponse
+                }
+                if let count = response.value(forHTTPHeaderField: "X-Chunk-Count").flatMap(Int.init),
+                   !(1...1_000_000).contains(count) {
+                    throw HubClientError.invalidResponse
+                }
+                return .init(
+                    verified: BlobRangeCodec.decode(response.value(forHTTPHeaderField: "X-Uploaded-Ranges") ?? ""),
+                    frozen: false, chunkCount: nil
+                )
+            default:
+                throw HubClientError.invalidResponse
             }
-            guard response.statusCode == 206 else { throw HubClientError.invalidResponse }
-            return .init(
-                verified: BlobRangeCodec.decode(response.value(forHTTPHeaderField: "X-Uploaded-Ranges") ?? ""),
-                frozen: false, chunkCount: nil
-            )
         } catch HubClientError.http(404, _) { return .init(verified: [], frozen: false, chunkCount: nil) }
     }
 
@@ -167,13 +175,13 @@ public struct LANBlobTransport: BlobTransport {
             headers: authenticator.headers(method: .HEAD, pathAndQuery: path), dialKey: peerId
         )
         try await validateRoute()
-        if response.status != .notFound,
-           response.headers.first(name: "X-Key-Epoch").flatMap(Int.init) != keyEpoch {
-            throw HubClientError.invalidResponse
-        }
-        if let count = response.headers.first(name: "X-Chunk-Count").flatMap(Int.init),
-           count > 0, count <= 1_000_000 {
-            guard response.status == .ok,
+        switch response.status {
+        case .notFound:
+            return .init(verified: [], frozen: false, chunkCount: nil)
+        case .ok:
+            guard response.headers.first(name: "X-Key-Epoch").flatMap(Int.init) == keyEpoch,
+                  let count = response.headers.first(name: "X-Chunk-Count").flatMap(Int.init),
+                  count > 0, count <= 1_000_000,
                   let manifestDigest = response.headers.first(name: "X-Blob-Manifest-Sha256"),
                   manifestDigest.count == 64,
                   manifestDigest.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }),
@@ -181,13 +189,21 @@ public struct LANBlobTransport: BlobTransport {
                 throw HubClientError.invalidResponse
             }
             return .init(verified: Set(0..<count), frozen: true, chunkCount: count)
+        case .partialContent:
+            guard response.headers.first(name: "X-Key-Epoch").flatMap(Int.init) == keyEpoch else {
+                throw HubClientError.invalidResponse
+            }
+            if let count = response.headers.first(name: "X-Chunk-Count").flatMap(Int.init),
+               !(1...1_000_000).contains(count) {
+                throw HubClientError.invalidResponse
+            }
+            return .init(
+                verified: BlobRangeCodec.decode(response.headers.first(name: "X-Uploaded-Ranges") ?? ""),
+                frozen: false, chunkCount: nil
+            )
+        default:
+            throw HubClientError.invalidResponse
         }
-        if response.status == .notFound { return .init(verified: [], frozen: false, chunkCount: nil) }
-        guard response.status == .partialContent else { throw HubClientError.invalidResponse }
-        return .init(
-            verified: BlobRangeCodec.decode(response.headers.first(name: "X-Uploaded-Ranges") ?? ""),
-            frozen: false, chunkCount: nil
-        )
     }
 
     public func put(blobId: String, index: Int, chunk: Data, digest: String, count: Int, epoch: Int) async throws {
@@ -533,7 +549,7 @@ public actor BlobTransferService {
                     blobId: blobId, expectedPlaintextSHA256: expectedPlaintextSHA256,
                     expectedPlaintextBytes: expectedPlaintextBytes, chunks: chunks, destination: destination,
                     partial: partial, keys: keys, transport: transport, transferId: transferId,
-                    generation: generation
+                    generation: generation, isGeneratedZIP: isGeneratedZIP
                 )
                 return transport.targetScope
             } catch {
@@ -564,7 +580,8 @@ public actor BlobTransferService {
         keys: DerivedKeys,
         transport: any BlobTransport,
         transferId: String,
-        generation: Int
+        generation: Int,
+        isGeneratedZIP: Bool
     ) async throws {
         guard FileManager.default.createFile(atPath: partial.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown)
@@ -579,16 +596,29 @@ public actor BlobTransferService {
                 for chunk in window {
                     group.addTask {
                         let received = try await transport.get(blobId: blobId, index: chunk.index)
-                        guard received.data.count == chunk.length, Self.validDigest(received.sha256),
+                        guard received.data.count >= 30,
+                              received.data.count <= ProtocolV2.blobChunkBytes + 30,
+                              Self.validDigest(received.sha256),
                               SyncCrypto.sha256Hex(received.data) == received.sha256 else {
                             throw ProtocolV2Error.invalidRecord("blob_chunk_digest")
                         }
-                        let plain = try SyncCrypto.openEnvelope(envelope: received.data, encKey: keys.encKey, aadBuilder: { flags in
+                        let opened = try SyncCrypto.openEnvelope(
+                            envelope: received.data,
+                            encKey: keys.encKey,
+                            maximumPlaintextBytes: chunk.plaintextLength,
+                            aadBuilder: { flags in
                             ProtocolV2.blobAAD(
                                 spaceId: keys.spaceId, keyEpoch: keys.keyEpoch, blobId: blobId,
                                 chunkIndex: chunk.index, chunkCount: chunks.count, flags: flags
                             )
-                        }).0
+                        })
+                        guard !isGeneratedZIP || opened.1 == 0 else {
+                            throw ProtocolV2Error.invalidRecord("zip_blob_compression")
+                        }
+                        let plain = opened.0
+                        guard plain.count == chunk.plaintextLength else {
+                            throw ProtocolV2Error.invalidRecord("blob_chunk_plaintext_length")
+                        }
                         return (chunk.index, plain)
                     }
                 }
@@ -719,7 +749,7 @@ public actor BlobTransferService {
     private static func totalCiphertextBytes(_ chunks: [DownloadChunk]) throws -> Int64 {
         var total: Int64 = 0
         for chunk in chunks {
-            let (next, overflow) = total.addingReportingOverflow(Int64(chunk.length))
+            let (next, overflow) = total.addingReportingOverflow(Int64(chunk.plaintextLength + 30))
             guard !overflow else { throw ProtocolV2Error.invalidRecord("ciphertext_total_bytes") }
             total = next
         }
@@ -730,7 +760,7 @@ public actor BlobTransferService {
         (0..<chunkCount).map { index in
             let offset = Int64(index) * Int64(ProtocolV2.blobChunkBytes)
             let plaintextLength = max(0, min(Int64(ProtocolV2.blobChunkBytes), plaintextBytes - offset))
-            return .init(index: index, length: Int(plaintextLength) + 30)
+            return .init(index: index, plaintextLength: Int(plaintextLength))
         }
     }
 
@@ -760,7 +790,7 @@ public actor BlobTransferService {
 
 private struct DownloadChunk: Sendable {
     let index: Int
-    let length: Int
+    let plaintextLength: Int
 }
 
 public enum BlobRangeCodec {

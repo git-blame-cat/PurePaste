@@ -886,7 +886,15 @@ public final class Database: @unchecked Sendable {
                     sqlite3_bind_int64(statement, 5, Int64(group.sortOrder))
                     bindText(statement, 6, now); bindText(statement, 7, now); try requireDone(statement)
                 }
-                let payload = SyncGroupPayload(payloadVersion: 2, group: group, deletedAt: nil)
+                var createdAt = now
+                try withThrowingStatement("SELECT created_at FROM clipboard_groups WHERE id=?;", on: writeDB) { statement in
+                    bindText(statement, 1, group.id)
+                    if sqlite3_step(statement) == SQLITE_ROW { createdAt = colText(statement, 0) }
+                }
+                let wire = ClipboardGroupWire(
+                    group: group, createdAt: createdAt, updatedAt: now, deletedAt: nil
+                )
+                let payload = SyncGroupPayload(payloadVersion: 2, group: wire, deletedAt: nil)
                 try enqueuePayloadUnlocked(
                     try JSONEncoder.protocolV2.encode(payload), syncKey: group.id,
                     sourceRevision: SyncCrypto.uuidV7(), operation: .upsertGroup, lane: .meta, compress: false
@@ -898,7 +906,6 @@ public final class Database: @unchecked Sendable {
     public func applyRemoteGroup(_ payload: SyncGroupPayload) throws {
         return try writeQueue.sync {
             try transaction {
-                let now = payload.deletedAt ?? Self.timestamp(Date())
                 try withThrowingStatement("""
                 INSERT INTO clipboard_groups(id,name,icon,is_hidden,sort_order,created_at,updated_at,deleted_at)
                 VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
@@ -907,8 +914,9 @@ public final class Database: @unchecked Sendable {
                 """, on: writeDB) { statement in
                     bindText(statement, 1, payload.group.id); bindText(statement, 2, payload.group.name)
                     bindText(statement, 3, payload.group.icon); sqlite3_bind_int(statement, 4, payload.group.isHidden ? 1 : 0)
-                    sqlite3_bind_int64(statement, 5, Int64(payload.group.sortOrder)); bindText(statement, 6, now)
-                    bindText(statement, 7, now); bindOptionalText(statement, 8, payload.deletedAt); try requireDone(statement)
+                    sqlite3_bind_int64(statement, 5, Int64(payload.group.sortOrder)); bindText(statement, 6, payload.group.createdAt)
+                    bindText(statement, 7, payload.group.updatedAt); bindOptionalText(statement, 8, payload.group.deletedAt)
+                    try requireDone(statement)
                 }
                 if payload.deletedAt != nil {
                     try withThrowingStatement("UPDATE clipboard_items SET group_id=NULL WHERE group_id=?;", on: writeDB) { statement in
@@ -920,7 +928,11 @@ public final class Database: @unchecked Sendable {
     }
 
     public func assignItemToGroup(itemId: String, groupId: String?, deviceId: String) {
-        metadataItemUpdate(itemId: itemId, operation: .updateMeta, sql: "UPDATE clipboard_items SET group_id=?,updated_by_device_id=?,meta_updated_at=? WHERE id=?;") { statement, now in
+        metadataItemUpdate(
+            itemId: itemId, operation: .updateMeta,
+            changes: { .init(groupId: .replacing(with: $0.groupId)) },
+            sql: "UPDATE clipboard_items SET group_id=?,updated_by_device_id=?,meta_updated_at=? WHERE id=?;"
+        ) { statement, now in
             bindOptionalText(statement, 1, groupId); bindText(statement, 2, deviceId)
             bindText(statement, 3, now); bindText(statement, 4, itemId)
         }
@@ -934,19 +946,24 @@ public final class Database: @unchecked Sendable {
                     bindText(statement, 1, groupId); try requireDone(statement)
                 }
                 var group: ClipboardGroup?
-                try withThrowingStatement("SELECT id,name,icon,is_hidden,sort_order FROM clipboard_groups WHERE id=?;", on: writeDB) { statement in
+                var createdAt: String?
+                try withThrowingStatement("SELECT id,name,icon,is_hidden,sort_order,created_at FROM clipboard_groups WHERE id=?;", on: writeDB) { statement in
                     bindText(statement, 1, groupId)
                     if sqlite3_step(statement) == SQLITE_ROW {
                         group = .init(id: colText(statement, 0), name: colText(statement, 1), icon: colText(statement, 2),
                                       isHidden: sqlite3_column_int(statement, 3) != 0,
                                       sortOrder: Int(sqlite3_column_int64(statement, 4)))
+                        createdAt = colText(statement, 5)
                     }
                 }
                 try withThrowingStatement("UPDATE clipboard_groups SET deleted_at=?,updated_at=? WHERE id=?;", on: writeDB) { statement in
                     bindText(statement, 1, now); bindText(statement, 2, now); bindText(statement, 3, groupId); try requireDone(statement)
                 }
-                if let group {
-                    let payload = SyncGroupPayload(payloadVersion: 2, group: group, deletedAt: now)
+                if let group, let createdAt {
+                    let wire = ClipboardGroupWire(
+                        group: group, createdAt: createdAt, updatedAt: now, deletedAt: now
+                    )
+                    let payload = SyncGroupPayload(payloadVersion: 2, group: wire, deletedAt: now)
                     try enqueuePayloadUnlocked(
                         try JSONEncoder.protocolV2.encode(payload), syncKey: groupId,
                         sourceRevision: SyncCrypto.uuidV7(), operation: .deleteGroup, lane: .meta, compress: false
@@ -1221,19 +1238,31 @@ public final class Database: @unchecked Sendable {
     }
 
     public func toggleFavorite(itemId: String, deviceId: String) {
-        metadataItemUpdate(itemId: itemId, operation: .updateMeta, sql: "UPDATE clipboard_items SET is_favorite=1-is_favorite,updated_by_device_id=?,meta_updated_at=? WHERE id=?;") { statement, now in
+        metadataItemUpdate(
+            itemId: itemId, operation: .updateMeta,
+            changes: { .init(isFavorite: $0.isFavorite) },
+            sql: "UPDATE clipboard_items SET is_favorite=1-is_favorite,updated_by_device_id=?,meta_updated_at=? WHERE id=?;"
+        ) { statement, now in
             bindText(statement, 1, deviceId); bindText(statement, 2, now); bindText(statement, 3, itemId)
         }
     }
 
     public func togglePinned(itemId: String, deviceId: String) {
-        metadataItemUpdate(itemId: itemId, operation: .updateMeta, sql: "UPDATE clipboard_items SET is_pinned=1-is_pinned,updated_by_device_id=?,meta_updated_at=? WHERE id=?;") { statement, now in
+        metadataItemUpdate(
+            itemId: itemId, operation: .updateMeta,
+            changes: { .init(isPinned: $0.isPinned) },
+            sql: "UPDATE clipboard_items SET is_pinned=1-is_pinned,updated_by_device_id=?,meta_updated_at=? WHERE id=?;"
+        ) { statement, now in
             bindText(statement, 1, deviceId); bindText(statement, 2, now); bindText(statement, 3, itemId)
         }
     }
 
     public func updateNote(itemId: String, note: String?, deviceId: String) {
-        metadataItemUpdate(itemId: itemId, operation: .updateMeta, sql: "UPDATE clipboard_items SET note=?,updated_by_device_id=?,meta_updated_at=? WHERE id=?;") { statement, now in
+        metadataItemUpdate(
+            itemId: itemId, operation: .updateMeta,
+            changes: { .init(note: .replacing(with: $0.note)) },
+            sql: "UPDATE clipboard_items SET note=?,updated_by_device_id=?,meta_updated_at=? WHERE id=?;"
+        ) { statement, now in
             bindOptionalText(statement, 1, note); bindText(statement, 2, deviceId)
             bindText(statement, 3, now); bindText(statement, 4, itemId)
         }
@@ -1940,7 +1969,6 @@ public final class Database: @unchecked Sendable {
                     }
                     return
                 }
-                let now = payload.deletedAt ?? Self.timestamp(Date())
                 try withThrowingStatement("""
                 INSERT INTO clipboard_groups(id,name,icon,is_hidden,sort_order,created_at,updated_at,deleted_at)
                 VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
@@ -1949,8 +1977,9 @@ public final class Database: @unchecked Sendable {
                 """, on: writeDB) { statement in
                     bindText(statement, 1, payload.group.id); bindText(statement, 2, payload.group.name)
                     bindText(statement, 3, payload.group.icon); sqlite3_bind_int(statement, 4, payload.group.isHidden ? 1 : 0)
-                    sqlite3_bind_int64(statement, 5, Int64(payload.group.sortOrder)); bindText(statement, 6, now)
-                    bindText(statement, 7, now); bindOptionalText(statement, 8, payload.deletedAt); try requireDone(statement)
+                    sqlite3_bind_int64(statement, 5, Int64(payload.group.sortOrder)); bindText(statement, 6, payload.group.createdAt)
+                    bindText(statement, 7, payload.group.updatedAt); bindOptionalText(statement, 8, payload.group.deletedAt)
+                    try requireDone(statement)
                 }
                 if payload.deletedAt != nil {
                     try withThrowingStatement("UPDATE clipboard_items SET group_id=NULL WHERE group_id=?;", on: writeDB) { statement in
@@ -1985,11 +2014,17 @@ public final class Database: @unchecked Sendable {
     public func commitInboundMetadata(
         record: EventRecord, payload: SyncMetadataPayload, hubSeq: Int64?
     ) throws -> InboundCommitResult {
-        let noteBytes = payload.changes.note?.lengthOfBytes(using: .utf8) ?? 0
+        let noteBytes: Int
+        if case .value(let note) = payload.changes.note {
+            noteBytes = note?.lengthOfBytes(using: .utf8) ?? 0
+        } else {
+            noteBytes = 0
+        }
+        let groupId = payload.changes.groupId.replacement
         guard payload.payloadVersion == 2, payload.metaUpdatedAt.count == 24,
               Database.parseTimestamp(payload.metaUpdatedAt) != nil,
-              payload.changes.useCount >= 0, noteBytes <= ProtocolV2.inlineBlobLimit,
-              payload.changes.groupId.map({ $0 == $0.lowercased() && $0.count == 36 && UUID(uuidString: $0) != nil }) ?? true else {
+              !payload.changes.isEmpty, noteBytes <= ProtocolV2.inlineBlobLimit,
+              groupId.map({ $0 == $0.lowercased() && $0.count == 36 && UUID(uuidString: $0) != nil }) ?? true else {
             throw ProtocolV2Error.invalidRecord("update_meta")
         }
         return try commitInboundMetadataLike(
@@ -2063,14 +2098,27 @@ public final class Database: @unchecked Sendable {
                 if wins {
                     if let changes {
                         try withThrowingStatement("""
-                        UPDATE clipboard_items SET group_id=?,use_count=?,is_favorite=?,is_pinned=?,is_sensitive=?,note=?,
-                          updated_by_device_id=?,meta_updated_at=?,deleted_at=NULL WHERE sync_key=?;
+                        UPDATE clipboard_items SET
+                          group_id=CASE WHEN ?=1 THEN ? ELSE group_id END,
+                          is_favorite=CASE WHEN ?=1 THEN ? ELSE is_favorite END,
+                          is_pinned=CASE WHEN ?=1 THEN ? ELSE is_pinned END,
+                          is_sensitive=CASE WHEN ?=1 THEN ? ELSE is_sensitive END,
+                          note=CASE WHEN ?=1 THEN ? ELSE note END,
+                          updated_by_device_id=?,meta_updated_at=?,deleted_at=NULL
+                        WHERE sync_key=?;
                         """, on: writeDB) { statement in
-                            bindOptionalText(statement, 1, changes.groupId); sqlite3_bind_int64(statement, 2, Int64(changes.useCount))
-                            sqlite3_bind_int(statement, 3, changes.isFavorite ? 1 : 0); sqlite3_bind_int(statement, 4, changes.isPinned ? 1 : 0)
-                            sqlite3_bind_int(statement, 5, changes.isSensitive ? 1 : 0); bindOptionalText(statement, 6, changes.note)
-                            bindText(statement, 7, updatedByDeviceId); bindText(statement, 8, metaUpdatedAt)
-                            bindText(statement, 9, record.syncKey); try requireDone(statement)
+                            sqlite3_bind_int(statement, 1, changes.groupId.isPresent ? 1 : 0)
+                            bindOptionalText(statement, 2, changes.groupId.replacement)
+                            sqlite3_bind_int(statement, 3, changes.isFavorite == nil ? 0 : 1)
+                            sqlite3_bind_int(statement, 4, changes.isFavorite == true ? 1 : 0)
+                            sqlite3_bind_int(statement, 5, changes.isPinned == nil ? 0 : 1)
+                            sqlite3_bind_int(statement, 6, changes.isPinned == true ? 1 : 0)
+                            sqlite3_bind_int(statement, 7, changes.isSensitive == nil ? 0 : 1)
+                            sqlite3_bind_int(statement, 8, changes.isSensitive == true ? 1 : 0)
+                            sqlite3_bind_int(statement, 9, changes.note.isPresent ? 1 : 0)
+                            bindOptionalText(statement, 10, changes.note.replacement)
+                            bindText(statement, 11, updatedByDeviceId); bindText(statement, 12, metaUpdatedAt)
+                            bindText(statement, 13, record.syncKey); try requireDone(statement)
                         }
                     } else if let deletedAt {
                         try withThrowingStatement("""
@@ -4043,7 +4091,12 @@ public final class Database: @unchecked Sendable {
 
     // MARK: - SQL helpers
 
-    private func enqueueItemEventUnlocked(_ item: ClipboardItem, operation: SyncOperation, lane: SyncLane) throws {
+    private func enqueueItemEventUnlocked(
+        _ item: ClipboardItem,
+        operation: SyncOperation,
+        lane: SyncLane,
+        metadataChanges: SyncMetadataChanges? = nil
+    ) throws {
         guard syncOutboxEnabled, !item.isSensitive || syncSensitiveEnabled else { return }
         let plaintext: Data
         var blobLocalReady = item.blobId == nil
@@ -4102,13 +4155,13 @@ public final class Database: @unchecked Sendable {
                 blobMaterial: blobMaterial
             )
         case .updateMeta:
+            guard let metadataChanges, !metadataChanges.isEmpty else {
+                throw ProtocolV2Error.invalidRecord("update_meta_changes")
+            }
             plaintext = try JSONEncoder.protocolV2.encode(SyncMetadataPayload(
                 payloadVersion: 2, updatedByDeviceId: item.updatedByDeviceId,
                 metaUpdatedAt: Self.timestamp(item.metaUpdatedAt),
-                changes: .init(
-                    groupId: item.groupId, useCount: item.useCount, isFavorite: item.isFavorite,
-                    isPinned: item.isPinned, isSensitive: item.isSensitive, note: item.note
-                )
+                changes: metadataChanges
             ))
         case .deleteItem:
             let deleted = item.deletedAt.map(Self.timestamp) ?? Self.timestamp(item.metaUpdatedAt)
@@ -4457,6 +4510,7 @@ public final class Database: @unchecked Sendable {
     private func metadataItemUpdate(
         itemId: String,
         operation: SyncOperation,
+        changes: ((ClipboardItem) -> SyncMetadataChanges)? = nil,
         sql: String,
         bindings: (OpaquePointer?, String) -> Void
     ) {
@@ -4467,7 +4521,10 @@ public final class Database: @unchecked Sendable {
                     bindings(statement, now); try requireDone(statement)
                 }
                 if let item = try loadItemUnlocked(itemId: itemId) {
-                    try enqueueItemEventUnlocked(item, operation: operation, lane: .meta)
+                    try enqueueItemEventUnlocked(
+                        item, operation: operation, lane: .meta,
+                        metadataChanges: changes?(item)
+                    )
                 }
             }
         }
