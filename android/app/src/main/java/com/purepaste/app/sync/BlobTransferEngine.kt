@@ -14,9 +14,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
 import java.io.RandomAccessFile
-import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -37,21 +35,21 @@ interface BlobTransport {
 
 class BlobTransferEngine(
     private val db: PurePasteDatabase,
-    private val ciphertextRoot: File,
+    private val ciphertextStore: LanBlobStore,
     private val legacyCiphertextRoot: File? = null,
 ) {
-    init { ciphertextRoot.mkdirs() }
-
     suspend fun recoverLegacyCiphertext() = withContext(Dispatchers.IO) {
-        ciphertextRoot.listFiles().orEmpty()
-            .filter { it.isDirectory && ProtocolValidation.lowerHex(it.name, 32) }
-            .forEach(File::deleteRecursively)
-        val legacyRoot = legacyCiphertextRoot?.takeIf(File::exists) ?: return@withContext
-        legacyRoot.walkTopDown()
-            .filter { it.isDirectory && File(it, "manifest.json").isFile }
-            .toList()
-            .forEach { directory -> runCatching { migrateLegacyDirectory(directory) }.onFailure { directory.deleteRecursively() } }
-        legacyRoot.deleteRecursively()
+        legacyCiphertextRoot?.takeIf(File::exists)?.let { legacyRoot ->
+            legacyRoot.walkTopDown()
+                .filter { it.isDirectory && File(it, "manifest.json").isFile }
+                .toList()
+                .forEach { directory -> runCatching { migrateLegacyDirectory(directory) } }
+            legacyRoot.walkBottomUp()
+                .filter { it != legacyRoot && it.isDirectory && it.listFiles().orEmpty().isEmpty() }
+                .forEach(File::delete)
+            if (legacyRoot.listFiles().orEmpty().isEmpty()) legacyRoot.delete()
+        }
+        ciphertextStore.enforceQuota()
     }
     suspend fun upload(
         syncKey: String, spaceId: String, keyEpoch: Long, snapshot: File,
@@ -78,32 +76,37 @@ class BlobTransferEngine(
         val count = existing.chunkCount
         var transfer = existing.copy(state = "running", updatedAt = ProtocolTime.now())
         db.syncDao().upsertTransfer(transfer)
-        val encrypted = prepareEncryptedUpload(transfer, snapshot, keys)
-        val head = transport.head(blobId)
-        if (head.complete) {
-            db.syncDao().upsertTransfer(transfer.copy(
-                ciphertextBytes = encrypted.sumOf { it.first.length.toLong() }, state = "completed", updatedAt = ProtocolTime.now(),
-            ))
-            return@withContext
-        }
-        val manifests = encrypted.map { it.first }
-        val verified = head.verified.toMutableSet()
-        val semaphore = Semaphore(if (existing.sourceKind == "lan") 4 else 2)
-        coroutineScope {
-            (0 until count).map { index -> async {
-                semaphore.withPermit {
-                    if (index !in verified) {
-                        val (manifest, file) = encrypted[index]
-                        transport.putChunk(blobId, manifest, count, file.readBytes())
-                        synchronized(verified) { verified.add(index) }
-                        transfer = transfer.copy(verifiedRanges = RangeCodec.encode(verified), updatedAt = ProtocolTime.now())
-                        db.syncDao().upsertTransfer(transfer)
+        val cacheDirectory = ciphertextStore.retain(spaceId, keyEpoch, blobId)
+        try {
+            val encrypted = prepareEncryptedUpload(transfer, snapshot, keys, cacheDirectory)
+            val head = transport.head(blobId)
+            if (head.complete) {
+                db.syncDao().upsertTransfer(transfer.copy(
+                    ciphertextBytes = encrypted.sumOf { it.first.length.toLong() }, state = "completed", updatedAt = ProtocolTime.now(),
+                ))
+                return@withContext
+            }
+            val manifests = encrypted.map { it.first }
+            val verified = head.verified.toMutableSet()
+            val semaphore = Semaphore(if (existing.sourceKind == "lan") 4 else 2)
+            coroutineScope {
+                (0 until count).map { index -> async {
+                    semaphore.withPermit {
+                        if (index !in verified) {
+                            val (manifest, file) = encrypted[index]
+                            transport.putChunk(blobId, manifest, count, file.readBytes())
+                            synchronized(verified) { verified.add(index) }
+                            transfer = transfer.copy(verifiedRanges = RangeCodec.encode(verified), updatedAt = ProtocolTime.now())
+                            db.syncDao().upsertTransfer(transfer)
+                        }
                     }
-                }
-            } }.awaitAll()
+                } }.awaitAll()
+            }
+            transport.complete(blobId, manifests, manifests.sumOf { it.length.toLong() })
+            db.syncDao().upsertTransfer(transfer.copy(ciphertextBytes = manifests.sumOf { it.length.toLong() }, verifiedRanges = RangeCodec.encode(verified), state = "completed", updatedAt = ProtocolTime.now()))
+        } finally {
+            ciphertextStore.release(cacheDirectory)
         }
-        transport.complete(blobId, manifests, manifests.sumOf { it.length.toLong() })
-        db.syncDao().upsertTransfer(transfer.copy(ciphertextBytes = manifests.sumOf { it.length.toLong() }, verifiedRanges = RangeCodec.encode(verified), state = "completed", updatedAt = ProtocolTime.now()))
     }
 
     suspend fun download(
@@ -196,15 +199,14 @@ class BlobTransferEngine(
         transfer: SyncBlobTransferEntity,
         snapshot: File,
         keys: DerivedKeys,
+        directory: File,
     ): List<Pair<BlobChunkManifest, File>> {
-        val directory = uploadDirectory(transfer)
         val manifestFile = File(directory, "manifest.json")
         if (manifestFile.isFile) {
             runCatching { readPersistedManifest(manifestFile, directory, transfer) }
-                .onSuccess { return it }
+                .onSuccess { ciphertextStore.touch(directory); return it }
         }
-        if (directory.exists()) directory.deleteRecursively()
-        require(directory.mkdirs() || directory.isDirectory) { "blob_ciphertext_directory_unavailable" }
+        ciphertextStore.clear(directory)
         val result = (0 until transfer.chunkCount).map { index ->
             val file = File(directory, "$index.chunk")
             val offset = index.toLong() * BLOB_CHUNK_BYTES
@@ -215,7 +217,7 @@ class BlobTransferEngine(
                 plain, keys.encKey,
                 ProtocolCrypto.blobAad(transfer.spaceId, transfer.keyEpoch, transfer.blobId, index, transfer.chunkCount, 0),
             )
-            atomicWrite(file, envelope)
+            ciphertextStore.write(directory, file, envelope)
             require(file.length() in 30..(BLOB_CHUNK_BYTES + 30).toLong()) { "invalid_cached_chunk" }
             BlobChunkManifest(index, file.length().toInt(), sha256File(file)) to file
         }
@@ -230,7 +232,7 @@ class BlobTransferEngine(
             } })
             .put("ciphertext_total_bytes", ciphertextTotal)
             .toString().toByteArray()
-        atomicWrite(manifestFile, manifest)
+        ciphertextStore.write(directory, manifestFile, manifest)
         return result
     }
 
@@ -259,11 +261,6 @@ class BlobTransferEngine(
     } catch (error: Throwable) {
         throw ProtocolFailure("invalid_cached_blob_manifest")
     }
-
-    private fun uploadDirectory(transfer: SyncBlobTransferEntity): File = File(
-        ciphertextRoot,
-        "${transfer.spaceId}/${transfer.keyEpoch}/${transfer.blobId}",
-    )
 
     private fun migrateLegacyDirectory(directory: File) {
         val legacy = JSONObject(File(directory, "manifest.json").readText())
@@ -294,28 +291,36 @@ class BlobTransferEngine(
             .put("chunks", chunks)
             .put("ciphertext_total_bytes", total)
             .toString().toByteArray()
-        atomicWrite(File(directory, "manifest.json"), normalized)
-        val target = File(ciphertextRoot, "$spaceId/$keyEpoch/$blobId")
-        if (target.exists()) target.deleteRecursively()
-        target.parentFile?.mkdirs()
-        try {
-            Files.move(directory.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(directory.toPath(), target.toPath())
+        ciphertextStore.migrateLegacy(directory, spaceId, keyEpoch, blobId, normalized) { candidate ->
+            validateMigratedDirectory(candidate, spaceId, keyEpoch, count, chunks, total)
         }
     }
 
-    private fun atomicWrite(target: File, bytes: ByteArray) {
-        target.parentFile?.mkdirs()
-        val temporary = File(target.parentFile, ".${target.name}.${System.nanoTime()}.tmp")
-        try {
-            FileOutputStream(temporary).use { output -> output.write(bytes); output.fd.sync() }
-            try {
-                Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            }
-        } finally { temporary.delete() }
+    private fun validateMigratedDirectory(
+        directory: File,
+        spaceId: String,
+        keyEpoch: Long,
+        count: Int,
+        expectedChunks: JSONArray,
+        expectedTotal: Long,
+    ) {
+        val manifest = JSONObject(File(directory, "manifest.json").readText())
+        require(manifest.keys().asSequence().toSet() == setOf(
+            "protocol_version", "space_id", "key_epoch", "chunk_count", "chunks", "ciphertext_total_bytes",
+        ))
+        require(manifest.getInt("protocol_version") == 2 && manifest.getString("space_id") == spaceId)
+        require(manifest.getLong("key_epoch") == keyEpoch && manifest.getInt("chunk_count") == count)
+        require(manifest.getLong("ciphertext_total_bytes") == expectedTotal)
+        val chunks = manifest.getJSONArray("chunks")
+        require(chunks.length() == count)
+        for (index in 0 until count) {
+            val expected = expectedChunks.getJSONObject(index)
+            val chunk = chunks.getJSONObject(index)
+            require(chunk.getInt("index") == expected.getInt("index"))
+            require(chunk.getInt("length") == expected.getInt("length") && chunk.getString("sha256") == expected.getString("sha256"))
+            val file = File(directory, "$index.chunk")
+            require(file.isFile && file.length() == chunk.getInt("length").toLong() && sha256File(file) == chunk.getString("sha256"))
+        }
     }
 
     private fun sha256File(file: File): String {

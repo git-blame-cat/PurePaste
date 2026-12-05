@@ -11,6 +11,7 @@ class ClipboardRepository(
     private val db: PurePasteDatabase,
     private val filesRoot: File? = null,
     private val thumbnailRoot: File? = null,
+    private val ciphertextCleanup: (String) -> Unit = {},
 ) {
     private val dao = db.clipboardDao()
 
@@ -77,6 +78,7 @@ class ClipboardRepository(
                 if (target.path.startsWith(root.canonicalPath + File.separator)) target.delete()
             }
             item.thumbnailFile?.let { thumbnailRoot?.resolve(it)?.delete() }
+            item.blobId?.let(ciphertextCleanup)
         }
         return victims.size
     }

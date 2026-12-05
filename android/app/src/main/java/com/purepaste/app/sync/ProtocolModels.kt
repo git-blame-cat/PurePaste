@@ -156,6 +156,15 @@ data class GroupPayload(
     @SerialName("deleted_at") val deletedAt: String? = null,
 ) : BusinessPayload
 
+@Serializable
+data class LegacyDeleteGroupPayload(
+    @SerialName("payload_version") override val payloadVersion: Int,
+    @SerialName("group_id") val groupId: String,
+    @SerialName("updated_by_device_id") val updatedByDeviceId: String,
+    @SerialName("updated_at") val updatedAt: String,
+    @SerialName("deleted_at") val deletedAt: String,
+) : BusinessPayload
+
 object NullAsZeroNonNegativeIntSerializer : KSerializer<Int> {
     override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("NonNegativeInt", PrimitiveKind.INT)
 
@@ -239,8 +248,12 @@ object MetaChangesSerializer : KSerializer<MetaChanges> {
     override fun deserialize(decoder: Decoder): MetaChanges {
         val json = decoder as? JsonDecoder ?: error("json_required")
         val objectValue = json.decodeJsonElement() as? JsonObject ?: error("invalid_meta_changes")
-        val allowed = setOf("is_favorite", "is_pinned", "is_sensitive", "note", "group_id")
+        val allowed = setOf("is_favorite", "is_pinned", "is_sensitive", "note", "group_id", "use_count")
         require(objectValue.isNotEmpty() && objectValue.keys.all { it in allowed }) { "invalid_meta_changes" }
+        objectValue["use_count"]?.let { element ->
+            val primitive = element as? JsonPrimitive ?: error("invalid_meta_changes")
+            require(!primitive.isString && primitive.intOrNull?.let { it >= 0 } == true) { "invalid_meta_changes" }
+        }
         fun boolean(name: String): SparseField<Boolean> = when (val element = objectValue[name]) {
             null -> SparseField.Absent
             JsonNull -> error("invalid_meta_changes")
@@ -271,15 +284,35 @@ object MetaChangesSerializer : KSerializer<MetaChanges> {
     }
 }
 
+abstract class NullAsDefaultColorSerializer(private val fallback: String) : KSerializer<String> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("HexColor", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: String) = encoder.encodeString(value)
+
+    override fun deserialize(decoder: Decoder): String = if (decoder is JsonDecoder) {
+        when (val element = decoder.decodeJsonElement()) {
+            JsonNull -> fallback
+            is JsonPrimitive -> {
+                require(element.isString) { "invalid_color" }
+                element.content
+            }
+            else -> error("invalid_color")
+        }
+    } else decoder.decodeString()
+}
+
+object AccentStartColorSerializer : NullAsDefaultColorSerializer("#5B8DEF")
+object AccentEndColorSerializer : NullAsDefaultColorSerializer("#3D6CE0")
+
 @Serializable
 data class SourceAppWire(
     val id: String, val name: String,
     @SerialName("icon_hash") val iconHash: String? = null,
-    @SerialName("accent_start") val accentStart: String,
-    @SerialName("accent_end") val accentEnd: String,
+    @SerialName("accent_start") @Serializable(with = AccentStartColorSerializer::class) val accentStart: String = "#5B8DEF",
+    @SerialName("accent_end") @Serializable(with = AccentEndColorSerializer::class) val accentEnd: String = "#3D6CE0",
 ) {
     fun toEntity(platform: String, now: String) = ClipboardAppEntity(id, name, iconHash, accentStart, accentEnd, platform, now, now)
-    companion object { fun from(entity: ClipboardAppEntity?) = entity?.let { SourceAppWire(it.id, it.name, it.iconHash, it.accentStart ?: "#2B8FF7", it.accentEnd ?: "#1B80F4") } }
+    companion object { fun from(entity: ClipboardAppEntity?) = entity?.let { SourceAppWire(it.id, it.name, it.iconHash, it.accentStart ?: "#5B8DEF", it.accentEnd ?: "#3D6CE0") } }
 }
 
 @Serializable
@@ -388,12 +421,13 @@ data class GroupWire(
 
 object ProtocolPayloadCodec {
     fun encode(type: OperationType, payload: BusinessPayload): ByteArray {
-        require(payload.payloadVersion == 2 && matches(type, payload)) { "invalid_event_payload" }
+        require(payload.payloadVersion == 2 && payload !is LegacyDeleteGroupPayload && matches(type, payload)) { "invalid_event_payload" }
         return when (payload) {
             is UpsertItemPayload -> ProtocolJson.codec.encodeToString(payload)
             is UpdateMetaPayload -> ProtocolJson.codec.encodeToString(payload)
             is DeleteItemPayload -> ProtocolJson.codec.encodeToString(payload)
             is GroupPayload -> ProtocolJson.codec.encodeToString(payload)
+            is LegacyDeleteGroupPayload -> throw ProtocolFailure("invalid_event_payload")
         }.toByteArray()
     }
     fun decode(type: OperationType, bytes: ByteArray): BusinessPayload = try {
@@ -402,7 +436,7 @@ object ProtocolPayloadCodec {
             OperationType.UPDATE_META -> ProtocolJson.codec.decodeFromString<UpdateMetaPayload>(bytes.decodeToString())
             OperationType.DELETE_ITEM -> ProtocolJson.codec.decodeFromString<DeleteItemPayload>(bytes.decodeToString())
             OperationType.UPSERT_GROUP -> ProtocolJson.codec.decodeFromString<GroupPayload>(bytes.decodeToString())
-            OperationType.DELETE_GROUP -> ProtocolJson.codec.decodeFromString<GroupPayload>(bytes.decodeToString())
+            OperationType.DELETE_GROUP -> decodeDeleteGroup(bytes.decodeToString())
         }
         require(payload.payloadVersion == 2 && matches(type, payload)); payload
     } catch (_: Throwable) { throw ProtocolFailure("invalid_event_payload") }
@@ -411,8 +445,34 @@ object ProtocolPayloadCodec {
         OperationType.UPDATE_META -> payload is UpdateMetaPayload
         OperationType.DELETE_ITEM -> payload is DeleteItemPayload
         OperationType.UPSERT_GROUP -> payload is GroupPayload && payload.deletedAt == null && payload.group.deletedAt == null
-        OperationType.DELETE_GROUP -> payload is GroupPayload && payload.deletedAt != null &&
-            payload.group.deletedAt == payload.deletedAt && payload.group.updatedAt == payload.deletedAt
+        OperationType.DELETE_GROUP ->
+            (payload is GroupPayload && payload.deletedAt != null && payload.group.deletedAt == payload.deletedAt &&
+                payload.group.updatedAt == payload.deletedAt) ||
+                (payload is LegacyDeleteGroupPayload && payload.updatedAt == payload.deletedAt)
+    }
+
+    private fun decodeDeleteGroup(value: String): BusinessPayload {
+        val root = ProtocolJson.codec.parseToJsonElement(value) as? JsonObject ?: error("invalid_event_payload")
+        if ("group" in root) return ProtocolJson.codec.decodeFromString<GroupPayload>(value)
+        require(root.keys == setOf("payload_version", "group_id", "updated_by_device_id", "updated_at", "deleted_at"))
+        fun string(name: String): String {
+            val primitive = root[name] as? JsonPrimitive ?: error("invalid_event_payload")
+            require(primitive.isString)
+            return primitive.content
+        }
+        val payloadVersion = (root["payload_version"] as? JsonPrimitive)?.intOrNull ?: error("invalid_event_payload")
+        return LegacyDeleteGroupPayload(
+            payloadVersion,
+            string("group_id"),
+            string("updated_by_device_id"),
+            string("updated_at"),
+            string("deleted_at"),
+        ).also {
+            require(ProtocolValidation.uuidV4or7(it.groupId) && ProtocolValidation.uuidV4(it.updatedByDeviceId))
+            ProtocolTime.requireValid(it.updatedAt)
+            ProtocolTime.requireValid(it.deletedAt)
+            require(it.updatedAt == it.deletedAt)
+        }
     }
 }
 
