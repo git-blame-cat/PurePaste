@@ -1,0 +1,45 @@
+<UserControl x:Class="PurePaste.Views.OnboardingView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid Margin="34">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <StackPanel>
+            <TextBlock Text="欢迎使用 PurePaste" FontSize="30" FontWeight="SemiBold"/>
+            <TextBlock Text="本地优先、原生、安全的跨设备剪贴板" FontSize="15" Opacity=".7" Margin="0,6,0,0"/>
+        </StackPanel>
+        <TabControl x:Name="Steps" Grid.Row="1" Margin="0,28,0,20">
+            <TabItem Header="1  开始">
+                <StackPanel Margin="24">
+                    <TextBlock Text="PurePaste 默认只在本机保存历史；无需账号，也无需配置 Hub。" FontSize="17" TextWrapping="Wrap"/>
+                    <TextBlock Text="按 Alt+C 唤出卡片页，进入搜索时窗口才临时获得焦点，以完整支持中文输入法。粘贴前会切回原窗口。" TextWrapping="Wrap" Margin="0,14,0,0"/>
+                    <CheckBox x:Name="StartWithWindows" Content="开机时自动启动 PurePaste" Margin="0,24,0,0"/>
+                    <CheckBox x:Name="ShowTray" Content="显示系统托盘图标" IsChecked="True" Margin="0,10,0,0"/>
+                </StackPanel>
+            </TabItem>
+            <TabItem Header="2  同步">
+                <StackPanel Margin="24">
+                    <TextBlock Text="局域网同步" FontSize="20" FontWeight="SemiBold"/>
+                    <TextBlock Text="同一网络内可直接加密同步文本、图片和大文件；两端配对时必须核对一致的 SAS 六位码。Hub 是可选的，只用于跨公网与离线中转。" TextWrapping="Wrap" Margin="0,10,0,0"/>
+                    <CheckBox x:Name="EnableLan" Content="启用局域网直连与设备发现" IsChecked="True" Margin="0,22,0,0"/>
+                    <CheckBox x:Name="TakeOverWinV" Content="接管 Win+V，用 PurePaste 替代系统剪贴板面板" Margin="0,10,0,0"/>
+                </StackPanel>
+            </TabItem>
+            <TabItem Header="3  隐私">
+                <StackPanel Margin="24">
+                    <TextBlock Text="敏感内容保护" FontSize="20" FontWeight="SemiBold"/>
+                    <CheckBox x:Name="IgnorePasswords" Content="忽略密码管理器与系统敏感标记" IsChecked="True" Margin="0,16,0,0"/>
+                    <CheckBox x:Name="RedactSecrets" Content="在列表与预览中脱敏敏感条目" IsChecked="True" Margin="0,10,0,0"/>
+                    <CheckBox x:Name="SyncSecrets" Content="允许敏感条目跨设备同步（不建议）" Margin="0,10,0,0"/>
+                    <TextBlock Text="空间密钥与 Hub Token 使用 Windows DPAPI 托管，不会明文写入设置文件。" TextWrapping="Wrap" Opacity=".7" Margin="0,20,0,0"/>
+                </StackPanel>
+            </TabItem>
+        </TabControl>
+        <DockPanel Grid.Row="2">
+            <Button x:Name="BackButton" Content="上一步" Width="88" Click="Back_Click" IsEnabled="False"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="NextButton" Content="下一步" Width="88" Click="Next_Click"/>
+                <Button x:Name="FinishButton" Content="完成" Width="88" Margin="8,0,0,0" Click="Finish_Click" Visibility="Collapsed"/>
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</UserControl>

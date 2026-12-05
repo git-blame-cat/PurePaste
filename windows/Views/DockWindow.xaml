@@ -1,97 +1,123 @@
 <Window x:Class="PurePaste.Views.DockWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="PurePaste"
-        Width="1240"
-        Height="340"
-        WindowStyle="None"
-        AllowsTransparency="True"
-        Background="Transparent"
-        Topmost="True"
-        ShowInTaskbar="False">
-    <Border CornerRadius="16"
-            Padding="14,10"
-            Background="{DynamicResource ApplicationPageBackgroundThemeBrush}"
-            BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
-            BorderThickness="1">
+        xmlns:local="clr-namespace:PurePaste.Views"
+        Title="PurePaste" Width="1240" Height="340" MinHeight="260" MaxHeight="720"
+        WindowStyle="None" AllowsTransparency="False"
+        Background="{DynamicResource ApplicationPageBackgroundThemeBrush}"
+        Topmost="True" ShowInTaskbar="False"
+        PreviewKeyDown="Window_PreviewKeyDown" Deactivated="Window_Deactivated">
+    <Border CornerRadius="14" Background="{DynamicResource ApplicationPageBackgroundThemeBrush}"
+            BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="1">
         <Grid>
             <Grid.RowDefinitions>
+                <RowDefinition Height="6" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
+                <RowDefinition Height="30" />
             </Grid.RowDefinitions>
 
-            <!-- 顶栏：搜索 + 分类 Tab + 状态按钮 -->
-            <DockPanel Grid.Row="0" Margin="0,0,0,10">
-                <TextBox x:Name="SearchBox"
-                         Width="220"
-                         Height="30"
-                         VerticalContentAlignment="Center"
-                         ToolTip="点击或按 Ctrl+F 临时激活窗口以支持中文 IME 搜索"
-                         GotFocus="SearchBox_GotFocus"
+            <Thumb Grid.Row="0" Cursor="SizeNS" DragDelta="HeightThumb_DragDelta" DragCompleted="HeightThumb_DragCompleted" />
+
+            <Grid Grid.Row="1" Margin="12,4,12,8">
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBox x:Name="SearchBox" Grid.Row="0" Grid.Column="0" Width="230" VerticalContentAlignment="Center"
+                         ToolTip="搜索（Ctrl+F）" PreviewMouseDown="SearchBox_PreviewMouseDown" GotKeyboardFocus="SearchBox_GotKeyboardFocus"
                          TextChanged="SearchBox_TextChanged" />
-
-                <StackPanel Orientation="Horizontal" Margin="10,0,0,0" VerticalAlignment="Center">
-                    <Button Content="全部" Margin="0,0,6,0" Padding="10,4" Click="FilterAll_Click" />
-                    <Button Content="文本" Margin="0,0,6,0" Padding="10,4" Click="FilterText_Click" />
-                    <Button Content="图片" Margin="0,0,6,0" Padding="10,4" Click="FilterImage_Click" />
-                    <Button Content="文件" Margin="0,0,6,0" Padding="10,4" Click="FilterFiles_Click" />
-                    <Button Content="收藏" Padding="10,4" Click="FilterFavorite_Click" />
+                <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Margin="10,0,0,0">
+                    <Button Content="全部" Tag="全部" Click="ScopeButton_Click" Margin="0,0,5,0"/>
+                    <Button Content="文本" Tag="文本" Click="ScopeButton_Click" Margin="0,0,5,0"/>
+                    <Button Content="图片" Tag="图片" Click="ScopeButton_Click" Margin="0,0,5,0"/>
+                    <Button Content="文件" Tag="文件" Click="ScopeButton_Click" Margin="0,0,5,0"/>
+                    <Button Content="收藏" Tag="收藏" Click="ScopeButton_Click" Margin="0,0,8,0"/>
+                    <ItemsControl x:Name="GroupTabs">
+                        <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate><DataTemplate><Button Content="{Binding DisplayName}" Tag="{Binding Id}" Click="GroupButton_Click" Margin="0,0,5,0"/></DataTemplate></ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <Button Content="＋分组" ToolTip="新建或管理分组（Ctrl+N）" Click="ManageGroups_Click"/>
+                </StackPanel>
+                <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal">
+                    <Button Content="传输" ToolTip="传输中心" Click="TransfersButton_Click" Margin="0,0,5,0"/>
+                    <Button Content="局域网" ToolTip="局域网状态与设备" Click="LanStatusButton_Click" Margin="0,0,5,0"/>
+                    <Button Content="云端" ToolTip="Hub 状态与云端记录" Click="CloudStatusButton_Click" Margin="0,0,5,0"/>
+                    <Button x:Name="PinButton" Content="置顶" ToolTip="窗口置顶（Ctrl+P）" Click="PinButton_Click" Margin="0,0,5,0"/>
+                    <Button Content="设置" ToolTip="设置（Ctrl+,）" Click="SettingsButton_Click"/>
                 </StackPanel>
 
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                    <Button x:Name="PinButton" Content="置顶" Margin="0,0,6,0" Padding="8,4" Click="PinButton_Click" />
-                    <Button Content="设置" Padding="8,4" Click="SettingsButton_Click" />
+                <StackPanel Grid.Row="1" Grid.ColumnSpan="3" Orientation="Horizontal" Margin="0,7,0,0">
+                    <TextBlock Text="来源" VerticalAlignment="Center" Margin="0,0,5,0" Opacity=".7"/>
+                    <ComboBox x:Name="SourceFilter" Width="180" DisplayMemberPath="Name" SelectedValuePath="Id" SelectionChanged="SourceFilter_SelectionChanged"/>
+                    <TextBlock Text="排序" VerticalAlignment="Center" Margin="12,0,5,0" Opacity=".7"/>
+                    <ComboBox x:Name="SortSelector" Width="110" SelectionChanged="SortSelector_SelectionChanged">
+                        <ComboBoxItem Content="最近使用" IsSelected="True"/><ComboBoxItem Content="创建时间"/><ComboBoxItem Content="使用次数"/>
+                    </ComboBox>
+                    <TextBlock x:Name="FilterHint" Margin="12,0,0,0" VerticalAlignment="Center" Opacity=".6"/>
                 </StackPanel>
-            </DockPanel>
+            </Grid>
 
-            <!-- Paste 风格横向卡片流 -->
-            <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+            <ScrollViewer x:Name="CardScroller" Grid.Row="2" Margin="12,0" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" PanningMode="HorizontalOnly">
                 <ItemsControl x:Name="CardList">
-                    <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate>
-                            <VirtualizingStackPanel Orientation="Horizontal" />
-                        </ItemsPanelTemplate>
-                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel Orientation="Horizontal"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
-                            <Border Width="256" Height="254" Margin="0,0,12,0" CornerRadius="14"
-                                    Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
-                                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
-                                    BorderThickness="1">
+                            <Border Width="268" Margin="0,0,12,8" CornerRadius="13" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                                    MouseLeftButtonDown="Card_MouseLeftButtonDown" MouseDown="Card_MouseDown" MouseEnter="Card_MouseEnter" MouseLeave="Card_MouseLeave">
+                                <Border.Style><Style TargetType="Border"><Style.Triggers><DataTrigger Binding="{Binding IsSelected}" Value="True"><Setter Property="BorderBrush" Value="DodgerBlue"/><Setter Property="BorderThickness" Value="2"/></DataTrigger></Style.Triggers></Style></Border.Style>
                                 <Border.ContextMenu>
-                                    <ContextMenu>
-                                        <MenuItem Header="粘贴" InputGestureText="Enter" Click="MenuPaste_Click" />
-                                        <MenuItem Header="粘贴为纯文本" InputGestureText="Ctrl+Enter" Click="MenuPastePlain_Click" />
-                                        <MenuItem Header="复制" InputGestureText="Ctrl+C" Click="MenuCopy_Click" />
-                                        <Separator />
-                                        <MenuItem Header="收藏" InputGestureText="Ctrl+D" Click="MenuFavorite_Click" />
-                                        <MenuItem Header="置顶" InputGestureText="Ctrl+T" Click="MenuPin_Click" />
-                                        <Separator />
-                                        <MenuItem Header="删除" InputGestureText="Ctrl+Del" Click="MenuDelete_Click" />
+                                    <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
+                                        <MenuItem Header="粘贴" Tag="粘贴" Click="ContextAction_Click"/>
+                                        <MenuItem Header="粘贴为纯文本" Tag="纯文本粘贴" Click="ContextAction_Click"/>
+                                        <MenuItem Header="粘贴为路径" Tag="粘贴路径" Click="ContextAction_Click"/>
+                                        <Separator/>
+                                        <MenuItem Header="复制" Tag="复制" Click="ContextAction_Click"/>
+                                        <MenuItem Header="复制纯文本" Tag="复制纯文本" Click="ContextAction_Click"/>
+                                        <MenuItem Header="打开" Tag="打开链接" Click="ContextAction_Click"/>
+                                        <MenuItem Header="发送邮件" Tag="发邮件" Click="ContextAction_Click"/>
+                                        <MenuItem Header="在资源管理器中显示" Tag="资源管理器" Click="ContextAction_Click"/>
+                                        <Separator/>
+                                        <MenuItem Header="添加或编辑备注" Tag="备注" Click="ContextAction_Click"/>
+                                        <MenuItem Header="收藏/取消收藏" Tag="收藏" Click="ContextAction_Click"/>
+                                        <MenuItem Header="置顶/取消置顶" Tag="置顶" Click="ContextAction_Click"/>
+                                        <MenuItem Header="删除" Tag="删除" Click="ContextAction_Click"/>
                                     </ContextMenu>
                                 </Border.ContextMenu>
                                 <Grid>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="*" />
-                                        <RowDefinition Height="Auto" />
-                                    </Grid.RowDefinitions>
-                                    <Border Grid.Row="0" CornerRadius="14,14,0,0" Padding="12,9" Background="#2563EB">
-                                        <StackPanel>
-                                            <TextBlock Text="{Binding TypeLabel}" Foreground="White" FontWeight="SemiBold" FontSize="13" />
-                                            <TextBlock Text="{Binding Subtitle}" Foreground="#DDFFFFFF" FontSize="10.5" />
-                                        </StackPanel>
+                                    <Grid.RowDefinitions><RowDefinition Height="54"/><RowDefinition Height="*"/><RowDefinition Height="44"/></Grid.RowDefinitions>
+                                    <Border Grid.Row="0" CornerRadius="12,12,0,0" Padding="11,7">
+                                        <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="{Binding AccentStart}" Offset="0"/><GradientStop Color="{Binding AccentEnd}" Offset="1"/></LinearGradientBrush></Border.Background>
+                                        <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="34"/></Grid.ColumnDefinitions>
+                                            <StackPanel><TextBlock Text="{Binding TypeLabel}" Foreground="White" FontWeight="SemiBold"/><TextBlock Text="{Binding Subtitle}" Foreground="#EFFFFFFF" FontSize="10.5" TextTrimming="CharacterEllipsis"/></StackPanel>
+                                            <Border Grid.Column="1" Width="30" Height="30" CornerRadius="7" Background="#33FFFFFF"><TextBlock Text="{Binding SourceInitial}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+                                        </Grid>
                                     </Border>
-                                    <TextBlock Grid.Row="1" Text="{Binding Summary}" Margin="12" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" FontSize="13" />
-                                    <DockPanel Grid.Row="2" Margin="12,6">
-                                        <TextBlock Text="{Binding FooterLeft}" FontSize="10.5" Opacity="0.65" />
-                                    </DockPanel>
+                                    <Grid Grid.Row="1" Margin="11,8">
+                                        <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                        <Image Source="{Binding ThumbnailPath}" Stretch="Uniform" MaxHeight="120"/>
+                                        <local:HighlightedTextBlock Value="{Binding DisplaySummary}" Highlight="{Binding SearchQuery}" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="104"/>
+                                        <TextBlock Grid.Row="1" Text="{Binding NoteText}" FontSize="11" FontStyle="Italic" Opacity=".7" TextTrimming="CharacterEllipsis"/>
+                                        <Button Grid.Row="2" Content="{Binding RemoteActionText}" Visibility="{Binding RemoteActionVisibility}" Click="RemoteDownload_Click" Margin="0,5,0,0"/>
+                                    </Grid>
+                                    <Grid Grid.Row="2" Margin="9,3"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                        <DockPanel><TextBlock Text="{Binding FooterLeft}" FontSize="10.5" Opacity=".65"/><TextBlock Text="{Binding SyncStatus}" FontSize="10.5" HorizontalAlignment="Right" ToolTip="局域网 / Hub / Blob 正交状态"/></DockPanel>
+                                        <ItemsControl Grid.Row="1" ItemsSource="{Binding Actions}" HorizontalAlignment="Center" Visibility="{Binding ActionsVisibility}">
+                                            <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate><DataTemplate><Button Content="{Binding ShortLabel}" Tag="{Binding Name}" ToolTip="{Binding Name}" Click="CardAction_Click" MinWidth="24" MinHeight="22" Padding="3,0" Margin="1,2,1,0"/></DataTemplate></ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </Grid>
                                 </Grid>
                             </Border>
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
             </ScrollViewer>
+
+            <DockPanel Grid.Row="3" Margin="12,0">
+                <TextBlock x:Name="ResultCount" VerticalAlignment="Center"/>
+                <TextBlock Text="↑↓ 选择　←→ 分类　Enter 粘贴　Ctrl+Enter 纯文本　Space 预览" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity=".6"/>
+                <Button Content="Ctrl+K 快捷键" DockPanel.Dock="Right" Click="ShortcutHelp_Click" MinHeight="24" Padding="8,1"/>
+            </DockPanel>
         </Grid>
     </Border>
 </Window>

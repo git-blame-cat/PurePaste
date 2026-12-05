@@ -3,5 +3,22 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              ThemeMode="System"
              ShutdownMode="OnExplicitShutdown">
-    <Application.Resources />
+    <Application.Resources>
+        <SolidColorBrush x:Key="ApplicationPageBackgroundThemeBrush" Color="{DynamicResource {x:Static SystemColors.WindowColorKey}}" />
+        <SolidColorBrush x:Key="CardBackgroundFillColorDefaultBrush" Color="{DynamicResource {x:Static SystemColors.ControlColorKey}}" />
+        <SolidColorBrush x:Key="CardStrokeColorDefaultBrush" Color="{DynamicResource {x:Static SystemColors.ActiveBorderColorKey}}" />
+        <SolidColorBrush x:Key="ControlStrokeColorDefaultBrush" Color="{DynamicResource {x:Static SystemColors.ActiveBorderColorKey}}" />
+        <Style TargetType="Button">
+            <Setter Property="MinHeight" Value="30" />
+            <Setter Property="Padding" Value="10,4" />
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="MinHeight" Value="30" />
+            <Setter Property="Padding" Value="8,4" />
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="MinHeight" Value="30" />
+            <Setter Property="Padding" Value="6,3" />
+        </Style>
+    </Application.Resources>
 </Application>
