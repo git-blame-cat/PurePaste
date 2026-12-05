@@ -30,6 +30,7 @@ class HubClient(
     private val onEvent: (EventRecord, Long) -> Unit,
     private val onAck: (EventAck) -> Unit,
     private val onBoundary: (latest: Long, minimum: Long) -> Unit,
+    private val onRecordsCleared: (latest: Long, minimum: Long) -> Unit,
     private val onResumeRequired: () -> Unit,
 ) {
     private val backoff = longArrayOf(2, 5, 15, 30, 60, 300)
@@ -73,9 +74,12 @@ class HubClient(
         require(body.size <= 8 * 1024 * 1024)
         execute(cfg, "/v2/events", "POST", body).use { response ->
             if (!response.isSuccessful) throw ProtocolFailure("hub_${response.code}")
-            val root = ProtocolJson.codec.parseToJsonElement(response.body?.string().orEmpty()).jsonObject
-            require(root["protocol_version"]?.jsonPrimitive?.intOrNull == 2)
-            root["accepted"]?.let { ProtocolJson.codec.decodeFromJsonElement<List<EventAck>>(it) } ?: emptyList()
+            val result = ProtocolJson.codec.decodeFromString<EventSubmitResponse>(response.body?.string().orEmpty())
+            require(result.protocolVersion == 2 && result.acks.size + result.rejected.size == 1)
+            result.acks.forEach { it.requireMatches(record, "hub_ingest") }
+            require(result.rejected.all { it.matches(record) })
+            result.rejected.singleOrNull()?.let { throw ProtocolFailure(it.code) }
+            result.acks
         }
     }
 
@@ -83,7 +87,20 @@ class HubClient(
         ack.validate()
         val cfg = requireConfig()
         val body = "{\"protocol_version\":2,\"acks\":[${ProtocolJson.codec.encodeToString(ack)}]}".toByteArray()
-        execute(cfg, "/v2/events/apply-acks", "POST", body).use { if (!it.isSuccessful) throw ProtocolFailure("hub_${it.code}") }
+        execute(cfg, "/v2/events/apply-acks", "POST", body).use { response ->
+            if (!response.isSuccessful) throw ProtocolFailure("hub_${response.code}")
+            val accepted = ProtocolJson.codec.decodeFromString<ApplyAckResponse>(response.body?.string().orEmpty())
+            require(accepted.protocolVersion == 2 && accepted.accepted.size == 1)
+            val returned = accepted.accepted.single()
+            returned.validate()
+            require(
+                returned.eventId == ack.eventId && returned.senderDeviceId == ack.senderDeviceId &&
+                    returned.senderSeq == ack.senderSeq && returned.syncKey == ack.syncKey &&
+                    returned.sourceRevision == ack.sourceRevision && returned.route == "hub_apply" &&
+                    returned.peerDeviceId == cfg.deviceId && returned.hubSeq == ack.hubSeq &&
+                    returned.status in setOf("committed", "already_committed")
+            ) { "ack_identity_mismatch" }
+        }
     }
 
     suspend fun backfill(after: Long, limit: Int = 100): HubBackfill = withContext(Dispatchers.IO) {
@@ -92,13 +109,12 @@ class HubClient(
             if (!response.isSuccessful) throw ProtocolFailure("hub_${response.code}")
             ProtocolJson.codec.decodeFromString<HubBackfill>(response.body?.string().orEmpty()).also {
                 require(it.protocolVersion == 2 && it.latestSeq >= 0 && it.minAvailableSeq in 0..it.latestSeq && it.nextSeq >= after)
-                require(it.events.size <= limit)
-                val expectedFirst = maxOf(after, it.minAvailableSeq) + 1
-                it.events.forEachIndexed { index, event -> require(event.hubSeq == expectedFirst + index) }
+                require(it.trimmed == (after < it.minAvailableSeq) && it.events.size <= limit)
+                var previous = maxOf(after, it.minAvailableSeq)
+                it.events.forEach { event -> require(event.hubSeq > previous && event.hubSeq <= it.latestSeq); previous = event.hubSeq }
                 val expectedNext = it.events.lastOrNull()?.hubSeq ?: after
                 require(it.nextSeq == expectedNext)
-                if (it.events.isNotEmpty()) require(it.hasMore == (it.nextSeq < it.latestSeq))
-                else require(!it.hasMore && (after < it.minAvailableSeq || it.nextSeq >= it.latestSeq))
+                if (it.hasMore) require(it.events.isNotEmpty() && it.nextSeq < it.latestSeq)
             }
         }
     }
@@ -134,12 +150,29 @@ class HubClient(
                 }
                 when (type) {
                     "event" -> {
-                        val sequence = root["hub_seq"]?.jsonPrimitive?.longOrNull ?: return
-                        val record = root["record"]?.let { ProtocolJson.codec.decodeFromJsonElement<EventRecord>(it) } ?: return
+                        val sequence = root["hub_seq"]?.jsonPrimitive?.longOrNull
+                            ?: run { webSocket.close(1002, "invalid_hub_seq"); return }
+                        if (sequence < 1) { webSocket.close(1002, "invalid_hub_seq"); return }
+                        val record = root["record"]?.let { value ->
+                            runCatching { ProtocolJson.codec.decodeFromJsonElement<EventRecord>(value) }.getOrNull()
+                        } ?: run { webSocket.close(1002, "invalid_event_record"); return }
+                        if (runCatching { record.validateOuter() }.isFailure) { webSocket.close(1002, "invalid_event_record"); return }
                         onEvent(record, sequence)
                     }
-                    "ack" -> root["ack"]?.let { onAck(ProtocolJson.codec.decodeFromJsonElement(it)) }
+                    "ack" -> {
+                        val ack = root["ack"]?.let { value ->
+                            runCatching { ProtocolJson.codec.decodeFromJsonElement<EventAck>(value) }.getOrNull()
+                        } ?: run { webSocket.close(1002, "invalid_ack"); return }
+                        if (runCatching { ack.validate() }.isFailure) { webSocket.close(1002, "invalid_ack"); return }
+                        onAck(ack)
+                    }
                     "resume_required" -> onResumeRequired()
+                    "records_cleared" -> {
+                        val latest = root["latest_seq"]?.jsonPrimitive?.longOrNull ?: return
+                        val minimum = root["min_available_seq"]?.jsonPrimitive?.longOrNull ?: return
+                        if (latest < 0 || minimum !in 0..latest) { webSocket.close(1002, "invalid_boundary"); return }
+                        onRecordsCleared(latest, minimum)
+                    }
                 }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = scheduleReconnect()
@@ -178,4 +211,11 @@ data class HubBackfill(
     @kotlinx.serialization.SerialName("has_more") val hasMore: Boolean,
     @kotlinx.serialization.SerialName("latest_seq") val latestSeq: Long,
     @kotlinx.serialization.SerialName("min_available_seq") val minAvailableSeq: Long,
+    val trimmed: Boolean,
+)
+
+@Serializable
+private data class ApplyAckResponse(
+    @kotlinx.serialization.SerialName("protocol_version") val protocolVersion: Int,
+    val accepted: List<EventAck>,
 )

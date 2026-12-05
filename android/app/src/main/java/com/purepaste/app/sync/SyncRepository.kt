@@ -65,7 +65,7 @@ class SyncRepository(
             syncDao.upsertTransfer(it)
         }
         val app = item.sourceAppId?.let { clipboardDao.app(it) }
-        val payload = UpsertItemPayload(item = ClipboardWireItem.from(item, app, blob, contentOverride))
+        val payload = UpsertItemPayload(payloadVersion = 2, item = ClipboardWireItem.from(item, app, blob, contentOverride))
         val record = appendEvent(OperationType.UPSERT_ITEM, item.syncKey, item.sourceRevision, "realtime", payload, allowSensitive || !item.isSensitive, compressionFor(item, blob))
         if (record != null && transfer != null) {
             val state = requireNotNull(syncDao.state())
@@ -85,43 +85,42 @@ class SyncRepository(
     }
 
     suspend fun updateMeta(id: String, changes: MetaChanges): EventRecord? = db.withTransaction {
+        require(!changes.isEmpty()) { "empty_meta_changes" }
         val current = clipboardDao.get(id) ?: throw ProtocolFailure("item_not_found")
         val now = ProtocolTime.now()
         val updated = current.copy(
-            groupId = changes.groupId,
-            isFavorite = changes.isFavorite,
-            isPinned = changes.isPinned,
-            isSensitive = changes.isSensitive,
-            note = changes.note,
-            useCount = changes.useCount,
+            groupId = changes.groupId.applyNullable(current.groupId),
+            isFavorite = changes.isFavorite.applyRequired(current.isFavorite),
+            isPinned = changes.isPinned.applyRequired(current.isPinned),
+            isSensitive = changes.isSensitive.applyRequired(current.isSensitive),
+            note = changes.note.applyNullable(current.note),
             updatedByDeviceId = deviceId,
             metaUpdatedAt = now,
         )
         clipboardDao.upsert(updated)
-        appendEvent(OperationType.UPDATE_META, current.syncKey, current.sourceRevision, "meta", UpdateMetaPayload(updatedByDeviceId = deviceId, metaUpdatedAt = now, changes = changes), true)
+        appendEvent(OperationType.UPDATE_META, current.syncKey, current.sourceRevision, "meta", UpdateMetaPayload(payloadVersion = 2, updatedByDeviceId = deviceId, metaUpdatedAt = now, changes = changes), true)
     }
 
     suspend fun toggleFavorite(id: String): EventRecord? {
         val current = clipboardDao.get(id) ?: throw ProtocolFailure("item_not_found")
-        return updateMeta(id, current.metadataChanges(isFavorite = !current.isFavorite))
+        return updateMeta(id, MetaChanges(isFavorite = SparseField.Value(!current.isFavorite)))
     }
 
     suspend fun togglePinned(id: String): EventRecord? {
         val current = clipboardDao.get(id) ?: throw ProtocolFailure("item_not_found")
-        return updateMeta(id, current.metadataChanges().copy(isPinned = !current.isPinned))
+        return updateMeta(id, MetaChanges(isPinned = SparseField.Value(!current.isPinned)))
     }
 
     suspend fun updateNote(id: String, note: String?): EventRecord? {
         val current = clipboardDao.get(id) ?: throw ProtocolFailure("item_not_found")
         val normalized = note?.trim()?.takeIf(String::isNotEmpty)
         require((normalized?.toByteArray()?.size ?: 0) <= 512 * 1024) { "note_too_large" }
-        return updateMeta(id, current.metadataChanges().copy(note = normalized))
+        return updateMeta(id, MetaChanges(note = normalized?.let { SparseField.Value(it) } ?: SparseField.Null))
     }
 
     suspend fun assignGroup(id: String, groupId: String?): EventRecord? {
         if (groupId != null) requireNotNull(clipboardDao.group(groupId)) { "group_not_found" }
-        val current = clipboardDao.get(id) ?: throw ProtocolFailure("item_not_found")
-        return updateMeta(id, current.metadataChanges().copy(groupId = groupId))
+        return updateMeta(id, MetaChanges(groupId = groupId?.let { SparseField.Value(it) } ?: SparseField.Null))
     }
 
     suspend fun deleteItem(item: ClipboardListItem, policy: DeletePolicy, isFavoriteGroup: Boolean): Boolean {
@@ -131,14 +130,14 @@ class SyncRepository(
             val current = clipboardDao.get(item.id) ?: return@withTransaction
             val now = ProtocolTime.now()
             clipboardDao.upsert(current.copy(updatedByDeviceId = deviceId, metaUpdatedAt = now, deletedAt = now))
-            appendEvent(OperationType.DELETE_ITEM, current.syncKey, current.sourceRevision, "meta", DeleteItemPayload(updatedByDeviceId = deviceId, metaUpdatedAt = now, deletedAt = now), true)
+            appendEvent(OperationType.DELETE_ITEM, current.syncKey, current.sourceRevision, "meta", DeleteItemPayload(payloadVersion = 2, updatedByDeviceId = deviceId, metaUpdatedAt = now, deletedAt = now), true)
         }
         return true
     }
 
     suspend fun upsertGroup(group: ClipboardGroupEntity): EventRecord? = db.withTransaction {
         clipboardDao.upsertGroup(group)
-        appendEvent(OperationType.UPSERT_GROUP, group.id, UuidV7.create(), "meta", GroupPayload(group = GroupWire.from(group)), true)
+        appendEvent(OperationType.UPSERT_GROUP, group.id, UuidV7.create(), "meta", GroupPayload(payloadVersion = 2, group = GroupWire.from(group), deletedAt = null), true)
     }
 
     suspend fun deleteGroup(groupId: String): EventRecord? = db.withTransaction {
@@ -146,7 +145,7 @@ class SyncRepository(
         val now = ProtocolTime.now()
         clipboardDao.upsertGroup(current.copy(updatedAt = now, deletedAt = now))
         val deleted = current.copy(updatedAt = now, deletedAt = now)
-        appendEvent(OperationType.DELETE_GROUP, groupId, UuidV7.create(), "meta", GroupPayload(group = GroupWire.from(deleted), deletedAt = now), true)
+        appendEvent(OperationType.DELETE_GROUP, groupId, UuidV7.create(), "meta", GroupPayload(payloadVersion = 2, group = GroupWire.from(deleted), deletedAt = now), true)
     }
 
     private suspend fun appendEvent(
@@ -189,7 +188,7 @@ class SyncRepository(
             val old = syncDao.itemFact(state.spaceId, state.keyEpoch, syncKey)
             syncDao.upsertItemFact(old?.copy(updatedAt = now, lastError = null) ?: SyncItemFactEntity(state.spaceId, state.keyEpoch, syncKey, updatedAt = now))
         }
-        return EventRecord(eventId = eventId, spaceId = state.spaceId, keyEpoch = state.keyEpoch, senderDeviceId = deviceId,
+        return EventRecord(protocolVersion = 2, cryptoProfile = 1, eventId = eventId, spaceId = state.spaceId, keyEpoch = state.keyEpoch, senderDeviceId = deviceId,
             senderSeq = senderSeq, syncKey = syncKey, opType = operation.wire, sourceRevision = sourceRevision,
             createdAt = createdAt, envelope = ProtocolCrypto.base64Url(envelope), envelopeSha256 = digest)
     }
@@ -202,17 +201,35 @@ class SyncRepository(
 
     suspend fun recordFor(outboxId: Long): EventRecord? {
         val outbox = syncDao.outbox(outboxId) ?: return null
-        return EventRecord(eventId = outbox.eventId, spaceId = outbox.spaceId, keyEpoch = outbox.keyEpoch,
+        return EventRecord(protocolVersion = 2, cryptoProfile = 1, eventId = outbox.eventId, spaceId = outbox.spaceId, keyEpoch = outbox.keyEpoch,
             senderDeviceId = deviceId, senderSeq = outbox.senderSeq, syncKey = outbox.syncKey,
             opType = outbox.opType, sourceRevision = outbox.sourceRevision, createdAt = outbox.createdAt,
             envelope = ProtocolCrypto.base64Url(outbox.envelope), envelopeSha256 = outbox.envelopeSha256)
     }
 
     suspend fun recordForEvent(eventId: String): EventRecord? = syncDao.outboxByEvent(eventId)?.let { outbox ->
-        EventRecord(eventId = outbox.eventId, spaceId = outbox.spaceId, keyEpoch = outbox.keyEpoch,
+        EventRecord(protocolVersion = 2, cryptoProfile = 1, eventId = outbox.eventId, spaceId = outbox.spaceId, keyEpoch = outbox.keyEpoch,
             senderDeviceId = deviceId, senderSeq = outbox.senderSeq, syncKey = outbox.syncKey,
             opType = outbox.opType, sourceRevision = outbox.sourceRevision, createdAt = outbox.createdAt,
             envelope = ProtocolCrypto.base64Url(outbox.envelope), envelopeSha256 = outbox.envelopeSha256)
+    }
+
+    suspend fun localBackfill(after: Long, limit: Int): HubBackfill {
+        require(after >= 0 && limit in 1..100) { "invalid_cursor" }
+        val state = activeState()
+        val minimum = syncDao.localMinimumRetainedSeq(state.spaceId, state.keyEpoch)?.let { maxOf(0, it - 1) }
+            ?: state.senderSeqHighWater
+        val effectiveAfter = maxOf(after, minimum)
+        val records = syncDao.localBackfill(state.spaceId, state.keyEpoch, effectiveAfter, limit).map { outbox ->
+            HubEvent(outbox.senderSeq, EventRecord(
+                protocolVersion = 2, cryptoProfile = 1, eventId = outbox.eventId, spaceId = outbox.spaceId,
+                keyEpoch = outbox.keyEpoch, senderDeviceId = deviceId, senderSeq = outbox.senderSeq,
+                syncKey = outbox.syncKey, opType = outbox.opType, sourceRevision = outbox.sourceRevision,
+                createdAt = outbox.createdAt, envelope = ProtocolCrypto.base64Url(outbox.envelope), envelopeSha256 = outbox.envelopeSha256,
+            ))
+        }
+        val next = records.lastOrNull()?.hubSeq ?: effectiveAfter
+        return HubBackfill(2, records, next, next < state.senderSeqHighWater, state.senderSeqHighWater, minimum, after < minimum)
     }
 
     suspend fun pending(limit: Int = 100) = syncDao.pendingDeliveries(ProtocolTime.now(), limit)
@@ -304,12 +321,16 @@ class SyncRepository(
         }
     }
 
-    suspend fun acceptInbound(record: EventRecord): InboundCommit {
+    suspend fun acceptInbound(record: EventRecord, authenticatedPeer: AuthenticatedPeer? = null): InboundCommit {
         var newLeaseId: String? = null
         var releaseLeaseAfterCommit = false
         return try {
             val committed = db.withTransaction {
         val envelope = record.validateOuter(); val state = activeState()
+        authenticatedPeer?.let { peer ->
+            if (record.senderDeviceId != peer.deviceId) throw ProtocolFailure("sender_identity_mismatch")
+            if (record.spaceId != peer.spaceId || record.keyEpoch != peer.keyEpoch) throw ProtocolFailure("epoch_mismatch")
+        }
         if (record.spaceId != state.spaceId || record.keyEpoch != state.keyEpoch) throw ProtocolFailure("epoch_mismatch")
         syncDao.receipt(record.spaceId, record.senderDeviceId, record.senderSeq)?.let { previous ->
             if (previous.keyEpoch != record.keyEpoch || previous.eventId != record.eventId || previous.envelopeSha256 != record.envelopeSha256) throw ProtocolFailure("sender_seq_conflict")
@@ -388,16 +409,15 @@ class SyncRepository(
             is UpdateMetaPayload -> {
                 ProtocolTime.requireValid(payload.metaUpdatedAt)
                 require(ProtocolValidation.uuidV4(payload.updatedByDeviceId) && payload.updatedByDeviceId == record.senderDeviceId)
-                require(payload.changes.useCount >= 0 && (payload.changes.groupId == null || ProtocolValidation.uuidV4or7(payload.changes.groupId)))
-                require((payload.changes.note?.toByteArray()?.size ?: 0) <= 512 * 1024)
+                (payload.changes.groupId as? SparseField.Value)?.let { require(ProtocolValidation.uuidV4or7(it.value)) }
+                (payload.changes.note as? SparseField.Value)?.let { require(it.value.toByteArray().size <= 512 * 1024) }
                 val local = clipboardDao.get(record.syncKey) ?: throw ProtocolFailure("item_not_found")
                 val candidate = local.copy(
-                    groupId = payload.changes.groupId,
-                    isFavorite = payload.changes.isFavorite,
-                    isPinned = payload.changes.isPinned,
-                    isSensitive = payload.changes.isSensitive,
-                    note = payload.changes.note,
-                    useCount = payload.changes.useCount,
+                    groupId = payload.changes.groupId.applyNullable(local.groupId),
+                    isFavorite = payload.changes.isFavorite.applyRequired(local.isFavorite),
+                    isPinned = payload.changes.isPinned.applyRequired(local.isPinned),
+                    isSensitive = payload.changes.isSensitive.applyRequired(local.isSensitive),
+                    note = payload.changes.note.applyNullable(local.note),
                     updatedByDeviceId = payload.updatedByDeviceId,
                     metaUpdatedAt = payload.metaUpdatedAt,
                 )
@@ -469,10 +489,17 @@ class SyncRepository(
         return merged
     }
 
-    private fun ClipboardItemEntity.metadataChanges(isFavorite: Boolean = this.isFavorite) = MetaChanges(
-        groupId = groupId, useCount = useCount, isFavorite = isFavorite, isPinned = isPinned,
-        isSensitive = isSensitive, note = note,
-    )
+    private fun <T> SparseField<T>.applyRequired(current: T): T = when (this) {
+        SparseField.Absent -> current
+        SparseField.Null -> throw ProtocolFailure("invalid_event_payload")
+        is SparseField.Value -> value
+    }
+
+    private fun <T> SparseField<T>.applyNullable(current: T?): T? = when (this) {
+        SparseField.Absent -> current
+        SparseField.Null -> null
+        is SparseField.Value -> value
+    }
 
     private fun compressionFor(item: ClipboardItemEntity, blob: BlobWire?): CompressionKind = when {
         item.kind == "image" -> CompressionKind.IMAGE

@@ -18,6 +18,8 @@ import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class BlobChunkManifest(val index: Int, val length: Int, val sha256: String)
 data class BlobHead(val complete: Boolean, val verified: Set<Int>)
@@ -31,7 +33,8 @@ interface BlobTransport {
     suspend fun complete(blobId: String, chunks: List<BlobChunkManifest>, ciphertextBytes: Long)
 }
 
-class BlobTransferEngine(private val db: PurePasteDatabase) {
+class BlobTransferEngine(private val db: PurePasteDatabase, private val ciphertextRoot: File) {
+    init { ciphertextRoot.mkdirs() }
     suspend fun upload(
         syncKey: String, spaceId: String, keyEpoch: Long, snapshot: File,
         plaintextSha256: String, blobId: String, keys: DerivedKeys,
@@ -57,26 +60,23 @@ class BlobTransferEngine(private val db: PurePasteDatabase) {
         val count = existing.chunkCount
         var transfer = existing.copy(state = "running", updatedAt = ProtocolTime.now())
         db.syncDao().upsertTransfer(transfer)
+        val encrypted = prepareEncryptedUpload(transfer, snapshot, keys)
         val head = transport.head(blobId)
         if (head.complete) {
-            db.syncDao().upsertTransfer(transfer.copy(state = "completed", quotaLeaseId = null, updatedAt = ProtocolTime.now()))
+            db.syncDao().upsertTransfer(transfer.copy(
+                ciphertextBytes = encrypted.sumOf { it.first.length.toLong() }, state = "completed", updatedAt = ProtocolTime.now(),
+            ))
             return@withContext
         }
-        val manifests = arrayOfNulls<BlobChunkManifest>(count)
+        val manifests = encrypted.map { it.first }
         val verified = head.verified.toMutableSet()
         val semaphore = Semaphore(if (existing.sourceKind == "lan") 4 else 2)
         coroutineScope {
             (0 until count).map { index -> async {
                 semaphore.withPermit {
-                    val offset = index.toLong() * BLOB_CHUNK_BYTES
-                    val length = minOf(BLOB_CHUNK_BYTES.toLong(), snapshot.length() - offset).toInt()
-                    val plain = ByteArray(length)
-                    RandomAccessFile(snapshot, "r").use { it.seek(offset); it.readFully(plain) }
-                    val envelope = ProtocolCrypto.seal(plain, keys.encKey, ProtocolCrypto.blobAad(spaceId, keyEpoch, blobId, index, count, 0))
-                    val manifest = BlobChunkManifest(index, envelope.size, ProtocolCrypto.sha256Hex(envelope))
-                    manifests[index] = manifest
                     if (index !in verified) {
-                        transport.putChunk(blobId, manifest, count, envelope)
+                        val (manifest, file) = encrypted[index]
+                        transport.putChunk(blobId, manifest, count, file.readBytes())
                         synchronized(verified) { verified.add(index) }
                         transfer = transfer.copy(verifiedRanges = RangeCodec.encode(verified), updatedAt = ProtocolTime.now())
                         db.syncDao().upsertTransfer(transfer)
@@ -84,9 +84,8 @@ class BlobTransferEngine(private val db: PurePasteDatabase) {
                 }
             } }.awaitAll()
         }
-        val ordered = manifests.map { requireNotNull(it) }
-        transport.complete(blobId, ordered, ordered.sumOf { it.length.toLong() })
-        db.syncDao().upsertTransfer(transfer.copy(ciphertextBytes = ordered.sumOf { it.length.toLong() }, verifiedRanges = RangeCodec.encode(verified), state = "completed", quotaLeaseId = null, updatedAt = ProtocolTime.now()))
+        transport.complete(blobId, manifests, manifests.sumOf { it.length.toLong() })
+        db.syncDao().upsertTransfer(transfer.copy(ciphertextBytes = manifests.sumOf { it.length.toLong() }, verifiedRanges = RangeCodec.encode(verified), state = "completed", updatedAt = ProtocolTime.now()))
     }
 
     suspend fun download(
@@ -95,6 +94,7 @@ class BlobTransferEngine(private val db: PurePasteDatabase) {
         source: String, transport: BlobTransport,
     ) = withContext(Dispatchers.IO) {
         require(source in setOf("lan", "hub") && chunks.indices.all { chunks[it].index == it })
+        val zipOuter = db.syncDao().contentResources(syncKey).any { it.snapshotFile == target.absolutePath && it.isZip }
         val transferId = UuidV7.create()
         val temporary = File(target.parentFile, ".${target.name}.$transferId.part")
         var transfer = SyncBlobTransferEntity(transferId, spaceId, keyEpoch, syncKey, blobId, plaintextSha256,
@@ -112,8 +112,11 @@ class BlobTransferEngine(private val db: PurePasteDatabase) {
                         require(received.declaredLength == manifest.length && received.declaredSha256 == manifest.sha256)
                         val envelope = received.bytes
                         require(envelope.size == manifest.length && ProtocolCrypto.sha256Hex(envelope) == manifest.sha256)
-                        val (plain, flags) = ProtocolCrypto.open(envelope, keys.encKey) { ProtocolCrypto.blobAad(spaceId, keyEpoch, blobId, manifest.index, chunks.size, it) }
-                        require(flags.toInt() == 0)
+                        val (prepared, flags) = ProtocolCrypto.open(envelope, keys.encKey) { ProtocolCrypto.blobAad(spaceId, keyEpoch, blobId, manifest.index, chunks.size, it) }
+                        require(!zipOuter || flags.toInt() == 0) { "zip_outer_must_not_be_zstd" }
+                        val expectedPlainLength = minOf(BLOB_CHUNK_BYTES.toLong(), expectedBytes - manifest.index.toLong() * BLOB_CHUNK_BYTES).toInt()
+                        val plain = ProtocolCrypto.restorePayload(prepared, flags, expectedPlainLength)
+                        require(plain.size == expectedPlainLength)
                         synchronized(output) { output.seek(manifest.index.toLong() * BLOB_CHUNK_BYTES); output.write(plain) }
                         synchronized(verified) { verified.add(manifest.index) }
                     }
@@ -131,6 +134,7 @@ class BlobTransferEngine(private val db: PurePasteDatabase) {
         require(existing.direction == "download" && existing.sourceKind in setOf("lan", "hub"))
         require(existing.chunkSize == BLOB_CHUNK_BYTES && existing.chunkCount >= 1 && existing.plaintextBytes >= 0)
         val target = existing.snapshotFile?.let(::File) ?: throw ProtocolFailure("blob_target_missing")
+        val zipOuter = db.syncDao().contentResources(existing.syncKey).any { it.snapshotFile == target.absolutePath && it.isZip }
         target.parentFile?.mkdirs()
         val temporary = File(target.parentFile, ".${target.name}.${existing.transferId}.part")
         var transfer = existing.copy(state = "running", updatedAt = ProtocolTime.now())
@@ -147,10 +151,11 @@ class BlobTransferEngine(private val db: PurePasteDatabase) {
                         val chunk = transport.getChunk(existing.blobId, index)
                         require(chunk.declaredLength in 30..(BLOB_CHUNK_BYTES + 30) && chunk.bytes.size == chunk.declaredLength)
                         require(ProtocolCrypto.sha256Hex(chunk.bytes) == chunk.declaredSha256)
-                        val (plain, flags) = ProtocolCrypto.open(chunk.bytes, keys.encKey) {
+                        val (prepared, flags) = ProtocolCrypto.open(chunk.bytes, keys.encKey) {
                             ProtocolCrypto.blobAad(existing.spaceId, existing.keyEpoch, existing.blobId, index, existing.chunkCount, it)
                         }
-                        require(flags.toInt() == 0)
+                        require(!zipOuter || flags.toInt() == 0) { "zip_outer_must_not_be_zstd" }
+                        val plain = ProtocolCrypto.restorePayload(prepared, flags, expectedPlainLength)
                         require(plain.size == expectedPlainLength)
                         synchronized(output) { output.seek(index.toLong() * BLOB_CHUNK_BYTES); output.write(plain) }
                         synchronized(verified) { verified.add(index) }
@@ -168,6 +173,90 @@ class BlobTransferEngine(private val db: PurePasteDatabase) {
         Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         db.syncDao().upsertTransfer(transfer.copy(snapshotFile = target.absolutePath, verifiedRanges = RangeCodec.encode((0 until existing.chunkCount).toSet()), state = "completed", quotaLeaseId = null, updatedAt = ProtocolTime.now()))
     }
+
+    fun cleanupUploadCiphertext(transfer: SyncBlobTransferEntity) {
+        if (transfer.direction == "upload") uploadDirectory(transfer).deleteRecursively()
+    }
+
+    private fun prepareEncryptedUpload(
+        transfer: SyncBlobTransferEntity,
+        snapshot: File,
+        keys: DerivedKeys,
+    ): List<Pair<BlobChunkManifest, File>> {
+        val directory = uploadDirectory(transfer).apply { mkdirs() }
+        val manifestFile = File(directory, "manifest.json")
+        if (manifestFile.isFile) return readPersistedManifest(manifestFile, directory, transfer)
+        val result = (0 until transfer.chunkCount).map { index ->
+            val file = File(directory, "$index.chunk")
+            if (!file.isFile) {
+                val offset = index.toLong() * BLOB_CHUNK_BYTES
+                val length = minOf(BLOB_CHUNK_BYTES.toLong(), snapshot.length() - offset).coerceAtLeast(0).toInt()
+                val plain = ByteArray(length)
+                RandomAccessFile(snapshot, "r").use { it.seek(offset); it.readFully(plain) }
+                val envelope = ProtocolCrypto.seal(
+                    plain, keys.encKey,
+                    ProtocolCrypto.blobAad(transfer.spaceId, transfer.keyEpoch, transfer.blobId, index, transfer.chunkCount, 0),
+                )
+                val temporary = File(directory, ".$index.${System.nanoTime()}.tmp")
+                try {
+                    temporary.writeBytes(envelope)
+                    Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } finally { temporary.delete() }
+            }
+            require(file.length() in 30..(BLOB_CHUNK_BYTES + 30).toLong()) { "invalid_cached_chunk" }
+            BlobChunkManifest(index, file.length().toInt(), sha256File(file)) to file
+        }
+        val manifest = JSONObject()
+            .put("protocol_version", 2)
+            .put("space_id", transfer.spaceId)
+            .put("key_epoch", transfer.keyEpoch)
+            .put("sync_key", transfer.syncKey)
+            .put("transfer_id", transfer.transferId)
+            .put("blob_id", transfer.blobId)
+            .put("plaintext_sha256", transfer.plaintextSha256)
+            .put("chunk_count", transfer.chunkCount)
+            .put("chunks", JSONArray().also { array -> result.forEach { (chunk, _) ->
+                array.put(JSONObject().put("index", chunk.index).put("length", chunk.length).put("sha256", chunk.sha256))
+            } })
+            .toString().toByteArray()
+        val temporary = File(directory, ".manifest.${System.nanoTime()}.tmp")
+        try {
+            temporary.writeBytes(manifest)
+            Files.move(temporary.toPath(), manifestFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally { temporary.delete() }
+        return result
+    }
+
+    private fun readPersistedManifest(
+        manifestFile: File,
+        directory: File,
+        transfer: SyncBlobTransferEntity,
+    ): List<Pair<BlobChunkManifest, File>> = try {
+        val root = JSONObject(manifestFile.readText())
+        require(root.getInt("protocol_version") == 2)
+        require(root.getString("space_id") == transfer.spaceId && root.getLong("key_epoch") == transfer.keyEpoch)
+        require(root.getString("sync_key") == transfer.syncKey && root.getString("transfer_id") == transfer.transferId)
+        require(root.getString("blob_id") == transfer.blobId && root.getString("plaintext_sha256") == transfer.plaintextSha256)
+        require(root.getInt("chunk_count") == transfer.chunkCount)
+        val chunks = root.getJSONArray("chunks")
+        require(chunks.length() == transfer.chunkCount)
+        (0 until chunks.length()).map { index ->
+            val value = chunks.getJSONObject(index)
+            require(value.getInt("index") == index)
+            val chunk = BlobChunkManifest(index, value.getInt("length"), value.getString("sha256"))
+            require(chunk.length in 30..(BLOB_CHUNK_BYTES + 30) && ProtocolValidation.lowerHex(chunk.sha256, 32))
+            val file = File(directory, "$index.chunk")
+            require(file.isFile && file.length() == chunk.length.toLong() && sha256File(file) == chunk.sha256)
+            chunk to file
+        }
+    } catch (error: Throwable) {
+        throw ProtocolFailure("invalid_cached_blob_manifest")
+    }
+
+    private fun uploadDirectory(transfer: SyncBlobTransferEntity): File = File(
+        ciphertextRoot,
+        "${transfer.spaceId}/${transfer.keyEpoch}/${transfer.transferId}-${transfer.blobId}",
+    )
 
     private fun sha256File(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")

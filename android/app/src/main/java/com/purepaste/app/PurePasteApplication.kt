@@ -9,6 +9,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 class PurePasteApplication : Application() {
     private val applicationJob = SupervisorJob()
@@ -17,6 +20,8 @@ class PurePasteApplication : Application() {
         PurePasteRuntime(applicationContext, applicationScope)
     }
     @Volatile private var startJob: Job? = null
+    private val importFeedbackMutable = MutableStateFlow<String?>(null)
+    val importFeedback = importFeedbackMutable.asStateFlow()
 
     fun ensureRuntimeStarted(): Job = synchronized(this) {
         startJob?.takeIf { it.isActive } ?: applicationScope.launch { runtime.start() }.also { startJob = it }
@@ -27,19 +32,55 @@ class PurePasteApplication : Application() {
         runtime.stop()
     }
 
+    fun markPausedByPlatformTimeout() {
+        getSharedPreferences("purepaste_runtime", MODE_PRIVATE).edit().putBoolean("paused_by_data_sync_timeout", true).commit()
+    }
+
+    fun resumeAfterPlatformTimeout(): Boolean {
+        val state = getSharedPreferences("purepaste_runtime", MODE_PRIVATE)
+        if (!state.getBoolean("paused_by_data_sync_timeout", false)) return false
+        state.edit().putBoolean("paused_by_data_sync_timeout", false).commit()
+        ensureRuntimeStarted()
+        return true
+    }
+
     /** 分享授权在 Activity 生命周期之外立即转为应用私有快照，底层配额租约负责进程异常后的占用保护。 */
     fun importShareIntent(intent: Intent?): Job? {
         if (intent?.action != Intent.ACTION_SEND && intent?.action != Intent.ACTION_SEND_MULTIPLE) return null
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf(String::isNotBlank)
-        val uris = buildList {
-            intent.clipData?.let { clip -> repeat(clip.itemCount) { index -> clip.getItemAt(index).uri?.let(::add) } }
-            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let(::add)
-            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let(::addAll)
-        }.distinct()
+        val payload = runCatching {
+            intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf(String::isNotBlank) to buildList {
+                intent.clipData?.let { clip -> repeat(clip.itemCount) { index -> clip.getItemAt(index).uri?.let(::add) } }
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let(::add)
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let(::addAll)
+            }.distinct()
+        }.getOrElse {
+            reportImportFailure(it)
+            return null
+        }
+        val (text, uris) = payload
         return applicationScope.launch {
-            ensureRuntimeStarted().join()
-            text?.let { runtime.clipboard.importSharedText(it) }
-            if (uris.isNotEmpty()) runtime.clipboard.importSharedUris(uris)
+            try {
+                ensureRuntimeStarted().join()
+                text?.let { runtime.clipboard.importSharedText(it) }
+                if (uris.isNotEmpty()) runtime.clipboard.importSharedUris(uris)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                reportImportFailure(error)
+            }
         }
     }
+
+    fun reportImportFailure(error: Throwable) {
+        importFeedbackMutable.value = when (error.message) {
+            "share_quota_exceeded" -> "导入失败：存储配额不足"
+            "share_uri_unreadable", "share_directory_unreadable" -> "导入失败：文件权限已失效或内容不可读取"
+            "share_entry_limit" -> "导入失败：文件数量超过上限"
+            else -> "导入失败：${error.message?.take(120) ?: "无法读取分享内容"}"
+        }
+    }
+
+    fun reportFeedback(message: String) { importFeedbackMutable.value = message }
+
+    fun clearImportFeedback() { importFeedbackMutable.value = null }
 }

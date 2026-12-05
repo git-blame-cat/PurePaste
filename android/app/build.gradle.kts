@@ -68,7 +68,8 @@ dependencies {
 
     // OkHttp (HTTP + WebSocket + 4 MiB 流式分块)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("com.github.luben:zstd-jni:1.5.7-4@aar")
+    // 纯 JVM Zstd；Android 端不引入自研或第三方 JNI/NDK 运行库。
+    implementation("io.airlift:aircompressor:2.0.3")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     implementation("androidx.exifinterface:exifinterface:1.4.1")
 

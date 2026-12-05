@@ -23,15 +23,17 @@ class PurePasteKeepAliveService : Service() {
             .setContentText("剪贴板采集与同步正在运行；dataSync 到限后会自动暂停")
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .build()
-        startForeground(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        startForeground(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         (application as PurePasteApplication).ensureRuntimeStarted()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
     override fun onTimeout(startId: Int, fgsType: Int) {
-        (application as PurePasteApplication).stopRuntime()
+        val app = application as PurePasteApplication
+        app.markPausedByPlatformTimeout()
+        app.stopRuntime()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf(startId)
+        stopSelf()
     }
     override fun onDestroy() {
         super.onDestroy()

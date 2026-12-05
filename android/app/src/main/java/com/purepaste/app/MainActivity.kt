@@ -12,12 +12,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.service.PurePasteKeepAliveService
 import com.purepaste.app.service.PurePasteOverlayService
 import com.purepaste.app.ui.PurePasteApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -31,12 +35,18 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         preferences = PurePastePreferences(this)
         (application as PurePasteApplication).ensureRuntimeStarted()
-        if (preferences.boolean(PurePastePreferences.BACKGROUND_KEEP_ALIVE, true)) {
-            ContextCompat.startForegroundService(this, Intent(this, PurePasteKeepAliveService::class.java))
-        }
+        startKeepAliveIfAllowed()
         if (preferences.boolean(PurePastePreferences.OVERLAY_GESTURE, true) && android.provider.Settings.canDrawOverlays(this)) showOverlay()
         (application as PurePasteApplication).importShareIntent(intent)
         setContent {
+            val application = application as PurePasteApplication
+            val importFeedback = application.importFeedback.collectAsState().value
+            LaunchedEffect(importFeedback) {
+                importFeedback?.let {
+                    Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show()
+                    application.clearImportFeedback()
+                }
+            }
             val scheme = if (isSystemInDarkTheme()) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
             MaterialTheme(colorScheme = scheme) {
                 PurePasteApp(
@@ -47,7 +57,7 @@ class MainActivity : ComponentActivity() {
                     onShowOverlay = ::showOverlay,
                     onOverlayGestureChanged = { enabled -> if (enabled) showOverlay() else stopService(Intent(this, PurePasteOverlayService::class.java)) },
                     onKeepAliveChanged = { enabled ->
-                        if (enabled) ContextCompat.startForegroundService(this, Intent(this, PurePasteKeepAliveService::class.java))
+                        if (enabled) startKeepAliveIfAllowed()
                         else stopService(Intent(this, PurePasteKeepAliveService::class.java))
                     },
                 )
@@ -63,6 +73,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        val app = application as PurePasteApplication
+        app.resumeAfterPlatformTimeout()
+        app.ensureRuntimeStarted()
+        startKeepAliveIfAllowed()
         if (::preferences.isInitialized && preferences.boolean(PurePastePreferences.OVERLAY_GESTURE, true) && android.provider.Settings.canDrawOverlays(this)) showOverlay()
     }
 
@@ -70,8 +84,14 @@ class MainActivity : ComponentActivity() {
         if (uris.isEmpty()) return
         if (persist) uris.forEach { uri -> runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
         lifecycleScope.launch {
-            (application as PurePasteApplication).ensureRuntimeStarted().join()
-            runtime.clipboard.importSharedUris(uris)
+            try {
+                (application as PurePasteApplication).ensureRuntimeStarted().join()
+                runtime.clipboard.importSharedUris(uris)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                (application as PurePasteApplication).reportImportFailure(error)
+            }
         }
     }
 
@@ -81,5 +101,11 @@ class MainActivity : ComponentActivity() {
             return
         }
         ContextCompat.startForegroundService(this, Intent(this, PurePasteOverlayService::class.java).setAction(PurePasteOverlayService.ACTION_SHOW))
+    }
+
+    private fun startKeepAliveIfAllowed() {
+        if (!::preferences.isInitialized || !preferences.boolean(PurePastePreferences.BACKGROUND_KEEP_ALIVE, true)) return
+        runCatching { ContextCompat.startForegroundService(this, Intent(this, PurePasteKeepAliveService::class.java)) }
+            .onFailure { (application as PurePasteApplication).reportFeedback("后台同步暂时无法启动") }
     }
 }

@@ -13,9 +13,10 @@ class InboundProcessor(
     private val policy: () -> ClipboardPolicy,
     private val localDeviceId: String,
 ) {
-    suspend fun commit(record: EventRecord, route: String, hubSeq: Long? = null): CommittedInbound {
-        val committed = repository.acceptInbound(record)
+    suspend fun commit(record: EventRecord, route: String, hubSeq: Long? = null, authenticatedPeer: AuthenticatedPeer? = null): CommittedInbound {
+        val committed = repository.acceptInbound(record, authenticatedPeer)
         val ack = EventAck(
+            protocolVersion = 2,
             eventId = record.eventId, senderDeviceId = record.senderDeviceId, senderSeq = record.senderSeq,
             syncKey = record.syncKey, sourceRevision = record.sourceRevision, route = route,
             status = if (committed.alreadyCommitted) "already_committed" else "committed",
@@ -25,8 +26,8 @@ class InboundProcessor(
         return CommittedInbound(committed, ack)
     }
 
-    suspend fun process(record: EventRecord, route: String, hubSeq: Long? = null, flushAck: suspend (EventAck) -> Unit): EventAck {
-        val value = commit(record, route, hubSeq)
+    suspend fun process(record: EventRecord, route: String, hubSeq: Long? = null, authenticatedPeer: AuthenticatedPeer? = null, flushAck: suspend (EventAck) -> Unit): EventAck {
+        val value = commit(record, route, hubSeq, authenticatedPeer)
         flushAck(value.ack)
         afterAckFlushed(value)
         return value.ack
