@@ -381,12 +381,6 @@ public struct ClipboardGroupWire: Codable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        guard container.contains(.deletedAt) else {
-            throw DecodingError.keyNotFound(
-                CodingKeys.deletedAt,
-                .init(codingPath: decoder.codingPath, debugDescription: "group.deleted_at 必须显式存在")
-            )
-        }
         id = try container.decode(String.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
         icon = try container.decode(String.self, forKey: .icon)
@@ -426,6 +420,9 @@ public struct SyncGroupPayload: Codable, Sendable {
         case payloadVersion = "payload_version"
         case group
         case deletedAt = "deleted_at"
+        case groupId = "group_id"
+        case updatedByDeviceId = "updated_by_device_id"
+        case updatedAt = "updated_at"
     }
 
     public init(payloadVersion: Int, group: ClipboardGroupWire, deletedAt: String?) {
@@ -437,8 +434,40 @@ public struct SyncGroupPayload: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         payloadVersion = try container.decode(Int.self, forKey: .payloadVersion)
-        group = try container.decode(ClipboardGroupWire.self, forKey: .group)
-        deletedAt = try container.decodeIfPresent(String.self, forKey: .deletedAt)
+        if container.contains(.group) {
+            group = try container.decode(ClipboardGroupWire.self, forKey: .group)
+            deletedAt = try container.decodeIfPresent(String.self, forKey: .deletedAt)
+            return
+        }
+
+        let raw = try decoder.container(keyedBy: AnyCodingKey.self)
+        let legacyKeys = Set([
+            CodingKeys.payloadVersion.rawValue, CodingKeys.groupId.rawValue,
+            CodingKeys.updatedByDeviceId.rawValue, CodingKeys.updatedAt.rawValue,
+            CodingKeys.deletedAt.rawValue,
+        ])
+        guard Set(raw.allKeys.map(\.stringValue)) == legacyKeys else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "delete_group 载荷结构无效")
+            )
+        }
+        let groupId = try container.decode(String.self, forKey: .groupId)
+        let updatedByDeviceId = try container.decode(String.self, forKey: .updatedByDeviceId)
+        let updatedAt = try container.decode(String.self, forKey: .updatedAt)
+        let legacyDeletedAt = try container.decode(String.self, forKey: .deletedAt)
+        guard updatedByDeviceId == updatedByDeviceId.lowercased(),
+              updatedByDeviceId.count == 36, UUID(uuidString: updatedByDeviceId) != nil else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "delete_group.updated_by_device_id 无效")
+            )
+        }
+        group = ClipboardGroupWire(
+            group: ClipboardGroup(
+                id: groupId, name: "已删除分组", icon: "🗑️", isHidden: true, sortOrder: 0
+            ),
+            createdAt: updatedAt, updatedAt: updatedAt, deletedAt: legacyDeletedAt
+        )
+        deletedAt = legacyDeletedAt
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -481,6 +510,7 @@ public struct SyncMetadataChanges: Codable, Sendable {
         case isSensitive = "is_sensitive"
         case note
         case groupId = "group_id"
+        case useCount = "use_count"
     }
 
     public init(
@@ -522,6 +552,14 @@ public struct SyncMetadataChanges: Codable, Sendable {
         isSensitive = container.contains(.isSensitive) ? try container.decode(Bool.self, forKey: .isSensitive) : nil
         note = try Self.decodeNullableString(.note, from: container)
         groupId = try Self.decodeNullableString(.groupId, from: container)
+        if container.contains(.useCount) {
+            let legacyUseCount = try container.decode(Int.self, forKey: .useCount)
+            guard legacyUseCount >= 0 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .useCount, in: container, debugDescription: "use_count 必须为非负整数"
+                )
+            }
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -570,7 +608,7 @@ private struct AnyCodingKey: CodingKey {
 
 private extension SyncMetadataChanges.CodingKeys {
     static var allCases: [SyncMetadataChanges.CodingKeys] {
-        [.isFavorite, .isPinned, .isSensitive, .note, .groupId]
+        [.isFavorite, .isPinned, .isSensitive, .note, .groupId, .useCount]
     }
 }
 
@@ -598,6 +636,9 @@ public struct SyncDeletePayload: Codable, Sendable {
 
 public struct ClipboardItemWire: Codable, Sendable {
     public struct SourceApp: Codable, Sendable {
+        private static let fallbackAccentStart = "#5B8DEF"
+        private static let fallbackAccentEnd = "#3D6CE0"
+
         public let id: String
         public let name: String
         public let iconHash: String?
@@ -605,6 +646,25 @@ public struct ClipboardItemWire: Codable, Sendable {
         public let accentEnd: String
         enum CodingKeys: String, CodingKey {
             case id, name; case iconHash = "icon_hash"; case accentStart = "accent_start"; case accentEnd = "accent_end"
+        }
+
+        public init(id: String, name: String, iconHash: String?, accentStart: String, accentEnd: String) {
+            self.id = id
+            self.name = name
+            self.iconHash = iconHash
+            self.accentStart = accentStart.isEmpty ? Self.fallbackAccentStart : accentStart
+            self.accentEnd = accentEnd.isEmpty ? Self.fallbackAccentEnd : accentEnd
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(String.self, forKey: .id)
+            name = try container.decode(String.self, forKey: .name)
+            iconHash = try container.decodeIfPresent(String.self, forKey: .iconHash)
+            accentStart = try container.decodeIfPresent(String.self, forKey: .accentStart)
+                ?? Self.fallbackAccentStart
+            accentEnd = try container.decodeIfPresent(String.self, forKey: .accentEnd)
+                ?? Self.fallbackAccentEnd
         }
     }
 

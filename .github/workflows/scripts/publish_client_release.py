@@ -139,6 +139,30 @@ def ensure_immutable_release_asset(tag: str, path: Path, directory: Path) -> str
     return local_digest
 
 
+def replace_release_asset_safely(
+    tag: str, path: Path, backup: Path | None, verification_directory: Path
+) -> None:
+    expected_digest = sha256(path)
+    try:
+        command = ["gh", "release", "upload", tag, str(path)]
+        if backup is not None:
+            command.append("--clobber")
+        run(*command)
+        verify_release_asset(tag, path, expected_digest, verification_directory)
+    except (subprocess.CalledProcessError, SystemExit) as upload_error:
+        if backup is None:
+            raise
+        backup_digest = sha256(backup)
+        try:
+            run("gh", "release", "upload", tag, str(backup), "--clobber")
+            verify_release_asset(tag, backup, backup_digest, verification_directory)
+        except (subprocess.CalledProcessError, SystemExit) as restore_error:
+            raise SystemExit(
+                f"新清单上传失败，且旧清单恢复失败：{restore_error}"
+            ) from restore_error
+        raise SystemExit(f"新清单上传失败，已恢复旧清单：{upload_error}") from upload_error
+
+
 def manifest_values(platform: str, manifest: dict[str, object]) -> tuple[str, int | None, str]:
     if platform == "macos":
         return str(manifest["version"]), None, str(manifest["sha256"])
@@ -190,8 +214,13 @@ def main() -> None:
         manifest_tag = "updates"
         ensure_release(manifest_tag, "PurePaste 稳定更新清单", prerelease=True)
         existing_assets = release_assets(manifest_tag)
+        old_path = None
         if arguments.manifest.name in existing_assets:
-            old_path = download_release_asset(manifest_tag, arguments.manifest.name, temp)
+            backup_directory = temp / "manifest-backup"
+            backup_directory.mkdir()
+            old_path = download_release_asset(
+                manifest_tag, arguments.manifest.name, backup_directory
+            )
             old_manifest = json.loads(old_path.read_text(encoding="utf-8"))
             old_version, old_code, _ = manifest_values(arguments.platform, old_manifest)
             if arguments.platform == "android":
@@ -220,7 +249,11 @@ def main() -> None:
 
         # 只有不可变安装包的远端摘要和锁内单调版本复核均通过后，才更新清单。
         run("gh", "release", "upload", version_tag, str(arguments.manifest), "--clobber")
-        run("gh", "release", "upload", manifest_tag, str(arguments.manifest), "--clobber")
+        verification_directory = temp / "manifest-verification"
+        verification_directory.mkdir()
+        replace_release_asset_safely(
+            manifest_tag, arguments.manifest, old_path, verification_directory
+        )
 
     print(f"已发布 {arguments.platform} {arguments.version}，远端 SHA-256={local_digest}")
 

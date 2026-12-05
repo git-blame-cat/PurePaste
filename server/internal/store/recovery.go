@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -156,21 +157,34 @@ func (s *Store) removeOrphanFiles(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	return filepath.WalkDir(filepath.Join(s.dataDir, "icons-v2"), func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil || entry.IsDir() {
+	iconRoot := filepath.Join(s.dataDir, "icons-v2")
+	return filepath.WalkDir(iconRoot, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
 			return walkErr
 		}
-		if strings.HasSuffix(entry.Name(), ".tmp") || strings.HasSuffix(entry.Name(), ".migrate") {
-			return os.Remove(path)
+		if entry.IsDir() {
+			return nil
 		}
-		if !strings.HasSuffix(entry.Name(), ".enc") {
-			return fmt.Errorf("unexpected file in icon storage: %s", path)
-		}
-		relative, err := filepath.Rel(filepath.Join(s.dataDir, "icons-v2"), path)
+		relative, err := filepath.Rel(iconRoot, path)
 		if err != nil {
 			return err
 		}
 		parts := strings.Split(filepath.ToSlash(relative), "/")
+		if len(parts) == 2 {
+			if err := os.Remove(path); err != nil {
+				log.Printf("warning: cannot remove legacy app icon cache %s: %v", path, err)
+			}
+			return nil
+		}
+		if strings.HasSuffix(entry.Name(), ".tmp") || strings.HasSuffix(entry.Name(), ".migrate") {
+			if err := os.Remove(path); err != nil {
+				log.Printf("warning: cannot remove temporary app icon file %s: %v", path, err)
+			}
+			return nil
+		}
+		if !strings.HasSuffix(entry.Name(), ".enc") {
+			return fmt.Errorf("unexpected file in icon storage: %s", path)
+		}
 		if len(parts) != 3 {
 			return fmt.Errorf("unexpected icon path: %s", path)
 		}
@@ -182,7 +196,10 @@ func (s *Store) removeOrphanFiles(ctx context.Context) error {
 		var marker int
 		err = s.db.QueryRowContext(ctx, `SELECT 1 FROM hub_app_icons_v2 WHERE space_id=? AND key_epoch=? AND icon_hash=?`, parts[0], keyEpoch, iconHash).Scan(&marker)
 		if errors.Is(err, sql.ErrNoRows) {
-			return os.Remove(path)
+			if err := os.Remove(path); err != nil {
+				log.Printf("warning: cannot remove orphaned app icon %s: %v", path, err)
+			}
+			return nil
 		}
 		return err
 	})

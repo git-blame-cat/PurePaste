@@ -428,6 +428,7 @@ Lane 1 单事件解密后 JSON 上限 1 MiB；文本/备注各 ≤512 KiB，小�
 - `item.id` 必须等于外层 `sync_key`；内容版本使用外层、已被 AAD 认证的 `source_revision`，不在明文重复一份可分歧字段。
 - `sub_kind=html|rtf` 时 `rich_content` 必须非空，`content/search_text` 是同次剪贴板的纯文本回退；其它 kind/sub_kind 的 `rich_content` 必须为 `null`。
 - `blob` 非空时包含 `blob_id/plaintext_sha256_hex/plaintext_bytes/chunk_size/chunk_count/is_zip`，只存在密文内。大文件卡片的 `content` 只含不泄露本地绝对路径的展示清单。
+- `source_app.accent_start` / `accent_end` 发送端必须填写非空颜色字符串。为读取已产生的历史过渡载荷，客户端可对 `text_char_count: null`、`size_bytes: null`、`update_meta.changes.use_count`、省略的 `group.deleted_at`、无嵌套 `group` 的旧版精简 `delete_group` 以及 `source_app` 颜色值为 `null`/省略做确定、受控的向后兼容解码转换；新载荷仍必须遵守本节权威形状。
 - `item.text_char_count` 是必填、非 `null` 的非负 JSON 整数。`kind=text` 时它保存采集端用于界面展示的字符计数；图片、文件等所有非文本条目固定发送 `0`。缺失、负数或 `null` 都以 `invalid_event_payload` 拒绝。
 - `update_meta` 明文权威形状如下；`changes` 必须是至少含一个成员的稀疏对象，允许字段集合严格为 `is_favorite`、`is_pinned`、`is_sensitive`、`note`、`group_id`：
 
