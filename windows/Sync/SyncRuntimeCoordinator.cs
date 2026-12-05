@@ -45,6 +45,8 @@ public sealed class SyncRuntimeCoordinator : IAsyncDisposable
     public void QueueInboundIcon(SourceAppPayload? app,string sender,string source,string space,long epoch)=>_icons?.QueueInbound(app,sender,source,space,epoch);
     public void Signal(){_outbox?.Signal();_blobs?.Signal();_icons?.Signal();}
     public void ForceReconnect(){_hub?.ForceReconnect();Signal();}
+    public Task<HubTokenHandoff?> ReadHubTokenHandoffAsync(CancellationToken ct=default)=>_rotation.ReadHubTokenHandoffAsync(ct);
+    public void ClearHubTokenHandoff()=>_rotation.ClearHubTokenHandoff();
     public Task ValidateHubHealthAsync(CancellationToken ct)=>RequireHub().ValidateHealthAsync(ct);
     public Task<System.Text.Json.JsonDocument> ListHubDevicesAsync(CancellationToken ct)=>RequireHub().ListDevicesAsync(ct);
     public Task<System.Text.Json.JsonDocument> ListCloudRecordsAsync(long? before,int limit,CancellationToken ct)=>RequireHub().ListCloudRecordsAsync(before,limit,ct);

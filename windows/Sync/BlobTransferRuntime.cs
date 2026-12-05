@@ -130,7 +130,6 @@ public sealed class BlobTransferRuntime:IAsyncDisposable
             using var client=new HttpClient(SecureEndpoint.NoRedirectHandler()){BaseAddress=_hub.BaseUri,Timeout=Timeout.InfiniteTimeSpan};
             manifests=await DownloadChunksAsync(client,new HubRequestAuthenticator(_identity,transfer.SpaceId,_hub.Token),transfer,directory,2,ct);
         }
-        if(manifests is null&&transfer.ChunkCount==0)manifests=[];
         if(manifests is null)throw new IOException("blob_source_offline",lanFailure);
 
         ValidateManifest(manifests,transfer.ChunkCount);
@@ -413,7 +412,7 @@ public sealed class BlobTransferRuntime:IAsyncDisposable
 
     private static void ValidateManifest(IReadOnlyList<BlobChunkManifest> manifests,int expectedCount)
     {
-        if(manifests.Count!=expectedCount)throw new InvalidDataException("blob_manifest_count_mismatch");
+        if(expectedCount<1||manifests.Count!=expectedCount)throw new InvalidDataException("blob_manifest_count_mismatch");
         for(var index=0;index<manifests.Count;index++)if(manifests[index].Index!=index||manifests[index].Length<30||!IsLowerHex(manifests[index].Sha256,64))throw new InvalidDataException("invalid_blob_manifest");
     }
 

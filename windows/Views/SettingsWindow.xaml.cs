@@ -29,6 +29,7 @@ public partial class SettingsWindow : Window
         LoadSettings(settings);
         Loaded += async (_, _) =>
         {
+            await RefreshHubTokenHandoffAsync();
             await RefreshStorageAsync();
             await RefreshPairingPayloadAsync();
             RefreshNearby();
@@ -177,6 +178,22 @@ public partial class SettingsWindow : Window
         catch (Exception ex) { Error(ex.Message); }
     }
     private void CloudManager_Click(object sender, RoutedEventArgs e) => _app.ShowCloudStatus(this);
+    private async void CopyNewHubToken_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var handoff = await _app.ReadHubTokenHandoffAsync() ?? throw new InvalidOperationException("没有待交接的 Hub Token。");
+            await _app.CopyHubTokenAsync(handoff.Token);
+            HubTokenHandoffStatus.Text = $"第 {handoff.KeyEpoch} 轮的新 Hub Token 已复制。请更新 Hub 的 HUB_TOKEN 后，再点击完成交接。";
+        }
+        catch (Exception ex) { Error(ex.Message); }
+    }
+    private async void CompleteHubTokenHandoff_Click(object sender, RoutedEventArgs e)
+    {
+        if (MessageBox.Show(this, "请确认 Hub 的 HUB_TOKEN 已更新为新值。完成后只清除待交接提示，不会删除当前正在使用的 Token。", "完成 Hub Token 交接", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        try { _app.ClearHubTokenHandoff(); await RefreshHubTokenHandoffAsync(); }
+        catch (Exception ex) { Error(ex.Message); }
+    }
     private async void CopyPairing_Click(object sender, RoutedEventArgs e) { if (!await RefreshPairingPayloadAsync()) return; System.Windows.Clipboard.SetText(PairingPayload.Text); }
     private async void ShowQr_Click(object sender, RoutedEventArgs e)
     {
@@ -209,7 +226,7 @@ public partial class SettingsWindow : Window
     private async void RotateKey_Click(object sender, RoutedEventArgs e)
     {
         if (MessageBox.Show(this, "将通过 POST /lan/v2/key-rotate 向所有已配对局域网设备分发新密钥，然后原子切换本机密钥纪元。已启用 Hub 时，未填写新 Token 将自动生成强随机 Token，且需同步更新 Hub 配置。继续吗？", "轮换空间密钥", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
-        try { var epoch = await _app.RotateKeysAsync(EmptyToNull(HubToken.Password)); MessageBox.Show(this, $"密钥轮换完成，当前纪元：{epoch}。", "轮换完成"); await RefreshPairingPayloadAsync(); }
+        try { var epoch = await _app.RotateKeysAsync(EmptyToNull(HubToken.Password)); var handoff = await RefreshHubTokenHandoffAsync(); MessageBox.Show(this, $"密钥轮换完成，当前纪元：{epoch}。" + (handoff is null ? string.Empty : "\n\n新 Hub Token 已受 DPAPI 保护并显示为待交接，请复制后更新 Hub 配置。"), "轮换完成"); await RefreshPairingPayloadAsync(); }
         catch (Exception ex) { Error(ex.Message); }
     }
     private async void CheckUpdate_Click(object sender, RoutedEventArgs e)
@@ -261,6 +278,14 @@ public partial class SettingsWindow : Window
     {
         NearbyDevices.ItemsSource = _app.GetNearbyPeers().Select(peer => new NearbyPeerItem(peer)).ToArray();
         NearbyDevices.DisplayMemberPath = nameof(NearbyPeerItem.Display);
+    }
+
+    private async Task<HubTokenHandoff?> RefreshHubTokenHandoffAsync()
+    {
+        var handoff = await _app.ReadHubTokenHandoffAsync();
+        HubTokenHandoffPanel.Visibility = handoff is null ? Visibility.Collapsed : Visibility.Visible;
+        if (handoff is not null) HubTokenHandoffStatus.Text = $"第 {handoff.KeyEpoch} 轮的新 Token 仍待写入 Hub 配置。关闭应用或重启后此状态仍会保留。";
+        return handoff;
     }
 
     private static bool Checked(CheckBox box) => box.IsChecked == true;

@@ -45,6 +45,12 @@ public sealed class DpapiSecretVault
 
     public void PutDeviceSecret(string deviceId, string purpose, ReadOnlySpan<byte> secret) => Put(deviceId, 0, $"device_{purpose}", secret);
     public byte[]? TryGetDeviceSecret(string deviceId, string purpose) => TryGet(deviceId, 0, $"device_{purpose}");
+    public void DeleteDeviceSecret(string deviceId, string purpose)
+    {
+        var alias = Alias(deviceId, 0, $"device_{purpose}");
+        var path = PathFor(alias);
+        if (File.Exists(path)) File.Delete(path);
+    }
 
     private static string Alias(string scopeId, long epoch, string purpose)
     {

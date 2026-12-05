@@ -49,7 +49,7 @@ public sealed class LanBackfillClient : IAsyncDisposable
         while(!ct.IsCancellationRequested)
         {
             var path=$"/v2/events?after={cursor}&limit=100";using var request=new HttpRequestMessage(HttpMethod.Get,path);await authenticator.ApplyAsync(request,path,state.KeyEpoch,ct);using var response=await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ct);response.EnsureSuccessStatusCode();var page=await response.Content.ReadFromJsonAsync<BackfillPage>(cancellationToken:ct)??throw new InvalidDataException("invalid_backfill");if(page.ProtocolVersion!=2)throw new InvalidDataException("unsupported_protocol_version");
-            if(page.MinAvailableSeq>cursor+1){cursor=await _store.AdvanceLanRetentionBoundaryAsync(peer.DeviceId,page.MinAvailableSeq,ct);}
+            if(page.MinAvailableSeq>cursor){cursor=await _store.AdvanceLanRetentionBoundaryAsync(peer.DeviceId,page.MinAvailableSeq,ct);}
             foreach(var entry in page.Events.OrderBy(x=>x.HubSeq))
             {
                 if(entry.HubSeq<=cursor)continue;if(entry.HubSeq!=cursor+1||entry.Record.SenderSeq!=entry.HubSeq)throw new InvalidDataException("lan_sequence_gap");

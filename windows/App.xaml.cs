@@ -131,6 +131,9 @@ public partial class App : Application
     }
     public void ConfirmIncomingPair(string requestId,bool accepted)=>_pairing?.ConfirmLocally(requestId,accepted);
     public Task<long> RotateKeysAsync(string? newHubToken,CancellationToken ct=default)=>_runtime?.RotateAsync(newHubToken,ct)??throw new InvalidOperationException("同步引擎未初始化");
+    public Task<HubTokenHandoff?> ReadHubTokenHandoffAsync(CancellationToken ct=default)=>RequireRuntime().ReadHubTokenHandoffAsync(ct);
+    public void ClearHubTokenHandoff()=>RequireRuntime().ClearHubTokenHandoff();
+    public Task CopyHubTokenAsync(string token,CancellationToken ct=default)=>_capture?.WriteTextAsync(token,"hub-token-handoff",ct)??throw new InvalidOperationException("剪贴板服务尚未初始化");
     public async Task ConfigureHubAsync(Uri baseUri,string hubToken,CancellationToken ct=default)
     {
         var secure=SecureEndpoint.RequireHttps(baseUri,"hub_url");if(string.IsNullOrWhiteSpace(hubToken)||_database is null||_vault is null)throw new ArgumentException("hub_token_required",nameof(hubToken));var state=await _database.GetSyncStateAsync(ct);_vault.Put(state.SpaceId,state.KeyEpoch,"hub_token",Encoding.UTF8.GetBytes(hubToken));_settings=_settings with{HubUrl=secure.AbsoluteUri,HubEnabled=true};RuntimeSettingsStore.Save(DataRoot,_settings);await RequireRuntime().RebuildAsync(_settings,ct);

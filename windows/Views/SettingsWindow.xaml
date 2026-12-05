@@ -62,6 +62,13 @@
                 <WrapPanel><TextBlock Text="自动上传阈值 MB" VerticalAlignment="Center"/><TextBox x:Name="AutoUploadMb" Width="70" Margin="8,0,18,0"/><TextBlock Text="自动下载阈值 MB" VerticalAlignment="Center"/><TextBox x:Name="AutoDownloadMb" Width="70" Margin="8,0"/></WrapPanel>
                 <TextBlock Text="Hub HTTPS 地址" Margin="0,12,0,4"/><TextBox x:Name="HubUrl"/><TextBlock Text="Hub Token（仅写入 DPAPI，不保存在设置 JSON）" Margin="0,8,0,4"/><PasswordBox x:Name="HubToken" MinHeight="30" Padding="8,4"/>
                 <WrapPanel Margin="0,8"><Button Content="测试 Hub 连接" Click="TestHub_Click"/><Button Content="Hub 设备与云端记录" Margin="8,0" Click="CloudManager_Click"/></WrapPanel>
+                <Border x:Name="HubTokenHandoffPanel" Visibility="Collapsed" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,8,0,0">
+                    <StackPanel>
+                        <TextBlock Text="Hub Token 待交接" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="HubTokenHandoffStatus" Margin="0,5,0,8" TextWrapping="Wrap"/>
+                        <WrapPanel><Button Content="复制新 Hub Token" Click="CopyNewHubToken_Click"/><Button Content="我已更新 Hub 配置，完成交接" Margin="8,0,0,0" Click="CompleteHubTokenHandoff_Click"/></WrapPanel>
+                    </StackPanel>
+                </Border>
                 <Separator Margin="0,14"/>
                 <TextBlock Text="本机空间配对文本（可复制后在另一台设备导入；二维码视图使用同一载荷）"/><TextBox x:Name="PairingPayload" Height="85" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" Margin="0,5"/>
                 <WrapPanel><Button Content="复制配对文本" Click="CopyPairing_Click"/><Button Content="显示二维码" Margin="8,0" Click="ShowQr_Click"/></WrapPanel>
