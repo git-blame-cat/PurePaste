@@ -1,0 +1,85 @@
+<Window x:Class="PurePaste.Views.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="PurePaste 设置" Width="880" Height="680" MinWidth="760" MinHeight="560"
+        WindowStartupLocation="CenterScreen" ShowInTaskbar="True" Background="{DynamicResource ApplicationPageBackgroundThemeBrush}">
+    <Grid Margin="18">
+        <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <TabControl x:Name="Tabs">
+            <TabItem Header="通用"><ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="16">
+                <TextBlock Text="系统集成" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                <CheckBox x:Name="RunAtStartup" Content="开机时自动启动 PurePaste" Margin="0,5"/>
+                <CheckBox x:Name="RunAsAdmin" Content="始终以管理员权限运行（保存后可立即提权重启）" Margin="0,5"/>
+                <CheckBox x:Name="ShowTrayIcon" Content="显示系统托盘图标" Margin="0,5"/>
+                <CheckBox x:Name="ShowTaskbarIcon" Content="显示任务栏图标" Margin="0,5"/>
+                <TextBlock Text="窗口弹出位置" Margin="0,14,0,5"/><ComboBox x:Name="WindowPosition" Width="180" HorizontalAlignment="Left"><ComboBoxItem Content="跟随鼠标"/><ComboBoxItem Content="记住上次位置"/><ComboBoxItem Content="屏幕居中"/></ComboBox>
+                <CheckBox x:Name="FocusSearch" Content="打开窗口时自动聚焦搜索框" Margin="0,12,0,5"/><CheckBox x:Name="ClearSearch" Content="隐藏窗口时清空搜索关键词" Margin="0,5"/>
+                <StackPanel Orientation="Horizontal" Margin="0,20,0,0"><Button Content="重新打开首次引导" Click="RestartOnboarding_Click"/><Button Content="重置全部偏好设置" Margin="8,0,0,0" Click="ResetSettings_Click"/></StackPanel>
+            </StackPanel></ScrollViewer></TabItem>
+
+            <TabItem Header="快捷键"><StackPanel Margin="16">
+                <TextBlock Text="全局快捷键" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="190"/><ColumnDefinition Width="220"/></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <TextBlock Text="唤起剪贴板" VerticalAlignment="Center"/><TextBox x:Name="OpenShortcut" Grid.Column="1" ToolTip="格式示例：Alt+C"/>
+                    <TextBlock Grid.Row="1" Text="打开设置" VerticalAlignment="Center" Margin="0,10,0,0"/><TextBox x:Name="SettingsShortcut" Grid.Row="1" Grid.Column="1" Margin="0,10,0,0" ToolTip="格式示例：Alt+X"/>
+                </Grid>
+                <CheckBox x:Name="TakeOverWinV" Content="接管系统 Win+V" Margin="0,18,0,5"/>
+                <TextBlock Text="Alt 组合键由全局低级键盘钩子处理并抑制系统菜单栏激活。" Opacity=".65" TextWrapping="Wrap"/>
+            </StackPanel></TabItem>
+
+            <TabItem Header="剪贴板"><ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="16">
+                <TextBlock Text="采集类型与顺序" FontSize="18" FontWeight="SemiBold"/>
+                <WrapPanel Margin="0,10"><CheckBox x:Name="CaptureText" Content="纯文本" Margin="0,0,16,0"/><CheckBox x:Name="CaptureHtml" Content="HTML" Margin="0,0,16,0"/><CheckBox x:Name="CaptureRtf" Content="RTF" Margin="0,0,16,0"/><CheckBox x:Name="CaptureImage" Content="图片" Margin="0,0,16,0"/><CheckBox x:Name="CaptureFiles" Content="文件"/></WrapPanel>
+                <TextBlock Text="采集优先级（用逗号分隔，可排序：文件、图片、HTML、RTF、纯文本）"/><TextBox x:Name="CaptureOrder" Margin="0,5,0,10"/>
+                <WrapPanel><TextBlock Text="文本上限 MB（0 不限）" VerticalAlignment="Center"/><TextBox x:Name="TextLimitMb" Width="80" Margin="8,0,24,0"/><TextBlock Text="图片上限 MB（0 不限）" VerticalAlignment="Center"/><TextBox x:Name="ImageLimitMb" Width="80" Margin="8,0,0,0"/></WrapPanel>
+                <Separator Margin="0,16"/>
+                <CheckBox x:Name="IgnorePasswordManagers" Content="忽略密码管理器与系统敏感标记" Margin="0,4"/><CheckBox x:Name="CollectSecrets" Content="允许收录高置信敏感密钥" Margin="0,4"/><CheckBox x:Name="RedactSecrets" Content="敏感条目在列表与预览中脱敏" Margin="0,4"/><CheckBox x:Name="SyncSensitive" Content="允许敏感条目跨端同步（默认关闭）" Margin="0,4"/>
+                <TextBlock Text="忽略的来源应用（每行一个 exe 文件名或绝对路径）" Margin="0,12,0,5"/><TextBox x:Name="IgnoredApps" AcceptsReturn="True" Height="90" VerticalScrollBarVisibility="Auto"/>
+            </StackPanel></ScrollViewer></TabItem>
+
+            <TabItem Header="操作与显示"><ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="16">
+                <TextBlock Text="卡片交互" FontSize="18" FontWeight="SemiBold"/>
+                <WrapPanel Margin="0,10"><TextBlock Text="单/双击" VerticalAlignment="Center"/><ComboBox x:Name="ClickAction" Width="140" Margin="8,0,22,0"><ComboBoxItem Content="仅选中"/><ComboBoxItem Content="单击粘贴"/><ComboBoxItem Content="双击粘贴"/><ComboBoxItem Content="单击复制"/><ComboBoxItem Content="双击复制"/></ComboBox><TextBlock Text="中键" VerticalAlignment="Center"/><ComboBox x:Name="MiddleClick" Width="140" Margin="8,0,0,0"><ComboBoxItem Content="关闭"/><ComboBoxItem Content="粘贴"/><ComboBoxItem Content="纯文本粘贴"/><ComboBoxItem Content="复制"/><ComboBoxItem Content="纯文本复制"/></ComboBox></WrapPanel>
+                <WrapPanel><CheckBox x:Name="CopyPlain" Content="复制去除格式" Margin="0,4,18,4"/><CheckBox x:Name="CopyThenHide" Content="复制后隐藏窗口" Margin="0,4,18,4"/><CheckBox x:Name="PastePlain" Content="粘贴去除格式" Margin="0,4,18,4"/><CheckBox x:Name="PasteFilesAsPath" Content="文件默认粘贴为路径" Margin="0,4"/></WrapPanel>
+                <WrapPanel Margin="0,10"><CheckBox x:Name="HoverPreview" Content="悬停预览"/><TextBlock Text="延迟" Margin="14,0,5,0" VerticalAlignment="Center"/><ComboBox x:Name="HoverDelay" Width="100"><ComboBoxItem Content="300"/><ComboBoxItem Content="500"/><ComboBoxItem Content="1000"/></ComboBox><CheckBox x:Name="SpacePreview" Content="空格预览" Margin="18,0,0,0"/><CheckBox x:Name="OriginalPreview" Content="默认显示原文" Margin="18,0,0,0"/></WrapPanel>
+                <WrapPanel><CheckBox x:Name="AutoFavorite" Content="自动收藏" Margin="0,4,18,4"/><CheckBox x:Name="UpdateOnReuse" Content="复用时刷新时间与次数" Margin="0,4,18,4"/><CheckBox x:Name="AlwaysActions" Content="常驻显示卡片动作" Margin="0,4,18,4"/><CheckBox x:Name="CopySound" Content="复制音效" Margin="0,4"/></WrapPanel>
+                <TextBlock Text="12 个卡片动作顺序（每行一个；删除行即关闭该动作）" Margin="0,14,0,5"/><TextBox x:Name="CardActions" Height="145" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>
+                <WrapPanel Margin="0,12"><TextBlock Text="文件卡片显示条数" VerticalAlignment="Center"/><TextBox x:Name="FileItemLimit" Width="70" Margin="8,0,20,0"/><TextBlock Text="默认排序" VerticalAlignment="Center"/><ComboBox x:Name="DefaultSort" Width="130" Margin="8,0,0,0"><ComboBoxItem Content="最近使用"/><ComboBoxItem Content="创建时间"/><ComboBoxItem Content="使用次数"/></ComboBox></WrapPanel>
+                <Separator Margin="0,14"/><CheckBox x:Name="ConfirmDelete" Content="删除普通条目前确认" Margin="0,4"/><CheckBox x:Name="DeleteFavorites" Content="允许删除收藏条目" Margin="0,4"/><CheckBox x:Name="FavoriteScopeOnly" Content="仅在收藏范围允许删除收藏条目" Margin="18,4"/><CheckBox x:Name="DeletePinned" Content="允许删除置顶条目" Margin="0,4"/>
+            </StackPanel></ScrollViewer></TabItem>
+
+            <TabItem Header="存储"><ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="16">
+                <TextBlock Text="历史保留与本地空间" FontSize="18" FontWeight="SemiBold"/>
+                <WrapPanel Margin="0,10"><TextBlock Text="保留" VerticalAlignment="Center"/><TextBox x:Name="RetentionValue" Width="70" Margin="8,0"/><ComboBox x:Name="RetentionUnit" Width="100"><ComboBoxItem Content="小时"/><ComboBoxItem Content="天"/><ComboBoxItem Content="周"/><ComboBoxItem Content="月"/><ComboBoxItem Content="永久"/></ComboBox><TextBlock Text="最大条数（0 不限）" Margin="24,0,8,0" VerticalAlignment="Center"/><TextBox x:Name="MaxCount" Width="90"/></WrapPanel>
+                <WrapPanel><TextBlock Text="最大空间 MB（0 不限）" VerticalAlignment="Center"/><TextBox x:Name="QuotaMb" Width="90" Margin="8,0,18,0"/><TextBlock Text="触发 %" VerticalAlignment="Center"/><TextBox x:Name="TriggerPercent" Width="60" Margin="8,0,18,0"/><TextBlock Text="清理到 %" VerticalAlignment="Center"/><TextBox x:Name="TargetPercent" Width="60" Margin="8,0"/></WrapPanel>
+                <TextBlock x:Name="StorageDetails" Margin="0,18,0,10" TextWrapping="Wrap"/>
+                <WrapPanel><Button Content="刷新空间统计" Click="RefreshStorage_Click"/><Button Content="清理缩略图与图标缓存" Margin="8,0" Click="CleanCaches_Click"/><Button Content="打开数据目录" Click="OpenData_Click"/><Button Content="打开日志目录" Margin="8,0,0,0" Click="OpenLogs_Click"/></WrapPanel>
+            </StackPanel></ScrollViewer></TabItem>
+
+            <TabItem Header="同步"><ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="16">
+                <TextBlock Text="局域网 + Hub" FontSize="18" FontWeight="SemiBold"/>
+                <WrapPanel Margin="0,10"><CheckBox x:Name="LanEnabled" Content="启用局域网直连" Margin="0,0,18,0"/><CheckBox x:Name="HubEnabled" Content="启用 Go Hub" Margin="0,0,18,0"/><CheckBox x:Name="AutoWriteClipboard" Content="远端内容自动写入系统剪贴板"/></WrapPanel>
+                <WrapPanel><TextBlock Text="自动上传阈值 MB" VerticalAlignment="Center"/><TextBox x:Name="AutoUploadMb" Width="70" Margin="8,0,18,0"/><TextBlock Text="自动下载阈值 MB" VerticalAlignment="Center"/><TextBox x:Name="AutoDownloadMb" Width="70" Margin="8,0"/></WrapPanel>
+                <TextBlock Text="Hub HTTPS 地址" Margin="0,12,0,4"/><TextBox x:Name="HubUrl"/><TextBlock Text="Hub Token（仅写入 DPAPI，不保存在设置 JSON）" Margin="0,8,0,4"/><PasswordBox x:Name="HubToken" MinHeight="30" Padding="8,4"/>
+                <WrapPanel Margin="0,8"><Button Content="测试 Hub 连接" Click="TestHub_Click"/><Button Content="Hub 设备与云端记录" Margin="8,0" Click="CloudManager_Click"/></WrapPanel>
+                <Separator Margin="0,14"/>
+                <TextBlock Text="本机空间配对文本（可复制后在另一台设备导入；二维码视图使用同一载荷）"/><TextBox x:Name="PairingPayload" Height="85" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" Margin="0,5"/>
+                <WrapPanel><Button Content="复制配对文本" Click="CopyPairing_Click"/><Button Content="显示二维码" Margin="8,0" Click="ShowQr_Click"/></WrapPanel>
+                <TextBlock Text="导入配对文本或 purepaste:// 链接" Margin="0,12,0,4"/><TextBox x:Name="PairImport" Height="70" AcceptsReturn="True" TextWrapping="Wrap"/><Button Content="解析并发起 SAS 六码配对" HorizontalAlignment="Left" Margin="0,6,0,0" Click="PairImport_Click"/>
+                <TextBlock Text="附近设备" FontWeight="SemiBold" Margin="0,14,0,5"/><ListBox x:Name="NearbyDevices" Height="80"/>
+                <WrapPanel Margin="0,5,0,0"><Button Content="刷新附近设备" Click="RefreshNearby_Click"/><Button Content="配对选中设备" Margin="8,0,0,0" Click="PairNearby_Click"/></WrapPanel>
+                <WrapPanel Margin="0,14"><Button Content="管理已配对设备" Click="PeerManager_Click"/><Button Content="轮换空间密钥" Margin="8,0" Click="RotateKey_Click"/></WrapPanel>
+            </StackPanel></ScrollViewer></TabItem>
+
+            <TabItem Header="关于与更新"><StackPanel Margin="16">
+                <TextBlock Text="PurePaste" FontSize="26" FontWeight="SemiBold"/><TextBlock x:Name="VersionText" Margin="0,4,0,18" Opacity=".7"/>
+                <CheckBox x:Name="AutoCheckUpdates" Content="自动检查更新" Margin="0,4"/><WrapPanel><TextBlock Text="检查频率" VerticalAlignment="Center"/><ComboBox x:Name="UpdateFrequency" Width="110" Margin="8,0"><ComboBoxItem Content="每日"/><ComboBoxItem Content="每周"/><ComboBoxItem Content="每月"/></ComboBox><CheckBox x:Name="Prerelease" Content="接收测试版" VerticalAlignment="Center"/></WrapPanel>
+                <TextBlock Text="Windows v2 更新清单 HTTPS 地址" Margin="0,12,0,4"/><TextBox x:Name="ManifestUrl"/>
+                <Button Content="立即检查更新" HorizontalAlignment="Left" Margin="0,8" Click="CheckUpdate_Click"/><ProgressBar x:Name="UpdateProgress" Height="8" Minimum="0" Maximum="100" Visibility="Collapsed"/>
+                <TextBlock x:Name="UpdateStatus" TextWrapping="Wrap" Margin="0,8"/>
+                <Button Content="打开 GitHub 项目" HorizontalAlignment="Left" Margin="0,12,0,0" Click="OpenGitHub_Click"/>
+            </StackPanel></TabItem>
+        </TabControl>
+        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0"><Button Content="取消" MinWidth="88" IsCancel="True"/><Button Content="保存" MinWidth="88" Margin="8,0,0,0" IsDefault="True" Click="Save_Click"/></StackPanel>
+    </Grid>
+</Window>

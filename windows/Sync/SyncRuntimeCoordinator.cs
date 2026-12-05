@@ -32,6 +32,7 @@ public sealed class SyncRuntimeCoordinator : IAsyncDisposable
     private OutboxDispatcher? _outbox;
     private BlobTransferRuntime? _blobs;
     private SourceAppIconService? _icons;
+    public event Action<DiscoveredPeer>? PeerDiscovered;
 
     public SyncRuntimeCoordinator(string dataRoot,PurePasteDatabase database,SyncStore store,DpapiSecretVault vault,LocalIdentity identity,X509Certificate2 certificate,LanRouteGenerations routes,InboundPayloadMaterializer materializer,PairingService pairing,KeyRotationService rotation,BlobStore blobStore,DiskQuotaLeaseManager quota,Func<ItemPayload,Task> autoWrite,Func<string,string,Task> blobAutoWrite)
     {_dataRoot=dataRoot;_database=database;_store=store;_vault=vault;_identity=identity;_certificate=certificate;_routes=routes;_materializer=materializer;_pairing=pairing;_rotation=rotation;_blobStore=blobStore;_quota=quota;_autoWrite=autoWrite;_blobAutoWrite=blobAutoWrite;}
@@ -121,7 +122,9 @@ public sealed class SyncRuntimeCoordinator : IAsyncDisposable
 
     private void OnDiscovered(DiscoveredPeer peer,string spaceId,long generation)
     {
-        if(peer.SpaceId!=spaceId||Generation!=generation)return;
+        if(Generation!=generation)return;
+        PeerDiscovered?.Invoke(peer);
+        if(peer.SpaceId!=spaceId)return;
         _=Task.Run(async()=>
         {
             try
@@ -136,7 +139,7 @@ public sealed class SyncRuntimeCoordinator : IAsyncDisposable
 
     private HubConfiguration? CreateHub(SyncState state)
     {
-        var token=_vault.TryGet(state.SpaceId,state.KeyEpoch,"hub_token");if(token is null||!Uri.TryCreate(_settings.HubUrl,UriKind.Absolute,out var uri)||!string.Equals(uri.Scheme,Uri.UriSchemeHttps,StringComparison.OrdinalIgnoreCase))return null;return new HubConfiguration(uri,Encoding.UTF8.GetString(token));
+        if(!_settings.HubEnabled)return null;var token=_vault.TryGet(state.SpaceId,state.KeyEpoch,"hub_token");if(token is null||!Uri.TryCreate(_settings.HubUrl,UriKind.Absolute,out var uri)||!string.Equals(uri.Scheme,Uri.UriSchemeHttps,StringComparison.OrdinalIgnoreCase))return null;return new HubConfiguration(uri,Encoding.UTF8.GetString(token));
     }
     private HubClient RequireHub()=>_hub??throw new InvalidOperationException("hub_not_configured");
 

@@ -9,8 +9,8 @@ namespace PurePaste.Sync;
 
 public sealed record PairTarget
 {
-    public Uri BaseUri{get;}public string DeviceId{get;}public string TlsSpkiSha256{get;}
-    public PairTarget(Uri baseUri,string deviceId,string tlsSpkiSha256){BaseUri=SecureEndpoint.RequireHttps(baseUri,nameof(baseUri));if(deviceId.Length!=36||deviceId[14]!='4'||!Guid.TryParseExact(deviceId,"D",out _))throw new ArgumentException("invalid_device_id",nameof(deviceId));DeviceCertificateStore.RequirePin(tlsSpkiSha256,nameof(tlsSpkiSha256));DeviceId=deviceId;TlsSpkiSha256=tlsSpkiSha256;}
+    public Uri BaseUri{get;}public string DeviceId{get;}public string TlsSpkiSha256{get;}public string? RequestId{get;}
+    public PairTarget(Uri baseUri,string deviceId,string tlsSpkiSha256,string? requestId=null){BaseUri=SecureEndpoint.RequireHttps(baseUri,nameof(baseUri));if(deviceId.Length!=36||deviceId[14]!='4'||!Guid.TryParseExact(deviceId,"D",out _))throw new ArgumentException("invalid_device_id",nameof(deviceId));if(requestId is not null&&(!Guid.TryParseExact(requestId,"D",out var parsedRequest)||parsedRequest.Version!=4))throw new ArgumentException("invalid_request_id",nameof(requestId));DeviceCertificateStore.RequirePin(tlsSpkiSha256,nameof(tlsSpkiSha256));DeviceId=deviceId;TlsSpkiSha256=tlsSpkiSha256;RequestId=requestId;}
 }
 public sealed record PairingOutcome(string SpaceId,string SpaceName,long KeyEpoch,string PeerDeviceId,string PeerName,string? HubUrl);
 
@@ -24,7 +24,7 @@ public sealed class PairingClient
 
     public async Task<PairingOutcome> PairAsync(PairTarget target,Func<string,CancellationToken,Task<bool>> confirmSas,bool replaceExistingSpace,Func<CancellationToken,Task>? beforeSwitch=null,Func<PairingOutcome,CancellationToken,Task>? afterSwitch=null,CancellationToken ct=default)
     {
-        var requestId=Guid.NewGuid().ToString("D");using var ephemeral=ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);var nonce=RandomNumberGenerator.GetBytes(32);var publicKey=SyncCrypto.Base64Url(PairingCrypto.PublicSec1(ephemeral));var nonceText=SyncCrypto.Base64Url(nonce);var localPin=DeviceCertificateStore.SpkiPin(_certificate);var applicantBinding=PairingCrypto.Binding("applicant",requestId,_identity.DeviceId,publicKey,nonceText,localPin);var commitment=SyncCrypto.Base64Url(PairingCrypto.Commitment(applicantBinding));
+        var requestId=target.RequestId??Guid.NewGuid().ToString("D");using var ephemeral=ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);var nonce=RandomNumberGenerator.GetBytes(32);var publicKey=SyncCrypto.Base64Url(PairingCrypto.PublicSec1(ephemeral));var nonceText=SyncCrypto.Base64Url(nonce);var localPin=DeviceCertificateStore.SpkiPin(_certificate);var applicantBinding=PairingCrypto.Binding("applicant",requestId,_identity.DeviceId,publicKey,nonceText,localPin);var commitment=SyncCrypto.Base64Url(PairingCrypto.Commitment(applicantBinding));
         using var client=CreateClient(target.BaseUri,target.TlsSpkiSha256);
         var request=new PairRequest(2,requestId,_identity.DeviceId,_identity.DeviceName,"windows",typeof(PairingClient).Assembly.GetName().Version?.ToString()??"2.0.0",publicKey,commitment,localPin,replaceExistingSpace);
         using var initial=await SendAsync(client,"/lan/v2/pair/request",request,ct);var first=initial.RootElement;var responsePin=first.GetProperty("tls_spki_sha256").GetString()??"";if(first.GetProperty("protocol_version").GetInt32()!=2||first.GetProperty("device_id").GetString()!=target.DeviceId||!DeviceCertificateStore.FixedPinText(responsePin,target.TlsSpkiSha256))throw new InvalidDataException("pair_target_mismatch");

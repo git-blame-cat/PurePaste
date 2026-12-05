@@ -8,7 +8,16 @@ public sealed record ClipboardPolicy(
     bool MaskSensitiveItems = true,
     bool SyncSensitiveItems = false,
     bool DeleteFavoriteItems = false,
-    bool DeleteFavoriteItemsOnlyInFavoriteGroup = true);
+    bool DeleteFavoriteItemsOnlyInFavoriteGroup = true,
+    bool CaptureText = true,
+    bool CaptureHtml = true,
+    bool CaptureRtf = true,
+    bool CaptureImage = true,
+    bool CaptureFiles = true,
+    int TextLimitMb = 4,
+    int ImageLimitMb = 100,
+    IReadOnlyList<string>? CaptureOrder = null,
+    IReadOnlyList<string>? IgnoredApplications = null);
 
 public static partial class SensitiveContentClassifier
 {
