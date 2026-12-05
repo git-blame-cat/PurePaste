@@ -412,16 +412,18 @@ class SyncRepository(
                 (payload.changes.groupId as? SparseField.Value)?.let { require(ProtocolValidation.uuidV4or7(it.value)) }
                 (payload.changes.note as? SparseField.Value)?.let { require(it.value.toByteArray().size <= 512 * 1024) }
                 val local = clipboardDao.get(record.syncKey) ?: throw ProtocolFailure("item_not_found")
-                val candidate = local.copy(
-                    groupId = payload.changes.groupId.applyNullable(local.groupId),
-                    isFavorite = payload.changes.isFavorite.applyRequired(local.isFavorite),
-                    isPinned = payload.changes.isPinned.applyRequired(local.isPinned),
-                    isSensitive = payload.changes.isSensitive.applyRequired(local.isSensitive),
-                    note = payload.changes.note.applyNullable(local.note),
-                    updatedByDeviceId = payload.updatedByDeviceId,
-                    metaUpdatedAt = payload.metaUpdatedAt,
-                )
-                changed = metadataRemoteWins(local, candidate); if (changed) clipboardDao.upsert(candidate)
+                if (!payload.changes.isEmpty()) {
+                    val candidate = local.copy(
+                        groupId = payload.changes.groupId.applyNullable(local.groupId),
+                        isFavorite = payload.changes.isFavorite.applyRequired(local.isFavorite),
+                        isPinned = payload.changes.isPinned.applyRequired(local.isPinned),
+                        isSensitive = payload.changes.isSensitive.applyRequired(local.isSensitive),
+                        note = payload.changes.note.applyNullable(local.note),
+                        updatedByDeviceId = payload.updatedByDeviceId,
+                        metaUpdatedAt = payload.metaUpdatedAt,
+                    )
+                    changed = metadataRemoteWins(local, candidate); if (changed) clipboardDao.upsert(candidate)
+                }
             }
             is DeleteItemPayload -> {
                 require(payload.deletedAt == payload.metaUpdatedAt); ProtocolTime.requireValid(payload.deletedAt)
@@ -436,6 +438,19 @@ class SyncRepository(
                 require(payload.deletedAt == null || payload.deletedAt == remote.deletedAt)
                 val candidate = remote.copy(deletedAt = payload.deletedAt)
                 changed = local == null || candidate.updatedAt > local.updatedAt || (candidate.updatedAt == local.updatedAt && candidate.deletedAt != null && local.deletedAt == null)
+                if (changed) clipboardDao.upsertGroup(candidate)
+            }
+            is LegacyDeleteGroupPayload -> {
+                require(payload.groupId == record.syncKey && payload.updatedByDeviceId == record.senderDeviceId)
+                require(payload.updatedAt == payload.deletedAt)
+                val local = clipboardDao.group(record.syncKey)
+                val candidate = local?.copy(updatedAt = payload.updatedAt, deletedAt = payload.deletedAt)
+                    ?: ClipboardGroupEntity(
+                        record.syncKey, "已删除分组", "标签", true, 0,
+                        payload.deletedAt, payload.updatedAt, payload.deletedAt,
+                    )
+                changed = local == null || candidate.updatedAt > local.updatedAt ||
+                    (candidate.updatedAt == local.updatedAt && local.deletedAt == null)
                 if (changed) clipboardDao.upsertGroup(candidate)
             }
         }

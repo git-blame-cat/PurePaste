@@ -81,7 +81,14 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         ?: UUID.randomUUID().toString().also { preferences.edit().putString("device_id", it).apply() }
     private val deviceName = android.os.Build.MODEL.take(80)
     val database = PurePasteDatabase.get(context)
-    val clipboardRepository = ClipboardRepository(database, context.filesDir, File(context.cacheDir, "thumbnails"))
+    private val blobCiphertextRoot = File(context.noBackupFilesDir, "lan-blobs")
+    private val blobStore = LanBlobStore(blobCiphertextRoot)
+    val clipboardRepository = ClipboardRepository(
+        database,
+        context.filesDir,
+        File(context.cacheDir, "thumbnails"),
+        blobStore::removeBlob,
+    )
     private val policyStore = ClipboardPolicyStore(context)
     private val loopGuard = ClipboardLoopGuard()
     private val secrets = KeystoreSecretStore(context)
@@ -103,18 +110,18 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private val hubBackfillSafeSequences = java.util.TreeSet<Long>()
     private var hubConsumerJob: Job? = null
     private var hubBackfillJob: Job? = null
+    private var hubBackfillRetryJob: Job? = null
+    private var hubBackfillRetryAttempts = 0
     private var hubAckRetryJob: Job? = null
     private val thumbnailStore = ThumbnailStore(context.contentResolver, File(context.cacheDir, "thumbnails"), database.clipboardDao())
-    private val blobCiphertextRoot = File(context.noBackupFilesDir, "lan-blobs")
     private val blobEngine = BlobTransferEngine(
         database,
-        blobCiphertextRoot,
+        blobStore,
         File(context.noBackupFilesDir, "blob-upload-ciphertext"),
     )
     private val blobHttp = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).writeTimeout(30, TimeUnit.SECONDS).build()
     private val pinnedLan = PinnedLanClient(tlsIdentity)
-    private val blobStore = LanBlobStore(blobCiphertextRoot)
     private val iconDirectory = File(context.noBackupFilesDir, "app-icons-encrypted").apply { mkdirs() }
     private val appIcons = AppIconClient()
     private lateinit var lanAuthenticator: LanRequestAuthenticator
@@ -147,7 +154,9 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     val clipboard = ClipboardCaptureController(context, scope, deviceId, policyStore::load, loopGuard, quotaLeases) { captured ->
         persistCapture(captured)
     }
-    private val inbound = InboundProcessor(syncRepository, clipboard, policyStore::load, deviceId)
+    private val inbound = InboundProcessor(syncRepository, clipboard, policyStore::load, deviceId) { blobId ->
+        withContext(Dispatchers.IO) { blobStore.removeBlob(blobId) }
+    }
 
     init {
         hub = HubClient(
@@ -252,7 +261,9 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         blobDispatcher.stop()
         iconDispatcher.stop()
         hub.stop()
-        hubBackfillJob?.cancel()
+        hubBackfillJob?.cancel(); hubBackfillJob = null
+        hubBackfillRetryJob?.cancel(); hubBackfillRetryJob = null
+        hubBackfillRetryAttempts = 0
         hubAckRetryJob?.cancel(); hubAckRetryJob = null
         hubConsumerJob?.cancel()
         hubConsumerJob = null
@@ -472,8 +483,12 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     }
 
     suspend fun deleteItem(item: ClipboardListItem, isFavoriteGroup: Boolean): Boolean {
+        val blobId = clipboardRepository.item(item.id)?.blobId
         val deleted = syncRepository.deleteItem(item, policyStore.load().deletePolicy, isFavoriteGroup)
-        if (deleted) scheduler.wake()
+        if (deleted) {
+            blobId?.let { withContext(Dispatchers.IO) { blobStore.removeBlob(it) } }
+            scheduler.wake()
+        }
         return deleted
     }
 
@@ -790,18 +805,43 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             hubBackfillFollowUp.set(true)
             return
         }
+        hubBackfillRetryJob?.cancel()
+        hubBackfillRetryJob = null
         hubBackfillJob = scope.launch {
+            var completed = false
             try {
                 var cursor = after
                 while (true) {
-                    val page = runCatching { hub.backfill(cursor) }.getOrNull() ?: return@launch
+                    val page = hub.backfill(cursor)
                     hubInputs.send(HubInput.BackfillPage(page))
-                    if (!page.hasMore || page.nextSeq <= cursor) return@launch
+                    if (!page.hasMore) {
+                        completed = true
+                        break
+                    }
+                    require(page.nextSeq > cursor) { "invalid_backfill_cursor" }
                     cursor = page.nextSeq
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                scheduleHubBackfillRetry()
             } finally {
+                hubBackfillJob = null
+                if (completed) hubBackfillRetryAttempts = 0
                 if (hubBackfillFollowUp.getAndSet(false)) hubInputs.send(HubInput.ResumeRequired)
             }
+        }
+    }
+
+    private fun scheduleHubBackfillRetry() {
+        if (hubBackfillRetryJob?.isActive == true) return
+        val schedule = longArrayOf(2, 5, 15, 30)
+        val delaySeconds = schedule[minOf(hubBackfillRetryAttempts, schedule.lastIndex)]
+        hubBackfillRetryAttempts = (hubBackfillRetryAttempts + 1).coerceAtMost(schedule.size)
+        hubBackfillRetryJob = scope.launch {
+            delay(delaySeconds * 1_000L)
+            hubBackfillRetryJob = null
+            hubInputs.send(HubInput.ResumeRequired)
         }
     }
 

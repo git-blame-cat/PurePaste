@@ -12,6 +12,7 @@ class InboundProcessor(
     private val clipboard: ClipboardCaptureController,
     private val policy: () -> ClipboardPolicy,
     private val localDeviceId: String,
+    private val ciphertextCleanup: suspend (String) -> Unit = {},
 ) {
     suspend fun commit(record: EventRecord, route: String, hubSeq: Long? = null, authenticatedPeer: AuthenticatedPeer? = null): CommittedInbound {
         val committed = repository.acceptInbound(record, authenticatedPeer)
@@ -34,6 +35,10 @@ class InboundProcessor(
     }
 
     suspend fun afterAckFlushed(value: CommittedInbound) {
+        if (value.commit.operation == OperationType.DELETE_ITEM) {
+            repository.item(value.commit.record.syncKey)?.blobId?.let { ciphertextCleanup(it) }
+            return
+        }
         val item = value.commit.item ?: return
         if (!value.commit.contentChanged || item.deletedAt != null || !policy().autoWriteClipboard) return
         when (item.kind) {
@@ -43,8 +48,12 @@ class InboundProcessor(
     }
 
     suspend fun afterPersistedAck(syncKey: String, contentChanged: Boolean) {
+        val item = repository.item(syncKey) ?: return
+        if (item.deletedAt != null) {
+            item.blobId?.let { ciphertextCleanup(it) }
+            return
+        }
         if (!contentChanged || !policy().autoWriteClipboard) return
-        val item = repository.item(syncKey)?.takeIf { it.deletedAt == null } ?: return
         when (item.kind) {
             "text" -> clipboard.writeText(item, LoopOrigin.SYNC)
             "image" -> clipboard.writeImage(item, LoopOrigin.SYNC)

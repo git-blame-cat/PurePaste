@@ -10,13 +10,112 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 class LanBlobStore(private val root: File, private val maxBytes: Long = 20L * 1024 * 1024 * 1024) {
-    init { root.mkdirs() }
+    private val activeDirectories = mutableMapOf<String, Int>()
+    private var cachedBytes = 0L
+
+    init {
+        root.mkdirs()
+        cachedBytes = calculateUsedBytes()
+    }
+
+    @Synchronized fun retain(spaceId: String, keyEpoch: Long, blobId: String): File {
+        val directory = blobDirectory(spaceId, keyEpoch, blobId)
+        val key = directory.canonicalPath
+        activeDirectories[key] = (activeDirectories[key] ?: 0) + 1
+        touch(directory)
+        return directory
+    }
+
+    @Synchronized fun release(directory: File) {
+        val key = directory.canonicalPath
+        val count = activeDirectories[key] ?: return
+        if (count == 1) activeDirectories.remove(key) else activeDirectories[key] = count - 1
+    }
+
+    @Synchronized fun touch(directory: File) {
+        if (directory.isDirectory) directory.setLastModified(System.currentTimeMillis())
+    }
+
+    @Synchronized fun clear(directory: File) {
+        require(directory.canonicalFile.toPath().startsWith(root.canonicalFile.toPath()))
+        deleteManaged(directory)
+    }
+
+    @Synchronized fun write(directory: File, target: File, bytes: ByteArray) {
+        val canonicalDirectory = directory.canonicalFile
+        val canonicalTarget = target.canonicalFile
+        require(canonicalDirectory.toPath().startsWith(root.canonicalFile.toPath()))
+        require(canonicalTarget.toPath().startsWith(canonicalDirectory.toPath()))
+        val oldBytes = target.takeIf(File::isFile)?.length() ?: 0L
+        makeRoom((bytes.size.toLong() - oldBytes).coerceAtLeast(0L), setOf(canonicalDirectory.path))
+        atomicWrite(target, bytes)
+        cachedBytes = Math.addExact(Math.subtractExact(cachedBytes, oldBytes), target.length())
+        touch(directory)
+        makeRoom(0L, setOf(canonicalDirectory.path))
+    }
+
+    @Synchronized fun migrateLegacy(
+        source: File,
+        spaceId: String,
+        keyEpoch: Long,
+        blobId: String,
+        normalizedManifest: ByteArray,
+        validate: (File) -> Unit,
+    ) {
+        val sourceCanonical = source.canonicalFile
+        require(sourceCanonical.isDirectory && !sourceCanonical.toPath().startsWith(root.canonicalFile.toPath()))
+        val target = blobDirectory(spaceId, keyEpoch, blobId)
+        if (target.isDirectory && runCatching { validate(target) }.isSuccess) {
+            touch(target)
+            source.deleteRecursively()
+            return
+        }
+        val sourceBytes = directorySize(source)
+        val sourceManifestBytes = File(source, "manifest.json").length()
+        val targetBytes = Math.addExact(Math.subtractExact(sourceBytes, sourceManifestBytes), normalizedManifest.size.toLong())
+        val targetParent = requireNotNull(target.parentFile).apply { mkdirs() }
+        val staging = File(targetParent, ".$blobId.${System.nanoTime()}.migrate")
+        makeRoom(targetBytes, setOf(staging.canonicalPath))
+        try {
+            require(source.copyRecursively(staging, overwrite = false)) { "blob_legacy_copy_failed" }
+            atomicWrite(File(staging, "manifest.json"), normalizedManifest)
+            validate(staging)
+            if (target.exists()) {
+                require(target.canonicalPath !in activeDirectories) { "blob_cache_active" }
+                deleteManaged(target)
+            }
+            try {
+                Files.move(staging.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(staging.toPath(), target.toPath())
+            }
+            validate(target)
+            cachedBytes = Math.addExact(cachedBytes, directorySize(target))
+            touch(target)
+            makeRoom(0L, setOf(target.canonicalPath))
+            source.deleteRecursively()
+        } catch (error: Throwable) {
+            cachedBytes = calculateUsedBytes()
+            throw error
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
+
+    @Synchronized fun removeBlob(blobId: String) {
+        require(ProtocolValidation.lowerHex(blobId, 32))
+        cacheDirectories().filter { it.name == blobId && it.canonicalPath !in activeDirectories }.forEach(::deleteManaged)
+    }
+
+    @Synchronized fun enforceQuota() {
+        makeRoom(0L, emptySet())
+    }
 
     @Synchronized fun handle(request: LanHttpRequest, peer: AuthenticatedPeer): LanHttpResponse? {
         val match = Regex("^/v2/blobs/([0-9a-f]{64})(?:/chunks/([0-9]+)|/complete)?$").matchEntire(request.path) ?: return null
         val blobId = match.groupValues[1]
         val index = match.groupValues[2].toIntOrNull()
-        val directory = blobDirectory(peer, blobId)
+        val directory = blobDirectory(peer.spaceId, peer.keyEpoch, blobId)
         val manifestFile = File(directory, "manifest.json")
         return when {
             request.method == "HEAD" && index == null && !request.path.endsWith("/complete") -> head(directory, manifestFile, peer)
@@ -31,6 +130,7 @@ class LanBlobStore(private val root: File, private val maxBytes: Long = 20L * 10
         if (manifestFile.isFile) {
             val bytes = manifestFile.readBytes()
             val manifest = readManifest(bytes, peer)
+            touch(directory)
             return LanHttpResponse(200, headers = mapOf(
                 "X-Key-Epoch" to peer.keyEpoch.toString(),
                 "X-Chunk-Count" to manifest.getInt("chunk_count").toString(),
@@ -39,6 +139,7 @@ class LanBlobStore(private val root: File, private val maxBytes: Long = 20L * 10
             ))
         }
         val staging = readStaging(directory, peer) ?: return ProtocolValidator.error(404, "blob_not_found")
+        touch(directory)
         val count = staging.getInt("chunk_count")
         val verified = (0 until count).filterTo(mutableSetOf()) { index ->
             val metadataFile = File(directory, "$index.verified.json")
@@ -78,13 +179,12 @@ class LanBlobStore(private val root: File, private val maxBytes: Long = 20L * 10
         val metadata = verifiedMetadata(index, expectedLength, expectedHash)
         if (target.isFile) {
             return if (target.length() == expectedLength.toLong() && sha256File(target) == expectedHash) {
-                atomicWrite(File(directory, "$index.verified.json"), metadata)
+                write(directory, File(directory, "$index.verified.json"), metadata)
                 LanHttpResponse(204)
             } else ProtocolValidator.error(409, "chunk_conflict")
         }
-        require(usedBytes() + request.body.size <= maxBytes) { "quota_exceeded" }
-        atomicWrite(target, request.body)
-        atomicWrite(File(directory, "$index.verified.json"), metadata)
+        write(directory, target, request.body)
+        write(directory, File(directory, "$index.verified.json"), metadata)
         return LanHttpResponse(201)
     }
 
@@ -100,6 +200,7 @@ class LanBlobStore(private val root: File, private val maxBytes: Long = 20L * 10
         if (!target.isFile || target.length() != length.toLong() || sha256File(target) != hash) {
             return ProtocolValidator.error(404, "chunk_not_found")
         }
+        touch(directory)
         return LanHttpResponse(200, target.readBytes(), "application/octet-stream", mapOf(
             "X-Chunk-Length" to length.toString(),
             "X-Chunk-Sha256" to hash,
@@ -133,7 +234,7 @@ class LanBlobStore(private val root: File, private val maxBytes: Long = 20L * 10
             return if (sameManifest(existing, incoming)) LanHttpResponse(200, manifestFile.readBytes())
             else ProtocolValidator.error(409, "blob_frozen")
         }
-        atomicWrite(manifestFile, normalized)
+        write(directory, manifestFile, normalized)
         return LanHttpResponse(200, normalized)
     }
 
@@ -171,7 +272,7 @@ class LanBlobStore(private val root: File, private val maxBytes: Long = 20L * 10
         if (target.isFile) {
             val existing = readStaging(directory, peer) ?: throw ProtocolFailure("blob_staging_conflict")
             require(existing.getInt("chunk_count") == count) { "blob_staging_conflict" }
-        } else atomicWrite(target, expected)
+        } else write(directory, target, expected)
     }
 
     private fun readStaging(directory: File, peer: AuthenticatedPeer): JSONObject? {
@@ -197,8 +298,11 @@ class LanBlobStore(private val root: File, private val maxBytes: Long = 20L * 10
         }
     }
 
-    private fun blobDirectory(peer: AuthenticatedPeer, blobId: String): File =
-        File(root, "${peer.spaceId}/${peer.keyEpoch}/$blobId")
+    private fun blobDirectory(spaceId: String, keyEpoch: Long, blobId: String): File {
+        require(ProtocolValidation.uuidV4or7(spaceId) && keyEpoch in 1..Int.MAX_VALUE)
+        require(ProtocolValidation.lowerHex(blobId, 32))
+        return File(root, "$spaceId/$keyEpoch/$blobId")
+    }
 
     private fun verifiedMetadata(index: Int, length: Int, hash: String): ByteArray = JSONObject()
         .put("index", index).put("length", length).put("sha256", hash).toString().toByteArray()
@@ -238,7 +342,47 @@ class LanBlobStore(private val root: File, private val maxBytes: Long = 20L * 10
         return ProtocolCrypto.hex(digest.digest())
     }
 
-    private fun usedBytes(): Long = Files.walk(root.toPath()).use { paths ->
+    private fun calculateUsedBytes(): Long = Files.walk(root.toPath()).use { paths ->
         paths.filter(Files::isRegularFile).mapToLong(Files::size).sum()
     }
+
+    private fun makeRoom(additionalBytes: Long, protected: Set<String>) {
+        require(additionalBytes in 0..maxBytes) { "quota_exceeded" }
+        if (cachedBytes <= maxBytes - additionalBytes) return
+        val allProtected = activeDirectories.keys + protected
+        val candidates = cacheDirectories()
+            .filter { it.canonicalPath !in allProtected }
+            .sortedWith(compareByDescending<File> {
+                File(it, "manifest.json").isFile || File(it, "complete.json").isFile
+            }.thenBy(File::lastModified))
+        for (candidate in candidates) {
+            deleteManaged(candidate)
+            if (cachedBytes <= maxBytes - additionalBytes) return
+        }
+        require(cachedBytes <= maxBytes - additionalBytes) { "quota_exceeded" }
+    }
+
+    private fun cacheDirectories(): List<File> = root.walkTopDown().maxDepth(4)
+        .filter { directory ->
+            if (!directory.isDirectory || directory == root) return@filter false
+            val children = directory.listFiles().orEmpty()
+            children.any(File::isFile) && children.none(File::isDirectory)
+        }
+        .toList()
+
+    private fun deleteManaged(directory: File) {
+        if (!directory.exists()) return
+        val before = directorySize(directory)
+        directory.deleteRecursively()
+        val after = directorySize(directory)
+        cachedBytes = (cachedBytes - (before - after)).coerceAtLeast(0L)
+        var parent = directory.parentFile
+        while (parent != null && parent != root && parent.listFiles().orEmpty().isEmpty()) {
+            if (!parent.delete()) break
+            parent = parent.parentFile
+        }
+    }
+
+    private fun directorySize(directory: File): Long = if (!directory.exists()) 0L else
+        directory.walkTopDown().filter(File::isFile).sumOf(File::length)
 }
