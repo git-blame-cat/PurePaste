@@ -1,16 +1,20 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.27-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
+ARG TARGETOS
+ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/purepaste-hub ./cmd/hub
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
+    go build -trimpath -ldflags="-s -w" -o /out/purepaste-hub ./cmd/hub \
+    && mkdir -p /out/data
 
 FROM alpine:3.21
-RUN adduser -D -H -u 10001 purepaste && mkdir -p /data && chown purepaste:purepaste /data
 WORKDIR /app
 COPY --from=builder /out/purepaste-hub /usr/local/bin/purepaste-hub
-USER purepaste
+COPY --from=builder --chown=10001:10001 /out/data /data
+USER 10001:10001
 VOLUME ["/data"]
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/purepaste-hub"]
