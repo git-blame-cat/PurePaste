@@ -1,8 +1,11 @@
 import CoreGraphics
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
+import IOKit
 import Security
+import SwiftASN1
 import X509
 import libzstd
 
@@ -10,11 +13,9 @@ public struct DerivedKeys: Sendable {
     public let encKey: SymmetricKey
     public let lanAuthKey: SymmetricKey
     public let blobIdKey: SymmetricKey
+    public let itemKeySecret: SymmetricKey
     public let spaceId: String
     public let keyEpoch: Int
-
-    /// 3C 完成 LAN 协议迁移前保留的源码兼容别名；值就是权威 space_id。
-    public var lanSpaceId: String { spaceId }
 }
 
 public struct ImageFingerprint256: Sendable, Hashable {
@@ -37,7 +38,7 @@ public struct PairingReveal: Sendable {
 
     public var binding: String {
         [
-            "2", role.rawValue, requestId, deviceId,
+            "3", role.rawValue, requestId, deviceId,
             SyncCrypto.base64UrlEncode(publicKey),
             SyncCrypto.base64UrlEncode(nonce),
             SyncCrypto.base64UrlEncode(tlsSpkiSHA256)
@@ -57,9 +58,14 @@ public struct PairingSessionKeys: Sendable {
     public let sasCode: String
 }
 
-public struct DeviceIdentity {
-    public let privateKey: SecKey
-    public let certificate: SecCertificate
+public struct DeviceIdentity: Sendable {
+    public let privateKeyDER: Data
+    public let certificateDER: Data
+    public let spkiSHA256: Data
+
+    public var spkiPin: String {
+        SyncCrypto.base64UrlEncode(spkiSHA256)
+    }
 }
 
 public enum SyncCryptoError: Error {
@@ -70,18 +76,73 @@ public enum SyncCryptoError: Error {
     case invalidPairingMaterial
     case invalidZstdFrame
     case zstdFailure(String)
-    case keychainError(OSStatus)
+    case secretStorageFailure(String)
 }
 
-/// Protocol Suite v2 的密码学原语。协议版本、crypto_profile 与 envelope_version 彼此独立。
+/// Protocol Suite v3 密码学原语与本机硬件绑定 AES-256-GCM 密文库（vault.enc）。
 public enum SyncCrypto {
-    private static let keychainService = "com.purepaste.app"
+    public static let syncKeyNamespace = "6f8c2a1d-9b4e-4c7a-8d3f-2e5b1a9c0d4e"
     private static let envelopeVersion: UInt8 = 0x01
     private static let compressionFlag: UInt8 = 0x01
+    private static let legacyKeychainService = "com.purepaste.app.secrets"
+    private static let vaultMagic = Data("PPV1".utf8)
 
     public static func generateGroupKey() -> Data {
         randomData(count: 32)
     }
+
+    // MARK: - 确定性 content_hash 与 UUIDv5 sync_key
+
+    public static func textContentHash(_ plainText: String) -> String {
+        sha256Hex(Data("text:\(plainText)".utf8))
+    }
+
+    public static func textSyncKey(contentHash: String) -> String {
+        uuidV5(namespace: syncKeyNamespace, name: "text:\(contentHash.lowercased())")
+    }
+
+    public static func textSyncKey(plainText: String) -> String {
+        textSyncKey(contentHash: textContentHash(plainText))
+    }
+
+    public static func imageSyncKey(contentHash: String) -> String {
+        uuidV5(namespace: syncKeyNamespace, name: "image:\(contentHash.lowercased())")
+    }
+
+    public static func filesTreeContentHash(entries: [(isDir: Bool, relPath: String, fileSHA256: String)]) -> String {
+        let sorted = entries.sorted { lhs, rhs in
+            lhs.relPath.utf8.lexicographicallyPrecedes(rhs.relPath.utf8)
+        }
+        var canonical = "files-tree-v3\n"
+        for entry in sorted {
+            let kindFlag = entry.isDir ? "D" : "F"
+            let hashPart = entry.isDir ? "" : entry.fileSHA256.lowercased()
+            canonical.append("\(kindFlag)\t\(entry.relPath)\t\(hashPart)\n")
+        }
+        return sha256Hex(Data(canonical.utf8))
+    }
+
+    public static func filesSyncKey(contentHash: String) -> String {
+        uuidV5(namespace: syncKeyNamespace, name: "files:\(contentHash.lowercased())")
+    }
+
+    public static func uuidV5(namespace: String = syncKeyNamespace, name: String) -> String {
+        let cleanNS = namespace.replacingOccurrences(of: "-", with: "").lowercased()
+        let nsBytes = dataFromHex(cleanNS) ?? Data(repeating: 0, count: 16)
+        var input = Data(capacity: 16 + name.utf8.count)
+        input.append(nsBytes)
+        input.append(Data(name.utf8))
+        var bytes = Array(Data(Insecure.SHA1.hash(data: input)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0f) | 0x50
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        return String(format:
+            "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        )
+    }
+
+    // MARK: - HKDF 派生、匿名键与确定性 Chunk Nonce
 
     public static func deriveKeys(groupKey: Data, spaceId: String, keyEpoch: Int) throws -> DerivedKeys {
         guard groupKey.count == 32 else { throw SyncCryptoError.invalidGroupKey }
@@ -107,9 +168,15 @@ public enum SyncCrypto {
             encKey: derive("purepaste/enc/v1:"),
             lanAuthKey: derive("purepaste/lan-auth/v1:"),
             blobIdKey: derive("purepaste/blob-id/v1:"),
+            itemKeySecret: derive("purepaste/item-key/v3:"),
             spaceId: normalizedSpaceId,
             keyEpoch: keyEpoch
         )
+    }
+
+    public static func itemKey(syncKey: String, itemKeySecret: SymmetricKey) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(syncKey.utf8), using: itemKeySecret)
+        return base64UrlEncode(Data(mac))
     }
 
     public static func blobId(plaintextSHA256Hex: String, blobIdKey: SymmetricKey) throws -> String {
@@ -125,7 +192,109 @@ public enum SyncCrypto {
         return hex(Data(mac))
     }
 
-    /// version(1B) | flags(1B) | nonce(12B) | ciphertext | tag(16B)。flags bit0 表示先 Zstd level 3。
+    public static func deterministicChunkNonce(
+        encKey: SymmetricKey,
+        blobIdHex: String,
+        spaceId: String,
+        keyEpoch: Int,
+        chunkIndex: Int,
+        chunkCount: Int
+    ) throws -> Data {
+        guard let salt = dataFromHex(blobIdHex.lowercased()), salt.count == 32 else {
+            throw SyncCryptoError.invalidPairingMaterial
+        }
+        let info = "purepaste/blob-chunk-nonce/v3:\(spaceId.lowercased()):\(keyEpoch):\(blobIdHex.lowercased()):\(chunkIndex):\(chunkCount)"
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: encKey,
+            salt: salt,
+            info: Data(info.utf8),
+            outputByteCount: 12
+        )
+        return derived.withUnsafeBytes { Data($0) }
+    }
+
+    // MARK: - Protocol Suite v3 AAD 构造器
+
+    public static func itemSnapshotAAD(
+        spaceId: String,
+        keyEpoch: Int,
+        itemKey: String,
+        entityKind: String,
+        deleted: Bool,
+        protected: Bool,
+        flags: UInt8
+    ) -> Data {
+        let str = [
+            "purepaste-item-aad-v3",
+            "3",
+            "1",
+            spaceId.lowercased(),
+            String(keyEpoch),
+            itemKey,
+            entityKind,
+            deleted ? "1" : "0",
+            protected ? "1" : "0",
+            String(envelopeVersion),
+            String(flags)
+        ].joined(separator: "\n")
+        return Data(str.utf8)
+    }
+
+    public static func blobChunkAAD(
+        spaceId: String,
+        keyEpoch: Int,
+        blobId: String,
+        chunkIndex: Int,
+        chunkCount: Int,
+        flags: UInt8
+    ) -> Data {
+        let str = [
+            "purepaste-blob-aad-v3",
+            "3",
+            "1",
+            spaceId.lowercased(),
+            String(keyEpoch),
+            blobId.lowercased(),
+            String(chunkIndex),
+            String(chunkCount),
+            String(envelopeVersion),
+            String(flags)
+        ].joined(separator: "\n")
+        return Data(str.utf8)
+    }
+
+    public static func keyRotateAAD(
+        spaceId: String,
+        fromEpoch: Int,
+        toEpoch: Int,
+        rotationId: String,
+        senderDeviceId: String,
+        createdAt: String,
+        flags: UInt8 = 0
+    ) -> Data {
+        let str = [
+            "purepaste-key-rotate-aad-v3",
+            "3",
+            "1",
+            spaceId.lowercased(),
+            String(fromEpoch),
+            String(toEpoch),
+            rotationId.lowercased(),
+            senderDeviceId.lowercased(),
+            createdAt,
+            String(envelopeVersion),
+            String(flags)
+        ].joined(separator: "\n")
+        return Data(str.utf8)
+    }
+
+    public static func pairingBootstrapAAD(requestId: String, transcriptHashHex: String) -> Data {
+        Data("pair:3:\(requestId):\(transcriptHashHex):bootstrap".utf8)
+    }
+
+    // MARK: - AES-256-GCM 统一二进制封包
+
+    /// version(1B)=0x01 | flags(1B: bit0=Zstd) | nonce(12B) | ciphertext | tag(16B)。
     public static func sealEnvelope(
         plaintext: Data,
         encKey: SymmetricKey,
@@ -135,6 +304,33 @@ public enum SyncCrypto {
     ) throws -> Data {
         guard flags & ~compressionFlag == 0 else { throw SyncCryptoError.invalidFlags }
         let payload = flags & compressionFlag == 0 ? plaintext : try zstdCompress(plaintext)
+        return try sealPreparedPayload(payload, flags: flags, encKey: encKey, aad: aad, nonceData: nonceData)
+    }
+
+    public static func sealEnvelopeAutoCompress(
+        plaintext: Data,
+        encKey: SymmetricKey,
+        allowCompress: Bool,
+        nonceData: Data? = nil,
+        aadBuilder: (UInt8) -> Data
+    ) throws -> Data {
+        if allowCompress, plaintext.count >= 1024,
+           let compressed = try? zstdCompress(plaintext),
+           compressed.count < plaintext.count {
+            return try sealPreparedPayload(
+                compressed, flags: compressionFlag, encKey: encKey, aad: aadBuilder(compressionFlag), nonceData: nonceData
+            )
+        }
+        return try sealPreparedPayload(plaintext, flags: 0, encKey: encKey, aad: aadBuilder(0), nonceData: nonceData)
+    }
+
+    private static func sealPreparedPayload(
+        _ payload: Data,
+        flags: UInt8,
+        encKey: SymmetricKey,
+        aad: Data,
+        nonceData: Data? = nil
+    ) throws -> Data {
         let nonce = try nonceData.map(AES.GCM.Nonce.init(data:)) ?? AES.GCM.Nonce()
         let sealed = try AES.GCM.seal(payload, using: encKey, nonce: nonce, authenticating: aad)
         var output = Data([envelopeVersion, flags])
@@ -171,58 +367,6 @@ public enum SyncCrypto {
         return (try zstdDecompress(payload, maximumOutputBytes: maximum), flags)
     }
 
-    /// 图标专用格式：version | flags | key_epoch(4B BE) | nonce | ciphertext | tag。
-    public static func sealAppIconEnvelope(
-        plaintext: Data,
-        keyEpoch: Int,
-        encKey: SymmetricKey,
-        aad: Data,
-        nonceData: Data? = nil
-    ) throws -> Data {
-        guard (1...Int(Int32.max)).contains(keyEpoch) else { throw SyncCryptoError.invalidEnvelope }
-        let nonce = try nonceData.map(AES.GCM.Nonce.init(data:)) ?? AES.GCM.Nonce()
-        let sealed = try AES.GCM.seal(plaintext, using: encKey, nonce: nonce, authenticating: aad)
-        let epoch = UInt32(keyEpoch).bigEndian
-        var output = Data([envelopeVersion, 0])
-        withUnsafeBytes(of: epoch) { output.append(contentsOf: $0) }
-        output.append(contentsOf: nonce)
-        output.append(sealed.ciphertext)
-        output.append(sealed.tag)
-        return output
-    }
-
-    public static func appIconEnvelopeKeyEpoch(_ envelope: Data) -> Int? {
-        guard envelope.count >= 34, envelope[0] == envelopeVersion, envelope[1] == 0 else { return nil }
-        let value = UInt32(envelope[2]) << 24
-            | UInt32(envelope[3]) << 16
-            | UInt32(envelope[4]) << 8
-            | UInt32(envelope[5])
-        guard value >= 1, value <= UInt32(Int32.max) else { return nil }
-        return Int(value)
-    }
-
-    public static func openAppIconEnvelope(
-        envelope: Data,
-        expectedKeyEpoch: Int,
-        encKey: SymmetricKey,
-        aad: Data,
-        maximumPlaintextBytes: Int = 131_038
-    ) throws -> Data {
-        guard appIconEnvelopeKeyEpoch(envelope) == expectedKeyEpoch,
-              envelope.count <= 131_072, maximumPlaintextBytes >= 0 else {
-            throw SyncCryptoError.invalidEnvelope
-        }
-        let tagStart = envelope.count - 16
-        let box = try AES.GCM.SealedBox(
-            nonce: AES.GCM.Nonce(data: envelope.subdata(in: 6..<18)),
-            ciphertext: envelope.subdata(in: 18..<tagStart),
-            tag: envelope.subdata(in: tagStart..<envelope.count)
-        )
-        let plaintext = try AES.GCM.open(box, using: encKey, authenticating: aad)
-        guard plaintext.count <= maximumPlaintextBytes else { throw SyncCryptoError.invalidEnvelope }
-        return plaintext
-    }
-
     public static func zstdCompress(_ input: Data) throws -> Data {
         let capacity = Int(ZSTD_compressBound(input.count))
         var output = Data(count: capacity)
@@ -239,32 +383,71 @@ public enum SyncCrypto {
     }
 
     public static func zstdDecompress(_ input: Data, maximumOutputBytes: Int = Int.max) throws -> Data {
-        guard maximumOutputBytes >= 0 else { throw SyncCryptoError.invalidZstdFrame }
+        guard !input.isEmpty, maximumOutputBytes >= 0 else { throw SyncCryptoError.invalidZstdFrame }
         let frameSize = input.withUnsafeBytes { bytes in
             ZSTD_getFrameContentSize(bytes.baseAddress, input.count)
         }
-        guard frameSize != UInt64.max, frameSize != UInt64.max - 1,
-              frameSize <= UInt64(Int.max), frameSize <= UInt64(maximumOutputBytes) else {
-            throw SyncCryptoError.invalidZstdFrame
-        }
-        var output = Data(count: Int(frameSize))
-        let expected = output.count
-        let written: Int = input.withUnsafeBytes { source in
-            output.withUnsafeMutableBytes { destination in
-                Int(ZSTD_decompress(destination.baseAddress, expected, source.baseAddress, input.count))
+        // ZSTD_CONTENTSIZE_ERROR = UInt64.max - 1，直接拒绝损坏帧；
+        // ZSTD_CONTENTSIZE_UNKNOWN = UInt64.max 时走有界流式解压，兼容跨端流式 Zstd 帧。
+        guard frameSize != UInt64.max - 1 else { throw SyncCryptoError.invalidZstdFrame }
+        if frameSize != UInt64.max {
+            guard frameSize <= UInt64(Int.max), frameSize <= UInt64(maximumOutputBytes) else {
+                throw SyncCryptoError.invalidZstdFrame
             }
         }
-        guard ZSTD_isError(written) == 0, written == output.count else {
-            if ZSTD_isError(written) != 0 {
-                throw SyncCryptoError.zstdFailure(String(cString: ZSTD_getErrorName(written)))
-            }
-            throw SyncCryptoError.invalidZstdFrame
+
+        guard let dstream = ZSTD_createDStream() else {
+            throw SyncCryptoError.zstdFailure("alloc_dstream_failed")
         }
+        defer { _ = ZSTD_freeDStream(dstream) }
+
+        let initRet = ZSTD_initDStream(dstream)
+        guard ZSTD_isError(initRet) == 0 else {
+            throw SyncCryptoError.zstdFailure(String(cString: ZSTD_getErrorName(initRet)))
+        }
+
+        var output = Data()
+        if frameSize != UInt64.max {
+            output.reserveCapacity(min(Int(frameSize), 1_048_576))
+        }
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        var lastRet: Int = 1
+
+        try input.withUnsafeBytes { rawSrc in
+            var inBuf = ZSTD_inBuffer(src: rawSrc.baseAddress, size: input.count, pos: 0)
+            while true {
+                var produced = 0
+                let ret: Int = chunk.withUnsafeMutableBytes { rawDst in
+                    var outBuf = ZSTD_outBuffer(dst: rawDst.baseAddress, size: rawDst.count, pos: 0)
+                    let r = ZSTD_decompressStream(dstream, &outBuf, &inBuf)
+                    produced = outBuf.pos
+                    return r
+                }
+                guard ZSTD_isError(ret) == 0 else {
+                    throw SyncCryptoError.zstdFailure(String(cString: ZSTD_getErrorName(ret)))
+                }
+                if produced > 0 {
+                    guard output.count <= maximumOutputBytes - produced else {
+                        throw SyncCryptoError.invalidZstdFrame
+                    }
+                    output.append(contentsOf: chunk[0..<produced])
+                }
+                lastRet = ret
+                if ret == 0 && inBuf.pos == inBuf.size {
+                    break
+                }
+                if produced == 0 && inBuf.pos == inBuf.size {
+                    throw SyncCryptoError.invalidZstdFrame
+                }
+            }
+        }
+
+        guard lastRet == 0 else { throw SyncCryptoError.invalidZstdFrame }
         return output
     }
 
     public static func stableLanPort(deviceId: String) -> UInt16 {
-        let digest = Data(SHA256.hash(data: Data("purepaste-port:\(deviceId)".utf8)))
+        let digest = Data(SHA256.hash(data: Data("purepaste-port:\(deviceId.lowercased())".utf8)))
         return 23_000 + (((UInt16(digest[0]) << 8) | UInt16(digest[1])) % 26_001)
     }
 
@@ -277,12 +460,12 @@ public enum SyncCrypto {
         keyEpoch: Int,
         lanAuthKey: SymmetricKey
     ) -> String {
-        let canonical = [method.uppercased(), pathAndQuery, timestamp, deviceId, spaceId.lowercased(), String(keyEpoch)]
+        let canonical = [method.uppercased(), pathAndQuery, timestamp, deviceId.lowercased(), spaceId.lowercased(), String(keyEpoch)]
             .joined(separator: "\n")
         return hex(Data(HMAC<SHA256>.authenticationCode(for: Data(canonical.utf8), using: lanAuthKey)))
     }
 
-    // MARK: - UUIDv7 与配对原语
+    // MARK: - UUIDv7 与配对原语（Protocol Suite v3）
 
     public static func uuidV7(now: Date = Date()) -> String {
         let milliseconds = UInt64(max(0, floor(now.timeIntervalSince1970 * 1_000)))
@@ -302,11 +485,8 @@ public enum SyncCrypto {
         )
     }
 
-    public static func isCanonicalUUIDv7(_ value: String) -> Bool {
-        guard value == value.lowercased(), value.count == 36, UUID(uuidString: value) != nil else { return false }
-        let versionIndex = value.index(value.startIndex, offsetBy: 14)
-        let variantIndex = value.index(value.startIndex, offsetBy: 19)
-        return value[versionIndex] == "7" && "89ab".contains(value[variantIndex])
+    public static func isCanonicalUUID(_ value: String) -> Bool {
+        value == value.lowercased() && value.count == 36 && UUID(uuidString: value) != nil
     }
 
     public static func makePairingEphemeral(
@@ -333,7 +513,7 @@ public enum SyncCrypto {
     }
 
     public static func pairingCommitment(binding: String) -> Data {
-        var input = Data("purepaste/pair-commit/v2".utf8)
+        var input = Data("purepaste/pair-commit/v3".utf8)
         input.append(0)
         input.append(Data(binding.utf8))
         return Data(SHA256.hash(data: input))
@@ -359,7 +539,7 @@ public enum SyncCrypto {
             ? approver.publicKey : applicant.publicKey
         let remoteKey = try P256.KeyAgreement.PublicKey(x963Representation: remoteData)
         let shared = try localPrivateKey.sharedSecretFromKeyAgreement(with: remoteKey)
-        var transcriptInput = Data("purepaste/pair-transcript/v2".utf8)
+        var transcriptInput = Data("purepaste/pair-transcript/v3".utf8)
         transcriptInput.append(0)
         transcriptInput.append(Data(applicant.binding.utf8))
         transcriptInput.append(0)
@@ -372,7 +552,7 @@ public enum SyncCrypto {
         let pairKey = shared.hkdfDerivedSymmetricKey(
             using: SHA256.self,
             salt: salt,
-            sharedInfo: Data("purepaste/pair/v2:\(applicant.requestId):\(transcriptHex)".utf8),
+            sharedInfo: Data("purepaste/pair/v3:\(applicant.requestId):\(transcriptHex)".utf8),
             outputByteCount: 32
         )
         let sasMac = Data(HMAC<SHA256>.authenticationCode(
@@ -419,13 +599,16 @@ public enum SyncCrypto {
         }
         let width = 17
         let height = 16
-        var gray = [UInt8](repeating: 0, count: width * height)
+        // 统一预填充白底（255）再绘制，确保透明 PNG 在 macOS / Windows DIB / Android 下灰度一致
+        var gray = [UInt8](repeating: 255, count: width * height)
         guard let context = CGContext(
             data: &gray, width: width, height: height,
             bitsPerComponent: 8, bytesPerRow: width,
             space: CGColorSpaceCreateDeviceGray(),
             bitmapInfo: CGImageAlphaInfo.none.rawValue
         ) else { return nil }
+        context.setFillColor(gray: 1.0, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         context.interpolationQuality = .high
         context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: 1, y: -1)
@@ -462,7 +645,237 @@ public enum SyncCrypto {
         return Double(total) / (272.0 * 255.0)
     }
 
-    // MARK: - Keychain
+    // MARK: - macOS 本机硬件绑定 AES-256-GCM 密文库（vault.enc 0600，升级永久 0 弹窗 + 存量 Keychain 一次性迁出）
+
+    private final class SecretVaultState: @unchecked Sendable {
+        let lock = NSLock()
+        var loaded = false
+        var cache: [String: Data] = [:]
+    }
+
+    private static let vaultState = SecretVaultState()
+    private static let legacyVaultKeychainAccount = "vault-v3"
+
+    private static var testSecretsOverrideDir: URL? {
+        guard let override = ProcessInfo.processInfo.environment["PUREPASTE_SECRETS_DIR"],
+              !override.isEmpty else { return nil }
+        return URL(fileURLWithPath: override, isDirectory: true)
+    }
+
+    private static func purePasteSupportDirectory() -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport.appendingPathComponent("PurePaste", isDirectory: true)
+    }
+
+    private static func vaultFileURL() -> URL {
+        purePasteSupportDirectory().appendingPathComponent("vault.enc")
+    }
+
+    private static func legacySecretsDirectory() -> URL {
+        purePasteSupportDirectory().appendingPathComponent("secrets", isDirectory: true)
+    }
+
+    private static func fileSecretURL(dir: URL, account: String) -> URL {
+        dir.appendingPathComponent("\(sha256Hex(Data(account.utf8))).bin")
+    }
+
+    /// 读取 macOS 主板硬件 IOPlatformUUID，用于派生本机绑定的密文库加密密钥。
+    private static func hardwarePlatformUUID() -> String {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        if service != 0 {
+            defer { IOObjectRelease(service) }
+            if let prop = IORegistryEntryCreateCFProperty(service, kIOPlatformUUIDKey as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
+               !prop.isEmpty {
+                return prop
+            }
+        }
+        return "purepaste-macos-fallback:\(NSUserName())"
+    }
+
+    private static func deriveVaultKey(platformUUID: String, salt: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: Data(platformUUID.utf8)),
+            salt: salt,
+            info: Data("purepaste/macos-vault/v1".utf8),
+            outputByteCount: 32
+        )
+    }
+
+    private static func readVaultFileUnlocked() -> [String: Data]? {
+        let url = vaultFileURL()
+        guard let raw = try? Data(contentsOf: url),
+              raw.count > vaultMagic.count + 16 + 28,
+              raw.prefix(vaultMagic.count) == vaultMagic else {
+            return nil
+        }
+        let salt = raw.subdata(in: vaultMagic.count..<(vaultMagic.count + 16))
+        let combined = raw.subdata(in: (vaultMagic.count + 16)..<raw.count)
+        let uuid = hardwarePlatformUUID()
+        let key = deriveVaultKey(platformUUID: uuid, salt: salt)
+        let aad = Data("purepaste/macos-vault/v1:\(uuid)".utf8)
+        guard let box = try? AES.GCM.SealedBox(combined: combined),
+              let plain = try? AES.GCM.open(box, using: key, authenticating: aad),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: plain) else {
+            return nil
+        }
+        var out: [String: Data] = [:]
+        for (k, b64) in decoded {
+            if let data = Data(base64Encoded: b64) { out[k] = data }
+        }
+        return out
+    }
+
+    private static func persistVaultUnlocked() throws {
+        let dir = purePasteSupportDirectory()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var encodedMap: [String: String] = [:]
+        for (k, v) in vaultState.cache {
+            encodedMap[k] = v.base64EncodedString()
+        }
+        let plain = try JSONEncoder().encode(encodedMap)
+        let salt = randomData(count: 16)
+        let uuid = hardwarePlatformUUID()
+        let key = deriveVaultKey(platformUUID: uuid, salt: salt)
+        let aad = Data("purepaste/macos-vault/v1:\(uuid)".utf8)
+        let sealed = try AES.GCM.seal(plain, using: key, authenticating: aad)
+        guard let combined = sealed.combined else {
+            throw SyncCryptoError.secretStorageFailure("密文库封包失败")
+        }
+        var out = Data(capacity: vaultMagic.count + salt.count + combined.count)
+        out.append(vaultMagic)
+        out.append(salt)
+        out.append(combined)
+        let url = vaultFileURL()
+        try out.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private static func readLegacyKeychain(account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: legacyKeychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return data
+    }
+
+    private static func deleteLegacyKeychain(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: legacyKeychainService,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private static func ensureVaultLoadedUnlocked() {
+        guard !vaultState.loaded else { return }
+        vaultState.loaded = true
+        if let existing = readVaultFileUnlocked() {
+            vaultState.cache = existing
+            return
+        }
+        // 首次从旧 Keychain vault-v3 一次性迁出到本机硬件绑定 vault.enc，迁完即删旧 Keychain 项，以后永不再触碰钥匙串
+        if let raw = readLegacyKeychain(account: legacyVaultKeychainAccount),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: raw) {
+            for (k, b64) in decoded {
+                if let data = Data(base64Encoded: b64) {
+                    vaultState.cache[k] = data
+                }
+            }
+            if !vaultState.cache.isEmpty, (try? persistVaultUnlocked()) != nil {
+                deleteLegacyKeychain(account: legacyVaultKeychainAccount)
+            }
+        }
+    }
+
+    public static func saveSecret(account: String, data: Data) throws {
+        try vaultState.lock.withLock {
+            if let testDir = testSecretsOverrideDir {
+                try FileManager.default.createDirectory(at: testDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                let url = fileSecretURL(dir: testDir, account: account)
+                try data.write(to: url, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                return
+            }
+            ensureVaultLoadedUnlocked()
+            vaultState.cache[account] = data
+            try persistVaultUnlocked()
+            let legacyURL = fileSecretURL(dir: legacySecretsDirectory(), account: account)
+            if FileManager.default.fileExists(atPath: legacyURL.path) {
+                try? FileManager.default.removeItem(at: legacyURL)
+            }
+        }
+    }
+
+    public static func loadSecret(account: String) -> Data? {
+        vaultState.lock.withLock {
+            if let testDir = testSecretsOverrideDir {
+                let url = fileSecretURL(dir: testDir, account: account)
+                return try? Data(contentsOf: url)
+            }
+            ensureVaultLoadedUnlocked()
+            if let cached = vaultState.cache[account] {
+                return cached
+            }
+            let legacyURL = fileSecretURL(dir: legacySecretsDirectory(), account: account)
+            guard FileManager.default.fileExists(atPath: legacyURL.path),
+                  let legacyData = try? Data(contentsOf: legacyURL) else {
+                return nil
+            }
+            vaultState.cache[account] = legacyData
+            if (try? persistVaultUnlocked()) != nil {
+                try? FileManager.default.removeItem(at: legacyURL)
+            }
+            return legacyData
+        }
+    }
+
+    public static func deleteSecret(account: String) {
+        vaultState.lock.withLock {
+            if let testDir = testSecretsOverrideDir {
+                try? FileManager.default.removeItem(at: fileSecretURL(dir: testDir, account: account))
+                return
+            }
+            ensureVaultLoadedUnlocked()
+            if vaultState.cache.removeValue(forKey: account) != nil {
+                try? persistVaultUnlocked()
+            }
+            try? FileManager.default.removeItem(at: fileSecretURL(dir: legacySecretsDirectory(), account: account))
+        }
+    }
+
+    /// 退出空间时清理该空间所有历史 epoch 的 group_key 与 hub_token，避免旧代次密钥长期残留。
+    public static func deleteAllSpaceSecrets(spaceId: String) {
+        let prefix = "space:\(spaceId.lowercased()):epoch:"
+        vaultState.lock.withLock {
+            if let testDir = testSecretsOverrideDir {
+                if let files = try? FileManager.default.contentsOfDirectory(at: testDir, includingPropertiesForKeys: nil) {
+                    for f in files where f.lastPathComponent.hasPrefix(prefix.replacingOccurrences(of: ":", with: "_")) {
+                        try? FileManager.default.removeItem(at: f)
+                    }
+                }
+                return
+            }
+            ensureVaultLoadedUnlocked()
+            let matchingKeys = vaultState.cache.keys.filter { $0.hasPrefix(prefix) }
+            if !matchingKeys.isEmpty {
+                for key in matchingKeys { vaultState.cache.removeValue(forKey: key) }
+                try? persistVaultUnlocked()
+            }
+        }
+    }
+
+    public static func normalizedTextContentHash(_ text: String) -> String {
+        let lf = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        return textContentHash(lf)
+    }
 
     public static func groupKeyAccount(spaceId: String, keyEpoch: Int) -> String {
         "space:\(spaceId.lowercased()):epoch:\(keyEpoch):group-key"
@@ -481,6 +894,10 @@ public enum SyncCrypto {
         loadSecret(account: groupKeyAccount(spaceId: spaceId, keyEpoch: keyEpoch))
     }
 
+    public static func deleteGroupKey(spaceId: String, keyEpoch: Int) {
+        deleteSecret(account: groupKeyAccount(spaceId: spaceId, keyEpoch: keyEpoch))
+    }
+
     public static func saveHubToken(_ token: String, spaceId: String, keyEpoch: Int) throws {
         try saveSecret(account: hubTokenAccount(spaceId: spaceId, keyEpoch: keyEpoch), data: Data(token.utf8))
     }
@@ -490,108 +907,39 @@ public enum SyncCrypto {
             .flatMap { String(data: $0, encoding: .utf8) }
     }
 
-    /// 审批端 60 秒配对会话只以二次密封后的密文保存在本机 Keychain；request_id 同时绑定 account 与 AAD。
-    public static func saveApproverPairingState(_ plaintext: Data, deviceId: String, requestId: String) throws {
-        let device = deviceId.lowercased(), request = requestId.lowercased()
-        guard UUID(uuidString: device) != nil, UUID(uuidString: request) != nil else {
-            throw SyncCryptoError.invalidPairingMaterial
-        }
-        let wrapKey = try loadOrCreatePairingStateWrapKey(deviceId: device)
-        let aad = pairingStateAAD(deviceId: device, requestId: request)
-        let sealed = try sealEnvelope(plaintext: plaintext, encKey: SymmetricKey(data: wrapKey), aad: aad)
-        try saveSecret(account: approverPairingStateAccount(deviceId: device, requestId: request), data: sealed)
+    public static func deleteHubToken(spaceId: String, keyEpoch: Int) {
+        deleteSecret(account: hubTokenAccount(spaceId: spaceId, keyEpoch: keyEpoch))
     }
 
-    public static func loadApproverPairingState(deviceId: String, requestId: String) throws -> Data? {
-        let device = deviceId.lowercased(), request = requestId.lowercased()
-        guard UUID(uuidString: device) != nil, UUID(uuidString: request) != nil else {
-            throw SyncCryptoError.invalidPairingMaterial
-        }
-        guard let sealed = try loadSecretThrowing(
-            account: approverPairingStateAccount(deviceId: device, requestId: request)
-        ) else { return nil }
-        guard let wrapKey = try loadSecretThrowing(account: pairingStateWrapKeyAccount(deviceId: device)),
-              wrapKey.count == 32 else { throw SyncCryptoError.invalidPairingMaterial }
-        let aad = pairingStateAAD(deviceId: device, requestId: request)
-        return try openEnvelope(
-            envelope: sealed, encKey: SymmetricKey(data: wrapKey), aadBuilder: { _ in aad }
-        ).0
-    }
-
-    public static func deleteApproverPairingState(deviceId: String, requestId: String) throws {
-        let device = deviceId.lowercased(), request = requestId.lowercased()
-        guard UUID(uuidString: device) != nil, UUID(uuidString: request) != nil else {
-            throw SyncCryptoError.invalidPairingMaterial
-        }
-        try deleteSecret(account: approverPairingStateAccount(deviceId: device, requestId: request))
-    }
-
-    public static func approverPairingStateRequestIds(deviceId: String) throws -> [String] {
-        let device = deviceId.lowercased()
-        guard UUID(uuidString: device) != nil else { throw SyncCryptoError.invalidPairingMaterial }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecReturnAttributes as String: true,
-            kSecMatchLimit as String: kSecMatchLimitAll
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return [] }
-        guard status == errSecSuccess else { throw SyncCryptoError.keychainError(status) }
-        let prefix = "device:\(device):pairing-approver:", suffix = ":v2"
-        let rows = result as? [[String: Any]] ?? []
-        return rows.compactMap { row in
-            guard let account = row[kSecAttrAccount as String] as? String,
-                  account.hasPrefix(prefix), account.hasSuffix(suffix) else { return nil }
-            let start = account.index(account.startIndex, offsetBy: prefix.count)
-            let end = account.index(account.endIndex, offsetBy: -suffix.count)
-            let request = String(account[start..<end])
-            return UUID(uuidString: request) == nil ? nil : request
-        }
-    }
-
-    public static func loadOrCreateDeviceIdentityPrivateKey(deviceId: String) throws -> SecKey {
-        let tag = Data("com.purepaste.app.device-identity:\(deviceId.lowercased())".utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: tag,
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecReturnRef as String: true
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecSuccess, let key = result as! SecKey? { return key }
-        guard status == errSecItemNotFound else { throw SyncCryptoError.keychainError(status) }
-        let attributes: [String: Any] = [
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeySizeInBits as String: 256,
-            kSecPrivateKeyAttrs as String: [
-                kSecAttrIsPermanent as String: true,
-                kSecAttrApplicationTag as String: tag,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            ]
-        ]
-        var error: Unmanaged<CFError>?
-        guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
-            if let error { throw error.takeRetainedValue() }
-            throw SyncCryptoError.invalidPairingMaterial
-        }
-        return key
-    }
-
-    /// 设备级 P-256 身份首次使用时生成自签叶证书；后续读取必须复核证书公钥与 Keychain 私钥一致。
     public static func loadOrCreateDeviceIdentity(deviceId: String) throws -> DeviceIdentity {
-        let privateKey = try loadOrCreateDeviceIdentityPrivateKey(deviceId: deviceId)
-        if let certificate = loadDeviceCertificate(deviceId: deviceId),
-           certificatePublicKeyMatches(certificate, privateKey: privateKey) {
-            try saveDeviceCertificate(SecCertificateCopyData(certificate) as Data, deviceId: deviceId)
-            return .init(privateKey: privateKey, certificate: certificate)
+        let normalizedId = deviceId.lowercased()
+        let keyAccount = "device:\(normalizedId):tls-private-key-pkcs8"
+        let certAccount = "device:\(normalizedId):tls-certificate-der"
+
+        let privateKey: P256.Signing.PrivateKey
+        if let savedKeyDER = loadSecret(account: keyAccount),
+           let parsed = try? P256.Signing.PrivateKey(derRepresentation: savedKeyDER) {
+            privateKey = parsed
+        } else {
+            privateKey = P256.Signing.PrivateKey()
+            try saveSecret(account: keyAccount, data: privateKey.derRepresentation)
         }
 
-        let certificateKey = try Certificate.PrivateKey(privateKey)
+        let expectedPublicKey = Certificate.PublicKey(privateKey.publicKey)
+        if let savedCertDER = loadSecret(account: certAccount),
+           let parsedCert = try? Certificate(derEncoded: Array(savedCertDER)),
+           parsedCert.publicKey == expectedPublicKey,
+           let spki = try? certificateSPKISHA256(parsedCert) {
+            return DeviceIdentity(
+                privateKeyDER: privateKey.derRepresentation,
+                certificateDER: savedCertDER,
+                spkiSHA256: spki
+            )
+        }
+
+        let certificateKey = Certificate.PrivateKey(privateKey)
         let subject = try DistinguishedName {
-            CommonName("PurePaste Device \(deviceId.lowercased())")
+            CommonName("PurePaste Device \(normalizedId)")
             OrganizationName("PurePaste")
         }
         let now = Date()
@@ -610,153 +958,34 @@ public enum SyncCrypto {
             },
             issuerPrivateKey: certificateKey
         )
-        let securityCertificate = try SecCertificate.makeWithCertificate(certificate)
-        guard certificatePublicKeyMatches(securityCertificate, privateKey: privateKey) else {
-            throw SyncCryptoError.invalidPairingMaterial
-        }
-        try saveDeviceCertificate(SecCertificateCopyData(securityCertificate) as Data, deviceId: deviceId)
-        return .init(privateKey: privateKey, certificate: securityCertificate)
+        var serializer = DER.Serializer()
+        try serializer.serialize(certificate)
+        let certDER = Data(serializer.serializedBytes)
+        let spki = try certificateSPKISHA256(certificate)
+        try saveSecret(account: certAccount, data: certDER)
+        return DeviceIdentity(
+            privateKeyDER: privateKey.derRepresentation,
+            certificateDER: certDER,
+            spkiSHA256: spki
+        )
     }
 
-    /// P-256 SubjectPublicKeyInfo DER 固定为算法标识 + SEC1 未压缩点；pin 不能对裸点或整张证书取摘要。
-    public static func certificateSPKISHA256(_ certificate: SecCertificate) throws -> Data {
-        guard let publicKey = SecCertificateCopyKey(certificate),
-              let point = externalKeyBytes(publicKey), point.count == 65, point.first == 0x04 else {
-            throw SyncCryptoError.invalidPairingMaterial
-        }
-        let p256SPKIPrefix = Data([
-            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
-            0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00
-        ])
-        return Data(SHA256.hash(data: p256SPKIPrefix + point))
+    public static func certificateSPKISHA256(_ certificate: Certificate) throws -> Data {
+        var serializer = DER.Serializer()
+        try serializer.serialize(certificate.publicKey)
+        return Data(SHA256.hash(data: Data(serializer.serializedBytes)))
     }
 
-    public static func certificateSPKIPin(_ certificate: SecCertificate) throws -> String {
-        base64UrlEncode(try certificateSPKISHA256(certificate))
+    public static func certificateSPKISHA256(derBytes: [UInt8]) throws -> Data {
+        let certificate = try Certificate(derEncoded: derBytes)
+        return try certificateSPKISHA256(certificate)
     }
 
-    /// Network.framework 需要 SecIdentity。私钥已持久化在 Keychain，系统据证书公钥定位同一私钥。
-    public static func securityIdentity(_ identity: DeviceIdentity) throws -> SecIdentity {
-        var result: SecIdentity?
-        let status = SecIdentityCreateWithCertificate(nil, identity.certificate, &result)
-        guard status == errSecSuccess, let result else { throw SyncCryptoError.keychainError(status) }
-        return result
+    public static func certificateSPKIPin(derBytes: [UInt8]) throws -> String {
+        base64UrlEncode(try certificateSPKISHA256(derBytes: derBytes))
     }
 
-    private static func certificatePublicKeyMatches(_ certificate: SecCertificate, privateKey: SecKey) -> Bool {
-        guard let certificatePublicKey = SecCertificateCopyKey(certificate),
-              let privatePublicKey = SecKeyCopyPublicKey(privateKey),
-              let certificateBytes = externalKeyBytes(certificatePublicKey),
-              let privateBytes = externalKeyBytes(privatePublicKey) else { return false }
-        return certificateBytes == privateBytes
-    }
-
-    private static func externalKeyBytes(_ key: SecKey) -> Data? {
-        var error: Unmanaged<CFError>?
-        return SecKeyCopyExternalRepresentation(key, &error) as Data?
-    }
-
-    public static func saveDeviceCertificate(_ der: Data, deviceId: String) throws {
-        try saveSecret(account: "device:\(deviceId.lowercased()):tls-certificate", data: der)
-        let label = "PurePaste TLS \(deviceId.lowercased())"
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecAttrLabel as String: label
-        ]
-        SecItemDelete(query as CFDictionary)
-        var attributes = query
-        attributes[kSecValueData as String] = der
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        guard status == errSecSuccess || status == errSecDuplicateItem else {
-            throw SyncCryptoError.keychainError(status)
-        }
-    }
-
-    public static func loadDeviceCertificate(deviceId: String) -> SecCertificate? {
-        guard let der = loadSecret(account: "device:\(deviceId.lowercased()):tls-certificate") else { return nil }
-        return SecCertificateCreateWithData(nil, der as CFData)
-    }
-
-    public static func saveSecret(account: String, data: Data) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account
-        ]
-        let update: [String: Any] = [kSecValueData as String: data]
-        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        if status == errSecSuccess { return }
-        guard status == errSecItemNotFound else { throw SyncCryptoError.keychainError(status) }
-        var attributes = query
-        attributes[kSecValueData as String] = data
-        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let addStatus = SecItemAdd(attributes as CFDictionary, nil)
-        guard addStatus == errSecSuccess else { throw SyncCryptoError.keychainError(addStatus) }
-    }
-
-    public static func loadSecret(account: String) -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess ? result as? Data : nil
-    }
-
-    private static func loadOrCreatePairingStateWrapKey(deviceId: String) throws -> Data {
-        let account = pairingStateWrapKeyAccount(deviceId: deviceId)
-        if let existing = try loadSecretThrowing(account: account) {
-            guard existing.count == 32 else { throw SyncCryptoError.invalidPairingMaterial }
-            return existing
-        }
-        let key = randomData(count: 32)
-        try saveSecret(account: account, data: key)
-        return key
-    }
-
-    private static func pairingStateWrapKeyAccount(deviceId: String) -> String {
-        "device:\(deviceId):pairing-state-wrap-key:v2"
-    }
-
-    private static func approverPairingStateAccount(deviceId: String, requestId: String) -> String {
-        "device:\(deviceId):pairing-approver:\(requestId):v2"
-    }
-
-    private static func pairingStateAAD(deviceId: String, requestId: String) -> Data {
-        Data("purepaste/pairing-state/v2\n\(deviceId)\n\(requestId)".utf8)
-    }
-
-    private static func loadSecretThrowing(account: String) throws -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else {
-            throw SyncCryptoError.keychainError(status)
-        }
-        return data
-    }
-
-    private static func deleteSecret(account: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw SyncCryptoError.keychainError(status)
-        }
-    }
+    // MARK: - 通用编码与哈希辅助
 
     public static func sha256Hex(_ data: Data) -> String { hex(Data(SHA256.hash(data: data))) }
 
@@ -775,7 +1004,6 @@ public enum SyncCrypto {
         return Data(base64Encoded: base64)
     }
 
-    /// 协议字段使用的规范 Base64URL：只接受 URL 字母表且禁止 `=` 填充与宽松 Base64 字符。
     public static func strictBase64UrlDecode(_ value: String) -> Data? {
         guard !value.isEmpty, !value.contains("="), !value.contains("+"), !value.contains("/"),
               value.utf8.allSatisfy({ byte in
@@ -786,17 +1014,19 @@ public enum SyncCrypto {
         return decoded
     }
 
-    private static func randomData(count: Int) -> Data {
+    public static func randomData(count: Int) -> Data {
         var bytes = [UInt8](repeating: 0, count: count)
-        precondition(SecRandomCopyBytes(kSecRandomDefault, count, &bytes) == errSecSuccess)
+        if count > 0 {
+            arc4random_buf(&bytes, count)
+        }
         return Data(bytes)
     }
 
-    private static func hex(_ data: Data) -> String {
+    public static func hex(_ data: Data) -> String {
         data.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func dataFromHex(_ value: String) -> Data? {
+    public static func dataFromHex(_ value: String) -> Data? {
         guard value.count.isMultiple(of: 2) else { return nil }
         var result = Data(capacity: value.count / 2)
         var index = value.startIndex

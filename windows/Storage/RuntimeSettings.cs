@@ -10,6 +10,7 @@ public sealed record RuntimeSettings
     public bool HubEnabled { get; init; }
     public bool AutoWriteClipboard { get; init; }
     public string? HubUrl { get; init; }
+    public string? HubTlsSpkiPin { get; init; }
     public bool CollectSecrets { get; init; }
     public bool RedactSecrets { get; init; } = true;
     public bool SyncSensitive { get; init; }

@@ -1,6 +1,6 @@
 package com.purepaste.app.sync
 
-import androidx.room.withTransaction
+import com.purepaste.app.storage.inImmediateTransaction
 import com.purepaste.app.crypto.KeystoreSecretStore
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.ProtocolTime
@@ -17,17 +17,18 @@ data class RotationPlan(
 
 class KeyRotationEngine(
     private val db: PurePasteDatabase,
+    private val syncRepository: SyncRepository,
     private val secrets: KeystoreSecretStore,
     private val idempotencyDir: File,
     private val isHubConfigured: () -> Boolean,
-    private val updateHubConfiguration: (String?, String?) -> Unit,
+    private val updateHubConfiguration: (String?, String?, String?) -> Unit,
 ) {
     init { idempotencyDir.mkdirs() }
 
     private val activePlanFile = File(idempotencyDir, "active-plan.json")
 
     fun isExactReplay(request: LanHttpRequest, currentEpoch: Long): Boolean = runCatching {
-        if (request.path != "/lan/v2/key-rotate" || request.body.isEmpty()) return@runCatching false
+        if (request.path != "/lan/v3/key-rotate" || request.body.isEmpty()) return@runCatching false
         val json = JSONObject(request.body.decodeToString())
         val rotationId = json.getString("rotation_id")
         val from = json.getLong("from_key_epoch"); val to = json.getLong("to_key_epoch")
@@ -38,15 +39,14 @@ class KeyRotationEngine(
     }.getOrDefault(false)
 
     suspend fun receive(request: LanHttpRequest, peer: AuthenticatedPeer): LanHttpResponse {
-        require(request.path == "/lan/v2/key-rotate")
+        require(request.path == "/lan/v3/key-rotate")
         val json = JSONObject(request.body.decodeToString())
-        require(json.getInt("protocol_version") == 2 && json.getInt("crypto_profile") == 1)
+        require(json.getInt("protocol_version") == 3 && json.getInt("crypto_profile") == 1)
         val spaceId = json.getString("space_id"); val from = json.getLong("from_key_epoch"); val to = json.getLong("to_key_epoch")
         val sender = json.getString("sender_device_id"); val rotationId = json.getString("rotation_id"); val created = json.getString("created_at")
-        require(ProtocolValidation.uuidV4or7(spaceId) && ProtocolValidation.uuidV4(sender) && ProtocolValidation.uuidV7(rotationId))
+        require(ProtocolValidation.canonicalUuid(spaceId) && ProtocolValidation.canonicalUuid(sender) && ProtocolValidation.canonicalUuid(rotationId))
         require(spaceId == peer.spaceId && from == peer.keyEpoch && sender == peer.deviceId && from >= 1 && to > from)
         ProtocolTime.requireValid(created)
-        val requestHash = ProtocolCrypto.sha256Hex(request.body)
         val marker = markerFile(rotationId)
         val previous = readMarker(marker)
         val encryptedPayload = json.getString("encrypted_payload")
@@ -57,45 +57,44 @@ class KeyRotationEngine(
         if (active.keyEpoch == to && previous?.optString("state") != "prepared") return ProtocolValidator.error(409, "key_epoch_conflict")
         val oldKey = secrets.get(spaceId, from, SecretPurpose.DERIVED_ENC) ?: throw ProtocolFailure("key_unavailable")
         val envelope = ProtocolCrypto.decodeBase64Url(encryptedPayload)
-        val (plain, flags) = ProtocolCrypto.open(envelope, oldKey) { ProtocolCrypto.keyRotateAad(spaceId, from, to, rotationId, sender, created) }
+        val (plain, flags) = ProtocolCrypto.open(envelope, oldKey) { ProtocolCrypto.keyRotateAad(spaceId, from, to, rotationId, sender, created, it) }
         require(flags.toInt() == 0)
         val payload = JSONObject(plain.decodeToString())
         require(payload.getString("space_id") == spaceId && payload.getLong("to_key_epoch") == to && payload.getString("rotated_by_device_id") == sender)
         val groupKey = ProtocolCrypto.decodeBase64Url(payload.getString("group_key")); require(groupKey.size == 32)
-        val hubToken = if (payload.has("hub_token") && !payload.isNull("hub_token")) payload.getString("hub_token").also { require(it.isNotBlank()) } else null
-        val hubUrl = if (payload.has("hub_url") && !payload.isNull("hub_url")) payload.getString("hub_url").also { require(it.isNotBlank()) } else null
+        val hubToken = if (payload.has("hub_token") && !payload.isNull("hub_token")) payload.getString("hub_token").trim().takeIf(String::isNotEmpty) else null
+        val hubUrl = if (payload.has("hub_url") && !payload.isNull("hub_url")) payload.getString("hub_url").trim().takeIf(String::isNotEmpty) else null
+        val hubPin = if (payload.has("hub_tls_spki_sha256") && !payload.isNull("hub_tls_spki_sha256")) payload.getString("hub_tls_spki_sha256").trim().takeIf(String::isNotEmpty) else null
         val oldHubToken = secrets.get(spaceId, from, SecretPurpose.HUB_TOKEN)?.decodeToString()
-        if (isHubConfigured()) {
-            if (oldHubToken.isNullOrBlank() || hubUrl.isNullOrBlank() || hubToken.isNullOrBlank() || hubToken == oldHubToken) {
-                throw ProtocolFailure("hub_token_rotation_required")
-            }
-        }
         writeMarker(marker, markerValue(request.body, rotationId, from, to, encryptedPayload, "prepared"))
         val effectiveToken = hubToken ?: oldHubToken
         secrets.putEpochSecrets(spaceId, to, groupKey, effectiveToken)
-        db.withTransaction {
+        val newKeys = ProtocolCrypto.deriveKeys(groupKey, spaceId, to)
+        db.inImmediateTransaction {
             val state = db.syncDao().state() ?: throw ProtocolFailure("space_not_initialized")
+            val now = ProtocolTime.now()
             if (state.keyEpoch != to) {
-                check(db.syncDao().rotateKeyEpoch(spaceId, from, to, ProtocolTime.now()) == 1) { "key_epoch_conflict" }
+                check(db.syncDao().rotateKeyEpoch(spaceId, from, to, now) == 1) { "key_epoch_conflict" }
                 db.syncDao().rotatePeerEpochs(from, to)
+                syncRepository.rebuildSpaceIndexInTx(newKeys, clearPeers = false, now = now)
             }
         }
-        updateHubConfiguration(hubUrl, hubToken)
+        updateHubConfiguration(hubUrl, hubToken, hubPin)
         writeMarker(marker, markerValue(request.body, rotationId, from, to, encryptedPayload, "committed"))
         return response("committed", to)
     }
 
     /** 先把新 epoch 秘密写入 Keystore，再持久化只含旧 epoch 密文的可恢复计划。 */
     @Synchronized fun preparePlan(
-        spaceId: String, from: Long, to: Long, sender: String, peers: List<String>, hubUrl: String?, hubToken: String?,
+        spaceId: String, from: Long, to: Long, sender: String, peers: List<String>, hubUrl: String?, hubToken: String?, hubPin: String? = null,
     ): RotationPlan {
         readPlan()?.let { return it }
-        require(ProtocolValidation.uuidV4or7(spaceId) && ProtocolValidation.uuidV4(sender) && to > from)
+        require(ProtocolValidation.canonicalUuid(spaceId) && ProtocolValidation.canonicalUuid(sender) && to > from)
         val rotationId = com.purepaste.app.crypto.UuidV7.create()
         val createdAt = ProtocolTime.now()
         val groupKey = ProtocolCrypto.generateGroupKey()
-        val envelope = create(spaceId, from, to, sender, rotationId, createdAt, groupKey, hubUrl, hubToken)
-        val body = JSONObject().put("protocol_version", 2).put("crypto_profile", 1).put("space_id", spaceId)
+        val envelope = create(spaceId, from, to, sender, rotationId, createdAt, groupKey, hubUrl, hubToken, hubPin)
+        val body = JSONObject().put("protocol_version", 3).put("crypto_profile", 1).put("space_id", spaceId)
             .put("from_key_epoch", from).put("to_key_epoch", to).put("rotation_id", rotationId)
             .put("sender_device_id", sender).put("created_at", createdAt)
             .put("encrypted_payload", ProtocolCrypto.base64Url(envelope)).toString().toByteArray()
@@ -105,6 +104,10 @@ class KeyRotationEngine(
     }
 
     @Synchronized fun activePlan(): RotationPlan? = readPlan()
+
+    @Synchronized fun abortPlan() {
+        activePlanFile.delete()
+    }
 
     @Synchronized fun markPeerDelivered(deviceId: String) {
         val plan = readPlan() ?: return
@@ -123,14 +126,15 @@ class KeyRotationEngine(
         if (plan.phase == "local_committed" && plan.peerStates.values.all { it == "delivered" }) activePlanFile.delete()
     }
 
-    fun create(spaceId: String, from: Long, to: Long, sender: String, rotationId: String, created: String, newGroupKey: ByteArray, hubUrl: String?, hubToken: String?): ByteArray {
+    fun create(spaceId: String, from: Long, to: Long, sender: String, rotationId: String, created: String, newGroupKey: ByteArray, hubUrl: String?, hubToken: String?, hubPin: String? = null): ByteArray {
         val oldKey = secrets.get(spaceId, from, SecretPurpose.DERIVED_ENC) ?: throw ProtocolFailure("key_unavailable")
         val payload = JSONObject().put("space_id", spaceId).put("to_key_epoch", to).put("group_key", ProtocolCrypto.base64Url(newGroupKey))
             .put("rotated_by_device_id", sender)
         hubUrl?.let { require(it.isNotBlank()); payload.put("hub_url", it) }
         hubToken?.let { require(it.isNotBlank()); payload.put("hub_token", it) }
+        hubPin?.takeIf(String::isNotBlank)?.let { payload.put("hub_tls_spki_sha256", it) }
         val encoded = payload.toString().toByteArray()
-        return ProtocolCrypto.seal(encoded, oldKey, ProtocolCrypto.keyRotateAad(spaceId, from, to, rotationId, sender, created))
+        return ProtocolCrypto.seal(encoded, oldKey, ProtocolCrypto.keyRotateAad(spaceId, from, to, rotationId, sender, created, 0))
     }
 
     suspend fun commitLocal(
@@ -142,6 +146,7 @@ class KeyRotationEngine(
         newGroupKey: ByteArray,
         hubUrl: String?,
         hubToken: String?,
+        hubPin: String? = null,
     ) {
         require(to > from && newGroupKey.size == 32)
         val marker = markerFile(rotationId)
@@ -153,18 +158,21 @@ class KeyRotationEngine(
         }
         writeMarker(marker, JSONObject().put("request_hash", requestHash).put("to_epoch", to).put("state", "prepared"))
         secrets.putEpochSecrets(spaceId, to, newGroupKey, hubToken)
-        db.withTransaction {
+        val newKeys = ProtocolCrypto.deriveKeys(newGroupKey, spaceId, to)
+        db.inImmediateTransaction {
             val state = db.syncDao().state() ?: throw ProtocolFailure("space_not_initialized")
+            val now = ProtocolTime.now()
             if (state.keyEpoch != to) {
-                check(db.syncDao().rotateKeyEpoch(spaceId, from, to, ProtocolTime.now()) == 1) { "key_epoch_conflict" }
+                check(db.syncDao().rotateKeyEpoch(spaceId, from, to, now) == 1) { "key_epoch_conflict" }
                 db.syncDao().rotatePeerEpochs(from, to)
+                syncRepository.rebuildSpaceIndexInTx(newKeys, clearPeers = false, now = now)
             }
         }
-        updateHubConfiguration(hubUrl, hubToken)
+        updateHubConfiguration(hubUrl, hubToken, hubPin)
         writeMarker(marker, JSONObject().put("request_hash", requestHash).put("to_epoch", to).put("state", "committed"))
     }
 
-    private fun response(status: String, epoch: Long) = LanHttpResponse(200, "{\"protocol_version\":2,\"status\":\"$status\",\"to_key_epoch\":$epoch}".toByteArray())
+    private fun response(status: String, epoch: Long) = LanHttpResponse(200, "{\"protocol_version\":3,\"status\":\"$status\",\"to_key_epoch\":$epoch}".toByteArray())
     private fun markerFile(rotationId: String) = File(idempotencyDir, ProtocolCrypto.sha256Hex(rotationId.toByteArray()))
     private fun markerValue(body: ByteArray, rotationId: String, from: Long, to: Long, encryptedPayload: String, state: String) = JSONObject()
         .put("request_hash", ProtocolCrypto.sha256Hex(body)).put("rotation_id", rotationId).put("from_epoch", from).put("to_epoch", to)
@@ -175,6 +183,7 @@ class KeyRotationEngine(
             marker.optString("ciphertext_sha256") == ProtocolCrypto.sha256Hex(ProtocolCrypto.decodeBase64Url(encryptedPayload))
     private fun readMarker(file: File): JSONObject? = if (!file.exists()) null else JSONObject(AtomicFile(file).readFully().decodeToString())
     private fun writeMarker(file: File, value: JSONObject) {
+        file.parentFile?.mkdirs()
         val atomic = AtomicFile(file); val stream = atomic.startWrite()
         try { stream.write(value.toString().toByteArray()); stream.fd.sync(); atomic.finishWrite(stream) }
         catch (error: Throwable) { atomic.failWrite(stream); throw error }

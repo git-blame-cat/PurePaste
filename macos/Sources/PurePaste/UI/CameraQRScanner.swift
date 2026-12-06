@@ -21,6 +21,7 @@ enum CameraQRScannerError: LocalizedError {
 @MainActor
 final class CameraQRScanner: NSObject, AVCaptureMetadataOutputObjectsDelegate, NSWindowDelegate {
     private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "com.purepaste.camera-qr", qos: .userInitiated)
     private var panel: NSPanel?
     private var completion: ((Result<String, Error>) -> Void)?
     private var completed = false
@@ -89,7 +90,8 @@ final class CameraQRScanner: NSObject, AVCaptureMetadataOutputObjectsDelegate, N
             panel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             self.panel = panel
-            session.startRunning()
+            let captureSession = session
+            sessionQueue.async { captureSession.startRunning() }
         } catch {
             finish(.failure(error))
         }
@@ -119,7 +121,10 @@ final class CameraQRScanner: NSObject, AVCaptureMetadataOutputObjectsDelegate, N
     private func finish(_ result: Result<String, Error>, closePanel: Bool = true) {
         guard !completed else { return }
         completed = true
-        if session.isRunning { session.stopRunning() }
+        let captureSession = session
+        sessionQueue.async {
+            if captureSession.isRunning { captureSession.stopRunning() }
+        }
         let callback = completion
         completion = nil
         if closePanel {

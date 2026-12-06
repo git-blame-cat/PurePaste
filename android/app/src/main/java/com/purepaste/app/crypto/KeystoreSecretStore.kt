@@ -13,12 +13,20 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-enum class SecretPurpose(val wireName: String) { GROUP_KEY("group-key"), DERIVED_ENC("derived-enc"), DERIVED_LAN_AUTH("derived-lan-auth"), DERIVED_BLOB_ID("derived-blob-id"), HUB_TOKEN("hub-token") }
+enum class SecretPurpose(val wireName: String) {
+    GROUP_KEY("group-key"),
+    DERIVED_ENC("derived-enc"),
+    DERIVED_LAN_AUTH("derived-lan-auth"),
+    DERIVED_BLOB_ID("derived-blob-id"),
+    DERIVED_ITEM_KEY("derived-item-key"),
+    HUB_TOKEN("hub-token"),
+}
 
 class KeystoreSecretStore(context: Context) {
     private val directory = File(context.noBackupFilesDir, "protected-secrets").apply { mkdirs() }
     private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private val wrappingAlias = "purepaste.secret.wrap.v2"
+    private val memoryCache = HashMap<String, ByteArray>()
 
     @Synchronized fun put(spaceId: String, keyEpoch: Long, purpose: SecretPurpose, secret: ByteArray) {
         require(spaceId.isNotBlank() && keyEpoch >= 0 && secret.isNotEmpty())
@@ -34,6 +42,7 @@ class KeystoreSecretStore(context: Context) {
             stream.write(payload)
             stream.fd.sync()
             atomic.finishWrite(stream)
+            memoryCache[cacheKey(spaceId, keyEpoch, purpose)] = secret.copyOf()
         } catch (error: Throwable) {
             atomic.failWrite(stream)
             throw error
@@ -41,6 +50,7 @@ class KeystoreSecretStore(context: Context) {
     }
 
     @Synchronized fun get(spaceId: String, keyEpoch: Long, purpose: SecretPurpose): ByteArray? {
+        memoryCache[cacheKey(spaceId, keyEpoch, purpose)]?.let { return it.copyOf() }
         val descriptor = descriptor(spaceId, keyEpoch, purpose)
         val file = fileFor(descriptor)
         if (!file.exists()) return null
@@ -51,10 +61,17 @@ class KeystoreSecretStore(context: Context) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, wrappingKey(), GCMParameterSpec(128, payload.copyOfRange(2, 2 + nonceLength)))
         cipher.updateAAD(descriptor)
-        return cipher.doFinal(payload, 2 + nonceLength, payload.size - 2 - nonceLength)
+        val plain = cipher.doFinal(payload, 2 + nonceLength, payload.size - 2 - nonceLength)
+        memoryCache[cacheKey(spaceId, keyEpoch, purpose)] = plain.copyOf()
+        return plain
     }
 
-    @Synchronized fun remove(spaceId: String, keyEpoch: Long, purpose: SecretPurpose): Boolean = fileFor(descriptor(spaceId, keyEpoch, purpose)).delete()
+    @Synchronized fun remove(spaceId: String, keyEpoch: Long, purpose: SecretPurpose): Boolean {
+        memoryCache.remove(cacheKey(spaceId, keyEpoch, purpose))
+        return fileFor(descriptor(spaceId, keyEpoch, purpose)).delete()
+    }
+
+    private fun cacheKey(spaceId: String, keyEpoch: Long, purpose: SecretPurpose) = "$spaceId:$keyEpoch:${purpose.wireName}"
 
     fun putEpochSecrets(spaceId: String, keyEpoch: Long, groupKey: ByteArray, hubToken: String?) {
         val keys = ProtocolCrypto.deriveKeys(groupKey, spaceId, keyEpoch)
@@ -62,7 +79,25 @@ class KeystoreSecretStore(context: Context) {
         put(spaceId, keyEpoch, SecretPurpose.DERIVED_ENC, keys.encKey)
         put(spaceId, keyEpoch, SecretPurpose.DERIVED_LAN_AUTH, keys.lanAuthKey)
         put(spaceId, keyEpoch, SecretPurpose.DERIVED_BLOB_ID, keys.blobIdKey)
+        put(spaceId, keyEpoch, SecretPurpose.DERIVED_ITEM_KEY, keys.itemKeySecret)
         if (hubToken != null) put(spaceId, keyEpoch, SecretPurpose.HUB_TOKEN, hubToken.toByteArray())
+    }
+
+    fun derivedKeys(spaceId: String, keyEpoch: Long): DerivedKeys? {
+        val enc = get(spaceId, keyEpoch, SecretPurpose.DERIVED_ENC)
+        val lan = get(spaceId, keyEpoch, SecretPurpose.DERIVED_LAN_AUTH)
+        val blob = get(spaceId, keyEpoch, SecretPurpose.DERIVED_BLOB_ID)
+        val item = get(spaceId, keyEpoch, SecretPurpose.DERIVED_ITEM_KEY)
+        if (enc != null && lan != null && blob != null && item != null) {
+            return DerivedKeys(enc, lan, blob, item, spaceId.lowercase(), keyEpoch)
+        }
+        val group = get(spaceId, keyEpoch, SecretPurpose.GROUP_KEY) ?: return null
+        val derived = ProtocolCrypto.deriveKeys(group, spaceId, keyEpoch)
+        put(spaceId, keyEpoch, SecretPurpose.DERIVED_ENC, derived.encKey)
+        put(spaceId, keyEpoch, SecretPurpose.DERIVED_LAN_AUTH, derived.lanAuthKey)
+        put(spaceId, keyEpoch, SecretPurpose.DERIVED_BLOB_ID, derived.blobIdKey)
+        put(spaceId, keyEpoch, SecretPurpose.DERIVED_ITEM_KEY, derived.itemKeySecret)
+        return derived
     }
 
     private fun descriptor(spaceId: String, keyEpoch: Long, purpose: SecretPurpose): ByteArray = "$spaceId\n$keyEpoch\n${purpose.wireName}".toByteArray()

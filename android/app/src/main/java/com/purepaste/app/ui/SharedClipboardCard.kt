@@ -1,326 +1,1324 @@
 package com.purepaste.app.ui
 
 import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.automirrored.filled.StickyNote2
-import androidx.compose.material.icons.automirrored.filled.TextSnippet
-import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.purepaste.app.R
+import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.storage.ClipboardListItem
-import com.purepaste.app.storage.SyncBlobTransferEntity
+import com.purepaste.app.storage.SyncChannelAction
+import com.purepaste.app.storage.SyncChannelVisualState
+import com.purepaste.app.sync.LiveTransferState
+import com.purepaste.app.sync.PurePasteRuntime
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import java.io.File
+import java.net.URI
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.sin
 
-enum class CardAction(val wire: String, val title: String, val icon: ImageVector) {
-    COPY("copy", "复制", Icons.Default.ContentCopy),
-    PASTE("paste", "粘贴", Icons.Default.ContentPaste),
-    PASTE_PLAIN("paste_plain", "纯文本粘贴", Icons.AutoMirrored.Filled.TextSnippet),
-    PASTE_PATH("paste_path", "粘贴路径", Icons.Default.Route),
-    COPY_PLAIN("copy_plain", "复制纯文本", Icons.Default.TextFields),
-    OPEN("open", "打开链接", Icons.AutoMirrored.Filled.OpenInNew),
-    EMAIL("email", "发邮件", Icons.Default.Email),
-    SHOW_IN_FOLDER("show_in_folder", "在文件中显示", Icons.Default.FolderOpen),
-    NOTE("note", "备注", Icons.Default.EditNote),
-    FAVORITE("favorite", "收藏", Icons.Default.Favorite),
-    PIN("pin", "置顶", Icons.Default.PushPin),
-    DELETE("delete", "删除", Icons.Default.Delete),
-    ;
+private val cardImageCache = object : LruCache<String, ImageBitmap>(64) {}
 
-    companion object {
-        val defaultOrder = entries.joinToString(",") { it.wire }
-        fun parse(value: String): List<CardAction> = value.split(',').mapNotNull { key -> entries.firstOrNull { it.wire == key } }.distinct().ifEmpty { entries }
+@Composable
+fun rememberCachedBitmap(filePath: String?, refreshKey: Any = 0): ImageBitmap? {
+    if (filePath.isNullOrBlank()) return null
+    val cacheKey = "$filePath|$refreshKey"
+    val initial = remember(cacheKey) { cardImageCache.get(cacheKey) }
+    val state by produceState(initialValue = initial, key1 = cacheKey) {
+        if (value != null) return@produceState
+        value = withContext(Dispatchers.IO) {
+            val file = File(filePath)
+            if (!file.isFile) return@withContext null
+            runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                var sample = 1
+                while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > 640) sample *= 2
+                BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+            }.getOrNull()?.also { cardImageCache.put(cacheKey, it) }
+        }
     }
+    return state
 }
 
-data class CardCallbacks(
-    val onCopy: () -> Unit,
-    val onPrimary: () -> Unit = onCopy,
-    val onPaste: () -> Unit = onCopy,
-    val onPastePlain: () -> Unit = onCopy,
-    val onPastePath: () -> Unit = onCopy,
-    val onCopyPlain: () -> Unit = onCopy,
-    val onOpen: () -> Unit = {},
-    val onEmail: () -> Unit = {},
-    val onShowInFolder: () -> Unit = {},
-    val onNote: () -> Unit = {},
-    val onGroup: () -> Unit = {},
-    val onFavorite: () -> Unit = {},
-    val onPin: () -> Unit = {},
-    val onPreview: () -> Unit = {},
-    val onRetry: () -> Unit = {},
-    val onCancelTransfer: () -> Unit = {},
-    val onDelete: () -> Unit = {},
+data class CardActionCallbacks(
+    val onTap: (ClipboardListItem) -> Unit,
+    val onLongPress: (ClipboardListItem) -> Unit,
+    val onFavorite: (ClipboardListItem) -> Unit,
+    val onCopy: (ClipboardListItem) -> Unit,
+    val onSaveOrDownload: (ClipboardListItem) -> Unit,
+    val onDelete: (ClipboardListItem) -> Unit,
+    val onRetrySync: (ClipboardListItem) -> Unit = {},
+    val onSyncChannel: (ClipboardListItem, String, SyncChannelAction) -> Unit = { _, _, _ -> },
+    val onCancelTransfer: (ClipboardListItem) -> Unit = {},
 )
 
+/** 正式全彩品牌徽标（1:1 使用 EcoPaste 原版透明底圆角图标，不二次裁切）。 */
+@Composable
+fun PurePasteBrandMark(
+    size: Dp = 32.dp,
+    cornerRadius: Dp = 0.dp,
+    modifier: Modifier = Modifier,
+) {
+    Image(
+        painter = painterResource(R.drawable.ic_brand_logo),
+        contentDescription = "PurePaste",
+        contentScale = ContentScale.Fit,
+        modifier = modifier.size(size),
+    )
+}
+
+/**
+ * 1:1 对齐 EcoPaste 移动版 ClipboardCard 与 OverlayItemRenderer：
+ * 主页（compact = false, 16:9）与悬浮面板（compact = true, 118dp）共用同一套 Compose 组件。
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SharedClipboardCard(
     item: ClipboardListItem,
-    searchKeyword: String,
-    redactSensitive: Boolean,
-    actions: List<CardAction>,
-    actionsAlwaysVisible: Boolean,
-    callbacks: CardCallbacks,
-    transfer: SyncBlobTransferEntity? = null,
-    fileItemLimit: Int = 3,
-    sourceIcon: ImageBitmap? = null,
+    runtime: PurePasteRuntime,
+    keyword: String,
+    redactSecrets: Boolean,
+    fileItemLimit: Int,
+    callbacks: CardActionCallbacks,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    canDelete: Boolean = true,
 ) {
-    var menu by remember { mutableStateOf(false) }
-    var reveal by remember(item.id) { mutableStateOf(false) }
-    var showNote by remember(item.id) { mutableStateOf(false) }
-    val start = parsedColor(item.accentStart, MaterialTheme.colorScheme.primary)
-    val end = parsedColor(item.accentEnd, MaterialTheme.colorScheme.tertiary)
-    val body = if (showNote && !item.note.isNullOrBlank()) item.note else item.summary.orEmpty()
-    val sensitiveHidden = item.isSensitive && redactSensitive && !reveal
+    val context = LocalContext.current
+    val dark = isSystemInDarkTheme()
+    var revealed by remember(item.id, redactSecrets) { mutableStateOf(false) }
 
-    Box(modifier) {
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            tonalElevation = 2.dp,
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).combinedClickable(
-                onClick = {
-                    if (item.kind == "files" && item.remoteFileState != null && item.remoteFileState != "available") callbacks.onRetry()
-                    else callbacks.onPrimary()
-                },
-                onDoubleClick = callbacks.onPreview,
-                onLongClick = { menu = true },
+    val (fallbackStart, fallbackEnd) = typeGradientColors(item.kind, item.subKind)
+    val accentStart = parseHexColor(item.accentStart) ?: fallbackStart
+    val accentEnd = parseHexColor(item.accentEnd) ?: fallbackEnd
+    val cardBg = if (dark) Color(0xFF262626) else Color.White
+    val swatchBorder = if (dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
+
+    // 来源应用图标（通过 v3 source_icon 可选 Blob 随卡同步至 app-icons/{hash}.png，全程 IO 线程解码）
+    val iconPath = remember(item.iconHash) {
+        item.iconHash?.takeIf(String::isNotBlank)?.let { File(context.filesDir, "app-icons/$it.png").absolutePath }
+    }
+    val appIconBitmap = rememberCachedBitmap(iconPath)
+
+    val thumbPath = remember(item.thumbnailFile, item.id) {
+        item.thumbnailFile?.takeIf(String::isNotBlank)?.let { File(context.cacheDir, "thumbnails/$it").absolutePath }
+    }
+    var localResourcePath by remember(item.id, item.sourceRevision, item.remoteFileState, item.blobLocalAvailable, item.localState) { mutableStateOf<String?>(null) }
+    var localResourceAvailable by remember(item.id, item.sourceRevision, item.remoteFileState, item.blobLocalAvailable, item.localState) { mutableStateOf(false) }
+    var resourceLoaded by remember(item.id, item.sourceRevision, item.remoteFileState, item.blobLocalAvailable, item.localState) { mutableStateOf(false) }
+    LaunchedEffect(item.id, item.sourceRevision, item.kind, item.remoteFileState, item.blobLocalAvailable, item.localState) {
+        resourceLoaded = false
+        val resolved: Pair<String?, Boolean> = withContext(Dispatchers.IO) {
+            when (item.kind) {
+                "image" -> {
+                    val direct = runtime.item(item.id)?.content?.let { File(context.filesDir, it) }
+                    val path = direct?.takeIf(File::isFile)?.absolutePath ?: runtime.localContentInfo(item.syncKey)?.file?.absolutePath
+                    path to (path != null)
+                }
+                "files" -> {
+                    val info = runtime.localContentInfo(item.syncKey)
+                    val path = info?.file?.takeIf(File::isFile)?.absolutePath
+                    path to (info?.isAvailable == true)
+                }
+                else -> null to false
+            }
+        }
+        localResourcePath = resolved.first
+        localResourceAvailable = resolved.second
+        resourceLoaded = true
+    }
+    val thumbBitmap = rememberCachedBitmap(thumbPath, refreshKey = item.sourceRevision)
+        ?: rememberCachedBitmap(localResourcePath?.takeIf { item.kind == "image" && item.remoteFileState == null }, refreshKey = item.sourceRevision)
+
+    val fileNames = remember(item.filesJson, item.summary, item.kind) {
+        if (item.kind == "files") parseFileSummaryNames(item.filesJson ?: item.summary) else emptyList()
+    }
+    val singleImagePath = remember(fileNames, localResourcePath, item.isRemoteBlobUnready) {
+        val single = fileNames.singleOrNull()?.lowercase().orEmpty()
+        val isImg = single.endsWith(".png") || single.endsWith(".jpg") || single.endsWith(".jpeg") || single.endsWith(".webp") || single.endsWith(".gif")
+        if (isImg && !item.isRemoteBlobUnready) localResourcePath else null
+    }
+    val singleFileBmp = rememberCachedBitmap(singleImagePath, refreshKey = item.sourceRevision)
+
+    val isRedacted = item.isSensitive && redactSecrets && !revealed
+    val hasNote = !item.note.isNullOrBlank()
+    val isVisualImageCard = !isRedacted && !hasNote && (item.kind == "image" || (item.kind == "files" && singleFileBmp != null))
+
+    val isLocal = item.isLocalOrigin(runtime.deviceId)
+    val originLabel = if (isLocal) "本机" else item.contentDeviceName.ifBlank { "对端设备" }
+    val onlinePeerIds by runtime.onlinePeerIds.collectAsState()
+    val hubConnected by runtime.hubConnected.collectAsState()
+    val allTransfers by runtime.transfers.collectAsState()
+    val liveTransfer = remember(allTransfers, item.syncKey) {
+        allTransfers.firstOrNull { it.syncKey == item.syncKey && it.state in setOf("running", "pending", "failed") }
+    }
+    val prefs = remember { PurePastePreferences.get(context) }
+    val prefGen by prefs.generation.collectAsState()
+    val lanEnabled = remember(prefGen) { prefs.boolean("sync_enabled", true) && prefs.boolean(PurePastePreferences.LAN_ENABLED, true) }
+    val syncSensitive = remember(prefGen) { prefs.boolean(PurePastePreferences.SYNC_SENSITIVE, false) }
+    val hubConfigured = remember(prefGen) { prefs.boolean("sync_enabled", true) && runtime.configuredHubUrl().isNotBlank() }
+
+    val lanPres = remember(item, onlinePeerIds.size, lanEnabled, syncSensitive, liveTransfer) {
+        item.lanPresentation(onlinePeerIds.size, lanEnabled, syncSensitive, liveTransfer)
+    }
+    val cloudPres = remember(item, hubConfigured, hubConnected, syncSensitive, liveTransfer) {
+        item.cloudPresentation(hubConfigured, hubConnected, syncSensitive, liveTransfer)
+    }
+    var copiedFeedback by remember(item.id) { mutableStateOf(false) }
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback) {
+            delay(1000)
+            copiedFeedback = false
+        }
+    }
+
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.985f else 1f,
+        animationSpec = tween(durationMillis = 100),
+        label = "card_press_scale",
+    )
+
+    val sizeModifier = if (compact) {
+        Modifier.fillMaxWidth().height(118.dp)
+    } else {
+        Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+    }
+
+    Surface(
+        modifier = modifier
+            .then(sizeModifier)
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .clip(RoundedCornerShape(16.dp))
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = ripple(bounded = true),
+                onClick = { callbacks.onTap(item) },
+                onLongClick = { callbacks.onLongPress(item) },
             ),
-        ) {
-            Column {
-                Row(
-                    Modifier.fillMaxWidth().background(Brush.horizontalGradient(listOf(start, end))).padding(horizontal = 14.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(contentType(item), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        Text("${friendlyTime(item.updatedAt)} · ${item.contentDeviceName}", color = Color.White.copy(alpha = .86f), fontSize = 11.sp)
-                    }
-                    if (item.isFavorite) Icon(Icons.Default.Favorite, "已收藏", tint = Color.White, modifier = Modifier.size(16.dp))
-                    if (item.isPinned) Icon(Icons.Default.PushPin, "已置顶", tint = Color.White, modifier = Modifier.padding(start = 6.dp).size(16.dp))
-                    Surface(color = Color.White.copy(alpha = .22f), shape = RoundedCornerShape(8.dp), modifier = Modifier.padding(start = 8.dp).size(30.dp)) {
-                        Box(contentAlignment = Alignment.Center) {
-                            if (sourceIcon != null) Image(sourceIcon, item.sourceAppName ?: "来源应用", Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
-                            else Text(item.sourceAppName?.take(1) ?: "P", color = Color.White, fontWeight = FontWeight.Bold)
+        shape = RoundedCornerShape(16.dp),
+        color = cardBg,
+        shadowElevation = if (dark) 1.dp else 2.dp,
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 1. 顶部彩色渐变横幅（36dp / 悬浮窗 32dp，对齐 EcoPaste ClipboardCard.tsx）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (compact) 32.dp else 36.dp)
+                    .background(Brush.linearGradient(listOf(accentStart, accentEnd)))
+                    .padding(start = if (compact) 12.dp else 14.dp, end = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = itemTypeLabel(item.kind, item.subKind),
+                            color = Color.White,
+                            fontSize = if (compact) 11.5.sp else 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            lineHeight = 13.sp,
+                        )
+                        if (item.isPinned) {
+                            Icon(
+                                LucideIcons.Pin,
+                                contentDescription = "已置顶",
+                                tint = Color.White.copy(alpha = 0.92f),
+                                modifier = Modifier.size(12.dp).rotate(45f),
+                            )
+                        }
+                        if (item.isFavorite) {
+                            Icon(
+                                LucideIcons.StarFilled,
+                                contentDescription = "已收藏",
+                                tint = Color(0xFFFCD34D),
+                                modifier = Modifier.size(12.dp),
+                            )
                         }
                     }
-                }
-
-                when {
-                    sensitiveHidden -> SensitiveMask { reveal = true }
-                    item.kind == "image" -> Thumbnail(item)
-                    else -> Text(
-                        text = highlighted(body.ifBlank { "（无摘要）" }, searchKeyword),
-                        maxLines = if (item.kind == "files") fileItemLimit.coerceIn(1, 5) else 6,
+                    Text(
+                        text = "${formatCardTime(item.createdAt)} · $originLabel",
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        lineHeight = 11.sp,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        fontSize = 14.sp,
-                        modifier = Modifier.fillMaxWidth().padding(14.dp),
                     )
                 }
 
-                if (!item.note.isNullOrBlank()) {
-                    TextButton(onClick = { showNote = !showNote }, modifier = Modifier.padding(horizontal = 6.dp)) {
-                        Icon(Icons.AutoMirrored.Filled.StickyNote2, null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp)); Text(if (showNote) "显示正文" else "显示备注")
+                val iconDim = if (compact) 22.dp else 28.dp
+                if (appIconBitmap != null) {
+                    Image(
+                        bitmap = appIconBitmap,
+                        contentDescription = item.sourceAppName ?: "来源应用",
+                        modifier = Modifier.size(iconDim),
+                        contentScale = ContentScale.Fit,
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(iconDim)
+                            .background(Color.White.copy(alpha = 0.22f), RoundedCornerShape(7.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = (item.sourceAppName?.firstOrNull() ?: itemTypeLabel(item.kind, item.subKind).first()).uppercase(),
+                            color = Color.White,
+                            fontSize = if (compact) 10.sp else 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                 }
+            }
 
-                if (item.kind == "files" && item.remoteFileState != null && item.remoteFileState != "available") {
-                    RemoteTransferState(item, transfer, callbacks)
+            // 2. 下半区域（图片与单图文件全铺棋盘格背景；其他类型纯卡片底色）
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                if (isVisualImageCard) {
+                    CheckerboardCanvas(cellSize = 8.dp, modifier = Modifier.matchParentSize())
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
-                Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(auxiliary(item), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.weight(1f))
-                    if (actionsAlwaysVisible) ActionStrip(actions, callbacks)
-                    SyncFacts(item, transfer, callbacks.onRetry)
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // 内容主体区域
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(
+                                horizontal = if (isVisualImageCard) 8.dp else if (compact) 11.dp else 13.dp,
+                                vertical = if (isVisualImageCard) 4.dp else if (compact) 6.dp else 10.dp,
+                            ),
+                    ) {
+                        when {
+                            isRedacted -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (dark) Color.White.copy(alpha = 0.06f) else Color(0xFFF3F4F6))
+                                        .clickable { revealed = true }
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(LucideIcons.EyeOff, null, tint = Color(0xFFFF9500), modifier = Modifier.size(18.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("敏感内容已脱敏隐藏", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                        Text("点击临时查看原文", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+
+                            hasNote -> {
+                                Column(
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    ) {
+                                        Icon(
+                                            LucideIcons.NotebookPen,
+                                            contentDescription = null,
+                                            tint = Color(0xFF007AFF),
+                                            modifier = Modifier.padding(top = 2.dp).size(15.dp),
+                                        )
+                                        Text(
+                                            text = highlightedText(item.note.orEmpty(), keyword, dark),
+                                            fontSize = if (compact) 13.sp else 14.sp,
+                                            lineHeight = if (compact) 17.5.sp else 19.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = if (compact) 2 else 4,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (!compact) {
+                                        val originPreview = when (item.kind) {
+                                            "files" -> fileNames.joinToString("、").ifBlank { item.summary.orEmpty() }
+                                            "image" -> item.summary.orEmpty().ifBlank { "图片" }
+                                            else -> item.summary.orEmpty().replace('\n', ' ')
+                                        }
+                                        if (originPreview.isNotBlank()) {
+                                            Text(
+                                                text = originPreview,
+                                                fontSize = 11.5.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            item.kind == "image" -> {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    if (thumbBitmap != null) {
+                                        Image(
+                                            bitmap = thumbBitmap,
+                                            contentDescription = item.summary ?: "图片",
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentScale = ContentScale.Fit,
+                                        )
+                                    } else {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Icon(LucideIcons.Image, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(26.dp))
+                                            val isLiveDownloading = liveTransfer != null &&
+                                                liveTransfer.direction == "download" &&
+                                                liveTransfer.state in setOf("running", "pending")
+                                            Text(
+                                                text = when {
+                                                    isLiveDownloading -> "正在下载远端图片…"
+                                                    item.remoteFileState == "failed" -> "图片下载失败 · 点击重试"
+                                                    item.remoteFileState == "available" -> "远端图片 · 点击下载"
+                                                    else -> item.summary ?: "图片"
+                                                },
+                                                fontSize = 11.5.sp,
+                                                color = if (item.remoteFileState == "failed" && !isLiveDownloading) Color(0xFFFF4D4F) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    if (liveTransfer != null && liveTransfer.state in setOf("running", "pending")) {
+                                        ActiveTransferOverlayPill(
+                                            transfer = liveTransfer,
+                                            onCancel = { callbacks.onCancelTransfer(item) },
+                                            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            item.kind == "files" -> {
+                                if (singleFileBmp != null) {
+                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        Image(
+                                            bitmap = singleFileBmp,
+                                            contentDescription = fileNames.firstOrNull(),
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentScale = ContentScale.Fit,
+                                        )
+                                        if (liveTransfer != null && liveTransfer.state in setOf("running", "pending")) {
+                                            ActiveTransferOverlayPill(
+                                                transfer = liveTransfer,
+                                                onCancel = { callbacks.onCancelTransfer(item) },
+                                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 2.dp),
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    val limit = if (compact) 2 else fileItemLimit.coerceIn(1, 5)
+                                    val shown = fileNames.take(limit)
+                                    val missingLocal = resourceLoaded && !item.isRemoteBlobUnready && !localResourceAvailable && fileNames.isNotEmpty()
+                                    Column(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 4.dp),
+                                    ) {
+                                        shown.forEach { fileName ->
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = fileIconForName(fileName),
+                                                    contentDescription = null,
+                                                    tint = if (missingLocal) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF007AFF),
+                                                    modifier = Modifier.size(15.dp),
+                                                )
+                                                Text(
+                                                    text = highlightedText(fileName, keyword, dark),
+                                                    fontSize = if (compact) 12.5.sp else 13.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    textDecoration = if (missingLocal) TextDecoration.LineThrough else TextDecoration.None,
+                                                    color = if (missingLocal) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                        }
+                                        if (fileNames.size > shown.size) {
+                                            Text(
+                                                text = "等共 ${fileNames.size} 个文件",
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        Spacer(Modifier.weight(1f, fill = true))
+                                        when {
+                                            liveTransfer != null && liveTransfer.state in setOf("running", "pending") -> {
+                                                InlineTransferProgressRow(transfer = liveTransfer, onCancel = { callbacks.onCancelTransfer(item) })
+                                            }
+                                            item.isRemoteBlobUnready -> {
+                                                RemoteFileStateChip(item.remoteFileState ?: "available", liveTransfer?.lastError) {
+                                                    callbacks.onSaveOrDownload(item)
+                                                }
+                                            }
+                                            liveTransfer != null && liveTransfer.state == "failed" -> {
+                                                RemoteFileStateChip("failed", liveTransfer.lastError) {
+                                                    val retryAction = if (liveTransfer.direction == "download") SyncChannelAction.DOWNLOAD else SyncChannelAction.UPLOAD
+                                                    callbacks.onSyncChannel(item, liveTransfer.sourceKind, retryAction)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            item.subKind == "color" -> {
+                                val raw = item.summary.orEmpty().trim()
+                                val cssSpec = remember(raw) { parseCssBrush(raw) }
+                                Column(
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .border(0.8.dp, swatchBorder, RoundedCornerShape(10.dp)),
+                                    ) {
+                                        CheckerboardCanvas(cellSize = 6.dp, modifier = Modifier.fillMaxSize())
+                                        CssBrushFillCanvas(spec = cssSpec, modifier = Modifier.fillMaxSize())
+                                    }
+                                    Text(
+                                        text = highlightedText(raw, keyword, dark),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+
+                            else -> {
+                                Text(
+                                    text = highlightedText(item.summary.orEmpty().ifBlank { "空内容" }, keyword, dark),
+                                    fontSize = if (compact) 13.sp else 14.sp,
+                                    lineHeight = if (compact) 17.5.sp else 19.5.sp,
+                                    maxLines = if (compact) 2 else 5,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                    }
+
+                    // 3. 底部元信息 + 复制次数 + 6 态同步状态 + 右侧操作区
+                    val metaText = cardMetaText(item)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(if (compact) 26.dp else 28.dp)
+                            .then(
+                                if (isVisualImageCard) Modifier.background(cardBg.copy(alpha = 0.78f)) else Modifier,
+                            )
+                            .padding(start = 12.dp, end = if (compact) 10.dp else 6.dp, bottom = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (metaText != null) {
+                            Text(
+                                text = "$metaText ·",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.80f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Icon(
+                            LucideIcons.Copy,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.68f),
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = "${item.useCount} ·",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.80f),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        SyncStatusIconsInline(
+                            lanState = lanPres.state,
+                            lanAction = lanPres.action,
+                            lanTooltip = lanPres.tooltip,
+                            cloudState = cloudPres.state,
+                            cloudAction = cloudPres.action,
+                            cloudTooltip = cloudPres.tooltip,
+                            onLanClick = { callbacks.onSyncChannel(item, "lan", lanPres.action) },
+                            onCloudClick = { callbacks.onSyncChannel(item, "hub", cloudPres.action) },
+                        )
+                        Spacer(Modifier.weight(1f))
+
+                        if (compact) {
+                            Text(
+                                text = "点击粘贴",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                            )
+                        } else {
+                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                CompactRoundButton(
+                                    icon = if (item.isFavorite) LucideIcons.StarFilled else LucideIcons.Star,
+                                    tint = if (item.isFavorite) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                    contentDescription = "收藏",
+                                    onClick = { callbacks.onFavorite(item) },
+                                )
+                                if (item.kind != "files") {
+                                    CompactRoundButton(
+                                        icon = if (copiedFeedback) LucideIcons.CircleCheck else LucideIcons.Copy,
+                                        tint = if (copiedFeedback) Color(0xFF22C55E) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                        contentDescription = "复制",
+                                        onClick = {
+                                            copiedFeedback = true
+                                            callbacks.onCopy(item)
+                                        },
+                                    )
+                                }
+                                if (item.kind == "image" || item.kind == "files") {
+                                    CompactRoundButton(
+                                        icon = LucideIcons.Download,
+                                        tint = if (item.isRemoteBlobUnready) Color(0xFF007AFF) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                        contentDescription = "另存或下载",
+                                        onClick = { callbacks.onSaveOrDownload(item) },
+                                    )
+                                }
+                                CompactRoundButton(
+                                    icon = LucideIcons.Trash2,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canDelete) 0.78f else 0.30f),
+                                    contentDescription = "删除",
+                                    onClick = { callbacks.onDelete(item) },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            actions.forEach { action ->
-                DropdownMenuItem(
-                    text = { Text(dynamicActionTitle(action, item)) },
-                    leadingIcon = { Icon(action.icon, null) },
-                    onClick = { menu = false; callbacks.invoke(action) },
-                )
-            }
-            HorizontalDivider()
-            DropdownMenuItem(text = { Text("预览详情") }, leadingIcon = { Icon(Icons.Default.Visibility, null) }, onClick = { menu = false; callbacks.onPreview() })
-            DropdownMenuItem(text = { Text("移动到分组") }, leadingIcon = { Icon(Icons.Default.Folder, null) }, onClick = { menu = false; callbacks.onGroup() })
-            if (item.kind == "files" && item.remoteFileState != null && item.remoteFileState != "available") {
-                DropdownMenuItem(text = { Text(if (item.remoteFileState == "failed") "重试拉取" else "下载远端文件") }, leadingIcon = { Icon(Icons.Default.Download, null) }, onClick = { menu = false; callbacks.onRetry() })
-            }
-            if (item.isSensitive && redactSensitive) DropdownMenuItem(text = { Text(if (reveal) "恢复脱敏" else "临时显示") }, leadingIcon = { Icon(Icons.Default.Password, null) }, onClick = { menu = false; reveal = !reveal })
-        }
     }
 }
 
-@Composable private fun SensitiveMask(onReveal: () -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().padding(12.dp)) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Default.Security, null); Spacer(Modifier.width(8.dp)); Text("敏感内容已脱敏", Modifier.weight(1f)); TextButton(onClick = onReveal) { Text("显示") }
-        }
+@Composable
+internal fun SleekTransferBar(
+    progress: Float,
+    modifier: Modifier = Modifier,
+    height: androidx.compose.ui.unit.Dp = 3.5.dp,
+    onDark: Boolean = false,
+) {
+    val target = progress.coerceIn(0f, 1f)
+    val animated by animateFloatAsState(
+        targetValue = target,
+        animationSpec = tween(durationMillis = 220),
+        label = "transfer_progress",
+    )
+    val trackColor = if (onDark) Color.White.copy(alpha = 0.22f) else Color(0xFF0A84FF).copy(alpha = 0.14f)
+    val fillBrush = remember(onDark) {
+        Brush.horizontalGradient(
+            if (onDark) listOf(Color(0xFF38BDF8), Color(0xFF60A5FA))
+            else listOf(Color(0xFF0A84FF), Color(0xFF38BDF8)),
+        )
     }
-}
-
-@Composable private fun Thumbnail(item: ClipboardListItem) {
-    val context = LocalContext.current
-    val bitmap by produceState<android.graphics.Bitmap?>(null, item.thumbnailFile) {
-        value = withContext(Dispatchers.IO) {
-            item.thumbnailFile?.let { relative ->
-                listOf(File(context.cacheDir, "thumbnails/$relative"), File(context.filesDir, relative), File(relative)).firstOrNull(File::isFile)?.let { BitmapFactory.decodeFile(it.absolutePath) }
-            }
-        }
-    }
-    if (bitmap != null) Image(bitmap!!.asImageBitmap(), "图片预览", Modifier.fillMaxWidth().heightIn(min = 140.dp, max = 300.dp), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
-    else Box(Modifier.fillMaxWidth().height(150.dp).background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) { Icon(Icons.Default.Image, "图片", Modifier.size(46.dp)) }
-}
-
-@Composable private fun ActionStrip(actions: List<CardAction>, callbacks: CardCallbacks) {
-    Row(Modifier.widthIn(max = 210.dp).horizontalScroll(rememberScrollState())) {
-        actions.take(6).forEach { action -> IconButton(onClick = { callbacks.invoke(action) }, modifier = Modifier.size(34.dp)) { Icon(action.icon, action.title, Modifier.size(17.dp)) } }
-    }
-}
-
-@Composable private fun RemoteTransferState(item: ClipboardListItem, transfer: SyncBlobTransferEntity?, callbacks: CardCallbacks) {
-    val progress = transfer?.progressFraction()
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
-        if (progress != null && transfer.state in setOf("pending", "running", "paused")) {
-            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("${transfer.state.toTransferLabel()} · ${(progress * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
-                TextButton(onClick = callbacks.onCancelTransfer) { Text("取消") }
-            }
-        } else {
-            AssistChip(
-                onClick = callbacks.onRetry,
-                label = { Text(if (item.remoteFileState == "failed" || transfer?.state == "failed") "拉取失败，点按重试" else "远端文件/ZIP，点按下载") },
-                leadingIcon = { Icon(if (transfer?.state == "failed") Icons.Default.ErrorOutline else Icons.Default.CloudDownload, null, Modifier.size(16.dp)) },
+    Box(
+        modifier = modifier
+            .height(height)
+            .clip(CircleShape)
+            .background(trackColor),
+    ) {
+        if (animated > 0f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(animated.coerceAtLeast(0.02f))
+                    .clip(CircleShape)
+                    .background(fillBrush),
             )
         }
     }
 }
 
-@Composable private fun SyncFacts(item: ClipboardListItem, transfer: SyncBlobTransferEntity?, onRetry: () -> Unit) {
-    Icon(Icons.Default.Wifi, "局域网状态", tint = if (item.lanAcked) Color(0xFF22A06B) else MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 6.dp).size(15.dp))
-    Icon(Icons.Default.Cloud, "Hub 状态", tint = if (item.hubAckedSeq != null) Color(0xFF22A06B) else MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 6.dp).size(15.dp))
-    if (transfer?.state == "failed" || !transfer?.lastError.isNullOrBlank()) {
-        IconButton(onClick = onRetry, modifier = Modifier.size(28.dp)) { Icon(Icons.Default.ErrorOutline, "传输失败，重试", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp)) }
+@Composable
+private fun InlineTransferProgressRow(transfer: LiveTransferState, onCancel: () -> Unit) {
+    val route = if (transfer.sourceKind == "lan") "局域网" else "云端"
+    val action = when {
+        transfer.direction == "download" -> "下载"
+        transfer.sourceKind == "lan" -> "发送"
+        else -> "上传"
     }
-}
-
-private fun CardCallbacks.invoke(action: CardAction) = when (action) {
-    CardAction.COPY -> onCopy(); CardAction.PASTE -> onPaste(); CardAction.PASTE_PLAIN -> onPastePlain()
-    CardAction.PASTE_PATH -> onPastePath(); CardAction.COPY_PLAIN -> onCopyPlain(); CardAction.OPEN -> onOpen()
-    CardAction.EMAIL -> onEmail(); CardAction.SHOW_IN_FOLDER -> onShowInFolder(); CardAction.NOTE -> onNote()
-    CardAction.FAVORITE -> onFavorite(); CardAction.PIN -> onPin(); CardAction.DELETE -> onDelete()
-}
-
-private fun dynamicActionTitle(action: CardAction, item: ClipboardListItem): String = when (action) {
-    CardAction.FAVORITE -> if (item.isFavorite) "取消收藏" else "收藏"
-    CardAction.PIN -> if (item.isPinned) "取消置顶" else "置顶"
-    else -> action.title
-}
-
-fun SyncBlobTransferEntity.progressFraction(): Float {
-    if (chunkCount <= 0) return if (state == "completed") 1f else 0f
-    val verified = verifiedRanges.split(',').filter(String::isNotBlank).sumOf { token ->
-        val values = token.split('-').mapNotNull(String::toIntOrNull)
-        if (values.size == 2) values[1] - values[0] + 1 else 1
-    }
-    return (verified.toFloat() / chunkCount).coerceIn(0f, 1f)
-}
-
-private fun String.toTransferLabel(): String = when (this) {
-    "pending" -> "等待中"; "running" -> "传输中"; "paused" -> "已暂停"; "failed" -> "失败"; "completed" -> "完成"; else -> this
-}
-
-private fun contentType(item: ClipboardListItem): String = when {
-    item.kind == "image" -> "图片"
-    item.kind == "files" -> if (item.fileTypes?.contains("zip", true) == true) "ZIP" else "文件"
-    item.subKind == "html" -> "HTML 富文本"
-    item.subKind == "rtf" -> "RTF 富文本"
-    item.subKind == "url" -> "链接"
-    item.subKind == "email" -> "邮箱"
-    item.subKind == "color" -> "颜色"
-    else -> "文本"
-}
-
-private fun auxiliary(item: ClipboardListItem): String = when (item.kind) {
-    "image" -> listOfNotNull(item.width?.let { w -> item.height?.let { "$w×$it" } }, item.sizeBytes?.let(::formatBytes)).joinToString(" · ")
-    "files" -> item.sizeBytes?.let(::formatBytes) ?: "文件"
-    else -> "${item.textCharCount ?: item.summary?.length ?: 0} 字符"
-}
-
-private fun formatBytes(bytes: Long): String = when {
-    bytes >= 1L shl 30 -> "%.1f GB".format(bytes.toDouble() / (1L shl 30))
-    bytes >= 1L shl 20 -> "%.1f MB".format(bytes.toDouble() / (1L shl 20))
-    bytes >= 1L shl 10 -> "%.1f KB".format(bytes.toDouble() / (1L shl 10))
-    else -> "$bytes B"
-}
-
-private fun friendlyTime(value: String): String = runCatching {
-    val time = Instant.parse(value).atZone(ZoneId.systemDefault())
-    val now = java.time.ZonedDateTime.now()
-    when {
-        time.toLocalDate() == now.toLocalDate() -> "今日 ${time.format(DateTimeFormatter.ofPattern("HH:mm"))}"
-        time.year == now.year -> time.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-        else -> time.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
-    }
-}.getOrDefault(value.take(16))
-
-@Composable private fun highlighted(text: String, keyword: String): AnnotatedString {
-    val highlight = MaterialTheme.colorScheme.tertiaryContainer
-    return remember(text, keyword, highlight) {
-        val tokens = keyword.trim().split(Regex("\\s+")).filter(String::isNotBlank).distinctBy(String::lowercase)
-        if (tokens.isEmpty()) AnnotatedString(text) else buildAnnotatedString {
-            var cursor = 0
-            while (cursor < text.length) {
-                val match = tokens.map { token -> token to text.indexOf(token, cursor, ignoreCase = true) }
-                    .filter { it.second >= 0 }.minByOrNull { it.second }
-                val index = match?.second ?: -1
-                if (index < 0) { append(text.substring(cursor)); break }
-                append(text.substring(cursor, index))
-                val length = requireNotNull(match).first.length
-                pushStyle(SpanStyle(background = highlight, fontWeight = FontWeight.SemiBold)); append(text.substring(index, index + length)); pop()
-                cursor = index + length
+    val pct = (transfer.progress * 100).toInt().coerceIn(0, 100)
+    val speed = transfer.formattedSpeed()
+    val rightText = if (speed != null) "$pct% · $speed" else "$pct%"
+    val canCancel = !transfer.transferId.startsWith("lan-serve:")
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = if (transfer.direction == "upload") LucideIcons.ArrowUp else LucideIcons.ArrowDown,
+                contentDescription = null,
+                tint = Color(0xFF0A84FF),
+                modifier = Modifier.size(11.dp),
+            )
+            Text(
+                text = "$route$action",
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = rightText,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color(0xFF0A84FF),
+                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+            )
+            if (canCancel) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onCancel),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(LucideIcons.X, contentDescription = "取消传输", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                }
             }
+        }
+        SleekTransferBar(progress = transfer.progress, modifier = Modifier.fillMaxWidth())
+    }
+}
+
+@Composable
+private fun ActiveTransferOverlayPill(transfer: LiveTransferState, onCancel: () -> Unit, modifier: Modifier = Modifier) {
+    val route = if (transfer.sourceKind == "lan") "局域网" else "云端"
+    val action = when {
+        transfer.direction == "download" -> "下载"
+        transfer.sourceKind == "lan" -> "发送"
+        else -> "上传"
+    }
+    val pct = (transfer.progress * 100).toInt().coerceIn(0, 100)
+    val speed = transfer.formattedSpeed()
+    val rightText = if (speed != null) "$pct% · $speed" else "$pct%"
+    val canCancel = !transfer.transferId.startsWith("lan-serve:")
+    Surface(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 6.dp),
+        shape = RoundedCornerShape(8.dp),
+        color = Color.Black.copy(alpha = 0.64f),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(3.5.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = if (transfer.direction == "upload") LucideIcons.ArrowUp else LucideIcons.ArrowDown,
+                    contentDescription = null,
+                    tint = Color(0xFF38BDF8),
+                    modifier = Modifier.size(10.dp),
+                )
+                Text("$route$action", fontSize = 10.sp, color = Color.White.copy(alpha = 0.9f), fontWeight = FontWeight.Medium)
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = rightText,
+                    fontSize = 10.sp,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                )
+                if (canCancel) {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onCancel),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            LucideIcons.X,
+                            contentDescription = "取消",
+                            tint = Color.White.copy(alpha = 0.9f),
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+            SleekTransferBar(progress = transfer.progress, modifier = Modifier.fillMaxWidth(), height = 3.dp, onDark = true)
         }
     }
 }
 
-@Composable private fun parsedColor(value: String?, fallback: Color): Color = remember(value, fallback) {
-    value?.let { runCatching { Color(android.graphics.Color.parseColor(it)) }.getOrNull() } ?: fallback
+@Composable
+private fun CompactRoundButton(
+    icon: ImageVector,
+    tint: Color,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(26.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(14.dp))
+    }
+}
+
+@Composable
+private fun SyncStatusIconsInline(
+    lanState: SyncChannelVisualState,
+    lanAction: SyncChannelAction,
+    lanTooltip: String,
+    cloudState: SyncChannelVisualState,
+    cloudAction: SyncChannelAction,
+    cloudTooltip: String,
+    onLanClick: () -> Unit,
+    onCloudClick: () -> Unit,
+) {
+    val isPulsing = lanState == SyncChannelVisualState.SYNCING || cloudState == SyncChannelVisualState.SYNCING
+    val pulseAlpha = if (isPulsing) {
+        val pulseTransition = rememberInfiniteTransition(label = "sync_pulse")
+        pulseTransition.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.35f,
+            animationSpec = infiniteRepeatable(tween(750, easing = LinearEasing), RepeatMode.Reverse),
+            label = "sync_alpha",
+        ).value
+    } else {
+        1f
+    }
+
+    fun tintFor(state: SyncChannelVisualState): Color = when (state) {
+        SyncChannelVisualState.COMPLETE -> Color(0xFF52C41A)
+        SyncChannelVisualState.METADATA_ONLY, SyncChannelVisualState.MANUAL_UPLOAD, SyncChannelVisualState.SYNCING -> Color(0xFF1677FF)
+        SyncChannelVisualState.QUEUED -> Color(0xFF64748B)
+        SyncChannelVisualState.ERROR -> Color(0xFFFF4D4F)
+        SyncChannelVisualState.IDLE -> Color(0xFF94A3B8).copy(alpha = 0.55f)
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(enabled = lanAction != SyncChannelAction.NONE, onClick = onLanClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = LucideIcons.Wifi,
+                contentDescription = lanTooltip,
+                tint = tintFor(lanState),
+                modifier = Modifier
+                    .size(14.dp)
+                    .alpha(if (lanState == SyncChannelVisualState.SYNCING) pulseAlpha else 1f),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(enabled = cloudAction != SyncChannelAction.NONE, onClick = onCloudClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = LucideIcons.Cloud,
+                contentDescription = cloudTooltip,
+                tint = tintFor(cloudState),
+                modifier = Modifier
+                    .size(14.dp)
+                    .alpha(if (cloudState == SyncChannelVisualState.SYNCING) pulseAlpha else 1f),
+            )
+        }
+    }
+}
+
+@Composable
+fun CheckerboardCanvas(modifier: Modifier = Modifier, cellSize: Dp = 8.dp) {
+    val dark = isSystemInDarkTheme()
+    val a = if (dark) Color(0xFF2B2E35) else Color(0xFFF4F4F5)
+    val b = if (dark) Color(0xFF202228) else Color.White
+    Canvas(modifier = modifier) {
+        val cell = cellSize.toPx().coerceAtLeast(2f)
+        var y = 0f
+        var row = 0
+        while (y < size.height) {
+            var x = 0f
+            var col = 0
+            while (x < size.width) {
+                drawRect(
+                    color = if ((row + col) % 2 == 0) a else b,
+                    topLeft = Offset(x, y),
+                    size = Size(cell, cell),
+                )
+                x += cell
+                col++
+            }
+            y += cell
+            row++
+        }
+    }
+}
+
+@Composable
+private fun CssBrushFillCanvas(spec: CssBrush?, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        when (spec) {
+            is CssBrush.Solid -> drawRect(color = spec.color)
+            is CssBrush.Linear -> {
+                val rad = (spec.angleDeg - 90f) * PI.toFloat() / 180f
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val halfLen = (abs(size.width * cos(rad)) + abs(size.height * sin(rad))) / 2f
+                val dx = cos(rad) * halfLen
+                val dy = sin(rad) * halfLen
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colors = spec.colors,
+                        start = Offset(cx - dx, cy - dy),
+                        end = Offset(cx + dx, cy + dy),
+                    ),
+                )
+            }
+            is CssBrush.Radial -> drawRect(brush = Brush.radialGradient(colors = spec.colors))
+            is CssBrush.Sweep -> drawRect(brush = Brush.sweepGradient(colors = spec.colors))
+            null -> drawRect(color = Color(0xFF007AFF))
+        }
+    }
+}
+
+private fun typeGradientColors(kind: String, subKind: String?): Pair<Color, Color> = when {
+    subKind == "url" -> Color(0xFF2B8FF7) to Color(0xFF1472F0)
+    subKind == "color" -> Color(0xFFA855F7) to Color(0xFF7E22CE)
+    subKind == "html" || subKind == "rtf" -> Color(0xFFF59E0B) to Color(0xFFD97706)
+    kind == "image" -> Color(0xFF10B981) to Color(0xFF059669)
+    kind == "files" -> Color(0xFFF97316) to Color(0xFFEA580C)
+    else -> Color(0xFF3B82F6) to Color(0xFF2563EB)
+}
+
+@Composable
+private fun RemoteFileStateChip(state: String, errorCode: String? = null, onClick: () -> Unit) {
+    val (label, color) = when (state) {
+        "failed" -> {
+            val reason = errorCode?.takeIf(String::isNotBlank)?.let { "（${humanTransferError(it)}）" }.orEmpty()
+            "传输失败$reason · 点击重试" to Color(0xFFFF4D4F)
+        }
+        else -> "远端文件 · 点击下载到本地" to Color(0xFF007AFF)
+    }
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = color.copy(alpha = 0.12f),
+        modifier = Modifier.clickable(onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+    }
+}
+
+fun fileIconForName(fileName: String): ImageVector {
+    val low = fileName.lowercase()
+    return when {
+        low.endsWith(".apk") -> LucideIcons.Smartphone
+        low.endsWith(".pdf") -> LucideIcons.FileText
+        low.endsWith(".zip") || low.endsWith(".rar") || low.endsWith(".7z") || low.endsWith(".tar") || low.endsWith(".gz") -> LucideIcons.FolderArchive
+        low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".webp") || low.endsWith(".gif") -> LucideIcons.Image
+        low.endsWith(".mp4") || low.endsWith(".mov") || low.endsWith(".mkv") || low.endsWith(".webm") -> LucideIcons.Film
+        low.endsWith(".mp3") || low.endsWith(".wav") || low.endsWith(".flac") || low.endsWith(".m4a") -> LucideIcons.Music
+        else -> LucideIcons.File
+    }
+}
+
+fun humanTransferError(code: String?): String = when {
+    code.isNullOrBlank() -> "网络异常"
+    code == "cancelled_by_user" -> "已手动取消"
+    code.contains("timeout", ignoreCase = true) -> "连接超时"
+    code.contains("quota", ignoreCase = true) -> "存储配额不足"
+    code.contains("route", ignoreCase = true) -> "未找到可用路由"
+    code.contains("key", ignoreCase = true) -> "同步密钥未就绪"
+    code.contains("401") || code.contains("403") -> "鉴权失败"
+    code.contains("404") -> "远端文件已过期"
+    else -> code.take(36)
+}
+
+fun itemTypeLabel(kind: String, subKind: String?): String = when {
+    subKind == "html" || subKind == "rtf" -> "富文本"
+    subKind == "url" -> "链接"
+    subKind == "email" -> "邮箱"
+    subKind == "color" -> "颜色"
+    subKind == "path" -> "路径"
+    kind == "image" -> "图片"
+    kind == "files" -> "文件"
+    else -> "文本"
+}
+
+fun cardMetaText(item: ClipboardListItem): String? {
+    if (item.subKind == "color") return null
+    val size = item.sizeBytes?.takeIf { it > 0 }?.let(::formatBytesCompact)
+    return when {
+        item.subKind == "url" -> parseUrlHost(item.summary.orEmpty()) ?: "网页"
+        item.kind == "image" -> {
+            if (item.width != null && item.height != null) "${item.width} × ${item.height}" else "图片"
+        }
+        item.kind == "files" -> {
+            val names = parseFileSummaryNames(item.filesJson ?: item.summary)
+            val count = names.size.coerceAtLeast(1)
+            when {
+                count == 1 && size != null -> size
+                size != null -> "$count 项 · $size"
+                else -> "$count 项"
+            }
+        }
+        else -> "${item.textCharCount ?: item.summary?.length ?: 0} 字"
+    }
+}
+
+fun parseUrlHost(raw: String): String? = runCatching {
+    val trimmed = raw.trim()
+    val norm = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) trimmed else "https://$trimmed"
+    URI(norm).host?.removePrefix("www.")?.takeIf(String::isNotBlank)
+}.getOrNull()
+
+sealed interface CssBrush {
+    data class Solid(val color: Color) : CssBrush
+    data class Linear(val colors: List<Color>, val angleDeg: Float) : CssBrush
+    data class Radial(val colors: List<Color>) : CssBrush
+    data class Sweep(val colors: List<Color>) : CssBrush
+}
+
+fun parseCssBrush(raw: String): CssBrush? {
+    val s = raw.trim()
+    val low = s.lowercase()
+    if (low.startsWith("linear-gradient(") || low.startsWith("repeating-linear-gradient(")) {
+        val inner = s.substringAfter('(').substringBeforeLast(')')
+        val parts = splitTopLevelArgs(inner)
+        if (parts.isNotEmpty()) {
+            val colors = parts.mapNotNull { part ->
+                val token = part.trim()
+                val base = token.substringBefore(' ').trim()
+                parseAnyCssColor(base) ?: parseAnyCssColor(token)
+            }
+            if (colors.size >= 2) {
+                val first = parts.first().trim().lowercase()
+                val angle = when {
+                    first.endsWith("deg") -> first.removeSuffix("deg").toFloatOrNull() ?: 180f
+                    first == "to top" -> 0f
+                    first == "to right" -> 90f
+                    first == "to bottom" -> 180f
+                    first == "to left" -> 270f
+                    first == "to top right" || first == "to right top" -> 45f
+                    first == "to bottom right" || first == "to right bottom" -> 135f
+                    first == "to bottom left" || first == "to left bottom" -> 225f
+                    first == "to top left" || first == "to left top" -> 315f
+                    else -> 180f
+                }
+                return CssBrush.Linear(colors = colors, angleDeg = angle)
+            }
+        }
+    }
+    if (low.startsWith("radial-gradient(") || low.startsWith("repeating-radial-gradient(")) {
+        val inner = s.substringAfter('(').substringBeforeLast(')')
+        val parts = splitTopLevelArgs(inner)
+        val colors = parts.mapNotNull { part ->
+            val token = part.trim()
+            parseAnyCssColor(token.substringBefore(' ').trim()) ?: parseAnyCssColor(token)
+        }
+        if (colors.size >= 2) return CssBrush.Radial(colors = colors)
+    }
+    if (low.startsWith("conic-gradient(") || low.startsWith("repeating-conic-gradient(")) {
+        val inner = s.substringAfter('(').substringBeforeLast(')')
+        val parts = splitTopLevelArgs(inner)
+        val colors = parts.mapNotNull { part ->
+            val token = part.trim()
+            parseAnyCssColor(token.substringBefore(' ').trim()) ?: parseAnyCssColor(token)
+        }
+        if (colors.size >= 2) return CssBrush.Sweep(colors = colors)
+    }
+    return parseAnyCssColor(s)?.let { CssBrush.Solid(it) }
+}
+
+private fun splitTopLevelArgs(input: String): List<String> {
+    val result = mutableListOf<String>()
+    var depth = 0
+    var start = 0
+    input.forEachIndexed { idx, ch ->
+        when (ch) {
+            '(' -> depth++
+            ')' -> if (depth > 0) depth--
+            ',' -> if (depth == 0) {
+                result += input.substring(start, idx).trim()
+                start = idx + 1
+            }
+        }
+    }
+    if (start <= input.length) result += input.substring(start).trim()
+    return result.filter(String::isNotEmpty)
+}
+
+fun parseAnyCssColor(raw: String): Color? {
+    val s = raw.trim()
+    parseHexColor(s)?.let { return it }
+    val low = s.lowercase()
+    val open = low.indexOf('(')
+    if (open <= 0 || !low.endsWith(")")) return null
+    val fn = low.substring(0, open).trim()
+    val inner = s.substring(open + 1, s.length - 1).trim()
+    val alphaParts = inner.split('/').map(String::trim)
+    val base = alphaParts[0].split(Regex("[,\\s]+")).filter(String::isNotEmpty)
+    val explicitAlpha = alphaParts.getOrNull(1)?.let { a ->
+        if (a.endsWith("%")) (a.removeSuffix("%").toFloatOrNull()?.div(100f)) else a.toFloatOrNull()
+    }
+    return when (fn) {
+        "rgb", "rgba" -> if (base.size >= 3) {
+            fun ch(v: String) = if (v.endsWith("%")) ((v.removeSuffix("%").toFloatOrNull() ?: 0f) / 100f).coerceIn(0f, 1f) else ((v.toFloatOrNull() ?: 0f) / 255f).coerceIn(0f, 1f)
+            val a = explicitAlpha ?: base.getOrNull(3)?.let { v -> if (v.endsWith("%")) v.removeSuffix("%").toFloatOrNull()?.div(100f) else v.toFloatOrNull() } ?: 1f
+            Color(ch(base[0]), ch(base[1]), ch(base[2]), a.coerceIn(0f, 1f))
+        } else null
+        "hsl", "hsla" -> if (base.size >= 3) {
+            val h = (((base[0].removeSuffix("deg").toFloatOrNull() ?: 0f) % 360f) + 360f) % 360f
+            val sat = (base[1].removeSuffix("%").toFloatOrNull() ?: 0f).coerceIn(0f, 100f) / 100f
+            val l = (base[2].removeSuffix("%").toFloatOrNull() ?: 0f).coerceIn(0f, 100f) / 100f
+            val a = explicitAlpha ?: base.getOrNull(3)?.toFloatOrNull() ?: 1f
+            val c = (1f - abs(2f * l - 1f)) * sat
+            val x = c * (1f - abs((h / 60f) % 2f - 1f))
+            val m = l - c / 2f
+            val (r1, g1, b1) = when {
+                h < 60 -> Triple(c, x, 0f)
+                h < 120 -> Triple(x, c, 0f)
+                h < 180 -> Triple(0f, c, x)
+                h < 240 -> Triple(0f, x, c)
+                h < 300 -> Triple(x, 0f, c)
+                else -> Triple(c, 0f, x)
+            }
+            Color((r1 + m).coerceIn(0f, 1f), (g1 + m).coerceIn(0f, 1f), (b1 + m).coerceIn(0f, 1f), a.coerceIn(0f, 1f))
+        } else null
+        "hwb" -> if (base.size >= 3) {
+            val h = (((base[0].removeSuffix("deg").toFloatOrNull() ?: 0f) % 360f) + 360f) % 360f
+            var w = (base[1].removeSuffix("%").toFloatOrNull() ?: 0f).coerceIn(0f, 100f) / 100f
+            var b = (base[2].removeSuffix("%").toFloatOrNull() ?: 0f).coerceIn(0f, 100f) / 100f
+            val a = (explicitAlpha ?: 1f).coerceIn(0f, 1f)
+            val sum = w + b
+            if (sum >= 1f) {
+                val gray = w / sum
+                Color(gray, gray, gray, a)
+            } else {
+                val x = 1f - abs((h / 60f) % 2f - 1f)
+                val (r0, g0, b0) = when {
+                    h < 60 -> Triple(1f, x, 0f)
+                    h < 120 -> Triple(x, 1f, 0f)
+                    h < 180 -> Triple(0f, 1f, x)
+                    h < 240 -> Triple(0f, x, 1f)
+                    h < 300 -> Triple(x, 0f, 1f)
+                    else -> Triple(1f, 0f, x)
+                }
+                val scale = 1f - w - b
+                Color((r0 * scale + w).coerceIn(0f, 1f), (g0 * scale + w).coerceIn(0f, 1f), (b0 * scale + w).coerceIn(0f, 1f), a)
+            }
+        } else null
+        "oklch" -> if (base.size >= 3) {
+            val l = if (base[0].endsWith("%")) (base[0].removeSuffix("%").toFloatOrNull() ?: 0f) / 100f else (base[0].toFloatOrNull() ?: 0f)
+            val c = base[1].toFloatOrNull() ?: 0f
+            val hDeg = base[2].removeSuffix("deg").toFloatOrNull() ?: 0f
+            val hRad = hDeg * PI.toFloat() / 180f
+            oklabToColor(l, c * cos(hRad), c * sin(hRad), (explicitAlpha ?: 1f).coerceIn(0f, 1f))
+        } else null
+        "oklab" -> if (base.size >= 3) {
+            val l = if (base[0].endsWith("%")) (base[0].removeSuffix("%").toFloatOrNull() ?: 0f) / 100f else (base[0].toFloatOrNull() ?: 0f)
+            oklabToColor(l, base[1].toFloatOrNull() ?: 0f, base[2].toFloatOrNull() ?: 0f, (explicitAlpha ?: 1f).coerceIn(0f, 1f))
+        } else null
+        else -> null
+    }
+}
+
+private fun oklabToColor(l: Float, a: Float, b: Float, alpha: Float): Color {
+    val l_ = l + 0.39633778f * a + 0.21580376f * b
+    val m_ = l - 0.105561346f * a - 0.06385417f * b
+    val s_ = l - 0.08948418f * a - 1.2914855f * b
+    val ll = l_ * l_ * l_; val mm = m_ * m_ * m_; val ss = s_ * s_ * s_
+    fun srgb(lin: Float): Float {
+        val x = lin.coerceIn(0f, 1f)
+        return if (x <= 0.0031308f) 12.92f * x else 1.055f * x.pow(1f / 2.4f) - 0.055f
+    }
+    return Color(
+        srgb(+4.0767417f * ll - 3.3077116f * mm + 0.23096994f * ss),
+        srgb(-1.268438f * ll + 2.6097574f * mm - 0.34131938f * ss),
+        srgb(-0.0041960863f * ll - 0.7034186f * mm + 1.7076147f * ss),
+        alpha,
+    )
+}
+
+fun formatBytesCompact(bytes: Long): String = when {
+    bytes >= 1024L * 1024 * 1024 -> String.format("%.2f GB", bytes / (1024.0 * 1024 * 1024))
+    bytes >= 1024L * 1024 -> String.format("%.1f MB", bytes / (1024.0 * 1024))
+    bytes >= 1024L -> String.format("%.1f KB", bytes / 1024.0)
+    else -> "$bytes B"
+}
+
+private val todayFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val yearFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
+private val fullFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
+fun formatCardTime(iso: String): String = runCatching {
+    val zoned = Instant.parse(iso).atZone(ZoneId.systemDefault())
+    val today = LocalDate.now()
+    when {
+        zoned.toLocalDate() == today -> zoned.format(todayFormatter)
+        zoned.year == today.year -> zoned.format(yearFormatter)
+        else -> zoned.format(fullFormatter)
+    }
+}.getOrDefault(iso.take(16))
+
+fun parseFileSummaryNames(summary: String?): List<String> {
+    val raw = summary?.trim().orEmpty()
+    if (raw.isEmpty()) return listOf("文件")
+    if (raw.startsWith("[")) {
+        runCatching {
+            val arr = JSONArray(raw)
+            return List(arr.length()) { arr.optString(it) }.filter(String::isNotBlank)
+        }
+    }
+    return listOf(raw)
+}
+
+fun parseHexColor(raw: String?): Color? {
+    val text = raw?.trim().orEmpty()
+    if (!text.startsWith("#")) return null
+    val hex = text.drop(1)
+    return runCatching {
+        val argb = when (hex.length) {
+            3 -> {
+                val r = hex[0].toString().repeat(2)
+                val g = hex[1].toString().repeat(2)
+                val b = hex[2].toString().repeat(2)
+                "FF$r$g$b".toLong(16)
+            }
+            4 -> {
+                val r = hex[0].toString().repeat(2)
+                val g = hex[1].toString().repeat(2)
+                val b = hex[2].toString().repeat(2)
+                val a = hex[3].toString().repeat(2)
+                "$a$r$g$b".toLong(16)
+            }
+            6 -> "FF$hex".toLong(16)
+            8 -> (hex.substring(6, 8) + hex.substring(0, 6)).toLong(16)
+            else -> return null
+        }
+        Color(argb.toInt())
+    }.getOrNull()
+}
+
+fun highlightedText(text: String, keyword: String, dark: Boolean) = buildAnnotatedString {
+    val query = keyword.trim()
+    if (query.isEmpty()) {
+        append(text)
+        return@buildAnnotatedString
+    }
+    val lowerText = text.lowercase()
+    val lowerQuery = query.lowercase()
+    var cursor = 0
+    while (cursor < text.length) {
+        val idx = lowerText.indexOf(lowerQuery, cursor)
+        if (idx < 0) {
+            append(text.substring(cursor))
+            break
+        }
+        if (idx > cursor) append(text.substring(cursor, idx))
+        withStyle(
+            SpanStyle(
+                background = if (dark) Color(0xFF8A6D00) else Color(0xFFFFE58F),
+                fontWeight = FontWeight.SemiBold,
+            ),
+        ) {
+            append(text.substring(idx, idx + query.length))
+        }
+        cursor = idx + query.length
+    }
 }

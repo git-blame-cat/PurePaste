@@ -3,14 +3,17 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/coder/websocket"
 	"purepaste.local/server/internal/config"
 	"purepaste.local/server/internal/hub"
 	"purepaste.local/server/internal/store"
@@ -21,12 +24,21 @@ func main() {
 	flag.Parse()
 
 	cfg := config.Load(*devMode)
-	if !cfg.DevMode && cfg.HubToken == "" {
-		log.Fatal("生产模式必须配置 PUREPASTE_HUB_TOKEN")
+	if cfg.HubToken == "" {
+		log.Fatal("必须配置 PUREPASTE_HUB_TOKEN")
 	}
-	if cfg.TLSCertFile == "" || cfg.TLSKeyFile == "" {
-		log.Fatal("所有 Suite v2 运行模式都必须配置 PUREPASTE_TLS_CERT_FILE 与 PUREPASTE_TLS_KEY_FILE")
+	hasExternalTLS := cfg.TLSCertFile != "" || cfg.TLSKeyFile != ""
+	useHTTPProxyMode := !hasExternalTLS && cfg.AllowInsecureHTTP
+	var certFile, keyFile, spkiPin string
+	var autoSelfSigned bool
+	if !useHTTPProxyMode {
+		var err error
+		certFile, keyFile, spkiPin, autoSelfSigned, err = hub.EnsureTLSFiles(cfg.DataDir, cfg.TLSCertFile, cfg.TLSKeyFile)
+		if err != nil {
+			log.Fatalf("初始化 Hub TLS 证书失败: %v", err)
+		}
 	}
+
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {
 		log.Fatalf("failed to open hub store: %v", err)
@@ -52,34 +64,76 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
+		runCleanup := func() {
+			changes, err := st.CleanupExpired(ctx, cfg.MaxBlobStorageBytes(), cfg.MaxItems, cfg.BlobTTLDays, cfg.MaxItemDays)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("cleanup failed: %v", err)
+				return
+			}
+			if len(changes) > 0 {
+				srv.BroadcastChanges(changes)
+			}
+		}
+		initialTimer := time.NewTimer(1 * time.Minute)
+		defer initialTimer.Stop()
 		ticker := time.NewTicker(30 * time.Minute)
 		defer ticker.Stop()
-		maxBytes := cfg.MaxBlobStorageGB * 1024 * 1024 * 1024
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-initialTimer.C:
+				runCleanup()
 			case <-ticker.C:
-				if err := st.CleanupExpired(ctx, maxBytes, cfg.BlobTTLDays, cfg.MaxEventDays); err != nil {
-					log.Printf("cleanup failed: %v", err)
-				}
+				runCleanup()
 			}
 		}
 	}()
 
+	serveErrCh := make(chan error, 1)
 	go func() {
-		log.Printf("PurePaste Hub HTTPS/WSS listening on %s (data=%s, tls_min=1.2, dev=%v)", cfg.ListenAddr, cfg.DataDir, cfg.DevMode)
-		serveErr := httpServer.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
-		if serveErr != nil && serveErr != http.ErrServerClosed {
-			log.Fatalf("hub server error: %v", serveErr)
+		var err error
+		if !useHTTPProxyMode {
+			if autoSelfSigned {
+				log.Printf("PurePaste Hub v3 HTTPS/WSS listening on %s (data=%s, tls=auto-self-signed, cert=%s, dev=%v)", cfg.ListenAddr, cfg.DataDir, certFile, cfg.DevMode)
+				log.Printf("PurePaste Hub v3 TLS SPKI Pin (无域名/纯IP直连请填到客户端「证书指纹」): %s", spkiPin)
+			} else {
+				log.Printf("PurePaste Hub v3 HTTPS/WSS listening on %s (data=%s, tls_min=1.2, tls_spki_sha256=%s, dev=%v)", cfg.ListenAddr, cfg.DataDir, spkiPin, cfg.DevMode)
+			}
+			err = httpServer.ListenAndServeTLS(certFile, keyFile)
+		} else {
+			log.Printf("WARNING: PurePaste Hub v3 listening in HTTP/WS reverse-proxy mode on %s (PUREPASTE_ALLOW_INSECURE_HTTP=true; ensure HTTPS/WSS TLS termination at reverse proxy)", cfg.ListenAddr)
+			err = httpServer.ListenAndServe()
 		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErrCh <- err
+		}
+		close(serveErrCh)
 	}()
 
-	<-ctx.Done()
+	var exitErr error
+	select {
+	case <-ctx.Done():
+	case err := <-serveErrCh:
+		exitErr = err
+		stop()
+	}
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		log.Printf("graceful shutdown failed: %v", err)
+		log.Printf("graceful http shutdown failed: %v", err)
+	}
+	srv.CloseAllWS(websocket.StatusGoingAway, "server_shutdown")
+	srv.WaitWS()
+	bgWG.Wait()
+
+	if exitErr != nil {
+		log.Printf("hub server error: %v", exitErr)
+		os.Exit(1)
 	}
 }

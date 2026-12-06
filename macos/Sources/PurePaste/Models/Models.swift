@@ -92,14 +92,126 @@ public struct FileEntryInfo: Identifiable, Sendable, Hashable {
     public var isImage: Bool
 }
 
-public struct SyncItemFacts: Sendable, Hashable {
-    public var lanAckedPeers: [String]
-    public var hubAckedSeq: Int64?
-    public var blobLocalReady: Bool
-    public var blobHubReady: Bool
-    public var lastError: String?
+public enum SyncChannelVisualState: Sendable, Hashable {
+    case error
+    case syncing
+    case complete
+    case metadataOnly
+    case manualUpload
+    case queued
+    case idle
+}
 
-    public static let empty = SyncItemFacts(lanAckedPeers: [], hubAckedSeq: nil, blobLocalReady: true, blobHubReady: false, lastError: nil)
+public enum SyncChannelAction: Sendable, Hashable {
+    case none
+    case upload
+    case download
+    case retry
+}
+
+public struct SyncChannelPresentation: Sendable, Hashable {
+    public var state: SyncChannelVisualState
+    public var action: SyncChannelAction
+    public var tooltip: String
+}
+
+public struct SyncItemFacts: Sendable, Hashable {
+    public var prepState: String
+    public var prepError: String?
+    public var origin: String
+    public var syncEligible: Bool
+    public var cloudBlobPolicy: String
+    public var localState: String
+    public var hasRequiredBlob: Bool
+    public var localAvailable: Bool
+    public var cloudBlobAvailable: Bool
+    public var lanConfirmedContent: String
+    public var lanPushedUpToDate: Bool
+    public var lanAllOnlineComplete: Bool
+    public var lanLastError: String?
+    public var hubConfirmedContent: String
+    public var hubPushedUpToDate: Bool
+    public var hubLastError: String?
+    public var activeLanDirection: String?
+    public var activeLanProgress: Double?
+    public var activeLanBytesPerSecond: Double?
+    public var activeHubDirection: String?
+    public var activeHubProgress: Double?
+    public var activeHubBytesPerSecond: Double?
+
+    public init(
+        prepState: String = "ready",
+        prepError: String? = nil,
+        origin: String = "local",
+        syncEligible: Bool = true,
+        cloudBlobPolicy: String = "auto",
+        localState: String = "managed",
+        hasRequiredBlob: Bool = false,
+        localAvailable: Bool = true,
+        cloudBlobAvailable: Bool = false,
+        lanConfirmedContent: String = "none",
+        lanPushedUpToDate: Bool = false,
+        lanAllOnlineComplete: Bool = false,
+        lanLastError: String? = nil,
+        hubConfirmedContent: String = "none",
+        hubPushedUpToDate: Bool = false,
+        hubLastError: String? = nil,
+        activeLanDirection: String? = nil,
+        activeLanProgress: Double? = nil,
+        activeLanBytesPerSecond: Double? = nil,
+        activeHubDirection: String? = nil,
+        activeHubProgress: Double? = nil,
+        activeHubBytesPerSecond: Double? = nil
+    ) {
+        self.prepState = prepState
+        self.prepError = prepError
+        self.origin = origin
+        self.syncEligible = syncEligible
+        self.cloudBlobPolicy = cloudBlobPolicy
+        self.localState = localState
+        self.hasRequiredBlob = hasRequiredBlob
+        self.localAvailable = localAvailable
+        self.cloudBlobAvailable = cloudBlobAvailable
+        self.lanConfirmedContent = lanConfirmedContent
+        self.lanPushedUpToDate = lanPushedUpToDate
+        self.lanAllOnlineComplete = lanAllOnlineComplete
+        self.lanLastError = lanLastError
+        self.hubConfirmedContent = hubConfirmedContent
+        self.hubPushedUpToDate = hubPushedUpToDate
+        self.hubLastError = hubLastError
+        self.activeLanDirection = activeLanDirection
+        self.activeLanProgress = activeLanProgress
+        self.activeLanBytesPerSecond = activeLanBytesPerSecond
+        self.activeHubDirection = activeHubDirection
+        self.activeHubProgress = activeHubProgress
+        self.activeHubBytesPerSecond = activeHubBytesPerSecond
+    }
+
+    public static let empty = SyncItemFacts()
+}
+
+public struct DecryptedCloudRecord: Identifiable, Sendable, Hashable {
+    public var id: String { "\(itemKey)#\(seq)" }
+    public let seq: Int64
+    public let itemKey: String
+    public let syncKey: String
+    public let kind: String
+    public let subKind: String?
+    public let summary: String
+    public let content: String
+    public let contentDeviceName: String
+    public let platform: String
+    public let createdAt: String
+    public let sizeBytes: Int64
+    public let isSensitive: Bool
+    public let isFavorite: Bool
+    public let isPinned: Bool
+    public let note: String?
+    public let fileName: String?
+    public let imageBlobId: String?
+    public let imageBlobAvailable: Bool
+    public let imagePlaintextSHA256: String?
+    public let imageChunkCount: Int
 }
 
 public struct ClipboardItem: Identifiable, Sendable, Hashable {
@@ -134,7 +246,6 @@ public struct ClipboardItem: Identifiable, Sendable, Hashable {
     public var isPinned: Bool
     public var isSensitive: Bool
     public var note: String?
-    public var blobId: String?
     public var remoteFileState: String?
     public var platform: String
     public var createdAt: Date
@@ -148,20 +259,53 @@ public struct ClipboardItem: Identifiable, Sendable, Hashable {
         return kind.label
     }
 
-    public var displayCreatedAt: String {
-        let cal = Calendar.current
-        let fmt = DateFormatter()
-        if cal.isDateInToday(createdAt) {
-            fmt.dateFormat = "HH:mm"
-        } else if cal.component(.year, from: createdAt) == cal.component(.year, from: Date()) {
-            fmt.dateFormat = "MM-dd HH:mm"
-        } else {
-            fmt.dateFormat = "yyyy-MM-dd HH:mm"
+    public var fallbackHeaderSymbol: String {
+        switch subKind {
+        case .url: return "link"
+        case .email: return "envelope.fill"
+        case .color: return "paintpalette.fill"
+        case .path: return "folder.fill"
+        case .html, .rtf: return "doc.richtext.fill"
+        case nil:
+            switch kind {
+            case .text: return "doc.text.fill"
+            case .image: return "photo.fill"
+            case .files: return "folder.fill"
+            }
         }
-        return fmt.string(from: createdAt)
     }
 
-    public var fileEntries: [FileEntryInfo] {
+    private static let displayDateLock = NSLock()
+    private static let todayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+    private static let thisYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+    private static let fullDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    public var displayCreatedAt: String {
+        let cal = Calendar.current
+        Self.displayDateLock.lock()
+        defer { Self.displayDateLock.unlock() }
+        if cal.isDateInToday(createdAt) {
+            return Self.todayFormatter.string(from: createdAt)
+        } else if cal.component(.year, from: createdAt) == cal.component(.year, from: Date()) {
+            return Self.thisYearFormatter.string(from: createdAt)
+        } else {
+            return Self.fullDateFormatter.string(from: createdAt)
+        }
+    }
+
+    public func parsedFileEntries(checkExists: Bool = true) -> [FileEntryInfo] {
         guard kind == .files else { return [] }
         guard let data = content.data(using: .utf8),
               let paths = try? JSONDecoder().decode([String].self, from: data) else {
@@ -172,10 +316,92 @@ public struct ClipboardItem: Identifiable, Sendable, Hashable {
         return paths.enumerated().map { idx, p in
             let url = URL(fileURLWithPath: p)
             let isDir = idx < types.count ? (types[idx] == "d") : false
-            let exists = FileManager.default.fileExists(atPath: p)
+            let exists = checkExists ? FileManager.default.fileExists(atPath: p) : (remoteFileState == nil)
             let isImage = !isDir && imgExts.contains(url.pathExtension.lowercased())
             return FileEntryInfo(path: p, name: url.lastPathComponent, isDir: isDir, exists: exists, isImage: isImage)
         }
+    }
+
+    public var fileEntries: [FileEntryInfo] {
+        parsedFileEntries(checkExists: false)
+    }
+
+    public var verifiedFileEntries: [FileEntryInfo] {
+        parsedFileEntries(checkExists: true)
+    }
+
+    public func isLocalOrigin(localDeviceId: String) -> Bool {
+        contentDeviceId.caseInsensitiveCompare(localDeviceId) == .orderedSame
+    }
+
+    public var isRemoteBlobUnready: Bool {
+        syncFacts.hasRequiredBlob && !syncFacts.localAvailable
+    }
+
+    private static func mapVisualState(_ status: CardSyncStatus, action: CardSyncAction) -> SyncChannelVisualState {
+        switch status {
+        case .error: .error
+        case .syncing: .syncing
+        case .complete: .complete
+        case .metadata, .partial: action == .upload ? .manualUpload : .metadataOnly
+        case .queued: .queued
+        case .idle: .idle
+        }
+    }
+
+    private static func mapAction(_ action: CardSyncAction) -> SyncChannelAction {
+        switch action {
+        case .none: .none
+        case .upload: .upload
+        case .download: .download
+        case .retry: .retry
+        }
+    }
+
+    public func lanPresentation(localDeviceId: String, onlinePeerCount: Int, lanEnabled: Bool, autoUploadMaxMB: Int, syncSensitive: Bool = false) -> SyncChannelPresentation {
+        let out = CardStatusProjection.projectLAN(CardStatusInput(
+            channelEnabled: lanEnabled,
+            isEligible: syncFacts.syncEligible && (!isSensitive || syncSensitive),
+            hasOnlinePeer: onlinePeerCount > 0,
+            prepState: syncFacts.prepState,
+            prepError: syncFacts.prepError,
+            origin: syncFacts.origin,
+            hasRequiredBlob: syncFacts.hasRequiredBlob,
+            localAvailable: syncFacts.localAvailable,
+            localState: syncFacts.localState,
+            cloudBlobPolicy: syncFacts.cloudBlobPolicy,
+            cloudBlobAvailable: syncFacts.cloudBlobAvailable,
+            pushedUpToDate: syncFacts.lanPushedUpToDate,
+            confirmedContent: syncFacts.lanConfirmedContent,
+            allOnlinePeersComplete: syncFacts.lanAllOnlineComplete,
+            anyPeerError: syncFacts.lanLastError,
+            activeTransferDirection: syncFacts.activeLanDirection,
+            activeTransferProgress: syncFacts.activeLanProgress
+        ))
+        return .init(state: Self.mapVisualState(out.status, action: out.action), action: Self.mapAction(out.action), tooltip: out.tooltip)
+    }
+
+    public func cloudPresentation(localDeviceId: String, hubConfigured: Bool, hubConnected: Bool, autoUploadMaxMB: Int, syncSensitive: Bool = false) -> SyncChannelPresentation {
+        let out = CardStatusProjection.projectHub(CardStatusInput(
+            channelEnabled: hubConfigured,
+            isEligible: syncFacts.syncEligible && (!isSensitive || syncSensitive),
+            hasOnlinePeer: hubConnected,
+            prepState: syncFacts.prepState,
+            prepError: syncFacts.prepError,
+            origin: syncFacts.origin,
+            hasRequiredBlob: syncFacts.hasRequiredBlob,
+            localAvailable: syncFacts.localAvailable,
+            localState: syncFacts.localState,
+            cloudBlobPolicy: syncFacts.cloudBlobPolicy,
+            cloudBlobAvailable: syncFacts.cloudBlobAvailable,
+            pushedUpToDate: syncFacts.hubPushedUpToDate,
+            confirmedContent: syncFacts.hubConfirmedContent,
+            allOnlinePeersComplete: syncFacts.hubConfirmedContent == "complete",
+            anyPeerError: syncFacts.hubLastError,
+            activeTransferDirection: syncFacts.activeHubDirection,
+            activeTransferProgress: syncFacts.activeHubProgress
+        ))
+        return .init(state: Self.mapVisualState(out.status, action: out.action), action: Self.mapAction(out.action), tooltip: out.tooltip)
     }
 }
 
@@ -200,11 +426,20 @@ public struct TransferTask: Identifiable, Sendable, Hashable {
     public var completedBytes: Int64
     public var totalBytes: Int64
     public var state: String // pending | running | completed | failed
+    public var bytesPerSecond: Double = 0
     public var lastError: String?
 
     public var progress: Double {
         guard totalBytes > 0 else { return 0 }
         return min(1.0, Double(completedBytes) / Double(totalBytes))
+    }
+
+    public static func formatSpeed(_ bytesPerSecond: Double?) -> String? {
+        guard let bps = bytesPerSecond, bps >= 1024 else { return nil }
+        if bps >= 1_048_576 {
+            return String(format: "%.1f MB/s", bps / 1_048_576)
+        }
+        return String(format: "%.0f KB/s", bps / 1024)
     }
 }
 
@@ -332,7 +567,7 @@ public enum UpdateFrequency: String, Codable, CaseIterable, Sendable {
 public enum WindowPositionMode: String, Codable, CaseIterable, Sendable {
     case followCursor = "跟随鼠标"
     case remember = "记住上次位置"
-    case center = "屏幕底部居中"
+    case center = "屏幕正中央"
 }
 
 public enum ItemActionKind: String, Codable, CaseIterable, Sendable, Identifiable {
@@ -407,7 +642,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var selectRangeOnOpen: WindowOpenRangeSelection = .preserve
     public var selectCategoryOnOpen: WindowOpenCategorySelection = .preserve
     public var selectGroupOnOpen: String = "preserve"
-    public var windowHeight: Double = 560
+    public var windowHeight: Double = 340
     public var searchDefaultFocus: Bool = false
     public var searchClearOnHide: Bool = true
 
@@ -425,22 +660,36 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var syncEnabled: Bool = false
     public var lanEnabled: Bool = true
     public var cloudEnabled: Bool = false
+    public var customDeviceName: String = ""
     public var hubUrl: String = ""
+    public var hubTlsSpkiPin: String? = nil
     public var autoWriteClipboard: Bool = false
     public var autoUploadMaxMB: Int = 10
     public var autoDownloadMaxMB: Int = 100
     public var syncSensitive: Bool = false
 
     // 更新
+    public static let defaultUpdateManifestURL = "https://github.com/git-blame-cat/PurePaste/releases/download/updates/macos-update.json"
+    public static let githubRepositoryURL = "https://github.com/git-blame-cat/PurePaste"
+
     public var autoCheckUpdate: Bool = true
     public var updateFrequency: UpdateFrequency = .daily
     public var includeBeta: Bool = false
     public var skippedVersion: String = ""
-    public var updateManifestURL: String = ""
+    public var updateManifestURL: String = AppSettings.defaultUpdateManifestURL
 
     public var onboardingCompleted: Bool = false
 
     public init() {}
+
+    public var resolvedDeviceName: String {
+        let trimmed = customDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? (Host.current().localizedName ?? "Mac") : trimmed
+    }
+
+    public var resolvedHubTlsSpkiPin: String {
+        (hubTlsSpkiPin ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     /// 去重并补齐用户配置中的采集顺序，避免手改配置造成漏采或重复读取。
     public var orderedCaptureKinds: [CaptureKind] {

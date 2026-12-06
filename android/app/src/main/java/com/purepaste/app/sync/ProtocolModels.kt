@@ -1,337 +1,114 @@
 package com.purepaste.app.sync
 
-import com.purepaste.app.crypto.EventIdentity
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.ProtocolTime
-import com.purepaste.app.storage.ClipboardAppEntity
-import com.purepaste.app.storage.ClipboardGroupEntity
-import com.purepaste.app.storage.ClipboardItemEntity
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.KSerializer
-import kotlinx.serialization.descriptors.PrimitiveKind
-import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
-import kotlinx.serialization.descriptors.SerialDescriptor
-import kotlinx.serialization.descriptors.buildClassSerialDescriptor
-import kotlinx.serialization.encoding.Decoder
-import kotlinx.serialization.encoding.Encoder
-import kotlinx.serialization.json.JsonDecoder
-import kotlinx.serialization.json.JsonEncoder
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.longOrNull
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 
-const val MAX_DECRYPTED_EVENT_BYTES = 1_048_576
+const val MAX_SNAPSHOT_PLAINTEXT_BYTES = 1_048_576
 const val MAX_ENVELOPE_BYTES = 1_048_606
-const val MAX_EVENT_JSON_BYTES = 1_500_000
+const val MAX_TEXT_FIELD_BYTES = 524_288
 const val MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024
+const val INLINE_BLOB_LIMIT_BYTES = 512 * 1024
+const val LAN_BUNDLE_MAX_BLOB_BYTES = 2 * 1024 * 1024
 const val BLOB_CHUNK_BYTES = 4 * 1024 * 1024
+const val SYNC_BUNDLE_CONTENT_TYPE = "application/vnd.purepaste.sync-bundle-v3"
 
-enum class OperationType(val wire: String) {
-    UPSERT_ITEM("upsert_item"), UPDATE_META("update_meta"), DELETE_ITEM("delete_item"),
-    UPSERT_GROUP("upsert_group"), DELETE_GROUP("delete_group");
-    companion object { fun parse(value: String): OperationType = entries.firstOrNull { it.wire == value } ?: throw ProtocolFailure("invalid_event_record") }
+class ProtocolFailure(val code: String) : IllegalArgumentException(code)
+
+object ProtocolJson {
+    val codec = Json {
+        ignoreUnknownKeys = true
+        explicitNulls = true
+        encodeDefaults = true
+    }
+}
+
+object ProtocolValidation {
+    private val uuidAny = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    private val uuid4 = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    private val uuid7 = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    fun canonicalUuid(value: String) = uuidAny.matches(value.lowercase())
+    fun uuidV4(value: String) = uuid4.matches(value.lowercase())
+    fun uuidV7(value: String) = uuid7.matches(value.lowercase())
+    fun lowerHex(value: String, bytes: Int) = value.length == bytes * 2 && value.all { it in '0'..'9' || it in 'a'..'f' }
+    fun hexColor(value: String) = Regex("^#[0-9A-Fa-f]{6}$").matches(value)
+}
+
+// --- 7 字段 CRDT 向量与纯函数合并 ---
+
+@Serializable
+data class CrdtVersion(
+    val seq: Long = 0,
+    @SerialName("device_id") val deviceId: String = "",
+) : Comparable<CrdtVersion> {
+    override fun compareTo(other: CrdtVersion): Int {
+        if (seq != other.seq) return seq.compareTo(other.seq)
+        return ProtocolCrypto.compareUnsignedUtf8(deviceId, other.deviceId)
+    }
 }
 
 @Serializable
-data class EventRecord(
-    @SerialName("protocol_version") val protocolVersion: Int,
-    @SerialName("crypto_profile") val cryptoProfile: Int,
-    @SerialName("event_id") val eventId: String,
-    @SerialName("space_id") val spaceId: String,
-    @SerialName("key_epoch") val keyEpoch: Long,
-    @SerialName("sender_device_id") val senderDeviceId: String,
-    @SerialName("sender_seq") val senderSeq: Long,
-    @SerialName("sync_key") val syncKey: String,
-    @SerialName("op_type") val opType: String,
-    @SerialName("source_revision") val sourceRevision: String,
-    @SerialName("created_at") val createdAt: String,
-    val envelope: String,
-    @SerialName("envelope_sha256") val envelopeSha256: String,
+data class CrdtItemVersions(
+    val content: CrdtVersion = CrdtVersion(),
+    val presence: CrdtVersion = CrdtVersion(),
+    val favorite: CrdtVersion = CrdtVersion(),
+    val pinned: CrdtVersion = CrdtVersion(),
+    val note: CrdtVersion = CrdtVersion(),
+    @SerialName("group_ref") val groupRef: CrdtVersion = CrdtVersion(),
+    val sensitive: CrdtVersion = CrdtVersion(),
 ) {
-    fun identity() = EventIdentity(spaceId, keyEpoch, eventId, syncKey, opType, senderDeviceId, senderSeq, sourceRevision, createdAt)
-    fun validateOuter(): ByteArray {
-        require(protocolVersion == 2 && cryptoProfile == 1) { "unsupported_protocol_version" }
-        OperationType.parse(opType)
-        require(ProtocolValidation.uuidV7(eventId) && ProtocolValidation.uuidV4or7(spaceId) && ProtocolValidation.uuidV4(senderDeviceId)) { "invalid_event_record" }
-        require(ProtocolValidation.uuidV4or7(syncKey) && ProtocolValidation.uuidV7(sourceRevision)) { "invalid_event_record" }
-        require(keyEpoch in 1..Int.MAX_VALUE && senderSeq >= 1) { "invalid_event_record" }
-        ProtocolTime.requireValid(createdAt)
-        require(envelopeSha256.matches(Regex("[0-9a-f]{64}"))) { "invalid_event_record" }
-        val bytes = ProtocolCrypto.decodeBase64Url(envelope)
-        require(bytes.size in 30..MAX_ENVELOPE_BYTES && ProtocolCrypto.sha256Hex(bytes) == envelopeSha256) { "invalid_envelope" }
-        require(ProtocolJson.codec.encodeToString(this).toByteArray().size <= MAX_EVENT_JSON_BYTES) { "event_too_large" }
-        return bytes
+    val maxSeq: Long
+        get() = maxOf(content.seq, presence.seq, favorite.seq, pinned.seq, note.seq, groupRef.seq, sensitive.seq)
+
+    companion object {
+        fun all(v: CrdtVersion) = CrdtItemVersions(v, v, v, v, v, v, v)
     }
 }
 
 @Serializable
-data class EventAck(
-    @SerialName("protocol_version") val protocolVersion: Int,
-    @SerialName("event_id") val eventId: String,
-    @SerialName("sender_device_id") val senderDeviceId: String,
-    @SerialName("sender_seq") val senderSeq: Long,
-    @SerialName("sync_key") val syncKey: String,
-    @SerialName("source_revision") val sourceRevision: String,
-    val route: String,
-    val status: String,
-    @SerialName("committed_at") val committedAt: String,
-    @SerialName("hub_seq") val hubSeq: Long? = null,
-    @SerialName("peer_device_id") val peerDeviceId: String? = null,
+data class CrdtGroupVersions(
+    val content: CrdtVersion = CrdtVersion(),
+    val presence: CrdtVersion = CrdtVersion(),
 ) {
-    fun validate() {
-        require(protocolVersion == 2 && ProtocolValidation.uuidV7(eventId) && ProtocolValidation.uuidV4(senderDeviceId))
-        require(senderSeq >= 1 && ProtocolValidation.uuidV4or7(syncKey) && ProtocolValidation.uuidV7(sourceRevision))
-        require(route in setOf("hub_ingest", "hub_apply", "peer_lan") && status in setOf("committed", "already_committed"))
-        ProtocolTime.requireValid(committedAt)
-        when (route) {
-            "hub_ingest" -> require(hubSeq != null && hubSeq >= 1 && peerDeviceId == null)
-            "hub_apply" -> require(hubSeq != null && hubSeq >= 1 && peerDeviceId?.let(ProtocolValidation::uuidV4) == true)
-            "peer_lan" -> require(hubSeq == null && peerDeviceId?.let(ProtocolValidation::uuidV4) == true)
-        }
-        require(ProtocolJson.codec.encodeToString(this).toByteArray().size <= 4096)
-    }
-
-    fun requireMatches(record: EventRecord, expectedRoute: String, expectedPeer: String? = null) {
-        validate()
-        require(
-            eventId == record.eventId && senderDeviceId == record.senderDeviceId && senderSeq == record.senderSeq &&
-                syncKey == record.syncKey && sourceRevision == record.sourceRevision && route == expectedRoute
-        ) { "ack_identity_mismatch" }
-        if (expectedPeer != null) require(peerDeviceId == expectedPeer) { "ack_peer_mismatch" }
-    }
+    val maxSeq: Long get() = maxOf(content.seq, presence.seq)
 }
 
-@Serializable
-data class EventRejection(
-    @SerialName("event_id") val eventId: String,
-    @SerialName("sender_device_id") val senderDeviceId: String,
-    @SerialName("sender_seq") val senderSeq: Long,
-    val code: String,
-    val message: String,
-) {
-    fun matches(record: EventRecord): Boolean = eventId == record.eventId && senderDeviceId == record.senderDeviceId && senderSeq == record.senderSeq
-}
+// --- 明文快照载荷（payload_version = 3） ---
 
 @Serializable
-data class EventSubmitResponse(
-    @SerialName("protocol_version") val protocolVersion: Int,
-    val acks: List<EventAck>,
-    val rejected: List<EventRejection>,
-)
-
-sealed interface BusinessPayload { val payloadVersion: Int }
-
-@Serializable
-data class UpsertItemPayload(@SerialName("payload_version") override val payloadVersion: Int, val item: ClipboardWireItem) : BusinessPayload
-
-@Serializable
-data class UpdateMetaPayload(
-    @SerialName("payload_version") override val payloadVersion: Int,
-    @SerialName("updated_by_device_id") val updatedByDeviceId: String,
-    @SerialName("meta_updated_at") val metaUpdatedAt: String,
-    val changes: MetaChanges,
-) : BusinessPayload
-
-@Serializable
-data class DeleteItemPayload(
-    @SerialName("payload_version") override val payloadVersion: Int,
-    @SerialName("updated_by_device_id") val updatedByDeviceId: String,
-    @SerialName("meta_updated_at") val metaUpdatedAt: String,
-    @SerialName("deleted_at") val deletedAt: String,
-) : BusinessPayload
-
-@Serializable
-data class GroupPayload(
-    @SerialName("payload_version") override val payloadVersion: Int,
-    val group: GroupWire,
-    @SerialName("deleted_at") val deletedAt: String? = null,
-) : BusinessPayload
-
-@Serializable
-data class LegacyDeleteGroupPayload(
-    @SerialName("payload_version") override val payloadVersion: Int,
-    @SerialName("group_id") val groupId: String,
-    @SerialName("updated_by_device_id") val updatedByDeviceId: String,
-    @SerialName("updated_at") val updatedAt: String,
-    @SerialName("deleted_at") val deletedAt: String,
-) : BusinessPayload
-
-object NullAsZeroNonNegativeIntSerializer : KSerializer<Int> {
-    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("NonNegativeInt", PrimitiveKind.INT)
-
-    override fun serialize(encoder: Encoder, value: Int) {
-        require(value >= 0) { "negative_integer" }
-        encoder.encodeInt(value)
-    }
-
-    override fun deserialize(decoder: Decoder): Int {
-        val value = if (decoder is JsonDecoder) {
-            when (val element = decoder.decodeJsonElement()) {
-                JsonNull -> 0
-                is JsonPrimitive -> {
-                    require(!element.isString) { "invalid_integer" }
-                    element.intOrNull ?: error("invalid_integer")
-                }
-                else -> error("invalid_integer")
-            }
-        } else decoder.decodeInt()
-        require(value >= 0) { "negative_integer" }
-        return value
-    }
-}
-
-object NullAsZeroNonNegativeLongSerializer : KSerializer<Long> {
-    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("NonNegativeLong", PrimitiveKind.LONG)
-
-    override fun serialize(encoder: Encoder, value: Long) {
-        require(value >= 0) { "negative_integer" }
-        encoder.encodeLong(value)
-    }
-
-    override fun deserialize(decoder: Decoder): Long {
-        val value = if (decoder is JsonDecoder) {
-            when (val element = decoder.decodeJsonElement()) {
-                JsonNull -> 0L
-                is JsonPrimitive -> {
-                    require(!element.isString) { "invalid_integer" }
-                    element.longOrNull ?: error("invalid_integer")
-                }
-                else -> error("invalid_integer")
-            }
-        } else decoder.decodeLong()
-        require(value >= 0) { "negative_integer" }
-        return value
-    }
-}
-
-sealed interface SparseField<out T> {
-    data object Absent : SparseField<Nothing>
-    data object Null : SparseField<Nothing>
-    data class Value<T>(val value: T) : SparseField<T>
-}
-
-@Serializable(with = MetaChangesSerializer::class)
-data class MetaChanges(
-    val isFavorite: SparseField<Boolean> = SparseField.Absent,
-    val isPinned: SparseField<Boolean> = SparseField.Absent,
-    val isSensitive: SparseField<Boolean> = SparseField.Absent,
-    val note: SparseField<String> = SparseField.Absent,
-    val groupId: SparseField<String> = SparseField.Absent,
-) {
-    fun isEmpty(): Boolean = listOf(isFavorite, isPinned, isSensitive, note, groupId).all { it === SparseField.Absent }
-}
-
-object MetaChangesSerializer : KSerializer<MetaChanges> {
-    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("MetaChanges")
-
-    override fun serialize(encoder: Encoder, value: MetaChanges) {
-        require(!value.isEmpty()) { "empty_meta_changes" }
-        val json = encoder as? JsonEncoder ?: error("json_required")
-        json.encodeJsonElement(buildJsonObject {
-            putSparseBoolean("is_favorite", value.isFavorite)
-            putSparseBoolean("is_pinned", value.isPinned)
-            putSparseBoolean("is_sensitive", value.isSensitive)
-            putSparseString("note", value.note)
-            putSparseString("group_id", value.groupId)
-        })
-    }
-
-    override fun deserialize(decoder: Decoder): MetaChanges {
-        val json = decoder as? JsonDecoder ?: error("json_required")
-        val objectValue = json.decodeJsonElement() as? JsonObject ?: error("invalid_meta_changes")
-        val allowed = setOf("is_favorite", "is_pinned", "is_sensitive", "note", "group_id", "use_count")
-        require(objectValue.isNotEmpty() && objectValue.keys.all { it in allowed }) { "invalid_meta_changes" }
-        objectValue["use_count"]?.let { element ->
-            val primitive = element as? JsonPrimitive ?: error("invalid_meta_changes")
-            require(!primitive.isString && primitive.intOrNull?.let { it >= 0 } == true) { "invalid_meta_changes" }
-        }
-        fun boolean(name: String): SparseField<Boolean> = when (val element = objectValue[name]) {
-            null -> SparseField.Absent
-            JsonNull -> error("invalid_meta_changes")
-            else -> SparseField.Value((element as? JsonPrimitive)?.booleanOrNull ?: error("invalid_meta_changes"))
-        }
-        fun string(name: String): SparseField<String> = when (val element = objectValue[name]) {
-            null -> SparseField.Absent
-            JsonNull -> SparseField.Null
-            else -> {
-                val primitive = element as? JsonPrimitive ?: error("invalid_meta_changes")
-                require(primitive.isString) { "invalid_meta_changes" }
-                SparseField.Value(primitive.content)
-            }
-        }
-        return MetaChanges(boolean("is_favorite"), boolean("is_pinned"), boolean("is_sensitive"), string("note"), string("group_id"))
-    }
-
-    private fun kotlinx.serialization.json.JsonObjectBuilder.putSparseBoolean(name: String, field: SparseField<Boolean>) = when (field) {
-        SparseField.Absent -> Unit
-        SparseField.Null -> error("invalid_meta_changes")
-        is SparseField.Value -> put(name, field.value)
-    }
-
-    private fun kotlinx.serialization.json.JsonObjectBuilder.putSparseString(name: String, field: SparseField<String>) = when (field) {
-        SparseField.Absent -> Unit
-        SparseField.Null -> put(name, JsonNull)
-        is SparseField.Value -> put(name, field.value)
-    }
-}
-
-abstract class NullAsDefaultColorSerializer(private val fallback: String) : KSerializer<String> {
-    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("HexColor", PrimitiveKind.STRING)
-
-    override fun serialize(encoder: Encoder, value: String) = encoder.encodeString(value)
-
-    override fun deserialize(decoder: Decoder): String = if (decoder is JsonDecoder) {
-        when (val element = decoder.decodeJsonElement()) {
-            JsonNull -> fallback
-            is JsonPrimitive -> {
-                require(element.isString) { "invalid_color" }
-                element.content
-            }
-            else -> error("invalid_color")
-        }
-    } else decoder.decodeString()
-}
-
-object AccentStartColorSerializer : NullAsDefaultColorSerializer("#5B8DEF")
-object AccentEndColorSerializer : NullAsDefaultColorSerializer("#3D6CE0")
-
-@Serializable
-data class SourceAppWire(
-    val id: String, val name: String,
-    @SerialName("icon_hash") val iconHash: String? = null,
-    @SerialName("accent_start") @Serializable(with = AccentStartColorSerializer::class) val accentStart: String = "#5B8DEF",
-    @SerialName("accent_end") @Serializable(with = AccentEndColorSerializer::class) val accentEnd: String = "#3D6CE0",
-) {
-    fun toEntity(platform: String, now: String) = ClipboardAppEntity(id, name, iconHash, accentStart, accentEnd, platform, now, now)
-    companion object { fun from(entity: ClipboardAppEntity?) = entity?.let { SourceAppWire(it.id, it.name, it.iconHash, it.accentStart ?: "#5B8DEF", it.accentEnd ?: "#3D6CE0") } }
-}
-
-@Serializable
-data class BlobWire(
-    @SerialName("blob_id") val blobId: String,
-    @SerialName("plaintext_sha256_hex") val plaintextSha256Hex: String,
-    @SerialName("plaintext_bytes") val plaintextBytes: Long,
-    @SerialName("chunk_size") val chunkSize: Int,
-    @SerialName("chunk_count") val chunkCount: Int,
-    @SerialName("is_zip") val isZip: Boolean,
-)
-
-@Serializable
-data class ClipboardWireItem(
+data class SnapshotSourceApp(
     val id: String,
+    val name: String,
+    val platform: String = "android",
+    @SerialName("icon_hash") val iconHash: String? = null,
+    @SerialName("accent_start") val accentStart: String = "#5B8DEF",
+    @SerialName("accent_end") val accentEnd: String = "#3D6CE0",
+)
+
+@Serializable
+data class SnapshotBlobDescriptor(
+    @SerialName("blob_id") val blobId: String,
+    val role: String, // image | file | source_icon
+    val optional: Boolean = false,
+    @SerialName("plaintext_sha256") val plaintextSha256: String,
+    @SerialName("plaintext_bytes") val plaintextBytes: Long,
+    @SerialName("ciphertext_bytes") val ciphertextBytes: Long = 0,
+    @SerialName("chunk_size") val chunkSize: Int = BLOB_CHUNK_BYTES,
+    @SerialName("chunk_count") val chunkCount: Int = 1,
+    @SerialName("is_zip") val isZip: Boolean = false,
+    @SerialName("file_name") val fileName: String? = null,
+)
+
+@Serializable
+data class SnapshotItemBody(
     val kind: String,
     @SerialName("sub_kind") val subKind: String? = null,
     @SerialName("group_id") val groupId: String? = null,
-    @SerialName("source_app") val sourceApp: SourceAppWire? = null,
+    @SerialName("source_app") val sourceApp: SnapshotSourceApp? = null,
     @SerialName("content_device_id") val contentDeviceId: String,
     @SerialName("content_device_name") val contentDeviceName: String,
     @SerialName("updated_by_device_id") val updatedByDeviceId: String,
@@ -339,153 +116,676 @@ data class ClipboardWireItem(
     @SerialName("search_text") val searchText: String? = null,
     @SerialName("rich_content") val richContent: String? = null,
     @SerialName("content_hash") val contentHash: String,
-    @SerialName("perceptual_hash") val perceptualHash: String? = null,
     val summary: String,
-    @SerialName("text_char_count") @Serializable(with = NullAsZeroNonNegativeIntSerializer::class) val textCharCount: Int,
+    @SerialName("text_char_count") val textCharCount: Int = 0,
     @SerialName("file_types") val fileTypes: String? = null,
-    @SerialName("size_bytes") @Serializable(with = NullAsZeroNonNegativeLongSerializer::class) val sizeBytes: Long,
+    @SerialName("size_bytes") val sizeBytes: Long = 0,
     val width: Int? = null,
     val height: Int? = null,
-    val blob: BlobWire? = null,
     @SerialName("use_count") val useCount: Int = 0,
     @SerialName("is_favorite") val isFavorite: Boolean = false,
     @SerialName("is_pinned") val isPinned: Boolean = false,
     @SerialName("is_sensitive") val isSensitive: Boolean = false,
     val note: String? = null,
-    val platform: String,
+    val platform: String = "android",
     @SerialName("created_at") val createdAt: String,
     @SerialName("updated_at") val updatedAt: String,
     @SerialName("meta_updated_at") val metaUpdatedAt: String,
-    @SerialName("deleted_at") val deletedAt: String? = null,
-) {
-    fun validate(syncKey: String, sourceRevision: String, localContent: String? = null): ClipboardItemEntity {
-        require(ProtocolValidation.uuidV4or7(id) && id == syncKey && ProtocolValidation.uuidV7(sourceRevision))
-        require(kind in setOf("text", "image", "files") && platform in setOf("macos", "windows", "android"))
-        require(subKind == null || subKind in setOf("html", "rtf", "url", "email", "color", "path"))
-        require(if (kind == "text" && subKind in setOf("html", "rtf")) !richContent.isNullOrEmpty() else richContent == null)
-        require(ProtocolValidation.uuidV4(contentDeviceId) && ProtocolValidation.uuidV4(updatedByDeviceId))
-        require(contentDeviceName.codePointCount(0, contentDeviceName.length) <= 80)
-        require(groupId == null || ProtocolValidation.uuidV4or7(groupId))
-        require(ProtocolValidation.lowerHex(contentHash, 32) && (perceptualHash == null || ProtocolValidation.lowerHex(perceptualHash, 32)))
-        require(textCharCount >= 0 && (kind == "text" || textCharCount == 0) && sizeBytes >= 0 && useCount >= 0 && (width == null || width > 0) && (height == null || height > 0))
-        val boundedFields = listOf(content, searchText, richContent, note).map { it?.toByteArray()?.size ?: 0 }
-        require(boundedFields.all { it <= 512 * 1024 } && boundedFields.sum() <= MAX_DECRYPTED_EVENT_BYTES)
-        listOf(createdAt, updatedAt, metaUpdatedAt).forEach(ProtocolTime::requireValid)
-        deletedAt?.let(ProtocolTime::requireValid)
-        sourceApp?.let {
-            require(it.id.isNotBlank() && it.id.toByteArray().size <= 255 && it.name.isNotBlank() && it.name.codePointCount(0, it.name.length) <= 80)
-            require(it.iconHash == null || ProtocolValidation.lowerHex(it.iconHash, 32))
-            require(ProtocolValidation.hexColor(it.accentStart) && ProtocolValidation.hexColor(it.accentEnd))
-        }
-        blob?.let {
-            val expected = if (it.plaintextBytes == 0L) 1 else ((it.plaintextBytes - 1) / BLOB_CHUNK_BYTES + 1).toInt()
-            require(it.plaintextBytes >= 0 && it.chunkSize == BLOB_CHUNK_BYTES && it.chunkCount == expected && it.chunkCount in 1..1_000_000)
-            require(ProtocolValidation.lowerHex(it.blobId, 32) && ProtocolValidation.lowerHex(it.plaintextSha256Hex, 32))
-            require(!it.isZip || kind == "files")
-        }
-        return ClipboardItemEntity(id, syncKey, kind, subKind, groupId, sourceApp?.id, sourceRevision,
-            contentDeviceId, contentDeviceName, updatedByDeviceId, localContent ?: content, richContent, contentHash,
-            perceptualHash, summary, textCharCount, searchText, fileTypes, sizeBytes, width, height, null,
-            useCount, isFavorite, isPinned, isSensitive, note, blob?.blobId, if (blob == null) null else "downloading",
-            platform, createdAt, updatedAt, metaUpdatedAt, deletedAt)
-    }
-    companion object {
-        fun from(entity: ClipboardItemEntity, sourceApp: ClipboardAppEntity?, blob: BlobWire?, contentOverride: String? = null) = ClipboardWireItem(
-            entity.id, entity.kind, entity.subKind, entity.groupId, SourceAppWire.from(sourceApp),
-            entity.contentDeviceId, entity.contentDeviceName, entity.updatedByDeviceId,
-            contentOverride ?: if (entity.kind == "text") entity.content else if (blob != null) "附件" else "图片",
-            entity.searchText, entity.richContent, entity.contentHash, entity.perceptualHash, entity.summary.orEmpty(),
-            entity.textCharCount ?: 0, entity.fileTypes, entity.sizeBytes ?: 0, entity.width, entity.height, blob,
-            entity.useCount, entity.isFavorite, entity.isPinned, entity.isSensitive, entity.note,
-            entity.platform, entity.createdAt, entity.updatedAt, entity.metaUpdatedAt, entity.deletedAt)
-    }
-}
+)
 
 @Serializable
-data class GroupWire(
-    val id: String, val name: String, val icon: String,
-    @SerialName("is_hidden") val isHidden: Boolean,
-    @SerialName("sort_order") val sortOrder: Int,
+data class SnapshotGroupBody(
+    val id: String,
+    val name: String,
+    val icon: String,
+    @SerialName("is_hidden") val isHidden: Boolean = false,
+    @SerialName("sort_order") val sortOrder: Int = 0,
     @SerialName("created_at") val createdAt: String,
     @SerialName("updated_at") val updatedAt: String,
-    @SerialName("deleted_at") val deletedAt: String? = null,
+)
+
+@Serializable
+data class ItemSnapshotPayload(
+    @SerialName("payload_version") val payloadVersion: Int = 3,
+    @SerialName("entity_kind") val entityKind: String = "item",
+    @SerialName("sync_key") val syncKey: String,
+    @SerialName("is_present") val isPresent: Boolean,
+    val versions: CrdtItemVersions,
+    val item: SnapshotItemBody? = null,
+    val blobs: List<SnapshotBlobDescriptor> = emptyList(),
+)
+
+@Serializable
+data class GroupSnapshotPayload(
+    @SerialName("payload_version") val payloadVersion: Int = 3,
+    @SerialName("entity_kind") val entityKind: String = "group",
+    @SerialName("sync_key") val syncKey: String,
+    @SerialName("is_present") val isPresent: Boolean,
+    val versions: CrdtGroupVersions,
+    val group: SnapshotGroupBody? = null,
+)
+
+object CrdtMerge {
+    fun mergeBool(lVal: Boolean, lVer: CrdtVersion, rVal: Boolean, rVer: CrdtVersion): Pair<Boolean, CrdtVersion> {
+        val cmp = rVer.compareTo(lVer)
+        if (cmp > 0) return rVal to rVer
+        if (cmp < 0) return lVal to lVer
+        return (lVal || rVal) to lVer
+    }
+
+    fun mergePresence(lPresent: Boolean, lVer: CrdtVersion, rPresent: Boolean, rVer: CrdtVersion): Pair<Boolean, CrdtVersion> {
+        val cmp = rVer.compareTo(lVer)
+        if (cmp > 0) return rPresent to rVer
+        if (cmp < 0) return lPresent to lVer
+        // 精确平局墓碑（false）胜出
+        return (lPresent && rPresent) to lVer
+    }
+
+    fun mergeOptionalString(lVal: String?, lVer: CrdtVersion, rVal: String?, rVer: CrdtVersion): Pair<String?, CrdtVersion> {
+        val cmp = rVer.compareTo(lVer)
+        if (cmp > 0) return rVal to rVer
+        if (cmp < 0) return lVal to lVer
+        return when {
+            lVal == null && rVal == null -> null to lVer
+            lVal != null && rVal == null -> lVal to lVer
+            lVal == null && rVal != null -> rVal to rVer
+            else -> if (ProtocolCrypto.compareUnsignedUtf8(lVal!!, rVal!!) < 0) rVal to rVer else lVal to lVer
+        }
+    }
+
+    fun mergeItemSnapshots(local: ItemSnapshotPayload, remote: ItemSnapshotPayload): ItemSnapshotPayload {
+        val (present, presenceVer) = mergePresence(local.isPresent, local.versions.presence, remote.isPresent, remote.versions.presence)
+        val (fav, favVer) = mergeBool(local.item?.isFavorite ?: false, local.versions.favorite, remote.item?.isFavorite ?: false, remote.versions.favorite)
+        val (pin, pinVer) = mergeBool(local.item?.isPinned ?: false, local.versions.pinned, remote.item?.isPinned ?: false, remote.versions.pinned)
+        val (note, noteVer) = mergeOptionalString(local.item?.note, local.versions.note, remote.item?.note, remote.versions.note)
+        val (grp, grpVer) = mergeOptionalString(local.item?.groupId, local.versions.groupRef, remote.item?.groupId, remote.versions.groupRef)
+        val (sens, sensVer) = mergeBool(local.item?.isSensitive ?: false, local.versions.sensitive, remote.item?.isSensitive ?: false, remote.versions.sensitive)
+        val maxContentVer = if (remote.versions.content > local.versions.content) remote.versions.content else local.versions.content
+        val versions = CrdtItemVersions(maxContentVer, presenceVer, favVer, pinVer, noteVer, grpVer, sensVer)
+
+        if (!present) {
+            return ItemSnapshotPayload(3, "item", local.syncKey, false, versions, null, emptyList())
+        }
+
+        val l = local.item
+        val r = remote.item
+        val chosenBase: SnapshotItemBody? = when {
+            l != null && r == null -> l
+            l == null && r != null -> r
+            l != null && r != null -> {
+                val base = if (l.kind == "text" && r.kind == "text") {
+                    val lRich = (l.subKind == "html" || l.subKind == "rtf") && !l.richContent.isNullOrEmpty()
+                    val rRich = (r.subKind == "html" || r.subKind == "rtf") && !r.richContent.isNullOrEmpty()
+                    when {
+                        lRich && !rRich -> l
+                        !lRich && rRich -> r
+                        remote.versions.content > local.versions.content -> r
+                        local.versions.content > remote.versions.content -> l
+                        else -> {
+                            val lKey = "${l.subKind.orEmpty()}|${l.richContent.orEmpty()}"
+                            val rKey = "${r.subKind.orEmpty()}|${r.richContent.orEmpty()}"
+                            if (ProtocolCrypto.compareUnsignedUtf8(lKey, rKey) < 0) r else l
+                        }
+                    }
+                } else {
+                    if (remote.versions.content > local.versions.content) r else l
+                }
+                val originFromLocal = if (l.createdAt != r.createdAt) {
+                    l.createdAt < r.createdAt
+                } else {
+                    ProtocolCrypto.compareUnsignedUtf8(l.contentDeviceId, r.contentDeviceId) <= 0
+                }
+                val originSide = if (originFromLocal) l else r
+                val fallbackApp = if (originFromLocal) r.sourceApp else l.sourceApp
+                base.copy(
+                    createdAt = minOf(l.createdAt, r.createdAt),
+                    updatedAt = maxOf(l.updatedAt, r.updatedAt),
+                    metaUpdatedAt = maxOf(l.metaUpdatedAt, r.metaUpdatedAt),
+                    useCount = maxOf(l.useCount, r.useCount),
+                    contentDeviceId = originSide.contentDeviceId,
+                    contentDeviceName = originSide.contentDeviceName,
+                    platform = originSide.platform,
+                    sourceApp = originSide.sourceApp ?: fallbackApp,
+                )
+            }
+            else -> null
+        }
+
+        val finalBody = chosenBase?.copy(
+            isFavorite = fav,
+            isPinned = pin,
+            note = note,
+            groupId = grp,
+            isSensitive = sens,
+        )
+        val blobMap = linkedMapOf<String, SnapshotBlobDescriptor>()
+        local.blobs.forEach { blobMap[it.blobId] = it }
+        remote.blobs.forEach { if (it.blobId !in blobMap) blobMap[it.blobId] = it }
+
+        return ItemSnapshotPayload(
+            payloadVersion = 3,
+            entityKind = "item",
+            syncKey = local.syncKey,
+            isPresent = true,
+            versions = versions,
+            item = finalBody,
+            blobs = blobMap.values.sortedBy { it.blobId },
+        )
+    }
+
+    fun resurrectTombstone(
+        syncKey: String,
+        newItem: SnapshotItemBody,
+        newBlobs: List<SnapshotBlobDescriptor>,
+        nextLamportSeq: Long,
+        localDeviceId: String,
+    ): ItemSnapshotPayload {
+        val ver = CrdtVersion(nextLamportSeq, localDeviceId)
+        val clean = newItem.copy(isFavorite = false, isPinned = false, note = null, groupId = null)
+        return ItemSnapshotPayload(3, "item", syncKey, true, CrdtItemVersions.all(ver), clean, newBlobs)
+    }
+}
+
+// --- 三元滑动拉取窗口状态机 ---
+
+data class SyncWindowCursor(
+    var syncedSeq: Long = 0,
+    var windowHigh: Long = 0,
+    var catchupBefore: Long? = null,
 ) {
-    fun toEntity(): ClipboardGroupEntity {
-        require(ProtocolValidation.uuidV4or7(id) && name.isNotBlank() && name.codePointCount(0, name.length) <= 80)
-        require(icon.isNotBlank() && icon.toByteArray().size <= 255 && sortOrder >= 0)
-        ProtocolTime.requireValid(createdAt); ProtocolTime.requireValid(updatedAt); deletedAt?.let(ProtocolTime::requireValid)
-        return ClipboardGroupEntity(id, name, icon, isHidden, sortOrder, createdAt, updatedAt, deletedAt)
-    }
-    companion object { fun from(value: ClipboardGroupEntity) = GroupWire(value.id, value.name, value.icon, value.isHidden, value.sortOrder, value.createdAt, value.updatedAt, value.deletedAt) }
-}
-
-object ProtocolPayloadCodec {
-    fun encode(type: OperationType, payload: BusinessPayload): ByteArray {
-        require(payload.payloadVersion == 2 && payload !is LegacyDeleteGroupPayload && matches(type, payload)) { "invalid_event_payload" }
-        return when (payload) {
-            is UpsertItemPayload -> ProtocolJson.codec.encodeToString(payload)
-            is UpdateMetaPayload -> ProtocolJson.codec.encodeToString(payload)
-            is DeleteItemPayload -> ProtocolJson.codec.encodeToString(payload)
-            is GroupPayload -> ProtocolJson.codec.encodeToString(payload)
-            is LegacyDeleteGroupPayload -> throw ProtocolFailure("invalid_event_payload")
-        }.toByteArray()
-    }
-    fun decode(type: OperationType, bytes: ByteArray): BusinessPayload = try {
-        val payload: BusinessPayload = when (type) {
-            OperationType.UPSERT_ITEM -> ProtocolJson.codec.decodeFromString<UpsertItemPayload>(bytes.decodeToString())
-            OperationType.UPDATE_META -> ProtocolJson.codec.decodeFromString<UpdateMetaPayload>(bytes.decodeToString())
-            OperationType.DELETE_ITEM -> ProtocolJson.codec.decodeFromString<DeleteItemPayload>(bytes.decodeToString())
-            OperationType.UPSERT_GROUP -> ProtocolJson.codec.decodeFromString<GroupPayload>(bytes.decodeToString())
-            OperationType.DELETE_GROUP -> decodeDeleteGroup(bytes.decodeToString())
+    fun applyPullResponse(
+        preWriteLatestSeq: Long,
+        prunedThroughSeq: Long,
+        hasMore: Boolean,
+        nextBeforeSeq: Long?,
+        latestSeq: Long = 0L,
+    ) {
+        if (prunedThroughSeq > syncedSeq) syncedSeq = prunedThroughSeq
+        if (catchupBefore == null) {
+            windowHigh = maxOf(syncedSeq, preWriteLatestSeq)
+        } else if (windowHigh < syncedSeq) {
+            windowHigh = syncedSeq
         }
-        require(payload.payloadVersion == 2 && matches(type, payload)); payload
-    } catch (_: Throwable) { throw ProtocolFailure("invalid_event_payload") }
-    private fun matches(type: OperationType, payload: BusinessPayload): Boolean = when (type) {
-        OperationType.UPSERT_ITEM -> payload is UpsertItemPayload
-        OperationType.UPDATE_META -> payload is UpdateMetaPayload
-        OperationType.DELETE_ITEM -> payload is DeleteItemPayload
-        OperationType.UPSERT_GROUP -> payload is GroupPayload && payload.deletedAt == null && payload.group.deletedAt == null
-        OperationType.DELETE_GROUP ->
-            (payload is GroupPayload && payload.deletedAt != null && payload.group.deletedAt == payload.deletedAt &&
-                payload.group.updatedAt == payload.deletedAt) ||
-                (payload is LegacyDeleteGroupPayload && payload.updatedAt == payload.deletedAt)
+        if (hasMore && nextBeforeSeq != null && nextBeforeSeq > syncedSeq) {
+            catchupBefore = nextBeforeSeq
+        } else {
+            // 仅当 windowHigh >= preWriteLatestSeq（无并发他端写入落在窗口外）时才可连同本次自推 latestSeq 一起推进，严禁跳号丢数据
+            val targetSeq = if (windowHigh >= preWriteLatestSeq) maxOf(windowHigh, latestSeq) else windowHigh
+            syncedSeq = maxOf(syncedSeq, targetSeq)
+            windowHigh = syncedSeq
+            catchupBefore = null
+        }
     }
 
-    private fun decodeDeleteGroup(value: String): BusinessPayload {
-        val root = ProtocolJson.codec.parseToJsonElement(value) as? JsonObject ?: error("invalid_event_payload")
-        if ("group" in root) return ProtocolJson.codec.decodeFromString<GroupPayload>(value)
-        require(root.keys == setOf("payload_version", "group_id", "updated_by_device_id", "updated_at", "deleted_at"))
-        fun string(name: String): String {
-            val primitive = root[name] as? JsonPrimitive ?: error("invalid_event_payload")
-            require(primitive.isString)
-            return primitive.content
+    fun applyWsInlineChange(
+        cursorFromSeq: Long,
+        latestSeq: Long,
+        prunedThroughSeq: Long,
+        maxInlineSeq: Long?,
+    ): Boolean {
+        if (prunedThroughSeq > syncedSeq) return true
+        if (catchupBefore == null && cursorFromSeq <= syncedSeq && maxInlineSeq != null && maxInlineSeq == latestSeq) {
+            syncedSeq = maxOf(syncedSeq, latestSeq)
+            windowHigh = syncedSeq
+            return false
         }
-        val payloadVersion = (root["payload_version"] as? JsonPrimitive)?.intOrNull ?: error("invalid_event_payload")
-        return LegacyDeleteGroupPayload(
-            payloadVersion,
-            string("group_id"),
-            string("updated_by_device_id"),
-            string("updated_at"),
-            string("deleted_at"),
-        ).also {
-            require(ProtocolValidation.uuidV4or7(it.groupId) && ProtocolValidation.uuidV4(it.updatedByDeviceId))
-            ProtocolTime.requireValid(it.updatedAt)
-            ProtocolTime.requireValid(it.deletedAt)
-            require(it.updatedAt == it.deletedAt)
-        }
+        return latestSeq > maxOf(syncedSeq, windowHigh)
     }
 }
 
-object ProtocolValidation {
-    private val uuid = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-    private val uuid4 = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-    private val uuid7 = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-    fun canonicalUuid(value: String) = uuid.matches(value)
-    fun uuidV4(value: String) = uuid4.matches(value)
-    fun uuidV4or7(value: String) = uuid.matches(value)
-    fun uuidV7(value: String) = uuid7.matches(value)
-    fun lowerHex(value: String, bytes: Int) = value.length == bytes * 2 && value.all { it in '0'..'9' || it in 'a'..'f' }
-    fun hexColor(value: String) = Regex("^#[0-9A-Fa-f]{6}$").matches(value)
+// --- 两段纯函数卡片状态投影 ---
+
+enum class CardSyncStatus { IDLE, QUEUED, METADATA, PARTIAL, COMPLETE, SYNCING, ERROR }
+enum class CardSyncAction { NONE, UPLOAD, DOWNLOAD, RETRY }
+
+data class CardStatusInput(
+    val channelEnabled: Boolean,
+    val isEligible: Boolean,
+    val hasOnlinePeer: Boolean,
+    val prepState: String = "ready",
+    val prepError: String? = null,
+    val origin: String = "local",
+    val hasRequiredBlob: Boolean = false,
+    val localAvailable: Boolean = true,
+    val localState: String = "managed",
+    val cloudBlobPolicy: String = "auto",
+    val cloudBlobAvailable: Boolean = false,
+    val pushedUpToDate: Boolean = true,
+    val confirmedContent: String = "none",
+    val allOnlinePeersComplete: Boolean = true,
+    val anyPeerError: String? = null,
+    val activeTransferDirection: String? = null,
+    val activeTransferProgress: Float? = null,
+)
+
+data class CardStatusOutput(
+    val status: CardSyncStatus,
+    val action: CardSyncAction,
+    val tooltip: String,
+)
+
+object CardStatusProjection {
+    fun projectLan(input: CardStatusInput): CardStatusOutput {
+        if (!input.channelEnabled || !input.isEligible) {
+            return CardStatusOutput(CardSyncStatus.IDLE, CardSyncAction.NONE, if (input.channelEnabled) "局域网：不参与同步" else "局域网：未开启")
+        }
+        if (!input.prepError.isNullOrEmpty()) {
+            return CardStatusOutput(CardSyncStatus.ERROR, CardSyncAction.RETRY, "局域网：准备失败（${input.prepError}），点击重试")
+        }
+        if (input.activeTransferDirection != null) {
+            val pct = ((input.activeTransferProgress ?: 0f) * 100f).toInt().coerceIn(0, 100)
+            return CardStatusOutput(
+                CardSyncStatus.SYNCING, CardSyncAction.NONE,
+                if (input.activeTransferDirection == "upload") "局域网：正在发送 ($pct%)" else "局域网：正在接收 ($pct%)",
+            )
+        }
+        val localReady = input.localAvailable || input.localState == "external"
+        if (input.origin == "remote" && input.hasRequiredBlob && !localReady) {
+            if (input.hasOnlinePeer && input.confirmedContent == "complete") {
+                return CardStatusOutput(CardSyncStatus.METADATA, CardSyncAction.DOWNLOAD, "局域网：仅同步元数据，点击高速下载")
+            }
+            if (!input.anyPeerError.isNullOrEmpty()) {
+                return CardStatusOutput(CardSyncStatus.ERROR, CardSyncAction.RETRY, "局域网：${input.anyPeerError}（点击重试）")
+            }
+            return CardStatusOutput(CardSyncStatus.IDLE, CardSyncAction.NONE, "局域网：来源设备暂不在线")
+        }
+        if (!input.hasOnlinePeer) {
+            if (input.confirmedContent == "complete" && input.pushedUpToDate && (!input.hasRequiredBlob || localReady)) {
+                return CardStatusOutput(CardSyncStatus.COMPLETE, CardSyncAction.NONE, "局域网：已同步到对端")
+            }
+            if (input.confirmedContent == "metadata") {
+                return CardStatusOutput(CardSyncStatus.METADATA, CardSyncAction.NONE, "局域网：已推送元数据（对端离线）")
+            }
+            return CardStatusOutput(CardSyncStatus.IDLE, CardSyncAction.NONE, "局域网：暂无在线设备")
+        }
+        if (input.prepState != "ready" || !input.pushedUpToDate) {
+            if (!input.anyPeerError.isNullOrEmpty()) {
+                return CardStatusOutput(CardSyncStatus.ERROR, CardSyncAction.RETRY, "局域网：${input.anyPeerError}（点击重试）")
+            }
+            return CardStatusOutput(CardSyncStatus.QUEUED, CardSyncAction.NONE, "局域网：排队同步中")
+        }
+        if (!input.hasRequiredBlob) {
+            if (input.confirmedContent == "complete") {
+                return if (input.allOnlinePeersComplete) {
+                    CardStatusOutput(CardSyncStatus.COMPLETE, CardSyncAction.NONE, "局域网：已同步")
+                } else {
+                    CardStatusOutput(CardSyncStatus.PARTIAL, CardSyncAction.NONE, "局域网：部分设备已同步")
+                }
+            }
+            return CardStatusOutput(CardSyncStatus.QUEUED, CardSyncAction.NONE, "局域网：等待对端确认")
+        }
+        if (input.confirmedContent == "complete") {
+            return if (input.allOnlinePeersComplete) {
+                CardStatusOutput(CardSyncStatus.COMPLETE, CardSyncAction.NONE, "局域网：文件已就绪")
+            } else {
+                CardStatusOutput(CardSyncStatus.PARTIAL, CardSyncAction.NONE, "局域网：部分设备已获取文件")
+            }
+        }
+        if (input.confirmedContent == "metadata") {
+            return CardStatusOutput(CardSyncStatus.METADATA, CardSyncAction.NONE, "局域网：已送达卡片元数据，等待对端拉取文件")
+        }
+        return CardStatusOutput(CardSyncStatus.QUEUED, CardSyncAction.NONE, "局域网：等待同步")
+    }
+
+    fun projectHub(input: CardStatusInput): CardStatusOutput {
+        if (!input.channelEnabled || !input.isEligible) {
+            return CardStatusOutput(CardSyncStatus.IDLE, CardSyncAction.NONE, if (input.channelEnabled) "云端：不参与同步" else "云端：未开启")
+        }
+        if (!input.prepError.isNullOrEmpty()) {
+            return CardStatusOutput(CardSyncStatus.ERROR, CardSyncAction.RETRY, "云端：准备失败（${input.prepError}），点击重试")
+        }
+        if (input.activeTransferDirection != null) {
+            val pct = ((input.activeTransferProgress ?: 0f) * 100f).toInt().coerceIn(0, 100)
+            return CardStatusOutput(
+                CardSyncStatus.SYNCING, CardSyncAction.NONE,
+                if (input.activeTransferDirection == "upload") "云端：正在上传 ($pct%)" else "云端：正在下载 ($pct%)",
+            )
+        }
+        if (!input.anyPeerError.isNullOrEmpty() || input.cloudBlobPolicy == "blocked") {
+            return CardStatusOutput(CardSyncStatus.ERROR, CardSyncAction.RETRY, "云端：${input.anyPeerError ?: "文件不可用"}（点击重试）")
+        }
+        val localReady = input.localAvailable || input.localState == "external"
+        if (input.origin == "remote" && input.hasRequiredBlob && !localReady) {
+            return if (input.cloudBlobAvailable) {
+                CardStatusOutput(CardSyncStatus.COMPLETE, CardSyncAction.DOWNLOAD, "云端：文件已上传，点击下载")
+            } else {
+                CardStatusOutput(CardSyncStatus.IDLE, CardSyncAction.NONE, "云端：仅记录元数据，来源端未上传文件")
+            }
+        }
+        if (input.prepState != "ready" || !input.pushedUpToDate) {
+            return CardStatusOutput(CardSyncStatus.QUEUED, CardSyncAction.NONE, "云端：排队同步中")
+        }
+        if (input.confirmedContent == "none") {
+            return CardStatusOutput(CardSyncStatus.IDLE, CardSyncAction.UPLOAD, "云端：未上传到云端（点击手动上传）")
+        }
+        if (!input.hasRequiredBlob) {
+            return if (input.confirmedContent == "complete") {
+                CardStatusOutput(CardSyncStatus.COMPLETE, CardSyncAction.NONE, "云端：已同步")
+            } else {
+                CardStatusOutput(CardSyncStatus.QUEUED, CardSyncAction.NONE, "云端：等待确认")
+            }
+        }
+        if (input.confirmedContent == "complete" && input.cloudBlobAvailable) {
+            return CardStatusOutput(CardSyncStatus.COMPLETE, CardSyncAction.NONE, "云端：文件已同步")
+        }
+        if (input.cloudBlobPolicy == "defer" || input.cloudBlobPolicy == "canceled") {
+            return CardStatusOutput(CardSyncStatus.METADATA, CardSyncAction.UPLOAD, "云端：已同步记录，点击手动上传大文件")
+        }
+        if (input.cloudBlobPolicy == "requested" || input.cloudBlobPolicy == "auto") {
+            return if (input.localAvailable) {
+                CardStatusOutput(CardSyncStatus.QUEUED, CardSyncAction.NONE, "云端：排队上传文件")
+            } else {
+                CardStatusOutput(CardSyncStatus.METADATA, CardSyncAction.NONE, "云端：仅记录元数据")
+            }
+        }
+        return CardStatusOutput(CardSyncStatus.METADATA, CardSyncAction.UPLOAD, "云端：已同步元数据，点击上传文件")
+    }
 }
 
-object ProtocolJson { val codec = Json { ignoreUnknownKeys = true; explicitNulls = true; encodeDefaults = true } }
+// --- 零 Base64 二进制附带包编码器 ---
+
+object SyncBundleCodec {
+    fun encode(json: ByteArray, blobs: List<ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream(4 + json.size + blobs.sumOf { it.size })
+        out.write(ByteBuffer.allocate(4).putInt(json.size).array())
+        out.write(json)
+        blobs.forEach { out.write(it) }
+        return out.toByteArray()
+    }
+
+    fun decode(body: ByteArray, expectedBlobSizes: List<Int>): Pair<ByteArray, List<ByteArray>> {
+        require(body.size >= 4) { "invalid_bundle" }
+        val jsonLen = ByteBuffer.wrap(body, 0, 4).int
+        require(jsonLen >= 0 && 4 + jsonLen <= body.size) { "invalid_bundle" }
+        val json = body.copyOfRange(4, 4 + jsonLen)
+        var offset = 4 + jsonLen
+        val blobs = ArrayList<ByteArray>(expectedBlobSizes.size)
+        for (sz in expectedBlobSizes) {
+            require(sz >= 0 && offset + sz <= body.size) { "invalid_bundle" }
+            blobs.add(body.copyOfRange(offset, offset + sz))
+            offset += sz
+        }
+        return json to blobs
+    }
+}
+
+// --- Hub & LAN v3 传输 Wire DTOs（与 Go Hub v3 & macOS 100% 字节级对齐） ---
+
+@Serializable
+data class SyncPullWindow(
+    @SerialName("after_seq") val afterSeq: Long = 0,
+    @SerialName("before_seq") val beforeSeq: Long? = null,
+    val limit: Int = 100,
+)
+
+@Serializable
+data class HubSyncPushItem(
+    @SerialName("item_key") val itemKey: String,
+    @SerialName("entity_kind") val entityKind: String,
+    @SerialName("key_epoch") val keyEpoch: Int,
+    @SerialName("expected_hub_rev") val expectedHubRev: Long = 0,
+    val deleted: Boolean = false,
+    val protected: Boolean = false,
+    @SerialName("blob_ids") val blobIds: List<String> = emptyList(),
+    @SerialName("required_blob_ids") val requiredBlobIds: List<String> = emptyList(),
+    @SerialName("available_blob_ids") val availableBlobIds: List<String> = emptyList(),
+    val envelope: String,
+    @SerialName("envelope_sha256") val envelopeSha256: String,
+)
+
+@Serializable
+data class HubRemovedPeerWire(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("tls_spki_sha256") val tlsSpkiSha256: String? = null,
+    @SerialName("removed_at_ms") val removedAtMs: Long,
+    @SerialName("restored_at_ms") val restoredAtMs: Long? = null,
+)
+
+@Serializable
+data class HubSyncRequest(
+    @SerialName("protocol_version") val protocolVersion: Int = 3,
+    @SerialName("crypto_profile") val cryptoProfile: Int = 1,
+    @SerialName("space_id") val spaceId: String = "",
+    @SerialName("key_epoch") val keyEpoch: Int = 1,
+    @SerialName("device_id") val deviceId: String = "",
+    @SerialName("device_name") val deviceName: String = "",
+    val platform: String = "android",
+    @SerialName("app_version") val appVersion: String = "3.0.0",
+    @SerialName("tls_spki_sha256") val tlsSpkiSha256: String = "",
+    @SerialName("space_reset_generation") val spaceResetGeneration: Long = 0,
+    @SerialName("push_items") val pushItems: List<HubSyncPushItem> = emptyList(),
+    val pull: SyncPullWindow = SyncPullWindow(),
+    @SerialName("removed_devices") val removedDevices: List<HubRemovedPeerWire> = emptyList(),
+)
+
+@Serializable
+data class HubSyncAcceptedItem(
+    @SerialName("item_key") val itemKey: String,
+    @SerialName("hub_rev") val hubRev: Long,
+    val seq: Long,
+    @SerialName("available_blob_ids") val availableBlobIds: List<String> = emptyList(),
+)
+
+@Serializable
+data class HubSyncPulledItem(
+    val seq: Long = 0,
+    @SerialName("item_key") val itemKey: String,
+    @SerialName("entity_kind") val entityKind: String,
+    @SerialName("key_epoch") val keyEpoch: Int = 1,
+    @SerialName("hub_rev") val hubRev: Long = 0,
+    val deleted: Boolean = false,
+    val protected: Boolean = false,
+    @SerialName("blob_ids") val blobIds: List<String> = emptyList(),
+    @SerialName("required_blob_ids") val requiredBlobIds: List<String> = emptyList(),
+    @SerialName("available_blob_ids") val availableBlobIds: List<String> = emptyList(),
+    val envelope: String,
+    @SerialName("envelope_sha256") val envelopeSha256: String,
+    @SerialName("updated_at") val updatedAt: String = "",
+)
+
+@Serializable
+data class HubSyncConflictItem(
+    @SerialName("item_key") val itemKey: String,
+    val current: HubSyncPulledItem,
+)
+
+@Serializable
+data class HubSyncRejectedItem(
+    @SerialName("item_key") val itemKey: String,
+    val code: String,
+    val message: String = "",
+)
+
+@Serializable
+data class HubSyncResponse(
+    @SerialName("protocol_version") val protocolVersion: Int = 3,
+    @SerialName("crypto_profile") val cryptoProfile: Int = 1,
+    @SerialName("space_id") val spaceId: String = "",
+    @SerialName("key_epoch") val keyEpoch: Int = 1,
+    @SerialName("space_reset_generation") val spaceResetGeneration: Long = 0,
+    @SerialName("reset_required") val resetRequired: Boolean = false,
+    @SerialName("pre_write_latest_seq") val preWriteLatestSeq: Long = 0,
+    @SerialName("latest_seq") val latestSeq: Long = 0,
+    @SerialName("pruned_through_seq") val prunedThroughSeq: Long = 0,
+    @SerialName("latest_removed_at_ms") val latestRemovedAtMs: Long = 0,
+    val accepted: List<HubSyncAcceptedItem> = emptyList(),
+    val conflicts: List<HubSyncConflictItem> = emptyList(),
+    val rejected: List<HubSyncRejectedItem> = emptyList(),
+    @SerialName("pull_items") val pullItems: List<HubSyncPulledItem> = emptyList(),
+    @SerialName("has_more") val hasMore: Boolean = false,
+    @SerialName("next_before_seq") val nextBeforeSeq: Long? = null,
+    @SerialName("removed_devices") val removedDevices: List<HubRemovedPeerWire> = emptyList(),
+)
+
+@Serializable
+data class HubHealthQuota(
+    @SerialName("max_bytes") val maxBytes: Long = 0,
+    @SerialName("max_items") val maxItems: Int = 0,
+    @SerialName("retention_days") val retentionDays: Int = 90,
+    @SerialName("blob_ttl_days") val blobTtlDays: Int = 7,
+)
+
+@Serializable
+data class HubHealthResponse(
+    @SerialName("protocol_version") val protocolVersion: Int = 3,
+    @SerialName("crypto_profile") val cryptoProfile: Int = 1,
+    @SerialName("envelope_version") val envelopeVersion: Int = 1,
+    @SerialName("server_time") val serverTime: String = "",
+    val quota: HubHealthQuota = HubHealthQuota(),
+)
+
+@Serializable
+data class HubDeviceItem(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("device_name") val deviceName: String = "",
+    val platform: String = "",
+    @SerialName("app_version") val appVersion: String = "",
+    @SerialName("last_seen_at") val lastSeenAt: String = "",
+    val online: Boolean = false,
+)
+
+@Serializable
+data class HubSpaceStatus(
+    @SerialName("space_id") val spaceId: String = "",
+    @SerialName("key_epoch") val keyEpoch: Long = 0,
+    @SerialName("space_reset_generation") val spaceResetGeneration: Long = 0,
+    @SerialName("latest_seq") val latestSeq: Long = 0,
+    @SerialName("pruned_through_seq") val prunedThroughSeq: Long = 0,
+    @SerialName("item_count") val itemCount: Int = 0,
+    @SerialName("blob_count") val blobCount: Int = 0,
+    @SerialName("used_bytes") val usedBytes: Long = 0,
+    @SerialName("max_bytes") val maxBytes: Long = 0,
+    @SerialName("max_items") val maxItems: Int = 0,
+    @SerialName("retention_days") val retentionDays: Int = 90,
+)
+
+@Serializable
+data class HubDevicesResponse(
+    @SerialName("protocol_version") val protocolVersion: Int = 3,
+    val devices: List<HubDeviceItem> = emptyList(),
+    @SerialName("hub_status") val hubStatus: HubSpaceStatus = HubSpaceStatus(),
+)
+
+@Serializable
+data class HubRecordsResponse(
+    @SerialName("protocol_version") val protocolVersion: Int = 3,
+    val records: List<HubSyncPulledItem> = emptyList(),
+    val total: Int = 0,
+    @SerialName("has_more") val hasMore: Boolean = false,
+    @SerialName("next_before_seq") val nextBeforeSeq: Long? = null,
+    @SerialName("hub_status") val hubStatus: HubSpaceStatus? = null,
+)
+
+data class DecryptedCloudRecord(
+    val seq: Long,
+    val itemKey: String,
+    val syncKey: String,
+    val kind: String,
+    val subKind: String?,
+    val summary: String,
+    val content: String,
+    val contentDeviceName: String,
+    val platform: String,
+    val createdAt: String,
+    val sizeBytes: Long,
+    val isSensitive: Boolean,
+    val isFavorite: Boolean,
+    val isPinned: Boolean,
+    val note: String?,
+    val fileName: String?,
+    val imageBlobId: String?,
+    val imageBlobAvailable: Boolean,
+    val imagePlaintextSha256: String?,
+    val imageChunkCount: Int,
+)
+
+// --- LAN v3 Sync 结构体（与 macOS / Windows 100% 互通） ---
+
+@Serializable
+data class LanSidecarBlobMeta(
+    @SerialName("blob_id") val blobId: String,
+    @SerialName("chunk_count") val chunkCount: Int = 1,
+    @SerialName("ciphertext_bytes") val ciphertextBytes: Int,
+    @SerialName("chunk_sha256") val chunkSha256: String,
+)
+
+@Serializable
+data class LanSyncAckItem(
+    @SerialName("item_key") val itemKey: String,
+    @SerialName("confirmed_content") val confirmedContent: String, // metadata | complete
+)
+
+@Serializable
+data class LanSyncRequest(
+    @SerialName("protocol_version") val protocolVersion: Int = 3,
+    @SerialName("crypto_profile") val cryptoProfile: Int = 1,
+    @SerialName("space_id") val spaceId: String,
+    @SerialName("key_epoch") val keyEpoch: Int,
+    @SerialName("sender_device_id") val senderDeviceId: String,
+    @SerialName("sender_device_name") val senderDeviceName: String,
+    @SerialName("sender_platform") val senderPlatform: String = "android",
+    @SerialName("sender_lan_port") val senderLanPort: Int,
+    val items: List<HubSyncPushItem> = emptyList(),
+    @SerialName("inline_blobs") val inlineBlobs: List<LanSidecarBlobMeta> = emptyList(),
+    val pull: SyncPullWindow = SyncPullWindow(),
+    val acks: List<LanSyncAckItem> = emptyList(),
+    @SerialName("removed_devices") val removedDevices: List<HubRemovedPeerWire> = emptyList(),
+)
+
+@Serializable
+data class LanSyncResponse(
+    @SerialName("protocol_version") val protocolVersion: Int = 3,
+    @SerialName("crypto_profile") val cryptoProfile: Int = 1,
+    @SerialName("space_id") val spaceId: String,
+    @SerialName("key_epoch") val keyEpoch: Int,
+    @SerialName("peer_device_id") val peerDeviceId: String,
+    @SerialName("pre_write_latest_seq") val preWriteLatestSeq: Long = 0,
+    @SerialName("latest_seq") val latestSeq: Long = 0,
+    val acks: List<LanSyncAckItem> = emptyList(),
+    @SerialName("pull_items") val pullItems: List<HubSyncPulledItem> = emptyList(),
+    @SerialName("inline_blobs") val inlineBlobs: List<LanSidecarBlobMeta> = emptyList(),
+    @SerialName("has_more") val hasMore: Boolean = false,
+    @SerialName("next_before_seq") val nextBeforeSeq: Long? = null,
+    @SerialName("removed_devices") val removedDevices: List<HubRemovedPeerWire> = emptyList(),
+)
+
+@Serializable
+data class LanAcksRequest(
+    @SerialName("protocol_version") val protocolVersion: Int = 3,
+    @SerialName("space_id") val spaceId: String,
+    @SerialName("key_epoch") val keyEpoch: Int,
+    val acks: List<LanSyncAckItem> = emptyList(),
+)
+
+data class LiveTransferState(
+    val transferId: String,
+    val syncKey: String,
+    val blobId: String,
+    val direction: String, // upload | download
+    val sourceKind: String, // lan | hub
+    val state: String, // pending | running | completed | failed
+    val plaintextBytes: Long,
+    val doneChunks: Int,
+    val totalChunks: Int,
+    val lastError: String? = null,
+    val bytesPerSecond: Long = 0L,
+    val doneBytes: Long = -1L,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+) {
+    val progress: Float
+        get() = when {
+            state == "completed" -> 1f
+            doneBytes >= 0L && plaintextBytes > 0L -> (doneBytes.toFloat() / plaintextBytes.toFloat()).coerceIn(0f, 1f)
+            totalChunks <= 0 -> 0f
+            else -> (doneChunks.toFloat() / totalChunks.toFloat()).coerceIn(0f, 1f)
+        }
+
+    fun formattedSpeed(): String? {
+        if (bytesPerSecond < 1024L) return null
+        return if (bytesPerSecond >= 1_048_576L) {
+            String.format(java.util.Locale.US, "%.1f MB/s", bytesPerSecond / 1_048_576.0)
+        } else {
+            String.format(java.util.Locale.US, "%.0f KB/s", bytesPerSecond / 1024.0)
+        }
+    }
+}

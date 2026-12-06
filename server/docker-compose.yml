@@ -1,6 +1,6 @@
 services:
   purepaste-hub:
-    image: ghcr.io/purepaste/purepaste-hub:latest
+    image: ghcr.io/git-blame-cat/purepaste-hub:latest
     container_name: purepaste-hub
     restart: unless-stopped
     ports:
@@ -11,16 +11,18 @@ services:
       PUREPASTE_HUB_TOKEN: "${PUREPASTE_HUB_TOKEN:?请设置 PUREPASTE_HUB_TOKEN}"
       PUREPASTE_SPACE_ID: "${PUREPASTE_SPACE_ID:-}"
       PUREPASTE_KEY_EPOCH: "${PUREPASTE_KEY_EPOCH:-0}"
-      PUREPASTE_TLS_CERT_FILE: "/run/purepaste-tls/tls.crt"
-      PUREPASTE_TLS_KEY_FILE: "/run/purepaste-tls/tls.key"
+      # 默认零配置启动：自动在 /data/tls/ 生成持久化 P-256 自签证书，并在日志打印 SPKI 指纹供客户端直连。
+      # 若使用自有域名证书，可设置 PUREPASTE_TLS_CERT_FILE / PUREPASTE_TLS_KEY_FILE 并挂载证书文件；
+      # 若前置 Nginx / Caddy / Cloudflare Tunnel 终结 TLS，可设置 PUREPASTE_ALLOW_INSECURE_HTTP: "true"。
+      PUREPASTE_TLS_CERT_FILE: "${PUREPASTE_TLS_CERT_FILE:-}"
+      PUREPASTE_TLS_KEY_FILE: "${PUREPASTE_TLS_KEY_FILE:-}"
+      PUREPASTE_ALLOW_INSECURE_HTTP: "${PUREPASTE_ALLOW_INSECURE_HTTP:-false}"
       MAX_BLOB_STORAGE_GB: "20"
+      MAX_ITEMS: "50000"
       BLOB_TTL_DAYS: "7"
-      MAX_EVENT_DAYS: "90"
+      MAX_ITEM_DAYS: "90"
     volumes:
       - purepaste-sync-data:/data
-      - "${PUREPASTE_TLS_CERT_PATH:?请设置 PUREPASTE_TLS_CERT_PATH}:/run/purepaste-tls/tls.crt:ro"
-      - "${PUREPASTE_TLS_KEY_PATH:?请设置 PUREPASTE_TLS_KEY_PATH}:/run/purepaste-tls/tls.key:ro"
 
 volumes:
   purepaste-sync-data:
-    external: true

@@ -201,6 +201,7 @@ jobs:
               - 'scripts/ci/publish_client_release.py'
             windows:
               - 'windows/**'
+              - 'spec/schema.sql'
               - '.github/workflows/windows-release.yml'
               - 'scripts/ci/publish_client_release.py'
             android:

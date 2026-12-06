@@ -31,7 +31,6 @@ class LanNetworkMonitor(private val context: Context, private val onChanged: () 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = onChanged()
         override fun onLost(network: Network) = onChanged()
-        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) = onChanged()
     }
 
     fun start() {

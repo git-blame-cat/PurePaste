@@ -1,635 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// 应用全局状态协调器，连接 Database、ClipboardEngine、SyncEngine 与 FloatingPanelController。
-@MainActor
-public final class AppViewModel: ObservableObject {
-    @Published public var items: [ClipboardItem] = []
-    @Published public var groups: [ClipboardGroup] = []
-    @Published public var sourceApps: [ClipboardAppRecord] = []
-    @Published public var selectedTab: ClipboardFilterTab = .all
-    @Published public var selectedGroupId: String? = nil
-    @Published public var selectedSourceAppId: String? = nil
-    @Published public var selectedItemId: String? = nil
-    @Published public var searchOpen: Bool = false
-    @Published public var searchFocusToken: Int = 0
-    @Published public var keyword: String = ""
-    @Published public var sort: ClipboardSort = .updatedAtDesc
-    @Published public var settings: AppSettings
-    @Published public var isPinned: Bool = false
-    @Published public var previewItem: ClipboardItem? = nil
-    @Published public var editingNoteItem: ClipboardItem? = nil
-    @Published public var noteDraft: String = ""
-    @Published public var totalCount: Int = 0
-    @Published public var shortcutGuidePresented = false
-    @Published public var groupCreationRequested = false
-    @Published public var commandPressed = false
-
-    public let db: Database
-    public let clipboard: ClipboardEngine
-    public let sync: SyncEngine
-    public let panelController: FloatingPanelController
-    public let updater: UpdateClient
-    public let deviceId: String
-    private var cleanupScheduleTask: Task<Void, Never>?
-
-    public init() throws {
-        let db = try Database()
-        self.db = db
-        let loadedSettings = db.loadSettings()
-        self.settings = loadedSettings
-        self.sort = loadedSettings.defaultSort
-        Task.detached(priority: .utility) {
-            _ = db.runCleanup(settings: loadedSettings)
-        }
-
-        let idKey = "purepaste_device_id"
-        let devId: String
-        if let saved = UserDefaults.standard.string(forKey: idKey), !saved.isEmpty {
-            devId = saved
-        } else {
-            devId = UUID().uuidString.lowercased()
-            UserDefaults.standard.set(devId, forKey: idKey)
-        }
-        self.deviceId = devId
-
-        let panel = FloatingPanelController()
-        self.panelController = panel
-        self.updater = UpdateClient()
-
-        let settingsBox = loadedSettings
-        let engine = ClipboardEngine(db: db, deviceId: devId) { settingsBox }
-        let syncEngine = try SyncEngine(db: db, deviceId: devId) { settingsBox }
-        self.clipboard = engine
-        self.sync = syncEngine
-
-        engine.settingsProvider = { [weak self] in self?.settings ?? settingsBox }
-        syncEngine.settingsProvider = { [weak self] in self?.settings ?? settingsBox }
-
-        // 启动时用真实像素算法刷新已有 App 的主色调渐变
-        engine.refreshExistingAppAccents()
-
-        engine.onItemCaptured = { [weak self] item in
-            guard let self else { return }
-            self.reloadItems()
-            self.sync.enqueueItemSync(item)
-            self.sync.prepareBlobIfNeeded(item)
-        }
-        engine.onSourceIconCaptured = { [weak self] hash, relativePath in
-            try? self?.sync.queueSourceIcon(hash: hash, localFile: relativePath, download: false)
-        }
-        syncEngine.onCommittedRemoteItem = { [weak self] item in
-            guard let self else { return }
-            self.reloadItems()
-            if item.blobId != nil, item.remoteFileState == "available" {
-                Task {
-                    try? await self.sync.downloadRemoteBlob(syncKey: item.syncKey)
-                    self.reloadItems()
-                }
-                return
-            }
-            guard self.settings.autoWriteClipboard else { return }
-            // ACK 已经发送成功；先登记第 2 层候选，再触碰系统剪贴板。
-            switch item.kind {
-            case .text:
-                let text = self.db.fetchFullContent(itemId: item.id) ?? item.content
-                self.clipboard.registerSuppression(
-                    hash: SyncCrypto.sha256Hex(Data("text:\(text)".utf8)), isImage: false
-                )
-            case .image:
-                let url = self.db.dataDir.appendingPathComponent(item.content)
-                if let data = try? Data(contentsOf: url) { self.clipboard.registerImageSuppression(imageData: data) }
-            case .files:
-                break
-            }
-            self.clipboard.writeToClipboard(item: item, recordReuse: false)
-        }
-        syncEngine.onLanPeerAcked = { [weak self] _, _ in
-            self?.reloadItems()
-        }
-        syncEngine.onPairingConfigApplied = { [weak self] hubUrl in
-            guard let self else { return }
-            if let hubUrl, !hubUrl.isEmpty { self.settings.hubUrl = hubUrl }
-            self.settings.syncEnabled = true
-            self.settings.lanEnabled = true
-            self.saveSettings()
-        }
-        syncEngine.onRotationHubURLReceived = { [weak self] hubUrl in
-            guard let self else { return }
-            self.settings.hubUrl = hubUrl
-        }
-
-        panel.onTogglePanel = { [weak self] in
-            guard let self else { return }
-            self.applyWindowOpenDefaults()
-            self.reloadItems()
-            if self.settings.scrollToTopOnOpen {
-                self.selectedItemId = self.items.first?.id
-            }
-            if self.settings.searchDefaultFocus {
-                self.openSearch(initialText: nil)
-            }
-            self.panelController.togglePanel(positionMode: self.settings.windowPosition)
-        }
-        panel.onPanelHidden = { [weak self] in
-            guard let self else { return }
-            if self.settings.searchClearOnHide {
-                self.closeSearch()
-            }
-            self.previewItem = nil
-        }
-        panel.onOpenSettings = { [weak self] in
-            guard let self else { return }
-            self.panelController.openSettingsWindow(rootView: SettingsView(vm: self))
-        }
-        panel.onQuit = {
-            NSApp.terminate(nil)
-        }
-        panel.onWakeFromSleep = { [weak self] in
-            self?.sync.reconnectNow()
-        }
-        panel.onPanelKeyDown = { [weak self] event in
-            self?.handlePanelKeyDown(event) ?? false
-        }
-        panel.onModifierFlagsChanged = { [weak self] flags in
-            self?.commandPressed = flags.contains(.command)
-        }
-        panel.onPanelHeightChanged = { [weak self] height in
-            guard let self else { return }
-            self.settings.windowHeight = height
-            self.db.saveSettings(self.settings)
-        }
-
-        self.groups = db.listGroups()
-        self.sourceApps = db.listApps()
-        self.reloadItems()
-        engine.startMonitoring()
-        syncEngine.start()
-        panel.setupTray(
-            visible: loadedSettings.trayIcon,
-            clipboardShortcut: loadedSettings.openClipboardShortcut,
-            preferenceShortcut: loadedSettings.openPreferenceShortcut
-        )
-        panel.registerHotKeys(
-            clipboard: loadedSettings.openClipboardShortcut,
-            preference: loadedSettings.openPreferenceShortcut
-        )
-        configureBackgroundSchedules()
-    }
-
-    public func reloadItems() {
-        let fetched = db.queryItems(
-            tab: selectedTab,
-            groupId: selectedGroupId,
-            sourceAppId: selectedSourceAppId,
-            keyword: keyword,
-            sort: sort
-        )
-        self.items = fetched
-        self.sourceApps = db.listApps()
-        self.totalCount = db.countItems(
-            tab: selectedTab, groupId: selectedGroupId,
-            sourceAppId: selectedSourceAppId, keyword: keyword
-        )
-        if selectedItemId == nil || !fetched.contains(where: { $0.id == selectedItemId }) {
-            selectedItemId = fetched.first?.id
-        }
-    }
-
-    public func saveSettings() {
-        settings.storageCleanupTriggerPercent = max(50, min(100, settings.storageCleanupTriggerPercent))
-        settings.storageCleanupTargetPercent = max(
-            10, min(settings.storageCleanupTriggerPercent - 1, settings.storageCleanupTargetPercent)
-        )
-        db.saveSettings(settings)
-        FloatingPanelController.applyAutoStart(settings.autoStart)
-        panelController.setupTray(
-            visible: settings.trayIcon,
-            clipboardShortcut: settings.openClipboardShortcut,
-            preferenceShortcut: settings.openPreferenceShortcut
-        )
-        panelController.registerHotKeys(
-            clipboard: settings.openClipboardShortcut,
-            preference: settings.openPreferenceShortcut
-        )
-        NSApp.setActivationPolicy(settings.dockIcon ? .regular : .accessory)
-        sync.applySettings()
-        configureBackgroundSchedules()
-        reloadItems()
-    }
-
-    private func configureBackgroundSchedules() {
-        let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
-        updater.configureAutomaticChecks(
-            settingsProvider: { [weak self] in self?.settings ?? AppSettings() },
-            currentVersion: currentVersion
-        )
-        cleanupScheduleTask?.cancel()
-        cleanupScheduleTask = Task { @MainActor [weak self] in
-            while let self, !Task.isCancelled {
-                let minutes = max(1, self.settings.storageFallbackIntervalMinutes)
-                do { try await Task.sleep(for: .seconds(TimeInterval(minutes * 60))) }
-                catch { return }
-                guard !Task.isCancelled else { return }
-                let database = self.db
-                let snapshot = self.settings
-                await Task.detached(priority: .utility) { _ = database.runCleanup(settings: snapshot) }.value
-                self.reloadItems()
-            }
-        }
-    }
-
-    private func applyWindowOpenDefaults() {
-        sort = settings.defaultSort
-        switch settings.selectRangeOnOpen {
-        case .preserve: break
-        case .all:
-            if selectedTab == .favorite { selectedTab = .all }
-        case .favorite:
-            selectedTab = .favorite
-            selectedGroupId = nil
-        }
-        if settings.selectRangeOnOpen != .favorite {
-            switch settings.selectCategoryOnOpen {
-            case .preserve: break
-            case .all: selectedTab = .all
-            case .text: selectedTab = .text
-            case .image: selectedTab = .image
-            case .files: selectedTab = .files
-            }
-            if settings.selectGroupOnOpen != "preserve" {
-                if settings.selectGroupOnOpen == "all" {
-                    selectedGroupId = nil
-                } else if groups.contains(where: { $0.id == settings.selectGroupOnOpen && !$0.isHidden }) {
-                    selectedGroupId = settings.selectGroupOnOpen
-                }
-            }
-        }
-    }
-
-    public func activeItem() -> ClipboardItem? {
-        if let id = selectedItemId, let found = items.first(where: { $0.id == id }) {
-            return found
-        }
-        return items.first
-    }
-
-    public func openSearch(initialText: String?) {
-        searchOpen = true
-        if let initialText, !initialText.isEmpty {
-            keyword += initialText
-            reloadItems()
-        }
-        searchFocusToken += 1
-    }
-
-    public func closeSearch() {
-        searchOpen = false
-        if !keyword.isEmpty {
-            keyword = ""
-            reloadItems()
-        }
-    }
-
-    /// 1:1 复刻原 EcoPaste useListKeyboardNav.ts 的全部面板键盘导航与直输搜索。
-    public func handlePanelKeyDown(_ event: NSEvent) -> Bool {
-        // 如果正在编辑备注或预览弹窗打开，优先处理 Esc
-        if editingNoteItem != nil { return false }
-
-        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        let isCmd = mods.contains(.command)
-        let keyCode = event.keyCode
-        let chars = event.charactersIgnoringModifiers ?? ""
-
-        // 判断当前焦点是否在搜索框 NSTextView 中
-        let firstResponder = NSApp.keyWindow?.firstResponder
-        let isEditingSearch = searchOpen && (firstResponder is NSTextView || firstResponder is NSTextField)
-        if let tv = firstResponder as? NSTextView, tv.hasMarkedText() {
-            // 中文 IME 组合输入中，完全交给输入法处理，绝不抢按键
-            return false
-        }
-
-        // 1. Escape 分层关闭
-        if keyCode == 53 {
-            if previewItem != nil {
-                previewItem = nil
-                return true
-            }
-            if searchOpen {
-                closeSearch()
-                return true
-            }
-            if selectedGroupId != nil {
-                selectedGroupId = nil
-                reloadItems()
-                return true
-            }
-            if selectedTab != .all {
-                selectedTab = .all
-                reloadItems()
-                return true
-            }
-            panelController.forceHidePanel()
-            return true
-        }
-
-        // 2. ⌘F 打开并聚焦搜索框
-        if isCmd && chars.lowercased() == "f" {
-            openSearch(initialText: nil)
-            return true
-        }
-
-        if isCmd {
-            switch chars.lowercased() {
-            case "q":
-                selectedTab = selectedTab == .favorite ? .all : .favorite
-                selectedGroupId = nil; reloadItems(); return true
-            case "n": groupCreationRequested.toggle(); return true
-            case "k": shortcutGuidePresented.toggle(); return true
-            case ",": panelController.openSettingsWindow(rootView: SettingsView(vm: self)); return true
-            case "0":
-                if items.count >= 10 { pasteItem(items[9]); return true }
-            default: break
-            }
-        }
-
-        // Tab / Shift+Tab 在可见画板间循环。
-        if keyCode == 48 && !isEditingSearch {
-            let visible: [String?] = [nil] + groups.filter { !$0.isHidden }.map { Optional($0.id) }
-            let current = visible.firstIndex(where: { $0 == selectedGroupId }) ?? 0
-            let step = mods.contains(.shift) ? -1 : 1
-            selectedGroupId = visible[(current + step + visible.count) % visible.count]
-            reloadItems(); return true
-        }
-
-        // 3. 搜索框内按 ↓ 切回卡片列表；按 Enter 直接粘贴选中卡片
-        if isEditingSearch {
-            if keyCode == 125 { // Down
-                NSApp.keyWindow?.makeFirstResponder(nil)
-                return true
-            }
-            if keyCode == 36 || keyCode == 76 { // Return / Enter
-                if let item = activeItem() {
-                    pasteItem(item, asPlainText: isCmd)
-                    return true
-                }
-            }
-            return false
-        }
-
-        // 4. 上下方向键切换卡片。
-        if (keyCode == 125 || keyCode == 126) && mods.isEmpty {
-            guard !items.isEmpty else { return true }
-            let curIdx = items.firstIndex(where: { $0.id == selectedItemId }) ?? 0
-            let nextIdx = keyCode == 126 ? max(0, curIdx - 1) : min(items.count - 1, curIdx + 1)
-            selectedItemId = items[nextIdx].id
-            if previewItem != nil { previewItem = items[nextIdx] }
-            return true
-        }
-
-        // 5. 左右方向键切换全部/文本/图片/文件/收藏分类。
-        if (keyCode == 123 || keyCode == 124) && mods.isEmpty {
-            let tabs = ClipboardFilterTab.allCases
-            let current = tabs.firstIndex(of: selectedTab) ?? 0
-            let step = keyCode == 123 ? -1 : 1
-            selectedTab = tabs[(current + step + tabs.count) % tabs.count]
-            selectedGroupId = nil; reloadItems(); return true
-        }
-
-        // 6. Enter / ⌘Enter 粘贴
-        if keyCode == 36 || keyCode == 76 {
-            if let item = activeItem() {
-                previewItem = nil
-                pasteItem(item, asPlainText: isCmd)
-                return true
-            }
-        }
-
-        // 7. Space 预览
-        if keyCode == 49 && mods.isEmpty && settings.spacePreview {
-            if previewItem != nil {
-                previewItem = nil
-            } else if let item = activeItem() {
-                previewItem = item
-            }
-            return true
-        }
-
-        // 8. ⌘1~9 快捷粘贴
-        if isCmd, let digit = Int(chars), (1...9).contains(digit), digit - 1 < items.count {
-            pasteItem(items[digit - 1])
-            return true
-        }
-
-        // 9. ⌘C / ⌘D / ⌘T / ⌘P / ⌘M / ⌘O / ⌘⌫
-        if isCmd {
-            switch chars.lowercased() {
-            case "c":
-                if let item = activeItem() { copyItem(item); return true }
-            case "d":
-                if let item = activeItem() { toggleFavorite(item); return true }
-            case "t":
-                if let item = activeItem() { togglePinned(item); return true }
-            case "p":
-                toggleWindowPin(); return true
-            case "m":
-                if let item = activeItem() { beginEditNote(item); return true }
-            case "o":
-                if let item = activeItem() { openItemExternal(item); return true }
-            default:
-                if keyCode == 51 || keyCode == 117 { // Backspace / Forward Delete
-                    if let item = activeItem() { deleteItemWithGuard(item); return true }
-                }
-            }
-            return false
-        }
-
-        // 10. 直接打字触发搜索（Type-to-Search）：无修饰键敲任意可见字符立刻进入搜索并输入
-        if !mods.contains(.control) && !mods.contains(.option),
-           let typed = event.characters,
-           !typed.isEmpty,
-           typed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) && $0 != " " }) {
-            openSearch(initialText: typed)
-            return true
-        }
-
-        return false
-    }
-
-    public func openItemExternal(_ item: ClipboardItem) {
-        if item.subKind == .url, let u = URL(string: item.content.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            NSWorkspace.shared.open(u)
-        } else if item.kind == .files, let first = item.fileEntries.first(where: \.exists) {
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: first.path)])
-        }
-    }
-
-    public func pasteItem(_ item: ClipboardItem, asPlainText: Bool = false, asFilePath: Bool = false) {
-        let plain = asPlainText || settings.pastePlain
-        let pathMode = asFilePath || (item.kind == .files && settings.pasteFilesAsPath)
-        clipboard.writeToClipboard(item: item, asPlainText: plain, asFilePath: pathMode)
-        panelController.hidePanelIfUnpinned()
-        panelController.restorePasteTargetFocus()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-            self?.clipboard.simulatePaste()
-        }
-        reloadItems()
-    }
-
-    public func copyItem(_ item: ClipboardItem, asPlainText: Bool = false) {
-        if item.blobId != nil && (item.remoteFileState == "available" || item.remoteFileState == "failed") {
-            Task {
-                try? await sync.downloadRemoteBlob(syncKey: item.syncKey, userInitiated: true)
-                reloadItems()
-                if let local = items.first(where: { $0.syncKey == item.syncKey }) { copyItem(local, asPlainText: asPlainText) }
-            }
-            return
-        }
-        let plain = asPlainText || settings.copyPlain
-        clipboard.writeToClipboard(item: item, asPlainText: plain)
-        if settings.copyThenHideWindow {
-            panelController.hidePanelIfUnpinned()
-        }
-        reloadItems()
-    }
-
-    public func performMiddleClick(_ item: ClipboardItem) {
-        switch settings.middleClick {
-        case .disabled: break
-        case .singleClickPaste: pasteItem(item)
-        case .singleClickPastePlain: pasteItem(item, asPlainText: true)
-        case .singleClickCopy: copyItem(item)
-        case .singleClickCopyPlain: copyItem(item, asPlainText: true)
-        }
-    }
-
-    public func saveImageToDisk(_ item: ClipboardItem) {
-        guard item.kind == .image else { return }
-        let src = db.dataDir.appendingPathComponent(item.content)
-        guard let data = try? Data(contentsOf: src) else { return }
-        let save = NSSavePanel()
-        save.nameFieldStringValue = "PurePaste_\(item.id.prefix(8)).png"
-        if save.runModal() == .OK, let dst = save.url {
-            try? data.write(to: dst, options: .atomic)
-        }
-    }
-
-    public func toggleFavorite(_ item: ClipboardItem) {
-        db.toggleFavorite(itemId: item.id, deviceId: deviceId)
-        sync.kickDispatch()
-        reloadItems()
-    }
-
-    public func togglePinned(_ item: ClipboardItem) {
-        db.togglePinned(itemId: item.id, deviceId: deviceId)
-        sync.kickDispatch()
-        reloadItems()
-    }
-
-    public func canDelete(_ item: ClipboardItem) -> Bool {
-        if item.isPinned && !settings.deletePinnedItems { return false }
-        if item.isFavorite && !settings.deleteFavoriteItems { return false }
-        let currentRangeIsFavorite = selectedGroupId == nil && selectedTab == .favorite
-        if item.isFavorite && settings.deleteFavoriteItemsOnlyInFavoriteGroup && !currentRangeIsFavorite { return false }
-        return true
-    }
-
-    public func deleteItemWithGuard(_ item: ClipboardItem) {
-        guard canDelete(item) else { return }
-        let needsConfirm = (item.isPinned && settings.deletePinnedConfirm)
-            || (item.isFavorite && settings.deleteFavoriteConfirm)
-            || (!item.isPinned && !item.isFavorite && settings.deleteConfirm)
-        if needsConfirm {
-            let alert = NSAlert()
-            alert.messageText = "确认删除该条剪贴板记录？"
-            alert.informativeText = String(item.summary.prefix(80))
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "删除")
-            alert.addButton(withTitle: "取消")
-            if alert.runModal() != .alertFirstButtonReturn { return }
-        }
-        db.softDelete(itemId: item.id, deviceId: deviceId)
-        sync.kickDispatch()
-        reloadItems()
-    }
-
-    public func clearCurrentHistory() {
-        let favOnly = selectedTab == .favorite
-        let alert = NSAlert()
-        alert.messageText = favOnly ? "确认清空所有未置顶的收藏记录？" : "确认清空所有普通历史记录？（收藏与置顶项保留）"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "清空")
-        alert.addButton(withTitle: "取消")
-        if alert.runModal() == .alertFirstButtonReturn {
-            db.clearItems(favoriteOnly: favOnly, deviceId: deviceId)
-            sync.kickDispatch()
-            reloadItems()
-        }
-    }
-
-    public func createGroup(name: String, icon: String = "#007AFF") {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let palette = ["#007AFF", "#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#0D9488"]
-        let color = icon == "#007AFF" ? palette[groups.count % palette.count] : icon
-        let g = ClipboardGroup(
-            id: UUID().uuidString.lowercased(),
-            name: trimmed,
-            icon: color,
-            isHidden: false,
-            sortOrder: groups.count
-        )
-        db.upsertGroup(g)
-        sync.kickDispatch()
-        groups = db.listGroups()
-    }
-
-    public func deleteGroup(_ group: ClipboardGroup) {
-        db.deleteGroup(groupId: group.id)
-        sync.kickDispatch()
-        if selectedGroupId == group.id { selectedGroupId = nil }
-        groups = db.listGroups()
-        reloadItems()
-    }
-
-    public func assignItem(_ item: ClipboardItem, toGroup groupId: String?) {
-        db.assignItemToGroup(itemId: item.id, groupId: groupId, deviceId: deviceId)
-        sync.kickDispatch()
-        reloadItems()
-    }
-
-    public func saveGroups(_ updated: [ClipboardGroup]) {
-        for (index, var group) in updated.enumerated() {
-            group.name = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !group.name.isEmpty else { continue }
-            group.sortOrder = index
-            db.upsertGroup(group)
-        }
-        groups = db.listGroups()
-        sync.kickDispatch()
-        reloadItems()
-    }
-
-    public func beginEditNote(_ item: ClipboardItem) {
-        editingNoteItem = item
-        noteDraft = item.note ?? ""
-    }
-
-    public func commitNote() {
-        guard let target = editingNoteItem else { return }
-        let trimmed = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        db.updateNote(itemId: target.id, note: trimmed.isEmpty ? nil : trimmed, deviceId: deviceId)
-        sync.kickDispatch()
-        editingNoteItem = nil
-        reloadItems()
-    }
-
-    public func toggleWindowPin() {
-        isPinned.toggle()
-        panelController.isPinned = isPinned
-    }
-}
-
 final class DockUIState: ObservableObject {
     @Published var showTransferPopover = false
     @Published var showLanPopover = false
@@ -637,15 +8,15 @@ final class DockUIState: ObservableObject {
     @Published var showCreateGroupPopover = false
     @Published var showGroupManager = false
     @Published var newGroupName = ""
-    @Published var transferDirection = "all"
-    @Published var transferState = "all"
+    @Published var newGroupColor = "#007AFF"
+    @Published var cloudTab = 0
     @Published var cloudSnapshot = "点击刷新读取 Hub 快照"
     @Published var hubDevices: [HubDeviceSnapshot] = []
-    @Published var hubRecords: [HubRecordSnapshot] = []
+    @Published var hubRecords: [DecryptedCloudRecord] = []
     @Published var hubStatus: HubStatusSnapshot?
     @Published var hubRecordsNextBefore: Int64?
     @Published var hubRecordsHasMore = false
-    @Published var resizeStartHeight: CGFloat?
+    @Published var copiedChipValue: String?
 }
 
 /// 原生可自动聚焦 NSTextField（完美支持直输文字搜索 + 中文 IME 组合输入）。
@@ -705,45 +76,45 @@ struct FocusableSearchField: NSViewRepresentable {
 public struct DockView: View {
     @ObservedObject var vm: AppViewModel
     @StateObject private var ui = DockUIState()
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(vm: AppViewModel) {
         self.vm = vm
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            Capsule()
-                .fill(Color.secondary.opacity(0.35))
-                .frame(width: 48, height: 4)
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                headerDesktopBar
+                cardListStrip
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // 桌面端顶部 10px 隐形上下拉伸调节热区（1:1 对齐 EcoPaste，全局鼠标纵坐标零抖动）。
+            Color.clear
+                .frame(height: 10)
                 .frame(maxWidth: .infinity)
-                .padding(.top, 4)
                 .contentShape(Rectangle())
+                .onHover { hovering in
+                    if hovering { NSCursor.resizeUpDown.push() }
+                    else { NSCursor.pop() }
+                }
                 .gesture(DragGesture(minimumDistance: 1)
-                    .onChanged { value in
-                        if ui.resizeStartHeight == nil { ui.resizeStartHeight = CGFloat(vm.settings.windowHeight) }
-                        vm.panelController.resizePanelFromTop(
-                            translationY: value.translation.height,
-                            startingHeight: ui.resizeStartHeight ?? CGFloat(vm.settings.windowHeight)
-                        )
+                    .onChanged { _ in
+                        vm.panelController.updateTopEdgeResize()
                     }
                     .onEnded { _ in
-                        ui.resizeStartHeight = nil
                         vm.panelController.finishPanelResize()
                     })
-            headerDesktopBar
-            cardListStrip
-            footerBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .coordinateSpace(name: "dockPanel")
         .background(Color.clear)
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.45), lineWidth: 1)
+                .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.14 : 0.42), lineWidth: 0.75)
                 .allowsHitTesting(false)
         )
-        .sheet(item: $vm.previewItem) { item in
-            PreviewSheet(item: item, db: vm.db)
-        }
         .sheet(item: $vm.editingNoteItem) { _ in
             VStack(alignment: .leading, spacing: 12) {
                 Text("编辑备注").font(.headline)
@@ -759,49 +130,86 @@ public struct DockView: View {
             .padding(16)
             .frame(width: 360)
         }
+        .alert("确认删除画板？", isPresented: Binding(
+            get: { vm.deleteGroupCandidate != nil },
+            set: { if !$0 { vm.deleteGroupCandidate = nil } }
+        )) {
+            Button("取消", role: .cancel) { vm.deleteGroupCandidate = nil }
+            Button("删除", role: .destructive) {
+                if let target = vm.deleteGroupCandidate {
+                    vm.deleteGroup(target)
+                }
+                vm.deleteGroupCandidate = nil
+            }
+        } message: {
+            Text("删除画板「\(vm.deleteGroupCandidate?.name ?? "")」后，画板内记录会保留在剪贴板历史中。")
+        }
         .onChange(of: vm.groupCreationRequested) { _, _ in
             ui.showCreateGroupPopover = true
         }
+        .onChange(of: anyPopoverOrModalOpen) { _, open in
+            vm.panelController.hasActiveModalOrPopover = open
+        }
     }
 
-    private var footerBar: some View {
-        HStack {
-            Text("共 \(vm.totalCount) 条")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if vm.totalCount > vm.items.count {
-                Text("当前加载前 \(vm.items.count) 条")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-            Spacer()
-            Button("⌘K 快捷键") { vm.shortcutGuidePresented.toggle() }
-                .buttonStyle(.plain)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .popover(isPresented: $vm.shortcutGuidePresented) {
-                    ShortcutGuideView()
-                }
+    private var anyPopoverOrModalOpen: Bool {
+        ui.showLanPopover || ui.showCloudPopover || ui.showTransferPopover
+            || ui.showCreateGroupPopover || ui.showGroupManager
+            || vm.shortcutGuidePresented || vm.editingNoteItem != nil || vm.deleteGroupCandidate != nil
+    }
+
+    private var activeFilterBadge: String? {
+        var parts: [String] = []
+        if vm.selectedGroupId == nil, vm.selectedTab == .text || vm.selectedTab == .image || vm.selectedTab == .files {
+            parts.append(vm.selectedTab.title)
         }
-        .padding(.horizontal, 20)
-        .frame(height: 30)
-        .background(.ultraThinMaterial)
+        if let appId = vm.selectedSourceAppId, let app = vm.sourceApps.first(where: { $0.id == appId }) {
+            parts.append(app.name)
+        }
+        if vm.sort != vm.settings.defaultSort {
+            parts.append(vm.sort.title)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var headerDesktopBar: some View {
         ZStack {
+            // 左侧：仅在启用附加筛选/非默认排序时克制展示清除胶囊，默认完全空白。
+            HStack(spacing: 6) {
+                if let badge = activeFilterBadge {
+                    Button {
+                        if vm.selectedTab != .favorite { vm.selectedTab = .all }
+                        vm.selectedSourceAppId = nil
+                        vm.sort = vm.settings.defaultSort
+                        vm.reloadItems()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(badge).font(.system(size: 11.5, weight: .medium))
+                            Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("清除当前筛选")
+                }
+                Spacer()
+            }
+
             if vm.searchOpen {
                 HStack(spacing: 8) {
                     HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 13))
+                        LucideIcon(.search, size: 13.5, strokeWidth: 1.85)
                             .foregroundStyle(.secondary)
                         FocusableSearchField(text: $vm.keyword, focusToken: vm.searchFocusToken) {
-                            vm.reloadItems()
+                            vm.scheduleDebouncedSearch()
                         }
                         if !vm.keyword.isEmpty {
                             Button {
                                 vm.keyword = ""
+                                vm.displayLimit = 100
                                 vm.reloadItems()
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -814,58 +222,61 @@ public struct DockView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .frame(width: 264)
-                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.88), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.primary.opacity(0.14), lineWidth: 1))
+                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.78), in: Capsule())
+                    .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 1))
 
                     Button("取消") { vm.closeSearch() }
                         .buttonStyle(.plain)
-                        .font(.system(size: 12))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
+                .offset(y: 1)
             } else {
+                // 居中极简画板胶囊栏（1:1 复刻 EcoPaste HeaderDesktopBar 图标/字号/字重与间距）
                 HStack(spacing: 8) {
                     Button { vm.openSearch(initialText: nil) } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.primary.opacity(0.82))
+                        LucideIcon(.search, size: 16, strokeWidth: 1.75)
+                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.80) : Color(hex: "#262626"))
                             .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .padding(.trailing, 4)
                     .help("搜索 (⌘F 或直接输入文字)")
 
-                    let isAllActive = vm.selectedTab == .all && vm.selectedGroupId == nil
+                    let isAllActive = vm.selectedTab != .favorite && vm.selectedGroupId == nil
                     Button {
                         vm.selectedTab = .all
                         vm.selectedGroupId = nil
                         vm.reloadItems()
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "clock.arrow.circlepath")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(isAllActive ? Color.primary.opacity(0.75) : Color.secondary)
+                            LucideIcon(.history, size: 14, strokeWidth: 1.75)
+                                .foregroundStyle(
+                                    isAllActive
+                                        ? (colorScheme == .dark ? Color.white.opacity(0.80) : Color(hex: "#4B5563"))
+                                        : (colorScheme == .dark ? Color.white.opacity(0.60) : Color(hex: "#A3A3A3"))
+                                )
                             Text("剪贴板").font(.system(size: 13, weight: .medium))
                         }
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(isAllActive ? Color.primary.opacity(0.11) : Color.clear, in: Capsule())
-                        .foregroundStyle(isAllActive ? Color.primary : Color.primary.opacity(0.75))
+                        .padding(.vertical, 4)
+                        .background(
+                            isAllActive
+                                ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color(hex: "#E5E7EB"))
+                                : Color.clear,
+                            in: Capsule()
+                        )
+                        .hoverHighlight(enabled: !isAllActive, shape: Capsule(), opacity: 0.04)
+                        .foregroundStyle(
+                            isAllActive
+                                ? (colorScheme == .dark ? Color.white : Color(hex: "#111827"))
+                                : (colorScheme == .dark ? Color.white.opacity(0.82) : Color(hex: "#404040"))
+                        )
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
                         Button("清空历史记录...", role: .destructive) { vm.clearCurrentHistory() }
-                    }
-
-                    ForEach([ClipboardFilterTab.text, .image, .files], id: \.self) { tab in
-                        let active = vm.selectedTab == tab && vm.selectedGroupId == nil
-                        Button {
-                            vm.selectedTab = tab; vm.selectedGroupId = nil; vm.reloadItems()
-                        } label: {
-                            Text(tab.title)
-                                .font(.system(size: 13, weight: .medium))
-                                .padding(.horizontal, 9).padding(.vertical, 5)
-                                .background(active ? Color.primary.opacity(0.11) : Color.clear, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
                     }
 
                     let isFavActive = vm.selectedTab == .favorite && vm.selectedGroupId == nil
@@ -875,42 +286,33 @@ public struct DockView: View {
                         vm.reloadItems()
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: isFavActive ? "star.fill" : "star")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(isFavActive ? Color(hex: "#F59E0B") : Color.secondary)
+                            LucideIcon(.star, size: 14, strokeWidth: 1.75, filled: isFavActive)
+                                .foregroundStyle(
+                                    isFavActive
+                                        ? Color(hex: "#F59E0B")
+                                        : (colorScheme == .dark ? Color.white.opacity(0.60) : Color(hex: "#A3A3A3"))
+                                )
                             Text("收藏").font(.system(size: 13, weight: .medium))
                         }
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(isFavActive ? Color.primary.opacity(0.11) : Color.clear, in: Capsule())
-                        .foregroundStyle(isFavActive ? Color.primary : Color.primary.opacity(0.75))
+                        .padding(.vertical, 4)
+                        .background(
+                            isFavActive
+                                ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color(hex: "#E5E7EB"))
+                                : Color.clear,
+                            in: Capsule()
+                        )
+                        .hoverHighlight(enabled: !isFavActive, shape: Capsule(), opacity: 0.04)
+                        .foregroundStyle(
+                            isFavActive
+                                ? (colorScheme == .dark ? Color.white : Color(hex: "#111827"))
+                                : (colorScheme == .dark ? Color.white.opacity(0.82) : Color(hex: "#404040"))
+                        )
                     }
                     .buttonStyle(.plain)
-
-                    Menu {
-                        Button("所有来源") { vm.selectedSourceAppId = nil; vm.reloadItems() }
-                        ForEach(vm.sourceApps) { app in
-                            Button(app.name) { vm.selectedSourceAppId = app.id; vm.reloadItems() }
-                        }
-                    } label: {
-                        Image(systemName: "app.badge")
-                            .frame(width: 24, height: 24)
+                    .contextMenu {
+                        Button("清空历史记录...", role: .destructive) { vm.clearCurrentHistory() }
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .help("按来源应用筛选")
-
-                    Menu {
-                        ForEach(ClipboardSort.allCases, id: \.self) { value in
-                            Button(value.title) { vm.sort = value; vm.reloadItems() }
-                        }
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down")
-                            .frame(width: 24, height: 24)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .help("排序：\(vm.sort.title)")
 
                     ForEach(vm.groups.filter { !$0.isHidden }) { grp in
                         let isCur = vm.selectedGroupId == grp.id
@@ -922,43 +324,71 @@ public struct DockView: View {
                             HStack(spacing: 6) {
                                 Circle()
                                     .fill(Color(hex: grp.icon.hasPrefix("#") ? grp.icon : "#007AFF"))
-                                    .frame(width: 9, height: 9)
+                                    .frame(width: 10, height: 10)
                                 Text(grp.name).font(.system(size: 13, weight: .medium))
                             }
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(isCur ? Color.primary.opacity(0.11) : Color.clear, in: Capsule())
-                            .foregroundStyle(isCur ? Color.primary : Color.primary.opacity(0.75))
+                            .padding(.vertical, 4)
+                            .background(
+                                isCur
+                                    ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color(hex: "#E5E7EB"))
+                                    : Color.clear,
+                                in: Capsule()
+                            )
+                            .hoverHighlight(enabled: !isCur, shape: Capsule(), opacity: 0.04)
+                            .foregroundStyle(
+                                isCur
+                                    ? (colorScheme == .dark ? Color.white : Color(hex: "#111827"))
+                                    : (colorScheme == .dark ? Color.white.opacity(0.82) : Color(hex: "#404040"))
+                            )
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
-                            Button("删除画板「\(grp.name)」", role: .destructive) { vm.deleteGroup(grp) }
+                            Button("管理画板...") { ui.showGroupManager = true }
+                            Button("删除画板「\(grp.name)」", role: .destructive) { vm.deleteGroupCandidate = grp }
                         }
                     }
 
                     Button { ui.showCreateGroupPopover.toggle() } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.primary.opacity(0.82))
+                        LucideIcon(.plus, size: 16, strokeWidth: 1.75)
+                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.80) : Color(hex: "#262626"))
                             .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("新建画板")
+                    .padding(.leading, 4)
+                    .help("新建画板 (⌘N)")
                     .popover(isPresented: $ui.showCreateGroupPopover) {
+                        let palette = ["#007AFF", "#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#0D9488"]
                         VStack(alignment: .leading, spacing: 10) {
                             Text("新建画板").font(.headline)
                             TextField("输入画板名称", text: $ui.newGroupName)
                                 .textFieldStyle(.roundedBorder)
                                 .onSubmit {
-                                    vm.createGroup(name: ui.newGroupName)
+                                    vm.createGroup(name: ui.newGroupName, icon: ui.newGroupColor)
                                     ui.newGroupName = ""
                                     ui.showCreateGroupPopover = false
                                 }
+                            HStack(spacing: 8) {
+                                ForEach(palette, id: \.self) { color in
+                                    Button {
+                                        ui.newGroupColor = color
+                                    } label: {
+                                        Circle()
+                                            .fill(Color(hex: color))
+                                            .frame(width: 18, height: 18)
+                                            .overlay(
+                                                Circle().stroke(Color.primary.opacity(ui.newGroupColor == color ? 0.85 : 0), lineWidth: 2)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
                             HStack {
                                 Spacer()
                                 Button("取消") { ui.showCreateGroupPopover = false }
                                 Button("创建") {
-                                    vm.createGroup(name: ui.newGroupName)
+                                    vm.createGroup(name: ui.newGroupName, icon: ui.newGroupColor)
                                     ui.newGroupName = ""
                                     ui.showCreateGroupPopover = false
                                 }
@@ -966,238 +396,123 @@ public struct DockView: View {
                             }
                         }
                         .padding(12)
-                        .frame(width: 230)
-                    }
-
-                    Button { ui.showGroupManager.toggle() } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.plain)
-                    .help("管理画板")
-                    .popover(isPresented: $ui.showGroupManager) {
-                        GroupManagerView(vm: vm)
+                        .frame(width: 240)
                     }
                 }
+                .offset(y: 1)
             }
 
             HStack(spacing: 4) {
                 Spacer()
 
-                Button { ui.showLanPopover.toggle() } label: {
-                    Image(systemName: "wifi")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(vm.sync.lanPeers.isEmpty ? Color.secondary : Color(hex: "#22C55E"))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $ui.showLanPopover) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("局域网自动发现与同步").font(.headline)
-                            Spacer()
-                            Button("全部重连") { vm.sync.reconnectAllLANPeers() }.font(.caption)
-                            Button("扫描") { vm.sync.refreshNearbyDevices() }.font(.caption)
-                        }
-                        Text(vm.sync.lanStatusText).font(.caption).foregroundStyle(.secondary)
-                        Text("本机端口：\(vm.sync.localLanPort) · 附近设备：\(vm.sync.nearbyDevices.count) 台").font(.caption2).foregroundStyle(.tertiary)
-                        Text(vm.sync.lanNetworkDetails).font(.caption2).foregroundStyle(.tertiary)
-                        if vm.sync.lanPeers.isEmpty {
-                            Text("暂未发现同空间局域网设备").font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            ForEach(vm.sync.lanPeers) { peer in
-                                HStack(spacing: 6) {
-                                    Circle().fill(Color(hex: "#22C55E")).frame(width: 7, height: 7)
-                                    Text(peer.deviceName).font(.caption)
-                                }
-                            }
-                        }
-                        Divider()
-                        Button("打开同步与配对设置...") {
-                            ui.showLanPopover = false
-                            vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm))
-                        }
-                        .font(.caption)
-                    }
-                    .padding(12)
-                    .frame(width: 270)
-                }
-
-                Button { ui.showCloudPopover.toggle() } label: {
-                    Image(systemName: "cloud")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(vm.sync.hubConnected ? Color(hex: "#22C55E") : Color.secondary)
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $ui.showCloudPopover) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("自建 Go Hub").font(.headline)
-                            Spacer()
-                            Button("刷新快照") { Task { await refreshHubSnapshot(resetRecords: true) } }.font(.caption)
-                        }
-                        Text(vm.sync.hubConnected ? "已连接 · 最新序号 #\(vm.sync.hubLatestSeq)" : "未连接（纯局域网模式下无需配置）")
-                            .font(.caption)
-                            .foregroundStyle(vm.sync.hubConnected ? Color(hex: "#22C55E") : .secondary)
-                        if let status = ui.hubStatus {
-                            let formatter = ByteCountFormatter()
-                            Text("存储 \(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · 记录 \(status.eventCount) · Blob \(status.blobCount) · 保留 \(status.retentionDays) 天")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                        Text(ui.cloudSnapshot).font(.caption2).foregroundStyle(.secondary)
-                        if !ui.hubDevices.isEmpty {
-                            Divider(); Text("Hub 设备").font(.caption.bold())
-                            ForEach(ui.hubDevices) { device in
-                                HStack {
-                                    Circle().fill(device.online ? .green : .secondary).frame(width: 7, height: 7)
-                                    Text(device.deviceName).font(.caption)
-                                    Spacer()
-                                    Text(device.platform).font(.caption2).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        if !ui.hubRecords.isEmpty {
-                            Divider()
-                            HStack {
-                                Text("云端中转记录").font(.caption.bold())
-                                Spacer()
-                                Button("清空当前边界", role: .destructive) {
-                                    Task {
-                                        _ = try? await vm.sync.clearHubRecords(through: vm.sync.hubLatestSeq, deleteBlobs: false)
-                                        await refreshHubSnapshot(resetRecords: true)
-                                    }
-                                }.font(.caption2)
-                            }
-                            ScrollView {
-                                LazyVStack(spacing: 5) {
-                                    ForEach(ui.hubRecords) { record in
-                                        HStack {
-                                            Text("#\(record.sequence) · \(record.opType)").font(.caption2).lineLimit(1)
-                                            Spacer()
-                                            Button("删除", role: .destructive) {
-                                                Task { try? await vm.sync.deleteHubRecord(record.sequence); await refreshHubSnapshot(resetRecords: true) }
-                                            }.font(.caption2)
-                                        }
-                                    }
-                                }
-                            }
-                            .frame(maxHeight: 220)
-                            if ui.hubRecordsHasMore {
-                                Button("加载下一页") { Task { await refreshHubSnapshot(resetRecords: false) } }.font(.caption)
-                            }
-                        }
-                    }
-                    .padding(12)
-                    .frame(width: 420)
-                    .onAppear { Task { await refreshHubSnapshot(resetRecords: true) } }
-                }
-
-                Button { ui.showTransferPopover.toggle() } label: {
-                    Image(systemName: "arrow.up.arrow.down.circle")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(vm.sync.transfers.isEmpty ? Color.secondary : Color(hex: "#007AFF"))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $ui.showTransferPopover) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("传输中心").font(.headline)
-                        Picker("方向", selection: $ui.transferDirection) {
-                            Text("全部").tag("all"); Text("上传").tag("upload"); Text("下载").tag("download")
-                        }.pickerStyle(.segmented)
-                        Picker("状态", selection: $ui.transferState) {
-                            Text("全部").tag("all"); Text("进行中").tag("running"); Text("失败").tag("failed"); Text("完成").tag("completed")
-                        }.pickerStyle(.segmented)
-                        let tasks = vm.sync.transfers.filter {
-                            (ui.transferDirection == "all" || $0.direction == ui.transferDirection)
-                                && (ui.transferState == "all" || $0.state == ui.transferState
-                                    || (ui.transferState == "running" && $0.state == "pending"))
-                        }
-                        let cursor = vm.db.hubCursor()
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("断线回补").font(.caption.bold())
-                            ProgressView(value: vm.sync.hubLatestSeq > 0 ? Double(cursor.applied) / Double(max(1, vm.sync.hubLatestSeq)) : 0)
-                            Text("Hub #\(cursor.applied) / #\(vm.sync.hubLatestSeq) · LAN 对端 \(vm.sync.lanPeers.count) 台")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                        Divider()
-                        if tasks.isEmpty {
-                            Text("当前无进行中的大文件传输").font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            ForEach(tasks) { task in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        Text(task.title).font(.caption).lineLimit(1)
-                                        Spacer()
-                                        if task.state == "failed" {
-                                            Button("重试") { vm.sync.retryTransfer(task.transferId, syncKey: task.syncKey) }.font(.caption2)
-                                        } else if task.state == "running" || task.state == "pending" {
-                                            Button("取消", role: .destructive) { vm.sync.cancelTransfer(task.transferId) }.font(.caption2)
-                                        }
-                                    }
-                                    ProgressView(value: task.progress)
-                                    if let error = task.lastError { Text(error).font(.caption2).foregroundStyle(.red) }
-                                }
-                            }
-                        }
-                    }
-                    .padding(12)
-                    .frame(width: 360)
-                }
+                DesktopSyncToolbarCluster(
+                    vm: vm,
+                    sync: vm.sync,
+                    ui: ui,
+                    lanPopover: { lanPopoverContent },
+                    cloudPopover: { cloudPopoverContent },
+                    transferPopover: { transferPopoverContent }
+                )
 
                 Button { vm.toggleWindowPin() } label: {
-                    Image(systemName: vm.isPinned ? "pin.slash" : "pin")
-                        .font(.system(size: 13))
+                    LucideIcon(vm.isPinned ? .pinOff : .pin, size: 15, strokeWidth: 2.0)
                         .rotationEffect(vm.isPinned ? .zero : .degrees(45))
-                        .foregroundStyle(vm.isPinned ? Color(hex: "#007AFF") : Color.secondary)
+                        .offset(y: vm.isPinned ? 0 : 0.5)
+                        .foregroundStyle(vm.isPinned ? Color(hex: "#1677FF") : Color.primary.opacity(0.45))
                         .frame(width: 28, height: 28)
-                        .background(vm.isPinned ? Color(hex: "#007AFF").opacity(0.15) : Color.clear, in: Circle())
+                        .background(vm.isPinned ? Color(hex: "#1677FF").opacity(0.15) : Color.clear, in: Circle())
+                        .hoverHighlight(enabled: !vm.isPinned, shape: Circle(), opacity: 0.06)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .help(vm.isPinned ? "取消固定窗口 (⌘P)" : "固定窗口 (⌘P)")
 
                 Menu {
-                    Section("按类型筛选") {
+                    Menu("按类型筛选") {
                         ForEach(ClipboardFilterTab.allCases, id: \.self) { tab in
-                            Button(tab.title) {
+                            Button {
                                 vm.selectedTab = tab
                                 vm.selectedGroupId = nil
                                 vm.reloadItems()
+                            } label: {
+                                if vm.selectedTab == tab && vm.selectedGroupId == nil {
+                                    Label(tab.title, systemImage: "checkmark")
+                                } else {
+                                    Text(tab.title)
+                                }
                             }
                         }
                     }
-                    Section("排序方式") {
+                    Menu("按来源应用筛选") {
+                        Button("所有来源") { vm.selectedSourceAppId = nil; vm.reloadItems() }
+                        if !vm.sourceApps.isEmpty { Divider() }
+                        ForEach(vm.sourceApps) { app in
+                            Button {
+                                vm.selectedSourceAppId = app.id
+                                vm.reloadItems()
+                            } label: {
+                                if vm.selectedSourceAppId == app.id {
+                                    Label(app.name, systemImage: "checkmark")
+                                } else {
+                                    Text(app.name)
+                                }
+                            }
+                        }
+                    }
+                    Menu("排序方式") {
                         ForEach(ClipboardSort.allCases, id: \.self) { s in
-                            Button(s.title) {
+                            Button {
                                 vm.sort = s
                                 vm.reloadItems()
+                            } label: {
+                                if vm.sort == s {
+                                    Label(s.title, systemImage: "checkmark")
+                                } else {
+                                    Text(s.title)
+                                }
                             }
                         }
                     }
+                    Button("管理画板...") { ui.showGroupManager = true }
+                    Button("快捷键速查 (⌘K)") { vm.shortcutGuidePresented = true }
                     Divider()
+                    Button("当前共 \(vm.totalCount) 条记录") {}.disabled(true)
                     Button("清空历史记录...", role: .destructive) { vm.clearCurrentHistory() }
-                    Button("偏好设置...") { vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm)) }
+                    Button("偏好设置... (⌘,)") { vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm)) }
                     Button("退出 PurePaste") { NSApp.terminate(nil) }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.secondary)
+                    Image(nsImage: LucideIcon.templateNSImage(.moreHorizontal, size: 16, strokeWidth: 2.0))
+                        .renderingMode(.template)
+                        .foregroundStyle(Color.primary.opacity(0.45))
                         .frame(width: 28, height: 28)
+                        .hoverHighlight(shape: Circle(), opacity: 0.06)
+                        .contentShape(Circle())
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .frame(width: 28, height: 28)
+                .popover(isPresented: $ui.showGroupManager) {
+                    GroupManagerView(vm: vm)
+                }
+                .popover(isPresented: $vm.shortcutGuidePresented) {
+                    ShortcutGuideView()
+                }
             }
+            .offset(y: 1)
         }
         .frame(height: 52)
         .padding(.horizontal, 20)
-        .background(.ultraThinMaterial)
+        .background(Color.clear)
     }
 
     private var cardListStrip: some View {
         GeometryReader { geo in
-            let cardSide = max(210, geo.size.height - 18)
+            // 对齐 EcoPaste ListItemRow（aspect-square h-full px-[6px] pt-0 pb-2.5 + 外层 16px 边距）：
+            // 左右外距 22pt（contentMargins 不被 scrollTo 吃掉）、底部留 10pt、选中框壳间距 12pt（白卡间距 16pt）。
+            let shellWidth = max(184, geo.size.height - 12)
+            let shellHeight = max(186, geo.size.height - 10)
+            let cardWidth = shellWidth - 4
+            let cardHeight = shellHeight - 4
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     if vm.items.isEmpty {
@@ -1209,29 +524,55 @@ public struct DockView: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                         }
-                        .frame(width: max(geo.size.width - 40, 400), height: cardSide)
+                        .frame(width: max(geo.size.width - 44, 400), height: shellHeight)
                     } else {
-                        LazyHStack(spacing: 14) {
+                        LazyHStack(spacing: 12) {
                             ForEach(Array(vm.items.enumerated()), id: \.element.id) { index, item in
                                 ClipboardCardView(
                                     item: item,
                                     index: index,
                                     isSelected: vm.selectedItemId == item.id,
-                                    sideLength: cardSide,
+                                    cardWidth: cardWidth,
+                                    cardHeight: cardHeight,
                                     vm: vm
                                 )
                                 .id(item.id)
+                                .onAppear {
+                                    vm.loadMoreIfNeeded(currentIndex: index)
+                                }
                             }
                         }
-                        .padding(.horizontal, 20)
-                        .padding(.top, 2)
-                        .padding(.bottom, 16)
+                        .padding(.top, 0)
+                        .padding(.bottom, 10)
                     }
                 }
-                .onChange(of: vm.selectedItemId) { _, newId in
-                    if let newId {
+                .contentMargins(.horizontal, 22, for: .scrollContent)
+                .onChange(of: vm.scrollResetToken) { _, _ in
+                    if let firstId = vm.items.first?.id {
                         withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(newId, anchor: .center)
+                            proxy.scrollTo(firstId, anchor: .leading)
+                        }
+                    }
+                }
+                .onChange(of: vm.selectedItemId) { oldId, newId in
+                    guard let newId else { return }
+                    let viewportW = geo.size.width
+                    let margin: CGFloat = 22
+                    if let rect = vm.cardFramesInPanel[newId] {
+                        // 已完整处于可视区域内时不滚动，让预览窗顺着卡片当前位置左右跟随
+                        if rect.minX >= margin - 1 && rect.maxX <= viewportW - margin + 1 {
+                            return
+                        }
+                        let anchor: UnitPoint = rect.minX < margin ? .leading : .trailing
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            proxy.scrollTo(newId, anchor: anchor)
+                        }
+                    } else {
+                        let oldIdx = oldId.flatMap { id in vm.items.firstIndex(where: { $0.id == id }) } ?? 0
+                        let newIdx = vm.items.firstIndex(where: { $0.id == newId }) ?? 0
+                        let anchor: UnitPoint = newIdx < oldIdx ? .leading : .trailing
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            proxy.scrollTo(newId, anchor: anchor)
                         }
                     }
                 }
@@ -1240,20 +581,680 @@ public struct DockView: View {
     }
 
     private func refreshHubSnapshot(resetRecords: Bool) async {
-        guard vm.sync.hubConnected else { ui.cloudSnapshot = "Hub 当前未连接"; return }
+        guard vm.settings.syncEnabled, vm.settings.cloudEnabled, !vm.settings.hubUrl.isEmpty else {
+            ui.cloudSnapshot = "尚未开启或配置自建 Go Hub（纯局域网模式下无需配置）"
+            return
+        }
         do {
             let before = resetRecords ? nil : ui.hubRecordsNextBefore
             async let devices = vm.sync.hubDeviceSnapshot()
-            async let records = vm.sync.hubRecordSnapshot(before: before, limit: 30)
+            async let records = vm.sync.fetchDecryptedCloudRecords(before: before, limit: 30)
             let (deviceValue, recordValue) = try await (devices, records)
             ui.hubDevices = deviceValue.devices
             ui.hubStatus = deviceValue.hubStatus
             ui.hubRecords = resetRecords ? recordValue.records : ui.hubRecords + recordValue.records
             ui.hubRecordsNextBefore = recordValue.nextBeforeSequence
             ui.hubRecordsHasMore = recordValue.hasMore
-            ui.cloudSnapshot = "只读快照 · 共 \(recordValue.total) 条；打开与刷新不会推进同步游标"
+            ui.cloudSnapshot = "只读端到端解密视图 · 共 \(recordValue.total) 条云端记录（删除本地记录自动同步隐藏）"
         } catch {
-            ui.cloudSnapshot = "读取失败：\(error.localizedDescription)"
+            ui.cloudSnapshot = "读取快照失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func copyChip(_ value: String) {
+        vm.clipboard.copyIgnoringCapture(value)
+        ui.copiedChipValue = value
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if ui.copiedChipValue == value { ui.copiedChipValue = nil }
+        }
+    }
+
+    private func platformSymbol(_ platform: String) -> String {
+        let lower = platform.lowercased()
+        if lower.contains("mac") { return "laptopcomputer" }
+        if lower.contains("win") { return "desktopcomputer" }
+        if lower.contains("android") { return "smartphone" }
+        return "display"
+    }
+
+    private func platformTitle(_ platform: String) -> String {
+        let lower = platform.lowercased()
+        if lower.contains("mac") { return "macOS" }
+        if lower.contains("win") { return "Windows" }
+        if lower.contains("android") { return "Android" }
+        return platform.isEmpty ? "未知系统" : platform
+    }
+
+    private func compactTime(_ date: Date?) -> String? {
+        guard let date else { return nil }
+        let sec = Int(Date().timeIntervalSince(date))
+        if sec < 60 { return "刚刚" }
+        if sec < 3600 { return "\(sec / 60)分钟前" }
+        if sec < 86400 { return "\(sec / 3600)小时前" }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm"
+        return fmt.string(from: date)
+    }
+
+    @ViewBuilder
+    private var lanPopoverContent: some View {
+        let pairedRaw = vm.db.listSyncPeers(includeRevoked: false)
+        let onlineMap = Dictionary(uniqueKeysWithValues: vm.sync.lanPeers.map { ($0.deviceId, $0) })
+        let mergedPeers: [SyncPeer] = pairedRaw.map { base in
+            if let live = onlineMap[base.deviceId] { return live }
+            return SyncPeer(
+                deviceId: base.deviceId,
+                deviceName: base.deviceName,
+                platform: base.platform,
+                lanHost: base.lanHost,
+                lanPort: base.lanPort,
+                isOnline: false,
+                lastSeenAt: base.lastSeenAt
+            )
+        } + vm.sync.lanPeers.filter { live in !pairedRaw.contains(where: { $0.deviceId == live.deviceId }) }
+        let sortedPeers = mergedPeers.sorted { lhs, rhs in
+            if lhs.isOnline != rhs.isOnline { return lhs.isOnline && !rhs.isOnline }
+            return lhs.deviceName.localizedStandardCompare(rhs.deviceName) == .orderedAscending
+        }
+        let onlineCount = sortedPeers.filter(\.isOnline).count
+        let lanEnabled = vm.settings.syncEnabled && vm.settings.lanEnabled
+        let hasUnpairedNearby = vm.sync.nearbyDevices.contains { !$0.isSameSpace }
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("局域网同步").font(.system(size: 13.5, weight: .semibold))
+                if lanEnabled && !sortedPeers.isEmpty {
+                    Text("\(onlineCount)/\(sortedPeers.count)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((onlineCount > 0 ? Color(hex: "#22C55E") : Color.secondary).opacity(0.14), in: Capsule())
+                        .foregroundStyle(onlineCount > 0 ? Color(hex: "#16A34A") : .secondary)
+                }
+                Spacer()
+                Button { vm.sync.reconnectAllLANPeers() } label: {
+                    Image(systemName: "arrow.clockwise").font(.system(size: 12))
+                }
+                .buttonStyle(.borderless)
+                .disabled(!lanEnabled || sortedPeers.isEmpty)
+                .help("全部重连")
+
+                Button { vm.sync.refreshNearbyDevices() } label: {
+                    Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 12))
+                }
+                .buttonStyle(.borderless)
+                .disabled(!lanEnabled)
+                .help("重新扫描局域网设备")
+
+                Button {
+                    ui.showLanPopover = false
+                    vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm, initialSection: .sync))
+                } label: {
+                    Image(systemName: "gearshape").font(.system(size: 12))
+                }
+                .buttonStyle(.borderless)
+                .help("打开同步与配对设置")
+            }
+
+            // 通道概览卡片
+            HStack(alignment: .top, spacing: 10) {
+                let stateColor: Color = !lanEnabled ? .secondary : (onlineCount > 0 ? Color(hex: "#22C55E") : Color(hex: "#007AFF"))
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(stateColor.opacity(0.14))
+                    LucideIcon(lanEnabled ? .wifi : .wifiOff, size: 15, strokeWidth: 2.0)
+                        .foregroundStyle(stateColor)
+                }
+                .frame(width: 30, height: 30)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(vm.sync.lanStatusText)
+                        .font(.system(size: 12.5, weight: .medium))
+                    Text("本机：\(vm.clipboard.deviceName) · 端口 \(String(vm.sync.localLanPort))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    if !vm.sync.lanNetworkDetails.isEmpty {
+                        Text(vm.sync.lanNetworkDetails)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(2)
+                    }
+                    if !lanEnabled {
+                        Button("前往同步设置") {
+                            ui.showLanPopover = false
+                            vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm, initialSection: .sync))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .padding(.top, 2)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            if !sortedPeers.isEmpty {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(sortedPeers, id: \.deviceId) { peer in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 8) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill((peer.isOnline ? Color(hex: "#22C55E") : Color.secondary).opacity(0.14))
+                                        Image(systemName: platformSymbol(peer.platform))
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(peer.isOnline ? Color(hex: "#16A34A") : .secondary)
+                                    }
+                                    .frame(width: 26, height: 26)
+
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(peer.deviceName)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .lineLimit(1)
+                                        HStack(spacing: 4) {
+                                            Text(platformTitle(peer.platform))
+                                            if let seen = compactTime(peer.lastSeenAt) {
+                                                Text("· \(seen)")
+                                            }
+                                        }
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    Text(peer.isOnline ? "在线" : "离线")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background((peer.isOnline ? Color(hex: "#22C55E") : Color.secondary).opacity(0.12), in: Capsule())
+                                        .foregroundStyle(peer.isOnline ? Color(hex: "#16A34A") : .secondary)
+
+                                    Button {
+                                        vm.sync.reconnectPeer(peer.deviceId)
+                                    } label: {
+                                        Image(systemName: "arrow.clockwise").font(.system(size: 11))
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .disabled(!lanEnabled)
+                                    .help("重连 \(peer.deviceName)")
+                                }
+
+                                if peer.isOnline, let host = peer.lanHost, !host.isEmpty {
+                                    let addr = "\(host):\(peer.lanPort ?? 0)"
+                                    Button { copyChip(addr) } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: ui.copiedChipValue == addr ? "checkmark" : "doc.on.doc")
+                                                .font(.system(size: 9.5))
+                                            Text(ui.copiedChipValue == addr ? "已复制地址" : addr)
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                        }
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2.5)
+                                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(8)
+                            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            } else if lanEnabled {
+                VStack(spacing: 4) {
+                    Text("暂未配对同空间设备")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("确保设备在同一局域网，并在同步设置中完成配对（当前附近发现 \(vm.sync.nearbyDevices.count) 台）")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .padding(.horizontal, 8)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+
+            if hasUnpairedNearby {
+                Button {
+                    ui.showLanPopover = false
+                    vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm, initialSection: .sync))
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "radar").font(.system(size: 11))
+                        Text("附近发现 \(vm.sync.nearbyDevices.count) 台设备，点击前往配对")
+                            .font(.system(size: 11))
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.system(size: 10))
+                    }
+                    .foregroundStyle(Color(hex: "#007AFF"))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .frame(width: 356)
+    }
+
+    @ViewBuilder
+    private var cloudPopoverContent: some View {
+        let cloudConfigured = vm.settings.syncEnabled && vm.settings.cloudEnabled && !vm.settings.hubUrl.isEmpty
+        let onlineDevices = ui.hubDevices.filter(\.online).count
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("云端 Go Hub").font(.system(size: 13.5, weight: .semibold))
+                Text(vm.sync.hubConnected ? "Protocol v3" : (cloudConfigured ? "重连中" : "未启用"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background((vm.sync.hubConnected ? Color(hex: "#22C55E") : Color.secondary).opacity(0.14), in: Capsule())
+                    .foregroundStyle(vm.sync.hubConnected ? Color(hex: "#16A34A") : .secondary)
+
+                Spacer()
+
+                if cloudConfigured {
+                    Button { vm.sync.reconnectNow() } label: {
+                        Image(systemName: "bolt.horizontal").font(.system(size: 12))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("立即重连 Hub")
+
+                    Button { Task { await refreshHubSnapshot(resetRecords: true) } } label: {
+                        Image(systemName: "arrow.clockwise").font(.system(size: 12))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("刷新快照")
+                }
+
+                Button {
+                    ui.showCloudPopover = false
+                    vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm, initialSection: .sync))
+                } label: {
+                    Image(systemName: "gearshape").font(.system(size: 12))
+                }
+                .buttonStyle(.borderless)
+                .help("打开同步设置")
+            }
+
+            if cloudConfigured {
+                Picker("视图", selection: $ui.cloudTab) {
+                    Text("概览").tag(0)
+                    Text("设备 (\(ui.hubDevices.count))").tag(1)
+                    Text("记录 (\(ui.hubRecords.count))").tag(2)
+                }
+                .pickerStyle(.segmented)
+            }
+
+            if !cloudConfigured || ui.cloudTab == 0 {
+                HStack(alignment: .top, spacing: 10) {
+                    let badgeColor: Color = !cloudConfigured ? .secondary : (vm.sync.hubConnected ? Color(hex: "#22C55E") : Color(hex: "#007AFF"))
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(badgeColor.opacity(0.14))
+                        LucideIcon(cloudConfigured ? .cloud : .cloudOff, size: 15, strokeWidth: 2.0)
+                            .foregroundStyle(badgeColor)
+                    }
+                    .frame(width: 30, height: 30)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(
+                            !cloudConfigured
+                                ? "未配置云端 Go Hub"
+                                : (vm.sync.hubConnected ? "已连接 · 最新序号 #\(vm.sync.hubLatestSeq)" : "未连接（正在等待重连）")
+                        )
+                        .font(.system(size: 12.5, weight: .medium))
+
+                        if cloudConfigured {
+                            Button { copyChip(vm.settings.hubUrl) } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: ui.copiedChipValue == vm.settings.hubUrl ? "checkmark" : "link")
+                                        .font(.system(size: 9.5))
+                                    Text(ui.copiedChipValue == vm.settings.hubUrl ? "已复制 Hub 地址" : vm.settings.hubUrl)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Text("纯局域网模式下无需配置；启用后可获得跨公网离线中转。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Button("前往同步设置") {
+                                ui.showCloudPopover = false
+                                vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm, initialSection: .sync))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .padding(.top, 2)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(10)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                if let status = ui.hubStatus {
+                    let formatter = ByteCountFormatter()
+                    let ratio = status.maxBytes > 0 ? min(1.0, Double(status.usedBytes) / Double(status.maxBytes)) : 0
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("云端空间配额").font(.system(size: 12, weight: .medium))
+                            Spacer()
+                            Text("\(Int((ratio * 100).rounded()))%")
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        ProgressView(value: ratio)
+                        Text("已用 \(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · 记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · 保留 \(status.retentionDays) 天")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if cloudConfigured {
+                    HStack(spacing: 8) {
+                        Button { ui.cloudTab = 1 } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "laptopcomputer.and.iphone").font(.system(size: 13))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("已登记设备").font(.system(size: 11.5, weight: .medium))
+                                    Text(ui.hubDevices.isEmpty ? "点击查看" : "\(onlineDevices)/\(ui.hubDevices.count) 在线")
+                                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(8)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button { ui.cloudTab = 2 } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "tray.full").font(.system(size: 13))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("云端记录").font(.system(size: 11.5, weight: .medium))
+                                    Text(ui.hubStatus.map { "共 \($0.itemCount) 条" } ?? "查看列表")
+                                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(8)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Text(ui.cloudSnapshot).font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                }
+            } else if ui.cloudTab == 1 {
+                if ui.hubDevices.isEmpty {
+                    Text("Hub 暂未返回设备记录").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(ui.hubDevices) { device in
+                                HStack(spacing: 8) {
+                                    Image(systemName: platformSymbol(device.platform))
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(device.online ? Color(hex: "#16A34A") : .secondary)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(device.deviceName).font(.system(size: 12, weight: .medium))
+                                        Text(platformTitle(device.platform)).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(device.online ? "在线" : "离线")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background((device.online ? Color(hex: "#22C55E") : Color.secondary).opacity(0.12), in: Capsule())
+                                        .foregroundStyle(device.online ? Color(hex: "#16A34A") : .secondary)
+                                }
+                                .padding(8)
+                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 220)
+                }
+            } else {
+                Text(ui.cloudSnapshot).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                if ui.hubRecords.isEmpty {
+                    Text("当前无云端剪贴板记录").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(ui.hubRecords) { record in
+                                CloudRecordRowView(record: record, redactSecrets: vm.settings.redactSecrets, sync: vm.sync)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 240)
+                    if ui.hubRecordsHasMore {
+                        Button("加载更多") { Task { await refreshHubSnapshot(resetRecords: false) } }.font(.caption)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 390)
+        .onAppear { Task { await refreshHubSnapshot(resetRecords: true) } }
+    }
+
+    @ViewBuilder
+    private var transferPopoverContent: some View {
+        let activeTasks = vm.sync.transfers.filter { $0.state == "running" || $0.state == "pending" }
+        let failedTasks = vm.sync.transfers.filter { $0.state == "failed" }
+        let completedTasks = vm.sync.transfers.filter { $0.state == "completed" }
+        let cloudConfigured = vm.settings.syncEnabled && vm.settings.cloudEnabled && !vm.settings.hubUrl.isEmpty
+        let cursor = vm.db.hubCursor()
+        let isCatchingUp = cloudConfigured && vm.sync.hubLatestSeq > cursor.applied
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("传输中心").font(.system(size: 13.5, weight: .semibold))
+                if !activeTasks.isEmpty {
+                    Text("\(activeTasks.count)")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color(hex: "#1677FF").opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color(hex: "#1677FF"))
+                }
+                if !failedTasks.isEmpty {
+                    Text("失败 \(failedTasks.count)")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color(hex: "#FF4D4F").opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color(hex: "#FF4D4F"))
+                }
+                Spacer()
+                if !failedTasks.isEmpty {
+                    Button("全部重试") {
+                        for task in failedTasks {
+                            vm.sync.retryTransfer(task.transferId, syncKey: task.syncKey)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color(hex: "#1677FF"))
+                }
+                if !completedTasks.isEmpty {
+                    Button("清除") { vm.sync.clearFinishedTransfers() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .help("清除已完成记录")
+                }
+            }
+
+            if isCatchingUp {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        LucideIcon(.history, size: 12, strokeWidth: 2.0)
+                            .foregroundStyle(Color(hex: "#1677FF"))
+                        Text("正在补齐离线记录")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Spacer()
+                        Text("\(cursor.applied) / \(vm.sync.hubLatestSeq)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: Double(cursor.applied) / Double(max(1, vm.sync.hubLatestSeq)))
+                }
+                .padding(9)
+                .background(Color(hex: "#1677FF").opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+
+            if !isCatchingUp && vm.sync.transfers.isEmpty {
+                VStack(spacing: 6) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.primary.opacity(0.05))
+                            .frame(width: 34, height: 34)
+                        LucideIcon(.arrowUpDown, size: 15, strokeWidth: 1.9)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("暂无文件传输")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Text("大文件与超 512 KB 图片的同步进度会显示在这里")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .padding(.horizontal, 8)
+            } else if !vm.sync.transfers.isEmpty {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        if !activeTasks.isEmpty {
+                            transferSectionHeader("进行中", count: activeTasks.count)
+                            ForEach(activeTasks) { task in
+                                transferTaskRow(task)
+                            }
+                        }
+                        if !failedTasks.isEmpty {
+                            transferSectionHeader("传输失败", count: failedTasks.count)
+                            ForEach(failedTasks) { task in
+                                transferTaskRow(task)
+                            }
+                        }
+                        if !completedTasks.isEmpty {
+                            transferSectionHeader("最近完成", count: completedTasks.count)
+                            ForEach(completedTasks) { task in
+                                transferTaskRow(task)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 280)
+            }
+        }
+        .padding(12)
+        .frame(width: 320)
+    }
+
+    private func transferSectionHeader(_ title: String, count: Int) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text("\(count)")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    @ViewBuilder
+    private func transferTaskRow(_ task: TransferTask) -> some View {
+        let isActive = task.state == "running" || task.state == "pending"
+        let isFailed = task.state == "failed"
+        let routeLabel = task.sourceKind == "lan" ? "局域网" : "云端"
+        let dirLabel = task.direction == "upload" ? "上传" : "下载"
+        let totalText = ByteCountFormatter.string(fromByteCount: task.totalBytes, countStyle: .file)
+        let doneText = ByteCountFormatter.string(fromByteCount: task.completedBytes, countStyle: .file)
+        let badgeTint: Color = isFailed
+            ? Color(hex: "#FF4D4F")
+            : (isActive ? Color(hex: "#1677FF") : Color(hex: colorScheme == .dark ? "#49AA19" : "#52C41A"))
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(badgeTint.opacity(0.13))
+                    Image(systemName: isFailed ? "exclamationmark.triangle.fill" : (task.direction == "upload" ? "arrow.up" : "arrow.down"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(badgeTint)
+                }
+                .frame(width: 26, height: 26)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(task.title)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    if isFailed, let err = task.lastError, !err.isEmpty {
+                        Text(err)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Color(hex: "#FF4D4F"))
+                            .lineLimit(1)
+                    } else if isActive {
+                        let speedPart = TransferTask.formatSpeed(task.bytesPerSecond).map { " · \($0)" } ?? ""
+                        Text("\(routeLabel)\(dirLabel) · \(doneText) / \(totalText) · \(Int((task.progress * 100).rounded()))%\(speedPart)")
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text("\(routeLabel)\(dirLabel) · \(totalText)")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if isActive {
+                    Button("取消") { vm.sync.cancelTransfer(task.transferId) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else if isFailed {
+                    Button("重试") { vm.sync.retryTransfer(task.transferId, syncKey: task.syncKey) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color(hex: "#1677FF"))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color(hex: "#1677FF").opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+            }
+
+            if isActive {
+                SleekTransferBar(progress: task.progress, height: 3.5)
+            }
+        }
+        .padding(8)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .onTapGesture {
+            if let matched = vm.items.first(where: { $0.syncKey == task.syncKey }) {
+                vm.selectedItemId = matched.id
+                ui.showTransferPopover = false
+            }
         }
     }
 }
@@ -1261,11 +1262,11 @@ public struct DockView: View {
 struct ShortcutGuideView: View {
     private let rows = [
         ("⌘Q", "全部 / 收藏切换"), ("Tab / ⇧Tab", "切换画板"),
-        ("↑ / ↓", "选择卡片"), ("← / →", "切换内容分类"),
+        ("← / →", "选择卡片"), ("↑ / ↓", "聚焦搜索 / 返回卡片"),
         ("Enter / ⌘Enter", "粘贴 / 纯文本粘贴"), ("Space", "预览详情"),
-        ("⌘1…9", "粘贴对应卡片"), ("⌘N", "新建画板"),
-        ("⌘F", "搜索"), ("⌘,", "偏好设置"),
-        ("⌘D / ⌘T", "收藏 / 置顶"), ("Esc", "逐层关闭")
+        ("⌘1…9 / ⌘0", "粘贴第 1~10 张卡片"), ("⌘C", "复制当前卡片"),
+        ("⌘O / ⌘M", "外部打开 / 编辑备注"), ("⌘D / ⌘T / ⌘P", "收藏 / 置顶 / 固定窗口"),
+        ("⌘N / ⌘F / ⌘,", "新建画板 / 搜索 / 偏好设置"), ("⌘⌫ / Esc", "删除 / 逐层关闭")
     ]
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1285,6 +1286,8 @@ struct ShortcutGuideView: View {
 
 final class GroupManagerState: ObservableObject {
     @Published var draft: [ClipboardGroup] = []
+    @Published var newName: String = ""
+    @Published var newColor: String = "#007AFF"
 }
 
 struct GroupManagerView: View {
@@ -1294,24 +1297,60 @@ struct GroupManagerView: View {
     private let colors = ["#007AFF", "#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#0D9488"]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("画板管理").font(.headline)
-            ForEach(state.draft.indices, id: \.self) { index in
-                HStack {
-                    Menu {
-                        ForEach(colors, id: \.self) { color in
-                            Button(color) { state.draft[index].icon = color }
+
+            if state.draft.isEmpty {
+                Text("暂无自定义画板，可在下方直接新建。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(state.draft.indices, id: \.self) { index in
+                            HStack(spacing: 8) {
+                                Menu {
+                                    ForEach(colors, id: \.self) { color in
+                                        Button(color) { state.draft[index].icon = color }
+                                    }
+                                } label: {
+                                    Circle().fill(Color(hex: state.draft[index].icon)).frame(width: 16, height: 16)
+                                }
+                                .menuStyle(.borderlessButton)
+                                .frame(width: 24)
+                                TextField("画板名称", text: $state.draft[index].name)
+                                    .textFieldStyle(.roundedBorder)
+                                Toggle("隐藏", isOn: $state.draft[index].isHidden).toggleStyle(.checkbox)
+                                Button { move(index, -1) } label: { Image(systemName: "chevron.up") }.disabled(index == 0)
+                                Button { move(index, 1) } label: { Image(systemName: "chevron.down") }.disabled(index == state.draft.count - 1)
+                                Button(role: .destructive) { state.draft.remove(at: index) } label: { Image(systemName: "trash") }
+                            }
                         }
-                    } label: {
-                        Circle().fill(Color(hex: state.draft[index].icon)).frame(width: 16, height: 16)
                     }
-                    TextField("画板名称", text: $state.draft[index].name)
-                    Toggle("隐藏", isOn: $state.draft[index].isHidden).toggleStyle(.checkbox)
-                    Button { move(index, -1) } label: { Image(systemName: "chevron.up") }.disabled(index == 0)
-                    Button { move(index, 1) } label: { Image(systemName: "chevron.down") }.disabled(index == state.draft.count - 1)
-                    Button(role: .destructive) { state.draft.remove(at: index) } label: { Image(systemName: "trash") }
                 }
+                .frame(maxHeight: 220)
             }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(colors, id: \.self) { color in
+                        Button(color) { state.newColor = color }
+                    }
+                } label: {
+                    Circle().fill(Color(hex: state.newColor)).frame(width: 16, height: 16)
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 24)
+                TextField("输入新画板名称…", text: $state.newName)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { appendNewDraft() }
+                Button("添加画板") { appendNewDraft() }
+                    .disabled(state.newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
@@ -1323,9 +1362,24 @@ struct GroupManagerView: View {
                 }.keyboardShortcut(.defaultAction)
             }
         }
-        .padding(14)
+        .padding(16)
         .frame(width: 520)
         .onAppear { state.draft = vm.groups.sorted { $0.sortOrder < $1.sortOrder } }
+    }
+
+    private func appendNewDraft() {
+        let trimmed = state.newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let color = state.newColor
+        state.draft.append(ClipboardGroup(
+            id: UUID().uuidString.lowercased(),
+            name: trimmed,
+            icon: color,
+            isHidden: false,
+            sortOrder: state.draft.count
+        ))
+        state.newName = ""
+        state.newColor = colors[state.draft.count % colors.count]
     }
 
     private func move(_ index: Int, _ offset: Int) {
@@ -1335,9 +1389,103 @@ struct GroupManagerView: View {
     }
 }
 
+/// 独立观察 SyncEngine 的顶栏状态按钮组：实时响应局域网/云端/传输态变化，且不触发下方卡片列表重绘。
+private struct DesktopSyncToolbarCluster<LanPopover: View, CloudPopover: View, TransferPopover: View>: View {
+    @ObservedObject var vm: AppViewModel
+    @ObservedObject var sync: SyncEngine
+    @ObservedObject var ui: DockUIState
+    @Environment(\.colorScheme) private var colorScheme
+    @ViewBuilder let lanPopover: () -> LanPopover
+    @ViewBuilder let cloudPopover: () -> CloudPopover
+    @ViewBuilder let transferPopover: () -> TransferPopover
+
+    var body: some View {
+        let lanDisabled = !vm.settings.syncEnabled || !vm.settings.lanEnabled
+        let hasLanOnline = !lanDisabled && !sync.lanPeers.isEmpty
+        let hasLanConnecting = !lanDisabled && !hasLanOnline && sync.lanScanning
+        let hasLanError = !lanDisabled && !hasLanOnline && (sync.lanStatusText.contains("失败") || sync.lanStatusText.contains("异常"))
+        let lanTint: Color = lanDisabled
+            ? Color.primary.opacity(0.45)
+            : (hasLanOnline ? Color(hex: colorScheme == .dark ? "#49AA19" : "#52C41A")
+                : (hasLanConnecting ? Color(hex: "#1677FF")
+                    : (hasLanError ? Color(hex: "#FF4D4F") : Color.primary.opacity(0.45))))
+
+        Button { ui.showLanPopover.toggle() } label: {
+            ZStack(alignment: .topTrailing) {
+                LucideIcon(lanDisabled ? .wifiOff : .wifi, size: 16, strokeWidth: 2.0)
+                    .foregroundStyle(lanTint)
+                    .offset(y: -0.5)
+                    .frame(width: 28, height: 28)
+                    .hoverHighlight(shape: Circle(), opacity: 0.06)
+                    .contentShape(Circle())
+                if hasLanError {
+                    Circle()
+                        .fill(Color(hex: "#FF4D4F"))
+                        .frame(width: 6, height: 6)
+                        .offset(x: -4, y: 4)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help("局域网同步状态")
+        .popover(isPresented: $ui.showLanPopover) {
+            lanPopover()
+        }
+
+        let cloudDisabled = !vm.settings.syncEnabled || !vm.settings.cloudEnabled || vm.settings.hubUrl.isEmpty
+        let cloudTint: Color = cloudDisabled
+            ? Color.primary.opacity(0.45)
+            : (sync.hubConnected ? Color(hex: colorScheme == .dark ? "#49AA19" : "#52C41A") : Color(hex: "#1677FF"))
+        Button { ui.showCloudPopover.toggle() } label: {
+            ZStack(alignment: .topTrailing) {
+                LucideIcon(cloudDisabled ? .cloudOff : .cloud, size: 16, strokeWidth: 2.0)
+                    .foregroundStyle(cloudTint)
+                    .frame(width: 28, height: 28)
+                    .hoverHighlight(shape: Circle(), opacity: 0.06)
+                    .contentShape(Circle())
+            }
+        }
+        .buttonStyle(.plain)
+        .help("云端 Go Hub 同步状态")
+        .popover(isPresented: $ui.showCloudPopover) {
+            cloudPopover()
+        }
+
+        let isHubCatchingUp = !cloudDisabled && sync.hubLatestSeq > vm.db.hubCursor().applied
+        let hasActiveTransfers = isHubCatchingUp || sync.transfers.contains { $0.state == "running" || $0.state == "pending" }
+        let hasFailedTransfers = sync.transfers.contains { $0.state == "failed" }
+        let transferTint: Color = hasActiveTransfers
+            ? Color(hex: "#1677FF")
+            : (hasFailedTransfers ? Color(hex: "#FF4D4F") : Color.primary.opacity(0.45))
+        Button { ui.showTransferPopover.toggle() } label: {
+            ZStack(alignment: .topTrailing) {
+                LucideIcon(.arrowUpDown, size: 15, strokeWidth: 2.0)
+                    .foregroundStyle(transferTint)
+                    .frame(width: 28, height: 28)
+                    .hoverHighlight(shape: Circle(), opacity: 0.06)
+                    .contentShape(Circle())
+                if hasActiveTransfers || hasFailedTransfers {
+                    Circle()
+                        .fill(hasActiveTransfers ? Color(hex: "#1677FF") : Color(hex: "#FF4D4F"))
+                        .frame(width: 6, height: 6)
+                        .offset(x: -4, y: 4)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help("传输中心")
+        .popover(isPresented: $ui.showTransferPopover) {
+            transferPopover()
+        }
+    }
+}
+
 final class CardHoverState: ObservableObject {
     @Published var isHovered = false
+    @Published var isFooterHovered = false
+    var lastTapDate: Date = .distantPast
     var previewTask: Task<Void, Never>?
+    var closePreviewTask: Task<Void, Never>?
 }
 
 struct MiddleClickMonitor: NSViewRepresentable {
@@ -1367,39 +1515,64 @@ final class MiddleClickNSView: NSView {
     isolated deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
 }
 
+private final class HoverBoolState: ObservableObject {
+    @Published var hovered = false
+}
+
+private struct HoverHighlightModifier<S: Shape>: ViewModifier {
+    let enabled: Bool
+    let shape: S
+    let opacity: Double
+    @StateObject private var state = HoverBoolState()
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                shape.fill(enabled && state.hovered ? Color.primary.opacity(opacity) : Color.clear)
+            )
+            .onHover { hovering in
+                state.hovered = hovering
+            }
+    }
+}
+
+private extension View {
+    func hoverHighlight<S: Shape>(enabled: Bool = true, shape: S, opacity: Double = 0.06) -> some View {
+        modifier(HoverHighlightModifier(enabled: enabled, shape: shape, opacity: opacity))
+    }
+}
+
 struct SearchHighlightedText: View {
     let value: String
     let keyword: String
     var linkActive = false
 
     var body: some View {
-        Text(attributed)
+        if keyword.isEmpty && !linkActive {
+            Text(value)
+        } else {
+            Text(attributed)
+        }
     }
 
     private var attributed: AttributedString {
-        let result = NSMutableAttributedString(string: value)
+        var result = AttributedString(value)
         if linkActive {
-            result.addAttributes([
-                .foregroundColor: NSColor.systemBlue,
-                .underlineStyle: NSUnderlineStyle.single.rawValue
-            ], range: NSRange(location: 0, length: result.length))
+            result.foregroundColor = Color(hex: "#007AFF")
+            result.underlineStyle = .single
         }
         let tokens = keyword.split(whereSeparator: \Character.isWhitespace).map(String.init).filter { !$0.isEmpty }
-        let source = value as NSString
         for token in tokens {
-            var remaining = NSRange(location: 0, length: source.length)
-            while remaining.length > 0 {
-                let found = source.range(of: token, options: [.caseInsensitive, .diacriticInsensitive], range: remaining)
-                guard found.location != NSNotFound, found.length > 0 else { break }
-                result.addAttributes([
-                    .backgroundColor: NSColor.systemYellow.withAlphaComponent(0.42),
-                    .foregroundColor: linkActive ? NSColor.systemBlue : NSColor.labelColor
-                ], range: found)
-                let next = found.location + found.length
-                remaining = NSRange(location: next, length: source.length - next)
+            var searchRange = result.startIndex..<result.endIndex
+            while let found = result[searchRange].range(of: token, options: [.caseInsensitive, .diacriticInsensitive]) {
+                result[found].backgroundColor = Color.yellow.opacity(0.42)
+                if !linkActive {
+                    result[found].foregroundColor = .primary
+                }
+                searchRange = found.upperBound..<result.endIndex
             }
         }
-        return AttributedString(result)
+        return result
     }
 }
 
@@ -1407,53 +1580,83 @@ struct ClipboardCardView: View {
     let item: ClipboardItem
     let index: Int
     let isSelected: Bool
-    let sideLength: CGFloat
+    let cardWidth: CGFloat
+    let cardHeight: CGFloat
     @ObservedObject var vm: AppViewModel
     @StateObject private var hover = CardHoverState()
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let lanPres = item.lanPresentation(
+            localDeviceId: vm.deviceId,
+            onlinePeerCount: vm.sync.onlinePeerIds.count,
+            lanEnabled: vm.settings.syncEnabled && vm.settings.lanEnabled,
+            autoUploadMaxMB: vm.settings.autoUploadMaxMB,
+            syncSensitive: vm.settings.syncSensitive
+        )
+        let cloudPres = item.cloudPresentation(
+            localDeviceId: vm.deviceId,
+            hubConfigured: vm.settings.syncEnabled && vm.settings.cloudEnabled && !vm.settings.hubUrl.isEmpty,
+            hubConnected: vm.sync.hubConnected,
+            autoUploadMaxMB: vm.settings.autoUploadMaxMB,
+            syncSensitive: vm.settings.syncSensitive
+        )
+        let deviceLabel = item.isLocalOrigin(localDeviceId: vm.deviceId) ? "本机" : item.contentDeviceName
+        let sourceDesc = "\(item.sourceAppName ?? "未知应用") · \(deviceLabel)"
+
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 4) {
                         Text(item.displayTypeLabel)
                             .font(.system(size: 12, weight: .bold))
+                            .tracking(-0.2)
                             .foregroundStyle(.white)
                             .lineLimit(1)
                         if item.isPinned {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 10))
+                            LucideIcon(.pin, size: 12, strokeWidth: 2)
                                 .rotationEffect(.degrees(45))
                                 .foregroundStyle(.white.opacity(0.9))
                         }
                         if item.isFavorite {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 10))
+                            LucideIcon(.star, size: 12, strokeWidth: 2, filled: true)
                                 .foregroundStyle(Color(hex: "#FCD34D"))
                         }
                     }
-                    let deviceLabel = item.contentDeviceId == vm.deviceId ? "本机" : item.contentDeviceName
                     Text("\(item.displayCreatedAt) · \(deviceLabel)")
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.86))
+                        .foregroundStyle(.white.opacity(0.85))
                         .lineLimit(1)
                 }
 
                 Spacer(minLength: 4)
 
-                if let iconHash = item.sourceAppIconHash,
-                   let nsImg = NSImage(contentsOf: vm.db.dataDir.appendingPathComponent("app-icons/\(iconHash).png")) {
-                    Image(nsImage: nsImg)
-                        .resizable()
-                        .scaledToFit()
+                Button {
+                    // 消费来源图标点击，避免误触卡片粘贴
+                } label: {
+                    if let iconHash = item.sourceAppIconHash {
+                        AsyncDiskImage(
+                            url: vm.db.dataDir.appendingPathComponent("app-icons/\(iconHash).png"),
+                            fallbackSystemName: item.fallbackHeaderSymbol,
+                            fallbackTint: Color(hex: item.sourceAppAccentStart),
+                            fallbackFontSize: 18
+                        )
                         .frame(width: 38, height: 38)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                } else {
-                    Image(systemName: "app.fill")
-                        .font(.system(size: 24))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .frame(width: 38, height: 38)
+                    } else {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color.white.opacity(0.94))
+                            .frame(width: 34, height: 34)
+                            .overlay(
+                                Image(systemName: item.fallbackHeaderSymbol)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(Color(hex: item.sourceAppAccentStart))
+                            )
+                            .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                            .frame(width: 38, height: 38)
+                    }
                 }
+                .buttonStyle(.plain)
+                .help(sourceDesc)
             }
             .padding(.leading, 14)
             .padding(.trailing, 10)
@@ -1469,10 +1672,17 @@ struct ClipboardCardView: View {
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 6) {
                     if let note = item.note, !note.isEmpty, !(hover.isHovered && vm.settings.showOriginalPreview) {
-                        SearchHighlightedText(value: note, keyword: vm.keyword)
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(8)
+                        HStack(alignment: .top, spacing: 5) {
+                            LucideIcon(.notebookPen, size: 14, strokeWidth: 1.85)
+                                .foregroundStyle(Color(hex: "#1677FF"))
+                                .padding(.top, 2)
+                            SearchHighlightedText(value: note, keyword: vm.keyword)
+                                .font(.system(size: 14, weight: .regular))
+                                .tracking(-0.2)
+                                .lineSpacing(4)
+                                .foregroundStyle(colorScheme == .dark ? Color(hex: "#F5F5F5") : Color(hex: "#171717"))
+                                .lineLimit(8)
+                        }
                     } else {
                         cardBody
                     }
@@ -1484,131 +1694,219 @@ struct ClipboardCardView: View {
                 HStack(spacing: 4) {
                     HStack(spacing: 4) {
                         if let meta = compactMetaText {
-                            Text("\(meta) ·").lineLimit(1)
+                            Text("\(meta) ·").lineLimit(1).help(fullMetaTooltip)
                         }
-                        HStack(spacing: 3) {
-                            Image(systemName: "doc.on.doc").font(.system(size: 10))
+                        HStack(spacing: 4) {
+                            LucideIcon(.copy, size: 12, strokeWidth: 1.9)
                             Text("\(item.useCount) ·")
                         }
                         .fixedSize()
+                        .help("已使用 \(item.useCount) 次")
 
-                        HStack(spacing: 4) {
-                            Image(systemName: "wifi")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(item.syncFacts.lanAckedPeers.isEmpty ? Color.secondary.opacity(0.45) : Color(hex: "#22C55E"))
-                            Image(systemName: "cloud")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(item.syncFacts.hubAckedSeq != nil ? Color(hex: "#22C55E") : Color.secondary.opacity(0.45))
+                        HStack(spacing: 2) {
+                            Button {
+                                if lanPres.action != .none {
+                                    vm.sync.syncSingleItemNow(item: item, targetChannel: "lan")
+                                }
+                            } label: {
+                                LucideIcon(.wifi, size: 14, strokeWidth: 1.95)
+                                    .foregroundStyle(syncColor(for: lanPres.state))
+                                    .frame(width: 20, height: 20)
+                                    .hoverHighlight(
+                                        enabled: lanPres.action != .none,
+                                        shape: RoundedRectangle(cornerRadius: 6, style: .continuous),
+                                        opacity: 0.06
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .help(lanPres.tooltip)
+
+                            Button {
+                                if cloudPres.action != .none {
+                                    vm.sync.syncSingleItemNow(item: item, targetChannel: "hub")
+                                }
+                            } label: {
+                                LucideIcon(.cloud, size: 14, strokeWidth: 1.95)
+                                    .foregroundStyle(syncColor(for: cloudPres.state))
+                                    .frame(width: 20, height: 20)
+                                    .hoverHighlight(
+                                        enabled: cloudPres.action != .none,
+                                        shape: RoundedRectangle(cornerRadius: 6, style: .continuous),
+                                        opacity: 0.06
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .help(cloudPres.tooltip)
                         }
                     }
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+                    .foregroundStyle(Color(hex: "#A3A3A3"))
 
                     Spacer(minLength: 4)
 
-                    if hover.isHovered || vm.settings.alwaysShowItemActions {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        if hover.isFooterHovered || vm.settings.alwaysShowItemActions {
+                            HStack(spacing: 2) {
                                 ForEach(visibleActions) { action in
-                                    Button { perform(action) } label: {
-                                        Image(systemName: icon(for: action))
-                                            .foregroundStyle(tint(for: action))
+                                    CardQuickActionButton(
+                                        glyph: lucideGlyph(for: action),
+                                        filled: action == .star && item.isFavorite,
+                                        tint: tint(for: action),
+                                        hoverTint: hoverTint(for: action),
+                                        helpText: action.rawValue
+                                    ) {
+                                        perform(action)
                                     }
-                                    .buttonStyle(.plain)
-                                    .help(action.rawValue)
                                 }
                             }
                         }
-                        .frame(maxWidth: sideLength * 0.62)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    } else if index < 10 {
-                        HStack(spacing: 2) {
-                            Text("≡").font(.system(size: 9)).opacity(0.75)
-                            Text(index == 9 ? "0" : "\(index + 1)").font(.system(size: 10.5, design: .monospaced))
+                        if index < 10 && (!hover.isFooterHovered || vm.settings.alwaysShowItemActions) {
+                            HStack(spacing: 2) {
+                                Text("≡").font(.system(size: 9)).opacity(0.75)
+                                Text(index == 9 ? "0" : "\(index + 1)").font(.system(size: 10.5, design: .monospaced))
+                            }
+                            .foregroundStyle(Color(hex: "#A3A3A3"))
                         }
-                        .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
                     }
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, 4)
                 .frame(height: 28)
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        hover.isFooterHovered = hovering
+                    }
+                }
             }
             .background(
                 Group {
-                    if item.kind == .image { CheckerboardBackground() }
-                    else { Color(nsColor: .textBackgroundColor) }
+                    if isImageSurface { CheckerboardBackground() }
+                    else { colorScheme == .dark ? Color(hex: "#262626") : Color.white }
                 }
             )
         }
-        .frame(width: sideLength, height: sideLength)
+        .frame(width: cardWidth, height: cardHeight)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(
-                    isSelected ? Color(hex: "#007AFF") : Color.black.opacity(0.06),
-                    lineWidth: isSelected ? 2.5 : 0.5
-                )
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(isSelected ? Color(hex: "#007AFF") : Color.clear)
         )
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named("dockPanel"))
+        } action: { rect in
+            vm.updatePreviewAnchorIfNeeded(itemId: item.id, rect: rect)
+        }
         .overlay(MiddleClickMonitor { vm.performMiddleClick(item) }.allowsHitTesting(false))
-        .shadow(color: .black.opacity(hover.isHovered ? 0.14 : 0.08), radius: hover.isHovered ? 10 : 6, y: 2)
+        .shadow(
+            color: isSelected
+                ? Color(hex: "#007AFF").opacity(0.22)
+                : (hover.isHovered ? Color.black.opacity(0.10) : Color.clear),
+            radius: isSelected ? 8 : (hover.isHovered ? 6 : 0),
+            y: isSelected ? 3 : (hover.isHovered ? 2 : 0)
+        )
         .onHover { hovering in
             hover.isHovered = hovering
             hover.previewTask?.cancel()
             hover.previewTask = nil
-            guard hovering, vm.settings.hoverPreview else { return }
-            hover.previewTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(vm.settings.hoverDelayMs))
-                guard !Task.isCancelled, hover.isHovered else { return }
-                vm.selectedItemId = item.id
-                vm.previewItem = item
+            hover.closePreviewTask?.cancel()
+            hover.closePreviewTask = nil
+            if hovering {
+                guard vm.settings.hoverPreview else { return }
+                hover.previewTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(vm.settings.hoverDelayMs))
+                    guard !Task.isCancelled, hover.isHovered else { return }
+                    vm.selectedItemId = item.id
+                    vm.presentPreview(item)
+                }
+            } else if vm.settings.hoverPreview, vm.previewItem?.id == item.id {
+                hover.closePreviewTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(180))
+                    guard !Task.isCancelled, !hover.isHovered else { return }
+                    if vm.previewItem?.id == item.id {
+                        vm.presentPreview(nil)
+                    }
+                }
             }
-        }
-        .onTapGesture(count: 2) {
-            vm.selectedItemId = item.id
-            if vm.settings.autoPaste == .doubleClickPaste { vm.pasteItem(item) }
-            else if vm.settings.autoPaste == .doubleClickCopy { vm.copyItem(item) }
         }
         .onTapGesture(count: 1) {
             vm.selectedItemId = item.id
-            if vm.settings.autoPaste == .singleClickPaste { vm.pasteItem(item) }
-            else if vm.settings.autoPaste == .singleClickCopy { vm.copyItem(item) }
+            if vm.previewItem != nil {
+                vm.presentPreview(item)
+            }
+            let now = Date()
+            let isDouble = now.timeIntervalSince(hover.lastTapDate) < 0.35
+            hover.lastTapDate = now
+            switch vm.settings.autoPaste {
+            case .disabled:
+                break
+            case .singleClickPaste:
+                vm.pasteItem(item)
+            case .singleClickCopy:
+                vm.copyItem(item)
+            case .doubleClickPaste:
+                if isDouble { vm.pasteItem(item) }
+            case .doubleClickCopy:
+                if isDouble { vm.copyItem(item) }
+            }
         }
         .contextMenu {
-            Button("粘贴") { vm.pasteItem(item) }
+            Button("粘贴 (Enter)") { vm.pasteItem(item) }
             if item.kind == .text {
-                Button("粘贴为纯文本") { vm.pasteItem(item, asPlainText: true) }
+                Button("粘贴为纯文本 (⌘Enter)") { vm.pasteItem(item, asPlainText: true) }
             }
             if item.kind == .files {
                 Button("粘贴为路径") { vm.pasteItem(item, asFilePath: true) }
             }
-            Button("复制") { vm.copyItem(item) }
+            Button("复制 (⌘C)") { vm.copyItem(item) }
             if item.kind == .image {
                 Button("另存图片...") { vm.saveImageToDisk(item) }
             }
-            Button("预览详情 (Space)") { vm.previewItem = item }
+            Button("预览详情 (Space)") { vm.presentPreview(item) }
             Divider()
-            if item.subKind == .url, let u = URL(string: item.content.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                Button("在浏览器中打开") { NSWorkspace.shared.open(u) }
+            if item.subKind == .url {
+                Button("在浏览器中打开 (⌘O)") { vm.openItemExternal(item) }
             }
-            if item.kind == .files, let first = item.fileEntries.first(where: \.exists) {
-                Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: first.path)]) }
+            if item.subKind == .email {
+                Button("发送邮件 (⌘O)") { vm.openItemExternal(item) }
             }
-            Button(item.isFavorite ? "取消收藏" : "收藏") { vm.toggleFavorite(item) }
-            Button(item.isPinned ? "取消置顶" : "置顶") { vm.togglePinned(item) }
-            Button("添加备注") { vm.beginEditNote(item) }
+            if item.subKind == .path || (item.kind == .files && !item.fileEntries.isEmpty) {
+                Button("在访达中显示 (⌘O)") { vm.openItemExternal(item) }
+            }
+            Button(item.isFavorite ? "取消收藏 (⌘D)" : "收藏 (⌘D)") { vm.toggleFavorite(item) }
+            Button(item.isPinned ? "取消置顶 (⌘T)" : "置顶 (⌘T)") { vm.togglePinned(item) }
+            Button((item.note?.isEmpty == false) ? "编辑备注 (⌘M)" : "添加备注 (⌘M)") { vm.beginEditNote(item) }
             if !vm.groups.isEmpty {
                 Menu("移动到画板") {
-                    Button("移出画板（仅保留在剪贴板）") { vm.assignItem(item, toGroup: nil) }
+                    Button {
+                        vm.assignItem(item, toGroup: nil)
+                    } label: {
+                        if item.groupId == nil {
+                            Label("移出画板（仅保留在剪贴板）", systemImage: "checkmark")
+                        } else {
+                            Text("移出画板（仅保留在剪贴板）")
+                        }
+                    }
                     Divider()
                     ForEach(vm.groups.filter { !$0.isHidden }) { grp in
-                        Button(grp.name) { vm.assignItem(item, toGroup: grp.id) }
+                        Button {
+                            vm.assignItem(item, toGroup: grp.id)
+                        } label: {
+                            if item.groupId == grp.id {
+                                Label(grp.name, systemImage: "checkmark")
+                            } else {
+                                Text(grp.name)
+                            }
+                        }
                     }
                 }
             }
             if vm.canDelete(item) {
                 Divider()
-                Button("删除", role: .destructive) { vm.deleteItemWithGuard(item) }
+                Button("删除 (⌘⌫)", role: .destructive) { vm.deleteItemWithGuard(item) }
             }
         }
     }
@@ -1622,15 +1920,30 @@ struct ClipboardCardView: View {
                     .font(.system(size: 13.5, design: .monospaced))
                     .foregroundStyle(.secondary)
             } else if item.subKind == .color {
+                let rawColor = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
                 VStack(alignment: .leading, spacing: 10) {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color(hex: item.summary.trimmingCharacters(in: .whitespacesAndNewlines)))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 80)
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.1), lineWidth: 1))
-                    Text(item.summary.trimmingCharacters(in: .whitespacesAndNewlines))
+                    ZStack {
+                        CheckerboardBackground()
+                        if let brush = CSSColorParser.parse(rawColor) {
+                            switch brush {
+                            case .solid(let color): color
+                            case .linear(let grad): grad
+                            case .radial(let grad): grad
+                            case .angular(let grad): grad
+                            }
+                        } else {
+                            Color(hex: rawColor)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 80)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.black.opacity(0.1), lineWidth: 1))
+
+                    Text(rawColor)
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundStyle(.primary)
+                        .lineLimit(2)
                 }
             } else {
                 let actionableLink = vm.commandPressed && (item.subKind == .url || item.subKind == .email)
@@ -1643,40 +1956,142 @@ struct ClipboardCardView: View {
                         .help(item.subKind == .email ? "按住 ⌘ 点击写邮件" : "按住 ⌘ 点击打开链接")
                     } else {
                         SearchHighlightedText(value: item.summary, keyword: vm.keyword)
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(colorScheme == .dark ? Color(hex: "#F5F5F5") : Color(hex: "#171717"))
                     }
                 }
-                .font(.system(size: 14))
-                    .lineSpacing(3)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(9)
+                .font(.system(size: 14, weight: .regular))
+                .tracking(-0.2)
+                .lineSpacing(4)
+                .multilineTextAlignment(.leading)
+                .lineLimit(20)
             }
         case .image:
             let path = item.thumbnailFile ?? item.content
-            if let img = NSImage(contentsOf: vm.db.dataDir.appendingPathComponent(path)) {
-                Image(nsImage: img)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            } else {
-                Text("图片文件不可用").font(.caption).foregroundStyle(.secondary)
+            ZStack(alignment: .bottom) {
+                AsyncDiskImage(
+                    url: vm.db.dataDir.appendingPathComponent(path),
+                    fallbackSystemName: "photo"
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                if let active = activeTransferDisplay {
+                    CardTransferOverlayStrip(
+                        label: active.label,
+                        isUpload: active.isUpload,
+                        progress: active.progress,
+                        speedText: active.speedText
+                    )
+                    .padding(6)
+                }
             }
         case .files:
+            let entries = item.fileEntries
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(item.fileEntries.prefix(vm.settings.fileMaxCount))) { entry in
-                    HStack(spacing: 6) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: entry.path))
-                            .resizable()
-                            .frame(width: 20, height: 20)
-                        SearchHighlightedText(value: entry.name, keyword: vm.keyword)
-                            .font(.system(size: 13))
-                            .strikethrough(!entry.exists)
-                            .foregroundStyle(entry.exists ? .primary : .secondary)
-                            .lineLimit(1)
+                if item.isRemoteBlobUnready && activeTransferDisplay == nil {
+                    Button {
+                        vm.sync.syncSingleItemNow(
+                            item: item,
+                            targetChannel: item.syncFacts.cloudBlobAvailable ? "hub" : "lan"
+                        )
+                    } label: {
+                        HStack(spacing: 6) {
+                            if item.remoteFileState == "failed" {
+                                Image(systemName: "exclamationmark.arrow.circlepath")
+                                Text("下载失败 · 点击重试")
+                            } else {
+                                Image(systemName: "arrow.down.circle")
+                                Text("远端文件 · 点击下载 (\(ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file)))")
+                            }
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(item.remoteFileState == "failed" ? Color.red : Color(hex: "#007AFF"))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background((item.remoteFileState == "failed" ? Color.red : Color(hex: "#007AFF")).opacity(0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if entries.count == 1, entries[0].isImage, entries[0].exists {
+                    ZStack(alignment: .bottom) {
+                        AsyncDiskImage(
+                            url: URL(fileURLWithPath: entries[0].path),
+                            fallbackSystemName: "photo"
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        if let active = activeTransferDisplay {
+                            CardTransferOverlayStrip(
+                                label: active.label,
+                                isUpload: active.isUpload,
+                                progress: active.progress,
+                                speedText: active.speedText
+                            )
+                            .padding(6)
+                        }
+                    }
+                } else {
+                    ForEach(Array(entries.prefix(vm.settings.fileMaxCount))) { entry in
+                        let missingLocal = !entry.exists && !item.isRemoteBlobUnready
+                        HStack(spacing: 6) {
+                            Image(nsImage: NSWorkspace.shared.icon(forFile: entry.path))
+                                .resizable()
+                                .frame(width: 20, height: 20)
+                            SearchHighlightedText(value: entry.name, keyword: vm.keyword)
+                                .font(.system(size: 13))
+                                .strikethrough(missingLocal)
+                                .foregroundStyle((entry.exists || item.isRemoteBlobUnready) ? .primary : .secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    if entries.count > vm.settings.fileMaxCount {
+                        Text("+\(entries.count - vm.settings.fileMaxCount) 项更多文件")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    if let active = activeTransferDisplay {
+                        Spacer(minLength: 2)
+                        CardTransferInlineStrip(
+                            label: active.label,
+                            isUpload: active.isUpload,
+                            progress: active.progress,
+                            speedText: active.speedText
+                        )
                     }
                 }
             }
+        }
+    }
+
+    private var activeTransferDisplay: (label: String, isUpload: Bool, progress: Double, speedText: String?)? {
+        if let dir = item.syncFacts.activeLanDirection {
+            let isUp = dir == "upload"
+            return (
+                label: isUp ? "局域网发送" : "局域网下载",
+                isUpload: isUp,
+                progress: item.syncFacts.activeLanProgress ?? 0,
+                speedText: TransferTask.formatSpeed(item.syncFacts.activeLanBytesPerSecond)
+            )
+        }
+        if let dir = item.syncFacts.activeHubDirection {
+            let isUp = dir == "upload"
+            return (
+                label: isUp ? "云端上传" : "云端下载",
+                isUpload: isUp,
+                progress: item.syncFacts.activeHubProgress ?? 0,
+                speedText: TransferTask.formatSpeed(item.syncFacts.activeHubBytesPerSecond)
+            )
+        }
+        return nil
+    }
+
+    private func syncColor(for state: SyncChannelVisualState) -> Color {
+        switch state {
+        case .complete: Color(hex: colorScheme == .dark ? "#49AA19" : "#52C41A")
+        case .metadataOnly, .manualUpload, .syncing: Color(hex: "#1677FF")
+        case .queued: Color.primary.opacity(0.65)
+        case .error: Color(hex: "#FF4D4F")
+        case .idle: Color.primary.opacity(0.45)
         }
     }
 
@@ -1684,16 +2099,31 @@ struct ClipboardCardView: View {
         if item.subKind == .color { return nil }
         switch item.kind {
         case .text:
-            if item.subKind == .url, let host = URL(string: item.summary.trimmingCharacters(in: .whitespacesAndNewlines))?.host {
-                return host
+            if item.subKind == .url {
+                let raw = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                let normalized = (raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://")) ? raw : "https://\(raw)"
+                if let host = URL(string: normalized)?.host {
+                    return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+                }
             }
-            return "\(item.textCharCount) 字符"
+            return "\(item.textCharCount) 字"
         case .image:
             if let w = item.width, let h = item.height, w > 0, h > 0 { return "\(w) × \(h)" }
             return "图片"
         case .files:
-            return "\(item.fileEntries.count) 项"
+            let count = item.fileEntries.count
+            let sizeStr = item.sizeBytes > 0 ? ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file) : nil
+            if count == 1, let sizeStr { return sizeStr }
+            return sizeStr.map { "\(count) 项 · \($0)" } ?? "\(count) 项"
         }
+    }
+
+    private var fullMetaTooltip: String {
+        let base = compactMetaText ?? item.displayTypeLabel
+        if item.sizeBytes > 0 {
+            return "\(base) · \(ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file))"
+        }
+        return base
     }
 
     private var visibleActions: [ItemActionKind] {
@@ -1702,7 +2132,8 @@ struct ClipboardCardView: View {
             guard enabled.contains(action) else { return false }
             switch action {
             case .pastePlain, .copyPlain: return item.kind == .text
-            case .pastePath, .reveal: return item.kind == .files
+            case .pastePath: return item.kind == .files
+            case .reveal: return item.kind == .files || item.subKind == .path
             case .openLink: return item.subKind == .url
             case .sendEmail: return item.subKind == .email
             case .delete: return vm.canDelete(item)
@@ -1729,30 +2160,78 @@ struct ClipboardCardView: View {
         }
     }
 
-    private func icon(for action: ItemActionKind) -> String {
+    private func lucideGlyph(for action: ItemActionKind) -> LucideGlyph {
         switch action {
-        case .paste: "arrow.down.doc"
-        case .pastePlain: "text.badge.checkmark"
-        case .pastePath: "point.bottomleft.forward.to.point.topright.scurvepath"
-        case .copy: "doc.on.doc"
-        case .copyPlain: "textformat"
-        case .openLink: "safari"
-        case .sendEmail: "envelope"
-        case .reveal: "folder"
-        case .note: "note.text"
-        case .star: item.isFavorite ? "star.fill" : "star"
-        case .pinItem: item.isPinned ? "pin.fill" : "pin"
-        case .delete: "trash"
+        case .paste: .clipboardPaste
+        case .pastePlain: .clipboardType
+        case .pastePath: .fileSymlink
+        case .copy: vm.copiedFeedbackItemId == item.id ? .circleCheck : .copy
+        case .copyPlain: vm.copiedFeedbackItemId == item.id ? .circleCheck : .copyCheck
+        case .openLink: .externalLink
+        case .sendEmail: .mail
+        case .reveal: .folderOpen
+        case .note: .notebookPen
+        case .star: .star
+        case .pinItem: .pin
+        case .delete: .trash
         }
+    }
+
+    private var isImageSurface: Bool {
+        if item.kind == .image { return true }
+        if item.kind == .files {
+            let entries = item.fileEntries
+            return entries.count == 1 && entries[0].isImage && entries[0].exists
+        }
+        return false
     }
 
     private func tint(for action: ItemActionKind) -> Color {
         switch action {
+        case .copy where vm.copiedFeedbackItemId == item.id,
+             .copyPlain where vm.copiedFeedbackItemId == item.id: Color(hex: "#52C41A")
         case .star where item.isFavorite: Color(hex: "#F59E0B")
-        case .pinItem where item.isPinned: Color(hex: "#007AFF")
-        case .delete: .red.opacity(0.85)
-        default: .secondary
+        case .pinItem where item.isPinned: Color(hex: "#1677FF")
+        case .note where (item.note?.isEmpty == false): Color(hex: "#1677FF")
+        default: Color.primary.opacity(0.45)
         }
+    }
+    private func hoverTint(for action: ItemActionKind) -> Color {
+        switch action {
+        case .delete: Color(hex: "#FF4D4F")
+        case .copy where vm.copiedFeedbackItemId == item.id,
+             .copyPlain where vm.copiedFeedbackItemId == item.id: Color(hex: "#52C41A")
+        case .star where item.isFavorite: Color(hex: "#F59E0B")
+        case .pinItem where item.isPinned: Color(hex: "#1677FF")
+        case .note where (item.note?.isEmpty == false): Color(hex: "#1677FF")
+        default: Color.primary.opacity(0.85)
+        }
+    }
+}
+
+private struct CardQuickActionButton: View {
+    let glyph: LucideGlyph
+    let filled: Bool
+    let tint: Color
+    let hoverTint: Color
+    let helpText: String
+    let action: () -> Void
+    @StateObject private var hoverState = HoverBoolState()
+
+    var body: some View {
+        Button(action: action) {
+            LucideIcon(glyph, size: 12, strokeWidth: 2, filled: filled)
+                .foregroundStyle(hoverState.hovered ? hoverTint : tint)
+                .frame(width: 20, height: 20)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(hoverState.hovered ? Color.primary.opacity(0.06) : Color.clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hoverState.hovered = $0 }
+        .help(helpText)
     }
 }
 
@@ -1775,68 +2254,404 @@ struct CheckerboardBackground: View {
     }
 }
 
-final class PreviewState: ObservableObject { @Published var rendered = true }
+struct DotGridBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+    var body: some View {
+        Canvas { ctx, size in
+            let step: CGFloat = 10
+            let dotColor = colorScheme == .dark ? Color.white.opacity(0.08) : Color(hex: "#E2E8F0")
+            var y: CGFloat = 5
+            while y < size.height {
+                var x: CGFloat = 5
+                while x < size.width {
+                    ctx.fill(Path(ellipseIn: CGRect(x: x - 0.8, y: y - 0.8, width: 1.6, height: 1.6)), with: .color(dotColor))
+                    x += step
+                }
+                y += step
+            }
+        }
+        .background(colorScheme == .dark ? Color(hex: "#1E1E1E") : Color.white)
+    }
+}
+
+enum PreviewLayoutHelper {
+    static let minWidth: CGFloat = 460
+    static let maxWidth: CGFloat = 680
+    static let minHeight: CGFloat = 260
+    static let maxHeight: CGFloat = 600
+    static let headerHeight: CGFloat = 40
+    static let footerHeight: CGFloat = 28
+
+    static func preferredCardSize(for item: ClipboardItem, db: Database) -> NSSize {
+        switch item.kind {
+        case .image:
+            guard let w = item.width, let h = item.height, w > 0, h > 0 else {
+                return NSSize(width: 560, height: 380)
+            }
+            let maxImgW = maxWidth - 32
+            let maxImgH = min(360, maxHeight - headerHeight - footerHeight - 32)
+            let scale = min(1.0, min(maxImgW / CGFloat(w), maxImgH / CGFloat(h)))
+            let width = min(maxWidth, max(minWidth, ceil(CGFloat(w) * scale) + 32))
+            let height = min(maxHeight, max(minHeight, ceil(CGFloat(h) * scale) + headerHeight + footerHeight + 32))
+            return NSSize(width: width, height: height)
+        case .files:
+            let rows = max(1, item.fileEntries.count)
+            let height = min(maxHeight, max(minHeight, headerHeight + footerHeight + 16 + CGFloat(rows) * 44))
+            return NSSize(width: maxWidth, height: height)
+        case .text:
+            if item.subKind == .color {
+                return NSSize(width: 480, height: 320)
+            }
+            if item.subKind == .url {
+                return NSSize(width: 560, height: 260)
+            }
+            let text = db.fetchTextPayload(itemId: item.id)?.plainText ?? item.summary
+            let visualRows = estimatedTextLines(text)
+            let contentH = visualRows == 0 ? 96 : CGFloat(visualRows) * 28 + 24
+            let height = min(maxHeight, max(minHeight, headerHeight + footerHeight + contentH))
+            return NSSize(width: maxWidth, height: height)
+        }
+    }
+
+    static func estimatedTextLines(_ text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        var total = 0
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            var units: Double = 0
+            for scalar in line.unicodeScalars {
+                units += scalar.isASCII ? 0.56 : 1.0
+            }
+            total += max(1, Int(ceil(units / 36.0)))
+        }
+        return total
+    }
+
+    static func footerMetaText(for item: ClipboardItem, text: String) -> String {
+        switch item.kind {
+        case .text:
+            let charCount = text.count
+            let isCjk = text.unicodeScalars.contains {
+                (0x4E00...0x9FA5).contains($0.value) || (0x3040...0x30FF).contains($0.value) || (0x3400...0x4DBF).contains($0.value)
+            }
+            let lines = max(1, text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count)
+            var parts = ["\(charCount) 个字符"]
+            if !isCjk {
+                let words = text.split { !$0.isLetter && !$0.isNumber && $0 != "'" }.count
+                if words > 1 { parts.append("\(words) 个单词") }
+            }
+            if lines > 1 { parts.append("\(lines) 行") }
+            return parts.joined(separator: " · ")
+        case .image:
+            if let w = item.width, let h = item.height, w > 0, h > 0 {
+                return "\(w) × \(h) 像素"
+            }
+            return "图片"
+        case .files:
+            return "\(item.fileEntries.count) 个项目"
+        }
+    }
+}
+
+final class PreviewAnchorState: ObservableObject {
+    @Published var arrowOffsetX: CGFloat = 340
+}
+
+final class PreviewState: ObservableObject {
+    @Published var rendered = false
+    @Published var copied = false
+}
 
 struct PreviewSheet: View {
     let item: ClipboardItem
     let db: Database
+    var cardWidth: CGFloat = 680
+    var cardHeight: CGFloat = 260
+    @ObservedObject var anchor: PreviewAnchorState
+    var redactSecrets: Bool = true
+    var onCopy: (() -> Void)? = nil
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var state = PreviewState()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("\(item.displayTypeLabel) 预览").font(.headline)
-                Spacer()
-                if item.kind == .text && (item.subKind == .html || item.subKind == .rtf || looksLikeMarkdown) {
-                    Picker("预览模式", selection: $state.rendered) {
-                        Text("渲染").tag(true)
-                        Text("源码").tag(false)
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 150)
+        let surface = colorScheme == .dark ? Color(hex: "#1E1E1E") : Color.white
+        let borderColor = colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)
+
+        ZStack(alignment: .topLeading) {
+            ZStack(alignment: .topLeading) {
+                VStack(alignment: .leading, spacing: 0) {
+                    previewHeader
+                    previewBody
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    previewFooter
                 }
-                Button("关闭 (Esc)") { dismiss() }.keyboardShortcut(.cancelAction)
+                .frame(width: cardWidth, height: cardHeight)
+                .background(surface)
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+
+                // 底部指向选中卡片中心的 14×14 菱形箭头（盖住底部细边，与主体无缝融合）
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(surface)
+                    .frame(width: 14, height: 14)
+                    .rotationEffect(.degrees(45))
+                    .position(x: anchor.arrowOffsetX, y: cardHeight - 1)
+                    .allowsHitTesting(false)
             }
-            Divider()
-            if item.kind == .text, state.rendered, let attributed = renderedText {
-                AttributedTextView(attributed: attributed)
+            .compositingGroup()
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.55 : 0.20),
+                radius: 20,
+                y: 10
+            )
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.08),
+                radius: 6,
+                y: 2
+            )
+            .offset(
+                x: FloatingPanelController.previewShadowInsetX,
+                y: FloatingPanelController.previewShadowInsetTop
+            )
+        }
+        .frame(
+            width: cardWidth + FloatingPanelController.previewShadowInsetX * 2,
+            height: cardHeight + FloatingPanelController.previewShadowInsetTop + FloatingPanelController.previewShadowInsetBottom,
+            alignment: .topLeading
+        )
+    }
+
+    private var previewHeader: some View {
+        HStack(spacing: 8) {
+            Button {
+                if let onClose { onClose() } else { dismiss() }
+            } label: {
+                LucideIcon(.x, size: 10, strokeWidth: 2.2)
+                    .foregroundStyle(colorScheme == .dark ? Color(hex: "#D4D4D4") : Color(hex: "#525252"))
+                    .frame(width: 20, height: 20)
+                    .hoverHighlight(shape: Circle(), opacity: 0.08)
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .help("关闭预览 (Esc)")
+
+            Text(item.displayTypeLabel)
+                .font(.system(size: 13.5, weight: .bold))
+                .foregroundStyle(colorScheme == .dark ? Color(hex: "#F5F5F5") : Color(hex: "#262626"))
+
+            Spacer()
+
+            if !(item.isSensitive && redactSecrets),
+               item.kind == .text,
+               item.subKind == .html,
+               payload?.richContent != nil {
+                Button {
+                    state.rendered.toggle()
+                } label: {
+                    Text(state.rendered ? "纯文本" : "HTML 视图")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let iconHash = item.sourceAppIconHash {
+                AsyncDiskImage(
+                    url: db.dataDir.appendingPathComponent("app-icons/\(iconHash).png"),
+                    fallbackSystemName: item.fallbackHeaderSymbol,
+                    fallbackTint: .secondary,
+                    fallbackFontSize: 15
+                )
+                .frame(width: 20, height: 20)
+                .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
             } else {
-                ScrollView {
-                    if item.kind == .image, let img = NSImage(contentsOf: db.dataDir.appendingPathComponent(item.content)) {
-                        Image(nsImage: img).resizable().scaledToFit()
-                    } else if item.kind == .files {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(fileDetailText)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    .fill(Color(hex: item.sourceAppAccentStart).opacity(0.14))
+                    .frame(width: 20, height: 20)
+                    .overlay(
+                        Image(systemName: item.fallbackHeaderSymbol)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color(hex: item.sourceAppAccentStart))
+                    )
+            }
+
+            if !item.isRemoteBlobUnready, let onCopy {
+                Button {
+                    onCopy()
+                    state.copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                        state.copied = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        LucideIcon(state.copied ? .circleCheck : .copy, size: 12, strokeWidth: 2)
+                        Text(state.copied ? "已复制" : "复制")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(state.copied ? Color(hex: "#16A34A") : (colorScheme == .dark ? Color(hex: "#E5E5E5") : Color(hex: "#404040")))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        state.copied
+                            ? Color(hex: "#22C55E").opacity(0.14)
+                            : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.04),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .hoverHighlight(enabled: !state.copied, shape: RoundedRectangle(cornerRadius: 6, style: .continuous), opacity: 0.06)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+    }
+
+    @ViewBuilder
+    private var previewBody: some View {
+        if item.isSensitive && redactSecrets {
+            VStack(spacing: 10) {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 32))
+                    .foregroundStyle(.secondary)
+                Text("••••••••••••••••（敏感内容已按隐私设置脱敏）")
+                    .font(.system(size: 13.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if item.subKind == .color {
+            let rawColor = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            VStack(spacing: 14) {
+                ZStack {
+                    CheckerboardBackground()
+                    if let brush = CSSColorParser.parse(rawColor) {
+                        switch brush {
+                        case .solid(let color): color
+                        case .linear(let grad): grad
+                        case .radial(let grad): grad
+                        case .angular(let grad): grad
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
-                        Text(sourceText)
-                            .font(.system(size: 13.5, design: state.rendered ? .default : .monospaced))
+                        Color(hex: rawColor)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: 180)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.primary.opacity(0.10), lineWidth: 1))
+
+                Text(rawColor)
+                    .font(.system(size: 14, weight: .bold, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if item.subKind == .url {
+            let rawUrl = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normUrl = (rawUrl.lowercased().hasPrefix("http://") || rawUrl.lowercased().hasPrefix("https://")) ? rawUrl : "https://\(rawUrl)"
+            let host = URL(string: normUrl)?.host.map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? "网页链接"
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(host)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(colorScheme == .dark ? Color(hex: "#F5F5F5") : Color(hex: "#171717"))
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "link")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Color(hex: "#1677FF"))
+                            .frame(width: 28, height: 28)
+                            .background(colorScheme == .dark ? Color(hex: "#262626") : Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Text(rawUrl)
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .lineSpacing(4)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.75))
+
+                    if let openURL = URL(string: normUrl) {
+                        Button("在浏览器中打开") { NSWorkspace.shared.open(openURL) }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
                 }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 16)
+            }
+        } else if item.kind == .image {
+            let natW = item.width.flatMap { $0 > 0 ? CGFloat($0) : nil }
+            let natH = item.height.flatMap { $0 > 0 ? CGFloat($0) : nil }
+            ZStack {
+                DotGridBackground()
+                AsyncDiskImage(
+                    url: db.dataDir.appendingPathComponent(item.content),
+                    fallbackSystemName: "photo",
+                    fallbackFontSize: 32
+                )
+                .frame(maxWidth: natW ?? .infinity, maxHeight: min(360, natH ?? 360))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .shadow(color: Color.black.opacity(0.14), radius: 8, y: 3)
+                .padding(16)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if item.kind == .files {
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(item.fileEntries) { entry in
+                        FilePreviewRow(entry: entry, isRemoteUnready: item.isRemoteBlobUnready)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 8)
+            }
+        } else if state.rendered, let attributed = renderedRichText {
+            AttributedTextView(attributed: attributed)
+        } else {
+            ScrollView {
+                Text(plainText)
+                    .font(.system(size: 16.5, weight: .regular))
+                    .tracking(-0.2)
+                    .lineSpacing(8)
+                    .foregroundStyle(colorScheme == .dark ? Color(hex: "#F5F5F5") : Color(hex: "#171717"))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 22)
+                    .padding(.top, 16)
+                    .padding(.bottom, 12)
             }
         }
-        .padding(16)
-        .frame(width: 600, height: 420)
+    }
+
+    private var previewFooter: some View {
+        HStack {
+            Text(
+                (item.isSensitive && redactSecrets)
+                    ? "敏感内容已按隐私设置脱敏"
+                    : PreviewLayoutHelper.footerMetaText(for: item, text: plainText)
+            )
+            Spacer()
+        }
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(colorScheme == .dark ? Color(hex: "#737373") : Color(hex: "#A3A3A3"))
+        .padding(.horizontal, 16)
+        .frame(height: 28)
     }
 
     private var payload: StoredTextPayload? { db.fetchTextPayload(itemId: item.id) }
-    private var sourceText: String { payload?.richContent ?? payload?.plainText ?? item.content }
-    private var looksLikeMarkdown: Bool {
-        let text = payload?.plainText ?? item.content
-        return text.contains("# ") || text.contains("**") || text.contains("```(") || text.contains("```\n")
-    }
-    private var renderedText: NSAttributedString? {
-        guard item.kind == .text else { return nil }
-        let plain = payload?.plainText ?? item.content
-        if item.subKind == .html, let rich = payload?.richContent,
-           let data = rich.data(using: .utf8) {
+    private var plainText: String { payload?.plainText ?? item.content }
+    private var renderedRichText: NSAttributedString? {
+        guard item.kind == .text, let rich = payload?.richContent else { return nil }
+        if item.subKind == .html, let data = rich.data(using: .utf8) {
             return try? NSAttributedString(
                 data: data,
                 options: [.documentType: NSAttributedString.DocumentType.html,
@@ -1844,19 +2659,57 @@ struct PreviewSheet: View {
                 documentAttributes: nil
             )
         }
-        if item.subKind == .rtf, let rich = payload?.richContent,
-           let data = rich.data(using: .isoLatin1) ?? rich.data(using: .utf8) {
+        if item.subKind == .rtf, let data = rich.data(using: .isoLatin1) ?? rich.data(using: .utf8) {
             return NSAttributedString(rtf: data, documentAttributes: nil)
         }
-        if let markdown = try? AttributedString(markdown: plain) {
-            return NSAttributedString(markdown)
-        }
-        return NSAttributedString(string: plain)
+        return nil
     }
-    private var fileDetailText: String {
-        item.fileEntries.map { entry in
-            "\(entry.isDir ? "文件夹" : "文件") · \(entry.exists ? "本地可用" : "不可用")\n\(entry.name)\n\(entry.path)"
-        }.joined(separator: "\n\n")
+}
+
+private struct FilePreviewRow: View {
+    let entry: FileEntryInfo
+    let isRemoteUnready: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var sizeLabel: String {
+        if entry.isDir { return "文件夹" }
+        if entry.exists,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: entry.path),
+           let size = attrs[.size] as? Int64 {
+            return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+        }
+        return "文件"
+    }
+
+    var body: some View {
+        let missingLocal = !entry.exists && !isRemoteUnready
+        HStack(spacing: 8) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: entry.path))
+                .resizable()
+                .frame(width: 24, height: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.name)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(colorScheme == .dark ? Color(hex: "#E5E5E5") : Color(hex: "#262626"))
+                    .strikethrough(missingLocal)
+                    .lineLimit(1)
+                Text(isRemoteUnready ? "远端文件（未下载）" : (entry.exists ? entry.path : "原文件已移动或删除"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color(hex: "#A3A3A3"))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            Text(sizeLabel)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(Color(hex: "#A3A3A3"))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(minHeight: 40)
+        .opacity(missingLocal ? 0.5 : 1.0)
+        .hoverHighlight(shape: RoundedRectangle(cornerRadius: 8, style: .continuous), opacity: 0.04)
+        .help(isRemoteUnready ? entry.name : entry.path)
     }
 }
 
@@ -1888,5 +2741,339 @@ extension Color {
         let g = Double((int >> 8) & 0xFF) / 255.0
         let b = Double(int & 0xFF) / 255.0
         self.init(red: r, green: g, blue: b)
+    }
+}
+
+private final class DiskImageCache: @unchecked Sendable {
+    static let shared = DiskImageCache()
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 256
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
+
+    func image(for path: String) -> NSImage? {
+        cache.object(forKey: path as NSString)
+    }
+
+    func store(_ image: NSImage, for path: String) {
+        let cost = Int(image.size.width * image.size.height * 4)
+        cache.setObject(image, forKey: path as NSString, cost: max(1, cost))
+    }
+}
+
+@MainActor
+private final class DiskImageLoader: ObservableObject {
+    @Published var image: NSImage?
+    private var loadedPath: String?
+    private var task: Task<Void, Never>?
+
+    func load(path: String) {
+        if loadedPath == path, image != nil { return }
+        loadedPath = path
+        if let cached = DiskImageCache.shared.image(for: path) {
+            image = cached
+            return
+        }
+        image = nil
+        task?.cancel()
+        task = Task {
+            let decoded: NSImage? = await Task.detached(priority: .userInitiated) {
+                guard let img = NSImage(contentsOfFile: path) else { return nil }
+                DiskImageCache.shared.store(img, for: path)
+                return img
+            }.value
+            guard !Task.isCancelled, self.loadedPath == path else { return }
+            self.image = decoded
+        }
+    }
+
+    deinit {
+        task?.cancel()
+    }
+}
+
+struct AsyncDiskImage: View {
+    let url: URL
+    var fallbackSystemName: String = "photo"
+    var fallbackTint: Color = .secondary
+    var fallbackFontSize: CGFloat = 24
+    @StateObject private var loader = DiskImageLoader()
+
+    var body: some View {
+        let current = loader.image ?? DiskImageCache.shared.image(for: url.path)
+        Group {
+            if let image = current {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Image(systemName: fallbackSystemName)
+                    .font(.system(size: fallbackFontSize))
+                    .foregroundStyle(fallbackTint)
+            }
+        }
+        .onAppear { loader.load(path: url.path) }
+        .onChange(of: url.path) { _, newPath in loader.load(path: newPath) }
+    }
+}
+
+@MainActor
+private final class CloudRecordImageState: ObservableObject {
+    @Published var previewImageURL: URL?
+    @Published var loadingImage = false
+}
+
+private struct CloudRecordRowView: View {
+    let record: DecryptedCloudRecord
+    let redactSecrets: Bool
+    @ObservedObject var sync: SyncEngine
+    @StateObject private var imgState = CloudRecordImageState()
+
+    private static let byteFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f
+    }()
+
+    private var typeLabel: String {
+        switch record.kind {
+        case "image": return "图片"
+        case "files": return "文件"
+        default:
+            switch record.subKind {
+            case "html": return "富文本"
+            case "rtf": return "RTF"
+            case "url": return "链接"
+            default: return "文本"
+            }
+        }
+    }
+
+    private var typeTint: Color {
+        switch record.kind {
+        case "image": return Color(hex: "#0EA5E9")
+        case "files": return Color(hex: "#F59E0B")
+        default:
+            if record.subKind == "html" || record.subKind == "rtf" { return Color(hex: "#8B5CF6") }
+            return Color(hex: "#16A34A")
+        }
+    }
+
+    private var displayPreview: String {
+        if record.isSensitive && redactSecrets {
+            return "•••• 敏感内容已脱敏 ••••"
+        }
+        if !record.summary.isEmpty { return record.summary }
+        if let name = record.fileName, !name.isEmpty { return name }
+        return record.content
+    }
+
+    private var timeText: String {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = iso.date(from: record.createdAt) else { return String(record.createdAt.prefix(16)) }
+        let sec = Int(Date().timeIntervalSince(date))
+        if sec < 60 { return "刚刚" }
+        if sec < 3600 { return "\(sec / 60)分钟前" }
+        if sec < 86400 { return "\(sec / 3600)小时前" }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm"
+        return fmt.string(from: date)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(typeLabel)
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(typeTint.opacity(0.14), in: Capsule())
+                    .foregroundStyle(typeTint)
+
+                if record.isFavorite {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Color(hex: "#F59E0B"))
+                }
+                if record.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Color(hex: "#1677FF"))
+                }
+                if record.isSensitive {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                }
+
+                Spacer()
+                Text("#\(record.seq) · \(timeText)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+
+            if record.kind == "image", !(record.isSensitive && redactSecrets) {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(0.05))
+                        if let url = imgState.previewImageURL {
+                            AsyncDiskImage(url: url, fallbackSystemName: "photo", fallbackTint: .secondary, fallbackFontSize: 16)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        } else if imgState.loadingImage {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "photo")
+                                .font(.system(size: 15))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 48, height: 48)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(displayPreview)
+                            .font(.system(size: 11.5))
+                            .lineLimit(2)
+                        if record.sizeBytes > 0 {
+                            Text(Self.byteFormatter.string(fromByteCount: record.sizeBytes))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .task(id: record.syncKey) {
+                    guard imgState.previewImageURL == nil, record.imageBlobId != nil, record.imageBlobAvailable else { return }
+                    imgState.loadingImage = true
+                    imgState.previewImageURL = await sync.loadCloudRecordImagePreview(record)
+                    imgState.loadingImage = false
+                }
+            } else {
+                Text(displayPreview)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(record.isSensitive && redactSecrets ? .secondary : .primary)
+                    .lineLimit(2)
+            }
+
+            if let note = record.note, !note.isEmpty {
+                Text("备注：\(note)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 6) {
+                Text(record.contentDeviceName.isEmpty ? "未知设备" : record.contentDeviceName)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                if record.sizeBytes > 0 && record.kind != "image" {
+                    Text("· \(Self.byteFormatter.string(fromByteCount: record.sizeBytes))")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+                if record.imageBlobId != nil && !record.imageBlobAvailable {
+                    Text("· 原图未上传")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                }
+                Spacer()
+            }
+        }
+        .padding(8)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+}
+
+/// 精致极细圆角渐变进度条（替代系统粗 ProgressView），带平滑缓动过渡。
+private struct SleekTransferBar: View {
+    let progress: Double
+    var height: CGFloat = 3.5
+    var onDark: Bool = false
+
+    var body: some View {
+        let clamped = max(0, min(1, progress))
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(onDark ? Color.white.opacity(0.22) : Color(hex: "#0A84FF").opacity(0.14))
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: onDark
+                                ? [Color(hex: "#38BDF8"), Color(hex: "#60A5FA")]
+                                : [Color(hex: "#0A84FF"), Color(hex: "#38BDF8")],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: max(clamped > 0 ? height : 0, geo.size.width * clamped))
+                    .animation(.easeOut(duration: 0.22), value: clamped)
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+/// 文件卡片底部内嵌的紧凑传输条：一行等宽元信息（方向 + 百分比 + 实时速率）+ 3.5pt 渐变细条。
+private struct CardTransferInlineStrip: View {
+    let label: String
+    let isUpload: Bool
+    let progress: Double
+    let speedText: String?
+
+    var body: some View {
+        let pct = Int((max(0, min(1, progress)) * 100).rounded())
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Image(systemName: isUpload ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color(hex: "#0A84FF"))
+                Text(label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(speedText.map { "\(pct)% · \($0)" } ?? "\(pct)%")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Color(hex: "#0A84FF"))
+                    .lineLimit(1)
+            }
+            SleekTransferBar(progress: progress, height: 3.5)
+        }
+        .padding(.top, 2)
+    }
+}
+
+/// 图片卡片底部半透明深色毛玻璃传输浮条，不遮挡图片主体。
+private struct CardTransferOverlayStrip: View {
+    let label: String
+    let isUpload: Bool
+    let progress: Double
+    let speedText: String?
+
+    var body: some View {
+        let pct = Int((max(0, min(1, progress)) * 100).rounded())
+        VStack(alignment: .leading, spacing: 3.5) {
+            HStack(spacing: 4) {
+                Image(systemName: isUpload ? "arrow.up" : "arrow.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(Color(hex: "#38BDF8"))
+                Text(label)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(speedText.map { "\(pct)% · \($0)" } ?? "\(pct)%")
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            SleekTransferBar(progress: progress, height: 3, onDark: true)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5.5)
+        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }

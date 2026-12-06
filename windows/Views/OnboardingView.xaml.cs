@@ -20,10 +20,22 @@ public partial class OnboardingView : UserControl
         IgnorePasswords.IsChecked = current.IgnorePasswordManagers;
         RedactSecrets.IsChecked = current.RedactSecrets;
         SyncSecrets.IsChecked = current.SyncSensitive;
+        Steps.SelectionChanged += (_, _) => UpdateButtons();
+        UpdateButtons();
     }
 
-    private void Back_Click(object sender, RoutedEventArgs e) { if (Steps.SelectedIndex > 0) Steps.SelectedIndex--; UpdateButtons(); }
-    private void Next_Click(object sender, RoutedEventArgs e) { if (Steps.SelectedIndex + 1 < Steps.Items.Count) Steps.SelectedIndex++; UpdateButtons(); }
+    private void Back_Click(object sender, RoutedEventArgs e)
+    {
+        if (Steps.SelectedIndex > 0) Steps.SelectedIndex--;
+        UpdateButtons();
+    }
+
+    private void Next_Click(object sender, RoutedEventArgs e)
+    {
+        if (Steps.SelectedIndex + 1 < Steps.Items.Count) Steps.SelectedIndex++;
+        UpdateButtons();
+    }
+
     private void Finish_Click(object sender, RoutedEventArgs e) => Completed?.Invoke(this, _current with
     {
         OnboardingCompleted = true,

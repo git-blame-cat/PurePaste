@@ -9,7 +9,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>PurePaste</AssemblyName>
     <RootNamespace>PurePaste</RootNamespace>
-    <Version>2.0.0</Version>
+    <Version>3.0.0</Version>
+    <ApplicationIcon>Resources\PurePaste.ico</ApplicationIcon>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
@@ -28,6 +29,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="Storage/schema.sql" LogicalName="PurePaste.Storage.schema.sql" />
+    <EmbeddedResource Include="../spec/schema.sql" LogicalName="PurePaste.Storage.schema.sql" />
+    <EmbeddedResource Include="Resources/Tray.ico" LogicalName="PurePaste.Resources.Tray.ico" />
   </ItemGroup>
 </Project>

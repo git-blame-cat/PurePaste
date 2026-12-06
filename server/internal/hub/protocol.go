@@ -1,39 +1,35 @@
 package hub
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"purepaste.local/server/internal/store"
 )
 
 const (
-	ProtocolVersion        = 2
+	ProtocolVersion        = 3
 	CryptoProfile          = 1
 	EnvelopeVersion        = 1
-	maxEventRecordBytes    = 1_500_000
-	maxEnvelopeBytes       = 1_048_606
-	maxEnvelopeTextBytes   = 1_398_142
-	maxEventBatchBytes     = 8 * 1024 * 1024
-	maxEventBatchCount     = 100
+	maxSnapshotPlainBytes  = 1_048_576
+	maxEnvelopeBytes       = maxSnapshotPlainBytes + 30
+	maxEnvelopeB64Len      = 1_398_144
+	maxSyncBatchBytes      = 8 * 1024 * 1024
+	maxSyncBatchCount      = 100
+	maxBlobCheckCount      = 100
 	minimumWSReadLimit     = 2 * 1024 * 1024
 	protocolBlobChunkBytes = 4 * 1024 * 1024
+	wsInlineMaxItems       = 16
+	wsInlineMaxBytes       = 128 * 1024
 )
-
-var rfc3339Milliseconds = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$`)
 
 type apiError struct {
 	Status  int
@@ -41,192 +37,222 @@ type apiError struct {
 	Message string
 }
 
-func (e *apiError) Error() string { return e.Code + ": " + e.Message }
-
 func fail(status int, code, message string) *apiError {
 	return &apiError{Status: status, Code: code, Message: message}
 }
 
-func writeJSON(w http.ResponseWriter, status int, body any) {
+func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-PurePaste-Protocol", strconv.Itoa(ProtocolVersion))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func writeAPIError(w http.ResponseWriter, err *apiError) {
+	w.Header().Set("X-PurePaste-Error", err.Code)
 	writeJSON(w, err.Status, map[string]any{
 		"protocol_version": ProtocolVersion,
-		"error":            map[string]string{"code": err.Code, "message": err.Message},
+		"error": map[string]string{
+			"code":    err.Code,
+			"message": err.Message,
+		},
 	})
 }
 
-func decodeJSON(r *http.Request, limit int64, target any) *apiError {
-	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+func decodeJSON(r *http.Request, limit int64, dst any) *apiError {
+	limited := io.LimitReader(r.Body, limit+1)
+	raw, err := io.ReadAll(limited)
 	if err != nil {
-		return fail(http.StatusBadRequest, "invalid_json", "无法读取 JSON 请求正文")
+		return fail(http.StatusBadRequest, "invalid_request", "读取请求体失败")
 	}
-	if int64(len(data)) > limit {
-		return fail(http.StatusRequestEntityTooLarge, "request_too_large", "JSON 请求正文超过大小限制")
+	if int64(len(raw)) > limit {
+		return fail(http.StatusRequestEntityTooLarge, "payload_too_large", "请求体超过大小限制")
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	if err := decoder.Decode(target); err != nil {
-		return fail(http.StatusBadRequest, "invalid_json", "JSON 请求正文格式无效")
+	if len(raw) == 0 {
+		return fail(http.StatusBadRequest, "invalid_request", "请求体不能为空")
 	}
-	var trailing any
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return fail(http.StatusBadRequest, "invalid_json", "JSON 请求正文只能包含一个值")
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fail(http.StatusBadRequest, "invalid_json", "请求体不是有效 JSON")
 	}
 	return nil
 }
 
 func validateBodyVersion(version int) *apiError {
 	if version != ProtocolVersion {
-		return fail(http.StatusUpgradeRequired, "unsupported_protocol_version", "请求正文协议版本不是 2，请升级客户端")
+		return fail(http.StatusUpgradeRequired, "unsupported_protocol_version", "请求体 protocol_version 必须为 3")
 	}
 	return nil
 }
 
-func validateEventRecord(record store.EventRecord, authenticatedSpace, authenticatedDevice string, authenticatedEpoch int) *apiError {
-	if record.ProtocolVersion != ProtocolVersion || record.CryptoProfile != CryptoProfile {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件协议或密码学配置无效")
+func validatePushItem(item store.WirePushItem, expectedEpoch int) *apiError {
+	if !isBase64URL32(item.ItemKey) {
+		return fail(http.StatusBadRequest, "invalid_item_key", "item_key 必须是 32 字节无填充 Base64URL")
 	}
-	if !isUUIDVersion(record.EventID, 7) || !isUUIDVersion(record.SourceRevision, 7) {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件 ID 或内容版本必须是规范 UUIDv7")
+	if item.EntityKind != "item" && item.EntityKind != "group" {
+		return fail(http.StatusBadRequest, "invalid_entity_kind", "entity_kind 必须是 item 或 group")
 	}
-	if !isUUIDVersion(record.SpaceID, 4, 7) || record.SpaceID != authenticatedSpace {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件空间与认证空间不一致")
+	if item.KeyEpoch != expectedEpoch {
+		return fail(http.StatusConflict, "key_epoch_mismatch", "条目 key_epoch 与当前认证代次不一致")
 	}
-	if record.KeyEpoch < 1 || record.KeyEpoch > 2_147_483_647 || record.KeyEpoch != authenticatedEpoch {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件密钥代次与认证代次不一致")
+	if item.ExpectedHubRev < 0 {
+		return fail(http.StatusBadRequest, "invalid_hub_rev", "expected_hub_rev 不能为负")
 	}
-	if !isUUIDVersion(record.SenderDeviceID, 4) || record.SenderDeviceID != authenticatedDevice {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件发送设备与认证设备不一致")
+	if item.EntityKind == "group" && !item.Protected {
+		return fail(http.StatusBadRequest, "invalid_group_protection", "分组必须设置 protected=true")
 	}
-	if record.SenderSeq < 1 || !isCanonicalUUID(record.SyncKey) {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件发送序号或稳定键无效")
+	if len(item.BlobIDs) > 4 || len(item.RequiredBlobIDs) > len(item.BlobIDs) {
+		return fail(http.StatusBadRequest, "invalid_blob_list", "附件清单数量超出限制")
 	}
-	switch record.OpType {
-	case "upsert_item", "update_meta", "delete_item", "upsert_group", "delete_group":
-	default:
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件操作类型无效")
+	blobSet := make(map[string]struct{}, len(item.BlobIDs))
+	for _, bid := range item.BlobIDs {
+		if !isLowerHex64(bid) {
+			return fail(http.StatusBadRequest, "invalid_blob_id", "blob_id 必须是 64 位小写 hex")
+		}
+		blobSet[bid] = struct{}{}
 	}
-	if !isRFC3339Milliseconds(record.CreatedAt) {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件时间必须是 UTC RFC3339 毫秒格式")
+	for _, rid := range item.RequiredBlobIDs {
+		if _, ok := blobSet[rid]; !ok {
+			return fail(http.StatusBadRequest, "invalid_blob_list", "required_blob_ids 必须是 blob_ids 的子集")
+		}
 	}
-	if len(record.Envelope) == 0 || len(record.Envelope) > maxEnvelopeTextBytes || strings.Contains(record.Envelope, "=") {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件密文 Base64URL 长度或编码无效")
+	if len(item.Envelope) == 0 || len(item.Envelope) > maxEnvelopeB64Len {
+		return fail(http.StatusBadRequest, "payload_too_large", "密文快照超过 1 MiB 上限")
 	}
-	envelope, err := base64.RawURLEncoding.DecodeString(record.Envelope)
-	if err != nil || len(envelope) < 30 || len(envelope) > maxEnvelopeBytes || envelope[0] != EnvelopeVersion {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件密文不是有效的无填充 Base64URL 或已超限")
+	if !isLowerHex64(item.EnvelopeSHA256) {
+		return fail(http.StatusBadRequest, "invalid_envelope_sha256", "envelope_sha256 必须是 64 位小写 hex")
 	}
-	if !isLowerHex(record.EnvelopeSHA256, 64) {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件密文摘要格式无效")
+	raw, err := base64.RawURLEncoding.DecodeString(item.Envelope)
+	if err != nil || len(raw) < 30 || len(raw) > maxEnvelopeBytes {
+		return fail(http.StatusBadRequest, "invalid_envelope", "密文快照编码或长度无效")
 	}
-	digest := sha256.Sum256(envelope)
-	expected, _ := hex.DecodeString(record.EnvelopeSHA256)
-	if subtle.ConstantTimeCompare(digest[:], expected) != 1 {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件密文摘要不匹配")
+	if raw[0] != EnvelopeVersion || (raw[1] != 0 && raw[1] != 1) {
+		return fail(http.StatusBadRequest, "invalid_envelope_header", "密文封包头版本或 flags 无效")
 	}
-	encoded, err := json.Marshal(record)
-	if err != nil || len(encoded) > maxEventRecordBytes {
-		return fail(http.StatusBadRequest, "invalid_event_record", "事件记录 JSON 超过大小限制")
-	}
-	return nil
-}
-
-func validateApplyAck(ack store.EventAck, deviceID string) *apiError {
-	if ack.ProtocolVersion != ProtocolVersion || ack.Route != "hub_apply" || ack.Status != "committed" || ack.HubSeq == nil || *ack.HubSeq < 1 {
-		return fail(http.StatusBadRequest, "invalid_ack", "Hub apply ACK 的版本、路线、状态或序号无效")
-	}
-	if !isUUIDVersion(ack.EventID, 7) || !isUUIDVersion(ack.SenderDeviceID, 4) || ack.SenderSeq < 1 || !isCanonicalUUID(ack.SyncKey) || !isUUIDVersion(ack.SourceRevision, 7) {
-		return fail(http.StatusBadRequest, "invalid_ack", "Hub apply ACK 的事件身份无效")
-	}
-	if ack.PeerDeviceID != deviceID || !isUUIDVersion(ack.PeerDeviceID, 4) {
-		return fail(http.StatusBadRequest, "invalid_ack", "Hub apply ACK 的接收设备与认证设备不一致")
-	}
-	if !isRFC3339Milliseconds(ack.CommittedAt) {
-		return fail(http.StatusBadRequest, "invalid_ack", "Hub apply ACK 的提交时间无效")
-	}
-	encoded, _ := json.Marshal(ack)
-	if len(encoded) > 4096 {
-		return fail(http.StatusBadRequest, "invalid_ack", "Hub apply ACK 超过大小限制")
+	digest := sha256.Sum256(raw)
+	if hex.EncodeToString(digest[:]) != item.EnvelopeSHA256 {
+		return fail(http.StatusBadRequest, "envelope_sha256_mismatch", "密文快照摘要校验失败")
 	}
 	return nil
 }
 
-func isRFC3339Milliseconds(value string) bool {
-	if !rfc3339Milliseconds.MatchString(value) {
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
 		return false
 	}
-	_, err := time.Parse("2006-01-02T15:04:05.000Z", value)
-	return err == nil
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
-func isCanonicalUUID(value string) bool {
-	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
+func isBase64URL32(s string) bool {
+	if len(s) != 43 {
 		return false
 	}
-	for index, char := range value {
-		if index == 8 || index == 13 || index == 18 || index == 23 {
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	return err == nil && len(raw) == 32
+}
+
+func isUUIDVersion(value string, allowed ...byte) bool {
+	if len(value) != 36 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
 			continue
 		}
-		if !((char >= '0' && char <= '9') || (char >= 'a' && char <= 'f')) {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
 		}
 	}
-	return value[19] == '8' || value[19] == '9' || value[19] == 'a' || value[19] == 'b'
-}
-
-func isUUIDVersion(value string, versions ...byte) bool {
-	if !isCanonicalUUID(value) {
-		return false
-	}
-	for _, version := range versions {
-		if value[14] == '0'+version {
-			return true
+	ver := value[14]
+	verOK := false
+	for _, v := range allowed {
+		if ver == '0'+v {
+			verOK = true
+			break
 		}
 	}
-	return false
-}
-
-func isLowerHex(value string, length int) bool {
-	if len(value) != length {
+	if !verOK {
 		return false
 	}
-	for _, char := range value {
-		if !((char >= '0' && char <= '9') || (char >= 'a' && char <= 'f')) {
+	variant := value[19]
+	return variant == '8' || variant == '9' || variant == 'a' || variant == 'b'
+}
+
+func parseStrictNonNegative(raw string, fallback int64) (int64, error) {
+	if raw == "" {
+		if fallback >= 0 {
+			return fallback, nil
+		}
+		return 0, errors.New("missing value")
+	}
+	if len(raw) > 1 && raw[0] == '0' {
+		return 0, errors.New("leading zero")
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 || strconv.FormatInt(v, 10) != raw {
+		return 0, errors.New("invalid int")
+	}
+	return v, nil
+}
+
+func validateDeviceName(name string) (string, bool) {
+	trimmed := strings.TrimSpace(name)
+	n := utf8.RuneCountInString(trimmed)
+	return trimmed, n >= 1 && n <= 80
+}
+
+func validatePlatform(platform string) bool {
+	return platform == "macos" || platform == "windows" || platform == "android"
+}
+
+func validateAppVersion(version string) bool {
+	if len(version) < 1 || len(version) > 32 {
+		return false
+	}
+	for i := 0; i < len(version); i++ {
+		if version[i] < 0x20 || version[i] > 0x7e {
 			return false
 		}
 	}
 	return true
 }
 
-func parseStrictNonNegative(value string, fallback int64) (int64, error) {
-	if value == "" {
-		return fallback, nil
+func mapStoreError(err error) *apiError {
+	switch {
+	case errors.Is(err, store.ErrDeviceRevoked):
+		return fail(http.StatusForbidden, "device_revoked", "设备已被撤销")
+	case errors.Is(err, store.ErrKeyEpochMismatch):
+		return fail(http.StatusConflict, "key_epoch_mismatch", "请求密钥代次与 Hub 当前代次不一致")
+	case errors.Is(err, store.ErrCutoverConflict):
+		return fail(http.StatusConflict, "key_epoch_conflict", "密钥轮换代次冲突")
+	case errors.Is(err, store.ErrBlobNotFound):
+		return fail(http.StatusNotFound, "blob_not_found", "云端附件不存在")
+	case errors.Is(err, store.ErrBlobNotFrozen):
+		return fail(http.StatusConflict, "blob_not_frozen", "云端附件尚未完成上传")
+	case errors.Is(err, store.ErrBlobFrozen):
+		return fail(http.StatusConflict, "blob_frozen", "云端附件已冻结，不可修改")
+	case errors.Is(err, store.ErrBlobBusy):
+		return fail(http.StatusConflict, "blob_busy", "云端附件或空间正在进行并发操作，请稍后重试")
+	case errors.Is(err, store.ErrChunkConflict):
+		return fail(http.StatusConflict, "chunk_conflict", "分块索引已存在不同密文")
+	case errors.Is(err, store.ErrChunkLength):
+		return fail(http.StatusBadRequest, "chunk_length_mismatch", "分块长度与声明不一致")
+	case errors.Is(err, store.ErrChunkSHA256):
+		return fail(http.StatusBadRequest, "chunk_sha256_mismatch", "分块摘要校验失败")
+	case errors.Is(err, store.ErrQuotaExceeded):
+		return fail(http.StatusInsufficientStorage, "quota_exceeded", "Hub 存储空间已满")
+	case errors.Is(err, store.ErrManifestMismatch):
+		return fail(http.StatusBadRequest, "manifest_mismatch", "附件分块清单不一致")
+	default:
+		return fail(http.StatusInternalServerError, "storage_error", "Hub 存储处理失败")
 	}
-	parsed, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || parsed < 0 || strconv.FormatInt(parsed, 10) != value {
-		return 0, fmt.Errorf("not a canonical non-negative integer")
-	}
-	return parsed, nil
-}
-
-func validDeviceName(value string) bool {
-	trimmed := strings.TrimSpace(value)
-	count := utf8.RuneCountInString(trimmed)
-	return value == trimmed && count >= 1 && count <= 80
-}
-
-func validAppVersion(value string) bool {
-	if len(value) < 1 || len(value) > 32 {
-		return false
-	}
-	for _, char := range value {
-		if char < 0x20 || char > 0x7e {
-			return false
-		}
-	}
-	return true
 }

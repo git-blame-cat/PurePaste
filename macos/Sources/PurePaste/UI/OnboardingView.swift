@@ -18,19 +18,23 @@ public struct OnboardingView: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                ForEach(0..<4, id: \.self) { index in
-                    Capsule().fill(index <= state.step ? Color.accentColor : Color.secondary.opacity(0.2))
+                ForEach(0..<5, id: \.self) { index in
+                    Capsule()
+                        .fill(index <= state.step ? Color.accentColor : Color.secondary.opacity(0.18))
                         .frame(height: 4)
                 }
             }
-            .padding(24)
+            .padding(.horizontal, 28)
+            .padding(.top, 22)
+            .padding(.bottom, 12)
 
             Group {
                 switch state.step {
                 case 0: welcome
                 case 1: permissions
                 case 2: shortcuts
-                default: exclusions
+                case 3: exclusions
+                default: readyStep
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -38,10 +42,13 @@ public struct OnboardingView: View {
 
             Divider()
             HStack {
-                if state.step > 0 { Button("上一步") { state.step -= 1 } }
+                if state.step > 0 {
+                    Button("上一步") { withAnimation(.easeInOut(duration: 0.16)) { state.step -= 1 } }
+                }
                 Spacer()
-                if state.step < 3 {
-                    Button("继续") { state.step += 1 }.buttonStyle(.borderedProminent)
+                if state.step < 4 {
+                    Button("继续") { withAnimation(.easeInOut(duration: 0.16)) { state.step += 1 } }
+                        .buttonStyle(.borderedProminent)
                 } else {
                     Button("开始使用 PurePaste") {
                         vm.settings.onboardingCompleted = true
@@ -51,38 +58,62 @@ public struct OnboardingView: View {
                     .buttonStyle(.borderedProminent)
                 }
             }
-            .padding(20)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
         }
-        .frame(width: 680, height: 500)
+        .frame(width: 660, height: 490)
+        .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { localNetworkProbe.refresh() }
     }
 
     private var welcome: some View {
-        VStack(spacing: 18) {
-            Image(systemName: "doc.on.clipboard.fill").font(.system(size: 72)).foregroundStyle(.blue)
-            Text("欢迎使用 PurePaste").font(.largeTitle.bold())
-            Text("纯原生、本地优先的剪贴板管理器。历史默认只保存在这台 Mac；启用同步后，也始终通过端到端加密传输。")
-                .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 500)
+        VStack(spacing: 16) {
+            if let icon = NSApp.applicationIconImage {
+                Image(nsImage: icon)
+                    .resizable()
+                    .frame(width: 86, height: 86)
+                    .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+            } else {
+                Image(systemName: "doc.on.clipboard.fill")
+                    .font(.system(size: 64))
+                    .foregroundStyle(.blue)
+            }
+            Text("欢迎使用 PurePaste")
+                .font(.system(size: 28, weight: .bold))
+            Text("纯原生、本地优先的剪贴板管理器。剪贴板历史默认仅保存在这台 Mac；开启局域网或 Hub 同步后，全程端到端加密传输。")
+                .font(.system(size: 13.5))
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: 460)
         }
     }
 
     private var permissions: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("完成系统权限设置").font(.title2.bold())
-            permissionRow("辅助功能", detail: "用于把所选内容粘贴回原应用", granted: state.accessibilityTrusted) {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("完成系统权限设置").font(.system(size: 20, weight: .bold))
+                Text("授予必要权限后，即可一键将历史内容粘贴回原应用并在局域网内满速直传。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+            }
+            permissionRow("辅助功能", detail: "用于把选中的剪贴板条目自动粘贴回当前活跃应用", granted: state.accessibilityTrusted) {
                 FloatingPanelController.openAccessibilitySettings()
             }
             permissionRow(
                 "本地网络",
-                detail: "用于发现附近设备并满速直传 · \(localNetworkProbe.status.title)",
+                detail: "用于发现局域网设备并满速直传 · \(localNetworkProbe.status.title)",
                 granted: localNetworkProbe.status.granted
             ) {
                 localNetworkProbe.openSystemSettings()
             }
             permissionRow("剪贴板与文件", detail: "首次读取或打开文件时由系统按需提示", granted: true) {}
-            Button("刷新权限状态") {
-                state.accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted()
-                localNetworkProbe.refresh()
+            HStack {
+                Button("刷新权限状态") {
+                    state.accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted()
+                    localNetworkProbe.refresh()
+                }
+                .controlSize(.small)
+                Spacer()
             }
         }
     }
@@ -90,36 +121,152 @@ public struct OnboardingView: View {
     private func permissionRow(
         _ title: String, detail: String, granted: Bool, action: @escaping () -> Void
     ) -> some View {
-        HStack {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle")
-                .foregroundStyle(granted ? .green : .orange).font(.title2)
-            VStack(alignment: .leading) { Text(title).font(.headline); Text(detail).font(.caption).foregroundStyle(.secondary) }
+        HStack(spacing: 12) {
+            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .foregroundStyle(granted ? .green : .orange)
+                .font(.system(size: 20))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13.5, weight: .semibold))
+                Text(detail).font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
             Spacer()
-            if !granted { Button("前往设置", action: action) }
+            if !granted {
+                Button("前往设置", action: action)
+                    .controlSize(.small)
+            }
         }
-        .padding(12).background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        )
     }
 
     private var shortcuts: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("设置全局快捷键").font(.title2.bold())
-            Text("点击右侧按钮后直接按下组合键；录制期间不会触发现有快捷键。")
-                .foregroundStyle(.secondary)
-            HStack { Text("唤起剪贴板"); Spacer(); ShortcutRecorderButton(shortcut: $vm.settings.openClipboardShortcut).frame(width: 180, height: 28) }
-            HStack { Text("打开偏好设置"); Spacer(); ShortcutRecorderButton(shortcut: $vm.settings.openPreferenceShortcut).frame(width: 180, height: 28) }
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("设置全局快捷键").font(.system(size: 20, weight: .bold))
+                Text("点击右侧按钮后直接按下组合键；录制期间不会触发现有快捷键。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+            }
+            VStack(spacing: 0) {
+                HStack {
+                    Text("唤起剪贴板窗口").font(.system(size: 13.5))
+                    Spacer()
+                    ShortcutRecorderButton(shortcut: $vm.settings.openClipboardShortcut) { recording in
+                        if recording {
+                            vm.panelController.suspendHotKeys()
+                        } else {
+                            vm.resumeHotKeysAfterRecording()
+                        }
+                    }
+                    .frame(width: 180, height: 28)
+                }
+                .padding(14)
+                Divider().padding(.leading, 14)
+                HStack {
+                    Text("打开偏好设置").font(.system(size: 13.5))
+                    Spacer()
+                    ShortcutRecorderButton(shortcut: $vm.settings.openPreferenceShortcut) { recording in
+                        if recording {
+                            vm.panelController.suspendHotKeys()
+                        } else {
+                            vm.resumeHotKeysAfterRecording()
+                        }
+                    }
+                    .frame(width: 180, height: 28)
+                }
+                .padding(14)
+            }
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+            if let conflict = vm.hotKeyConflictMessage {
+                Text(conflict)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.red)
+            }
         }
     }
 
     private var exclusions: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("排除不应采集的应用").font(.title2.bold())
-            Text("密码管理器已默认排除。你也可以选择其他应用，PurePaste 将忽略来自它们的剪贴板变化。")
-                .foregroundStyle(.secondary)
-            ForEach(vm.settings.excludedAppIds, id: \.self) { id in
-                HStack { Text(id).font(.system(.body, design: .monospaced)); Spacer(); Button("移除") { vm.settings.excludedAppIds.removeAll { $0 == id } } }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("排除不应采集的应用").font(.system(size: 20, weight: .bold))
+                Text("密码管理器已默认排除。你也可以添加其他敏感应用，PurePaste 将忽略它们的剪贴板变化。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
             }
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(vm.settings.excludedAppIds.enumerated()), id: \.element) { idx, id in
+                        let appMeta = excludedAppMeta(bundleId: id)
+                        HStack(spacing: 10) {
+                            Image(nsImage: appMeta.icon)
+                                .resizable()
+                                .frame(width: 22, height: 22)
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(appMeta.name).font(.system(size: 12.5, weight: .medium))
+                                Text(id).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("移除", role: .destructive) {
+                                vm.settings.excludedAppIds.removeAll { $0 == id }
+                                vm.saveSettings()
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 12))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        if idx < vm.settings.excludedAppIds.count - 1 {
+                            Divider().padding(.leading, 46)
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 165)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
             Button("选择应用…") { chooseExcludedApplication() }
+                .controlSize(.small)
         }
+    }
+
+    private var readyStep: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 56))
+                .foregroundStyle(.green)
+            Text("一切准备就绪")
+                .font(.system(size: 24, weight: .bold))
+            Text("随时按下 \(ShortcutCodec.displayLabel(vm.settings.openClipboardShortcut)) 唤出剪贴板，或前往设置页开启局域网与 Go Hub 多端端到端同步。")
+                .font(.system(size: 13.5))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 460)
+        }
+    }
+
+    private func excludedAppMeta(bundleId: String) -> (name: String, icon: NSImage) {
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+            let name = Bundle(url: appURL)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+                ?? Bundle(url: appURL)?.object(forInfoDictionaryKey: "CFBundleName") as? String
+                ?? appURL.deletingPathExtension().lastPathComponent
+            let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+            return (name, icon)
+        }
+        let fallback = NSImage(systemSymbolName: "lock.app.dashed", accessibilityDescription: bundleId)
+            ?? NSImage()
+        return (bundleId, fallback)
     }
 
     private func chooseExcludedApplication() {
@@ -132,5 +279,6 @@ public struct OnboardingView: View {
             if let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
                !vm.settings.excludedAppIds.contains(id) { vm.settings.excludedAppIds.append(id) }
         }
+        vm.saveSettings()
     }
 }

@@ -14,7 +14,13 @@ public static class WindowMaterialService
         var dark = IsDarkMode();
         var darkValue = dark ? 1 : 0;
         _ = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkValue, sizeof(int));
-        var acrylicAllowed = Environment.OSVersion.Version.Build >= 22621 && !SystemParameters.HighContrast && IsTransparencyEnabled() && Win32Native.DwmIsCompositionEnabled(out var composition) == 0 && composition;
+
+        var acrylicAllowed = Environment.OSVersion.Version.Build >= 22621
+            && !SystemParameters.HighContrast
+            && IsTransparencyEnabled()
+            && Win32Native.DwmIsCompositionEnabled(out var composition) == 0
+            && composition;
+
         var backdrop = acrylicAllowed ? Win32Native.DWMSBT_TRANSIENTWINDOW : Win32Native.DWMSBT_NONE;
         var result = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
         if (acrylicAllowed && result != 0)
@@ -25,45 +31,128 @@ public static class WindowMaterialService
         return acrylicAllowed && result == 0;
     }
 
+    public static bool IsDarkMode()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        return Convert.ToInt32(key?.GetValue("AppsUseLightTheme", 1)) == 0;
+    }
+
     private static bool IsTransparencyEnabled()
     {
         using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
         return Convert.ToInt32(key?.GetValue("EnableTransparency", 1)) != 0;
     }
+}
 
-    private static bool IsDarkMode()
+public readonly record struct ParsedShortcut(bool Ctrl, bool Alt, bool Shift, bool Win, uint VirtualKey)
+{
+    public static bool TryParse(string? text, out ParsedShortcut parsed)
     {
-        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-        return Convert.ToInt32(key?.GetValue("AppsUseLightTheme", 1)) == 0;
+        parsed = default;
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var parts = text.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length < 2) return false;
+
+        bool ctrl = false, alt = false, shift = false, win = false;
+        for (var i = 0; i < parts.Length - 1; i++)
+        {
+            switch (parts[i].ToLowerInvariant())
+            {
+                case "ctrl" or "control": ctrl = true; break;
+                case "alt": alt = true; break;
+                case "shift": shift = true; break;
+                case "win" or "meta": win = true; break;
+                default: return false;
+            }
+        }
+        if (!(ctrl || alt || shift || win)) return false;
+        if (!TryParseKey(parts[^1], out var vk)) return false;
+        parsed = new ParsedShortcut(ctrl, alt, shift, win, vk);
+        return true;
     }
+
+    public string FormatCanonical()
+    {
+        var list = new List<string>(5);
+        if (Ctrl) list.Add("Ctrl");
+        if (Alt) list.Add("Alt");
+        if (Shift) list.Add("Shift");
+        if (Win) list.Add("Win");
+        list.Add(FormatKey(VirtualKey));
+        return string.Join('+', list);
+    }
+
+    private static bool TryParseKey(string token, out uint vk)
+    {
+        vk = 0;
+        if (token.Length == 1)
+        {
+            var ch = char.ToUpperInvariant(token[0]);
+            if (ch is >= 'A' and <= 'Z' or >= '0' and <= '9')
+            {
+                vk = ch;
+                return true;
+            }
+            return false;
+        }
+        if (token.StartsWith("F", StringComparison.OrdinalIgnoreCase)
+            && int.TryParse(token[1..], out var fn) && fn is >= 1 and <= 12)
+        {
+            vk = (uint)(0x6F + fn);
+            return true;
+        }
+        switch (token.ToLowerInvariant())
+        {
+            case "space": vk = 0x20; return true;
+            case "tab": vk = 0x09; return true;
+            case "enter": vk = 0x0D; return true;
+            case "esc" or "escape": vk = 0x1B; return true;
+            default: return false;
+        }
+    }
+
+    private static string FormatKey(uint vk) => vk switch
+    {
+        >= 'A' and <= 'Z' => ((char)vk).ToString(),
+        >= '0' and <= '9' => ((char)vk).ToString(),
+        >= 0x70 and <= 0x7B => $"F{vk - 0x6F}",
+        0x20 => "Space",
+        0x09 => "Tab",
+        0x0D => "Enter",
+        0x1B => "Esc",
+        _ => vk.ToString()
+    };
 }
 
 public sealed partial class GlobalShortcutService : IDisposable
 {
-    private readonly IntPtr _window;
     private readonly Action _toggleDock;
     private readonly Action _openSettings;
     private readonly Win32Native.LowLevelKeyboardProc _callback;
     private IntPtr _hook;
-    private string _openShortcut = "Alt+C";
-    private string _settingsShortcut = "Alt+X";
+    private ParsedShortcut _openShortcut = new(false, true, false, false, 'C');
+    private ParsedShortcut _settingsShortcut = new(false, true, false, false, 'X');
     private bool _takeOverWinV;
+    private bool _suppressAltMenu;
     private bool _disposed;
 
     public GlobalShortcutService(Window window, Action toggleDock, Action openSettings)
     {
-        _window = new WindowInteropHelper(window).Handle;
+        _ = new WindowInteropHelper(window).Handle;
         _toggleDock = toggleDock;
         _openSettings = openSettings;
         _callback = KeyboardHook;
         _hook = Win32Native.SetWindowsHookEx(Win32Native.WH_KEYBOARD_LL, _callback, IntPtr.Zero, 0);
-        if (_hook == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        if (_hook == IntPtr.Zero)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     }
 
     public void Configure(RuntimeSettings settings)
     {
-        _openShortcut = settings.OpenShortcut;
-        _settingsShortcut = settings.SettingsShortcut;
+        if (ParsedShortcut.TryParse(settings.OpenShortcut, out var open))
+            _openShortcut = open;
+        if (ParsedShortcut.TryParse(settings.SettingsShortcut, out var cfg))
+            _settingsShortcut = cfg;
         _takeOverWinV = settings.TakeOverWinV;
     }
 
@@ -71,33 +160,58 @@ public sealed partial class GlobalShortcutService : IDisposable
     {
         if (code < 0 || _disposed) return Win32Native.CallNextHookEx(_hook, code, wParam, lParam);
         var message = wParam.ToInt32();
-        if (message is not (Win32Native.WM_KEYDOWN or Win32Native.WM_SYSKEYDOWN)) return Win32Native.CallNextHookEx(_hook, code, wParam, lParam);
         var data = Marshal.PtrToStructure<Win32Native.KBDLLHOOKSTRUCT>(lParam);
-        var altDown = (data.Flags & Win32Native.LLKHF_ALTDOWN) != 0;
-        var winDown = (GetAsyncKeyState(Win32Native.VK_LWIN) & 0x8000) != 0 || (GetAsyncKeyState(Win32Native.VK_RWIN) & 0x8000) != 0;
-        if (_takeOverWinV && winDown && data.VkCode == Win32Native.VK_V)
+
+        if (message is Win32Native.WM_KEYUP or Win32Native.WM_SYSKEYUP)
+        {
+            if (_suppressAltMenu && data.VkCode is Win32Native.VK_MENU or Win32Native.VK_LMENU or Win32Native.VK_RMENU)
+            {
+                _suppressAltMenu = false;
+                Win32Native.SendNeutralKeyMask();
+            }
+            return Win32Native.CallNextHookEx(_hook, code, wParam, lParam);
+        }
+
+        if (message is not (Win32Native.WM_KEYDOWN or Win32Native.WM_SYSKEYDOWN))
+            return Win32Native.CallNextHookEx(_hook, code, wParam, lParam);
+
+        var ctrl = IsPressed(Win32Native.VK_CONTROL);
+        var alt = (data.Flags & Win32Native.LLKHF_ALTDOWN) != 0 || IsPressed(Win32Native.VK_MENU);
+        var shift = IsPressed(Win32Native.VK_SHIFT);
+        var win = IsPressed(Win32Native.VK_LWIN) || IsPressed(Win32Native.VK_RWIN);
+
+        if (_takeOverWinV && win && !ctrl && !alt && !shift && data.VkCode == Win32Native.VK_V)
         {
             Application.Current.Dispatcher.BeginInvoke(_toggleDock);
             return (IntPtr)1;
         }
-        if (altDown && Matches(_openShortcut, data.VkCode, "Alt"))
+
+        if (Matches(_openShortcut, ctrl, alt, shift, win, data.VkCode))
         {
+            if (alt) _suppressAltMenu = true;
             Application.Current.Dispatcher.BeginInvoke(_toggleDock);
             return (IntPtr)1;
         }
-        if (altDown && Matches(_settingsShortcut, data.VkCode, "Alt"))
+
+        if (Matches(_settingsShortcut, ctrl, alt, shift, win, data.VkCode))
         {
+            if (alt) _suppressAltMenu = true;
             Application.Current.Dispatcher.BeginInvoke(_openSettings);
             return (IntPtr)1;
         }
+
         return Win32Native.CallNextHookEx(_hook, code, wParam, lParam);
     }
 
-    private static bool Matches(string value, uint key, string modifier)
-    {
-        var parts = value.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return parts.Length == 2 && parts[0].Equals(modifier, StringComparison.OrdinalIgnoreCase) && parts[1].Length == 1 && char.ToUpperInvariant(parts[1][0]) == key;
-    }
+    private static bool Matches(
+        ParsedShortcut shortcut, bool ctrl, bool alt, bool shift, bool win, uint vk) =>
+        shortcut.VirtualKey == vk
+        && shortcut.Ctrl == ctrl
+        && shortcut.Alt == alt
+        && shortcut.Shift == shift
+        && shortcut.Win == win;
+
+    private static bool IsPressed(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
 
     [LibraryImport("user32.dll")]
     private static partial short GetAsyncKeyState(int virtualKey);
@@ -114,7 +228,8 @@ public sealed partial class GlobalShortcutService : IDisposable
 
 public static class UacHandoffService
 {
-    public static bool TargetNeedsElevation(IntPtr target) => !Win32Native.IsCurrentProcessElevated() && Win32Native.IsWindowProcessElevated(target);
+    public static bool TargetNeedsElevation(IntPtr target) =>
+        !Win32Native.IsCurrentProcessElevated() && Win32Native.IsWindowProcessElevated(target);
 
     public static bool RestartElevated()
     {
@@ -122,10 +237,18 @@ public static class UacHandoffService
         if (string.IsNullOrWhiteSpace(executable)) return false;
         try
         {
-            Process.Start(new ProcessStartInfo(executable) { UseShellExecute = true, Verb = "runas", Arguments = "--elevated-handoff" });
+            Process.Start(new ProcessStartInfo(executable)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                Arguments = "--elevated-handoff"
+            });
             return true;
         }
-        catch (System.ComponentModel.Win32Exception) { return false; }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
     }
 }
 
@@ -136,7 +259,11 @@ public static class StartupRegistrationService
     public static void Apply(bool enabled)
     {
         using var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-        if (!enabled) { key.DeleteValue(ValueName, false); return; }
+        if (!enabled)
+        {
+            key.DeleteValue(ValueName, false);
+            return;
+        }
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("executable_path_unavailable");
         key.SetValue(ValueName, $"\"{executable}\" --background");
     }

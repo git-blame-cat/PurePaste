@@ -16,14 +16,16 @@ data class DiscoveredPeer(val deviceId: String, val name: String, val platform: 
 class LanDiscovery(
     context: Context,
     private val deviceId: String,
-    private val deviceName: String,
+    private val deviceNameProvider: () -> String,
     private val currentSpaceId: () -> String,
     private val onPeer: (DiscoveredPeer) -> Unit,
+    private val onPeerLost: (String) -> Unit = {},
 ) {
     private val nsd = context.getSystemService(NsdManager::class.java)
     private val wifi = context.getSystemService(WifiManager::class.java)
     private val executor: Executor = context.mainExecutor
     private val callbacks = ConcurrentHashMap<String, NsdManager.ServiceInfoCallback>()
+    private val serviceDeviceIds = ConcurrentHashMap<String, String>()
     private var registration: NsdManager.RegistrationListener? = null
     private var discovery: NsdManager.DiscoveryListener? = null
     private var multicast: WifiManager.MulticastLock? = null
@@ -35,10 +37,10 @@ class LanDiscovery(
             serviceName = "PurePaste-${deviceId.take(8)}"
             serviceType = "_purepaste._tcp."
             setPort(port)
-            setAttribute("v", "2")
+            setAttribute("v", "3")
             setAttribute("sid", currentSpaceId())
             setAttribute("did", deviceId)
-            setAttribute("name", deviceName.take(80))
+            setAttribute("name", deviceNameProvider().take(80))
             setAttribute("plat", "android")
             setAttribute("port", port.toString())
         }
@@ -53,7 +55,10 @@ class LanDiscovery(
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
             override fun onDiscoveryStopped(serviceType: String) = Unit
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) { unregisterInfo(serviceInfo.serviceName) }
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                unregisterInfo(serviceInfo.serviceName)
+                serviceDeviceIds.remove(serviceInfo.serviceName)?.let(onPeerLost)
+            }
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 if (serviceInfo.serviceName == info.serviceName || callbacks.containsKey(serviceInfo.serviceName)) return
                 registerInfo(serviceInfo)
@@ -67,6 +72,7 @@ class LanDiscovery(
         discovery?.let { runCatching { nsd.stopServiceDiscovery(it) } }
         discovery = null
         callbacks.keys.toList().forEach(::unregisterInfo)
+        serviceDeviceIds.clear()
         registration?.let { runCatching { nsd.unregisterService(it) } }
         registration = null
         releaseMulticast()
@@ -74,18 +80,25 @@ class LanDiscovery(
 
     private fun registerInfo(service: NsdServiceInfo) {
         val callback = object : NsdManager.ServiceInfoCallback {
-            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) { callbacks.remove(service.serviceName) }
+            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                callbacks.remove(service.serviceName)
+                serviceDeviceIds.remove(service.serviceName)?.let(onPeerLost)
+            }
             override fun onServiceUpdated(info: NsdServiceInfo) {
-                val attributes = info.attributes.mapValues { it.value.decodeToString() }
-                if (attributes["v"] != "2") return
+                val attributes = info.attributes.mapValues { it.value?.decodeToString().orEmpty() }
+                if (attributes["v"] != "3") return
                 val did = attributes["did"] ?: return
                 if (did == deviceId) return
                 val host = info.hostAddresses.filterIsInstance<Inet4Address>().firstOrNull { usableAddress(it.hostAddress.orEmpty()) }?.hostAddress ?: return
                 val port = attributes["port"]?.toIntOrNull()?.takeIf { it == info.port } ?: info.port
                 if (port !in 1..65535) return
+                serviceDeviceIds[service.serviceName] = did
                 onPeer(DiscoveredPeer(did, attributes["name"].orEmpty(), attributes["plat"].orEmpty(), host, port, attributes["sid"].orEmpty()))
             }
-            override fun onServiceLost() { callbacks.remove(service.serviceName) }
+            override fun onServiceLost() {
+                callbacks.remove(service.serviceName)
+                serviceDeviceIds.remove(service.serviceName)?.let(onPeerLost)
+            }
             override fun onServiceInfoCallbackUnregistered() = Unit
         }
         callbacks[service.serviceName] = callback
@@ -97,7 +110,7 @@ class LanDiscovery(
     }
 
     private fun acquireMulticastLease() {
-        if (multicast == null) multicast = wifi.createMulticastLock("purepaste-mdns-v2").apply { setReferenceCounted(false) }
+        if (multicast == null) multicast = wifi.createMulticastLock("purepaste-mdns-v3").apply { setReferenceCounted(false) }
         if (multicast?.isHeld != true) multicast?.acquire()
         executor.execute { android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(::releaseMulticast, 15_000) }
     }

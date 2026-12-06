@@ -5,11 +5,7 @@ on:
     branches: [master]
     paths:
       - "macos/**"
-      - ".github/workflows/macos-release.yml"
-      - "scripts/ci/publish_client_release.py"
-  pull_request:
-    paths:
-      - "macos/**"
+      - "spec/**"
       - ".github/workflows/macos-release.yml"
       - "scripts/ci/publish_client_release.py"
   workflow_dispatch:
@@ -34,8 +30,17 @@ jobs:
           set -euo pipefail
           [[ "$(uname -m)" == "arm64" ]] || { echo "::error::macOS 发布必须在 Apple Silicon runner 上执行"; exit 1; }
 
-      - name: Build and package DMG
+      - name: Import and trust fixed self-signed signing certificate
         shell: bash
+        env:
+          MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+          MACOS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
+        run: bash macos/scripts/trust_macos_release_certificate.sh
+
+      - name: Build, sign, package and verify DMG
+        shell: bash
+        env:
+          PUREPASTE_SIGNING_IDENTITY: "Mac Development: PurePaste Self-Signed"
         run: bash macos/scripts/package_macos.sh
 
       - name: Generate macOS update manifest
@@ -69,7 +74,7 @@ jobs:
           from pathlib import Path
 
           manifest = {
-              "protocol_version": 2,
+              "protocol_version": 3,
               "version": os.environ["PUREPASTE_VERSION"],
               "url": os.environ["PUREPASTE_DOWNLOAD_URL"],
               "sha256": os.environ["PUREPASTE_SHA256"],

@@ -1,221 +1,483 @@
 package com.purepaste.app.sync
 
+import com.purepaste.app.crypto.ProtocolCrypto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.BufferedSink
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.SecureRandom
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.X509TrustManager
 
-data class HubConfig(val baseUrl: String, val token: String, val deviceId: String, val spaceId: String, val keyEpoch: Long)
+data class HubConfig(
+    val baseUrl: String,
+    val token: String,
+    val deviceId: String,
+    val spaceId: String,
+    val keyEpoch: Long,
+    val tlsSpkiPin: String? = null,
+)
+
+data class HubWsChange(
+    val cursorFromSeq: Long,
+    val latestSeq: Long,
+    val prunedThroughSeq: Long,
+    val inlineItems: List<HubSyncPulledItem>,
+    val latestRemovedAtMs: Long = 0L,
+)
+
+data class HubHelloInfo(
+    val latestSeq: Long,
+    val prunedThroughSeq: Long,
+    val spaceResetGeneration: Long,
+)
+
+data class HubSpaceResetResult(
+    val spaceResetGeneration: Long,
+    val latestSeq: Long,
+    val prunedThroughSeq: Long,
+)
 
 class HubClient(
     private val scope: CoroutineScope,
-    private val onEvent: (EventRecord, Long) -> Unit,
-    private val onAck: (EventAck) -> Unit,
-    private val onBoundary: (latest: Long, minimum: Long) -> Unit,
-    private val onRecordsCleared: (latest: Long, minimum: Long) -> Unit,
-    private val onResumeRequired: () -> Unit,
+    private val onHello: (HubHelloInfo) -> Unit,
+    private val onHubChanged: (HubWsChange) -> Unit,
+    private val onSpaceReset: (HubSpaceResetResult) -> Unit,
+    private val onEpochCutover: (Long) -> Unit,
+    private val onDeviceRevoked: () -> Unit = {},
 ) {
+    companion object {
+        fun pinnedHttpClient(base: OkHttpClient, tlsSpkiPin: String?): OkHttpClient {
+            val cleanPin = tlsSpkiPin?.trim().orEmpty()
+            if (cleanPin.isEmpty()) return base
+            val expectedDigest = runCatching { ProtocolCrypto.decodeBase64Url(cleanPin) }.getOrNull()
+            require(expectedDigest != null && expectedDigest.size == 32) { "Hub 证书指纹格式无效（需 32 字节 Base64URL SPKI 指纹）" }
+            val pinningTrustManager = object : X509TrustManager {
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    val leaf = chain?.firstOrNull() ?: throw CertificateException("hub_certificate_missing")
+                    val actualDigest = ProtocolCrypto.sha256(leaf.publicKey.encoded)
+                    if (!ProtocolCrypto.constantTimeEquals(actualDigest, expectedDigest)) {
+                        throw CertificateException("hub_tls_spki_pin_mismatch")
+                    }
+                }
+            }
+            val sslFactory = SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf(pinningTrustManager), SecureRandom())
+            }.socketFactory
+            return base.newBuilder()
+                .sslSocketFactory(sslFactory, pinningTrustManager)
+                .hostnameVerifier { _, _ -> true }
+                .build()
+        }
+    }
+
     private val backoff = longArrayOf(2, 5, 15, 30, 60, 300)
-    private val client = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS).connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS).writeTimeout(30, TimeUnit.SECONDS).build()
-    private var config: HubConfig? = null
+    private val baseClient = OkHttpClient.Builder()
+        .pingInterval(20, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+    private val wsBaseClient = OkHttpClient.Builder()
+        .pingInterval(20, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile private var activePin: String = ""
+    @Volatile private var httpClient: OkHttpClient = baseClient
+    @Volatile private var wsClient: OkHttpClient = wsBaseClient
+    @Volatile private var config: HubConfig? = null
     private var socket: WebSocket? = null
     private var reconnect: Job? = null
     private var attempt = 0
     @Volatile private var stopped = true
+    private val connectedMutable = MutableStateFlow(false)
+    val connected: StateFlow<Boolean> = connectedMutable.asStateFlow()
 
-    fun connect(config: HubConfig) {
-        require(config.baseUrl.startsWith("https://")) { "hub_requires_https" }
-        require(ProtocolValidation.uuidV4(config.deviceId) && ProtocolValidation.uuidV4or7(config.spaceId) && config.keyEpoch in 1..Int.MAX_VALUE)
-        val changed = this.config != config
-        this.config = config
+    fun currentHttpClient(): OkHttpClient = httpClient
+    fun currentConfig(): HubConfig? = config
+
+    fun connect(newConfig: HubConfig) {
+        require(newConfig.baseUrl.startsWith("https://")) { "hub_requires_https" }
+        require(ProtocolValidation.canonicalUuid(newConfig.deviceId) && ProtocolValidation.canonicalUuid(newConfig.spaceId) && newConfig.keyEpoch >= 1)
+        val normalizedPin = newConfig.tlsSpkiPin?.trim().orEmpty()
+        if (normalizedPin != activePin) {
+            httpClient = pinnedHttpClient(baseClient, normalizedPin.ifEmpty { null })
+            wsClient = pinnedHttpClient(wsBaseClient, normalizedPin.ifEmpty { null })
+            activePin = normalizedPin
+        }
+        val normalizedCfg = newConfig.copy(tlsSpkiPin = normalizedPin.ifEmpty { null })
+        val changed = config != normalizedCfg
+        config = normalizedCfg
         stopped = false
         if (changed) socket?.cancel()
-        open()
+        openWs()
     }
 
     fun networkChanged() {
         attempt = 0
-        if (!stopped) { socket?.cancel(); scheduleReconnect(immediate = true) }
-    }
-
-    fun requestResume() {
-        if (!stopped) { socket?.cancel(); scheduleReconnect(immediate = true) }
+        if (!stopped) {
+            socket?.cancel()
+            scheduleReconnect(immediate = true)
+        }
     }
 
     fun stop() {
         stopped = true
+        connectedMutable.value = false
         reconnect?.cancel(); reconnect = null
         socket?.close(1000, "stop"); socket = null
     }
 
-    suspend fun submit(record: EventRecord): List<EventAck> = withContext(Dispatchers.IO) {
-        val cfg = requireConfig()
-        val body = "{\"protocol_version\":2,\"events\":[${ProtocolJson.codec.encodeToString(record)}]}".toByteArray()
-        require(body.size <= 8 * 1024 * 1024)
-        execute(cfg, "/v2/events", "POST", body).use { response ->
-            if (!response.isSuccessful) throw ProtocolFailure("hub_${response.code}")
-            val result = ProtocolJson.codec.decodeFromString<EventSubmitResponse>(response.body?.string().orEmpty())
-            require(result.protocolVersion == 2 && result.acks.size + result.rejected.size == 1)
-            result.acks.forEach { it.requireMatches(record, "hub_ingest") }
-            require(result.rejected.all { it.matches(record) })
-            result.rejected.singleOrNull()?.let { throw ProtocolFailure(it.code) }
-            result.acks
+    suspend fun health(overrideBaseUrl: String? = null, overridePin: String? = null): HubHealthResponse = withContext(Dispatchers.IO) {
+        val url = (overrideBaseUrl ?: requireConfig().baseUrl).trimEnd('/') + "/v3/health"
+        val cli = if (overrideBaseUrl != null) pinnedHttpClient(baseClient, overridePin) else httpClient
+        val req = Request.Builder().url(url).header("X-PurePaste-Protocol", "3").get().build()
+        cli.newCall(req).execute().use { resp ->
+            if (resp.code == 426) throw ProtocolFailure("unsupported_protocol_version")
+            if (!resp.isSuccessful) throw ProtocolFailure("hub_health_${resp.code}")
+            val parsed = ProtocolJson.codec.decodeFromString<HubHealthResponse>(resp.body?.string().orEmpty())
+            require(parsed.protocolVersion == 3) { "unsupported_protocol_version" }
+            parsed
         }
     }
 
-    suspend fun applyAck(ack: EventAck) = withContext(Dispatchers.IO) {
-        ack.validate()
+    suspend fun sync(request: HubSyncRequest): HubSyncResponse = withContext(Dispatchers.IO) {
         val cfg = requireConfig()
-        val body = "{\"protocol_version\":2,\"acks\":[${ProtocolJson.codec.encodeToString(ack)}]}".toByteArray()
-        execute(cfg, "/v2/events/apply-acks", "POST", body).use { response ->
-            if (!response.isSuccessful) throw ProtocolFailure("hub_${response.code}")
-            val accepted = ProtocolJson.codec.decodeFromString<ApplyAckResponse>(response.body?.string().orEmpty())
-            require(accepted.protocolVersion == 2 && accepted.accepted.size == 1)
-            val returned = accepted.accepted.single()
-            returned.validate()
-            require(
-                returned.eventId == ack.eventId && returned.senderDeviceId == ack.senderDeviceId &&
-                    returned.senderSeq == ack.senderSeq && returned.syncKey == ack.syncKey &&
-                    returned.sourceRevision == ack.sourceRevision && returned.route == "hub_apply" &&
-                    returned.peerDeviceId == cfg.deviceId && returned.hubSeq == ack.hubSeq &&
-                    returned.status in setOf("committed", "already_committed")
-            ) { "ack_identity_mismatch" }
+        val body = ProtocolJson.codec.encodeToString(request).toByteArray(Charsets.UTF_8)
+        execute(cfg, "/v3/sync", "POST", body).use { resp ->
+            if (resp.code == 426) throw ProtocolFailure("unsupported_protocol_version")
+            val text = resp.body?.string().orEmpty()
+            val headerCode = resp.header("X-PurePaste-Error").orEmpty()
+            if (resp.code == 403 && (headerCode == "device_revoked" || text.contains("\"device_revoked\""))) {
+                throw ProtocolFailure("device_revoked")
+            }
+            if (resp.code == 409 && (headerCode == "key_epoch_mismatch" || text.contains("\"key_epoch_mismatch\""))) {
+                throw ProtocolFailure("key_epoch_mismatch")
+            }
+            if (resp.code == 401) throw ProtocolFailure(headerCode.ifBlank { "invalid_hub_token" })
+            if (!resp.isSuccessful) throw ProtocolFailure("hub_sync_${resp.code}")
+            val parsed = ProtocolJson.codec.decodeFromString<HubSyncResponse>(text)
+            require(parsed.protocolVersion == 3) { "unsupported_protocol_version" }
+            parsed
         }
     }
 
-    suspend fun backfill(after: Long, limit: Int = 100): HubBackfill = withContext(Dispatchers.IO) {
-        require(limit in 1..100)
-        execute(requireConfig(), "/v2/events?after=$after&limit=$limit", "GET").use { response ->
-            if (!response.isSuccessful) throw ProtocolFailure("hub_${response.code}")
-            ProtocolJson.codec.decodeFromString<HubBackfill>(response.body?.string().orEmpty()).also {
-                require(it.protocolVersion == 2 && it.latestSeq >= 0 && it.minAvailableSeq in 0..it.latestSeq && it.nextSeq >= after)
-                require(it.trimmed == (after < it.minAvailableSeq) && it.events.size <= limit)
-                var previous = maxOf(after, it.minAvailableSeq)
-                it.events.forEach { event -> require(event.hubSeq > previous && event.hubSeq <= it.latestSeq); previous = event.hubSeq }
-                val expectedNext = it.events.lastOrNull()?.hubSeq ?: after
-                require(it.nextSeq == expectedNext)
-                if (it.hasMore) require(it.events.isNotEmpty() && it.nextSeq < it.latestSeq)
+    suspend fun checkBlobs(blobIds: List<String>): Pair<Set<String>, Set<String>> = withContext(Dispatchers.IO) {
+        if (blobIds.isEmpty()) return@withContext emptySet<String>() to emptySet()
+        val cfg = requireConfig()
+        val body = JSONObject().put("protocol_version", 3).put("blob_ids", JSONArray(blobIds)).toString().toByteArray(Charsets.UTF_8)
+        execute(cfg, "/v3/blobs/check", "POST", body).use { resp ->
+            if (!resp.isSuccessful) throw ProtocolFailure("hub_blob_check_${resp.code}")
+            val obj = JSONObject(resp.body?.string().orEmpty())
+            val present = obj.optJSONArray("available_blob_ids")?.let { arr -> (0 until arr.length()).map { arr.getString(it) }.toSet() } ?: emptySet()
+            val missing = blobIds.toSet() - present
+            present to missing
+        }
+    }
+
+    suspend fun headBlob(blobId: String): Pair<Boolean, Set<Int>> = withContext(Dispatchers.IO) {
+        val cfg = requireConfig()
+        execute(cfg, "/v3/blobs/$blobId", "HEAD").use { resp ->
+            when (resp.code) {
+                200 -> true to emptySet()
+                206 -> false to RangeCodec.decode(resp.header("X-Uploaded-Ranges"))
+                404 -> false to emptySet()
+                else -> throw ProtocolFailure("hub_blob_head_${resp.code}")
             }
         }
     }
 
-    suspend fun management(path: String, method: String, jsonBody: ByteArray? = null): Response = withContext(Dispatchers.IO) {
-        execute(requireConfig(), path, method, jsonBody)
+    suspend fun putBlobChunk(
+        blobId: String,
+        index: Int,
+        chunkCount: Int,
+        bytes: ByteArray,
+        sha256: String,
+        onCallCreated: ((okhttp3.Call) -> Unit)? = null,
+        onBytesWritten: ((Int) -> Unit)? = null,
+    ) = withContext(Dispatchers.IO) {
+        val cfg = requireConfig()
+        val mediaType = "application/octet-stream".toMediaType()
+        val body: RequestBody = if (onBytesWritten == null) {
+            bytes.toRequestBody(mediaType)
+        } else {
+            object : RequestBody() {
+                override fun contentType(): MediaType = mediaType
+                override fun contentLength(): Long = bytes.size.toLong()
+                override fun writeTo(sink: BufferedSink) {
+                    var offset = 0
+                    val step = 65536
+                    while (offset < bytes.size) {
+                        val len = minOf(step, bytes.size - offset)
+                        sink.write(bytes, offset, len)
+                        offset += len
+                        onBytesWritten(len)
+                    }
+                }
+            }
+        }
+        val req = authorizedRequest(cfg, cfg.baseUrl.trimEnd('/') + "/v3/blobs/$blobId/chunks/$index")
+            .header("X-Chunk-Sha256", sha256)
+            .header("X-Chunk-Length", bytes.size.toString())
+            .header("X-Chunk-Count", chunkCount.toString())
+            .put(body)
+            .build()
+        val call = httpClient.newCall(req)
+        onCallCreated?.invoke(call)
+        call.execute().use { resp ->
+            if (resp.code == 409) {
+                val text = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                if (resp.header("X-PurePaste-Error") == "blob_frozen" || text.contains("\"blob_frozen\"")) {
+                    // 并发上传已被其他设备冻结：幂等成功
+                    return@use
+                }
+            }
+            if (!resp.isSuccessful) throw ProtocolFailure("hub_blob_put_${resp.code}")
+        }
     }
 
-    private fun open() {
+    suspend fun getBlobChunk(
+        blobId: String,
+        index: Int,
+        onCallCreated: ((okhttp3.Call) -> Unit)? = null,
+        onBytesRead: ((Int) -> Unit)? = null,
+    ): DownloadedBlobChunk = withContext(Dispatchers.IO) {
+        val cfg = requireConfig()
+        val req = authorizedRequest(cfg, cfg.baseUrl.trimEnd('/') + "/v3/blobs/$blobId/chunks/$index").get().build()
+        val call = httpClient.newCall(req)
+        onCallCreated?.invoke(call)
+        call.execute().use { resp ->
+            if (resp.code == 404) throw ProtocolFailure("blob_not_found")
+            if (!resp.isSuccessful) throw ProtocolFailure("hub_blob_get_${resp.code}")
+            val declaredLenHeader = resp.header("X-Chunk-Length")?.toIntOrNull()
+            val bodyStream = resp.body?.byteStream() ?: throw ProtocolFailure("empty_chunk")
+            val bytes = BlobTransferEngine.readStreamWithProgress(bodyStream, declaredLenHeader ?: -1, onBytesRead)
+            val declaredLen = declaredLenHeader ?: bytes.size
+            val declaredSha = resp.header("X-Chunk-Sha256").orEmpty().lowercase()
+            DownloadedBlobChunk(bytes, declaredLen, declaredSha)
+        }
+    }
+
+    suspend fun completeBlob(blobId: String, chunks: List<BlobChunkManifest>, ciphertextBytes: Long): Long = withContext(Dispatchers.IO) {
+        val cfg = requireConfig()
+        val list = JSONArray()
+        chunks.forEach { list.put(JSONObject().put("index", it.index).put("length", it.length).put("sha256", it.sha256)) }
+        val body = JSONObject()
+            .put("protocol_version", 3)
+            .put("space_id", cfg.spaceId)
+            .put("key_epoch", cfg.keyEpoch)
+            .put("chunk_count", chunks.size)
+            .put("ciphertext_total_bytes", ciphertextBytes)
+            .put("chunks", list)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        execute(cfg, "/v3/blobs/$blobId/complete", "POST", body).use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ProtocolFailure("hub_blob_complete_${resp.code}")
+            runCatching { JSONObject(text).optLong("latest_seq", 0L) }.getOrDefault(0L)
+        }
+    }
+
+    suspend fun cutoverEpoch(fromEpoch: Long, toEpoch: Long, rotationId: String) = withContext(Dispatchers.IO) {
+        val cfg = requireConfig()
+        val body = JSONObject()
+            .put("protocol_version", 3)
+            .put("space_id", cfg.spaceId)
+            .put("from_key_epoch", fromEpoch)
+            .put("to_key_epoch", toEpoch)
+            .put("rotation_id", rotationId.lowercase())
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        execute(cfg, "/v3/space/cutover", "POST", body).use { resp ->
+            val text = resp.body?.string().orEmpty()
+            val headerCode = resp.header("X-PurePaste-Error").orEmpty()
+            if (resp.code == 403 && (headerCode == "device_revoked" || text.contains("\"device_revoked\""))) {
+                throw ProtocolFailure("device_revoked")
+            }
+            if (!resp.isSuccessful) throw ProtocolFailure(headerCode.ifBlank { "hub_cutover_${resp.code}" })
+        }
+    }
+
+    suspend fun resetSpace(confirmSpaceId: String): HubSpaceResetResult = withContext(Dispatchers.IO) {
+        val cfg = requireConfig()
+        val body = JSONObject()
+            .put("protocol_version", 3)
+            .put("confirm_space_id", confirmSpaceId)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        execute(cfg, "/v3/space/reset", "POST", body).use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (resp.code == 403 && text.contains("device_revoked")) throw ProtocolFailure("device_revoked")
+            if (!resp.isSuccessful) throw ProtocolFailure("hub_space_reset_${resp.code}")
+            val obj = JSONObject(text)
+            HubSpaceResetResult(
+                spaceResetGeneration = obj.optLong("space_reset_generation", 1L),
+                latestSeq = obj.optLong("latest_seq", 0L),
+                prunedThroughSeq = obj.optLong("pruned_through_seq", 0L),
+            )
+        }
+    }
+
+    suspend fun management(path: String, method: String, jsonBody: ByteArray? = null, overrideConfig: HubConfig? = null): Response =
+        withContext(Dispatchers.IO) {
+            val cfg = overrideConfig ?: requireConfig()
+            val cli = if (overrideConfig != null) pinnedHttpClient(baseClient, overrideConfig.tlsSpkiPin) else httpClient
+            val reqBody = jsonBody?.toRequestBody("application/json".toMediaType())
+            cli.newCall(authorizedRequest(cfg, cfg.baseUrl.trimEnd('/') + path).method(method, reqBody).build()).execute()
+        }
+
+    private fun openWs() {
         if (stopped) return
         val cfg = config ?: return
         reconnect?.cancel()
-        val request = authorizedRequest(cfg, cfg.baseUrl.trimEnd('/').replaceFirst("https://", "wss://") + "/v2/ws").get().build()
+        val wsUrl = cfg.baseUrl.trimEnd('/').replaceFirst("https://", "wss://") + "/v3/ws"
+        val req = authorizedRequest(cfg, wsUrl).get().build()
         var receivedHello = false
-        socket = client.newWebSocket(request, object : WebSocketListener() {
+        socket = wsClient.newWebSocket(req, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (text.toByteArray().size > MAX_WS_MESSAGE_BYTES) { webSocket.close(1009, "message_too_large"); return }
-                val root = runCatching { ProtocolJson.codec.parseToJsonElement(text).jsonObject }.getOrNull() ?: run { webSocket.close(1002, "invalid_json"); return }
-                if (root["protocol_version"]?.jsonPrimitive?.intOrNull != 2) { webSocket.close(1002, "unsupported_protocol_version"); return }
+                if (webSocket !== socket) return
+                if (text.toByteArray().size > MAX_WS_MESSAGE_BYTES) {
+                    webSocket.close(1009, "message_too_large")
+                    return
+                }
+                val root = runCatching { ProtocolJson.codec.parseToJsonElement(text).jsonObject }.getOrNull() ?: run {
+                    webSocket.close(1002, "invalid_json")
+                    return
+                }
+                if (root["protocol_version"]?.jsonPrimitive?.intOrNull != 3) {
+                    webSocket.close(1002, "unsupported_protocol_version")
+                    return
+                }
                 val type = root["type"]?.jsonPrimitive?.content ?: return
                 if (!receivedHello) {
-                    if (type != "hello") { webSocket.close(1002, "hello_required"); return }
+                    if (type != "hello") {
+                        webSocket.close(1002, "hello_required")
+                        return
+                    }
                     receivedHello = true
                     attempt = 0
-                    if (root["crypto_profile"]?.jsonPrimitive?.intOrNull != 1) { webSocket.close(1002, "unsupported_crypto_profile"); return }
-                    val latest = root["latest_seq"]?.jsonPrimitive?.longOrNull ?: 0
-                    val minimum = root["min_available_seq"]?.jsonPrimitive?.longOrNull ?: 0
-                    if (latest < 0 || minimum !in 0..latest) { webSocket.close(1002, "invalid_boundary"); return }
-                    val serverTime = root["server_time"]?.jsonPrimitive?.content ?: run { webSocket.close(1002, "invalid_server_time"); return }
-                    if (runCatching { com.purepaste.app.crypto.ProtocolTime.requireValid(serverTime) }.isFailure) { webSocket.close(1002, "invalid_server_time"); return }
-                    onBoundary(latest, minimum)
+                    connectedMutable.value = true
+                    onHello(
+                        HubHelloInfo(
+                            latestSeq = root["latest_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+                            prunedThroughSeq = root["pruned_through_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+                            spaceResetGeneration = root["space_reset_generation"]?.jsonPrimitive?.longOrNull ?: 0L,
+                        ),
+                    )
                     return
                 }
                 when (type) {
-                    "event" -> {
-                        val sequence = root["hub_seq"]?.jsonPrimitive?.longOrNull
-                            ?: run { webSocket.close(1002, "invalid_hub_seq"); return }
-                        if (sequence < 1) { webSocket.close(1002, "invalid_hub_seq"); return }
-                        val record = root["record"]?.let { value ->
-                            runCatching { ProtocolJson.codec.decodeFromJsonElement<EventRecord>(value) }.getOrNull()
-                        } ?: run { webSocket.close(1002, "invalid_event_record"); return }
-                        if (runCatching { record.validateOuter() }.isFailure) { webSocket.close(1002, "invalid_event_record"); return }
-                        onEvent(record, sequence)
+                    "hub_changed" -> {
+                        val cursorFrom = root["cursor_from_seq"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val latest = root["latest_seq"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val pruned = root["pruned_through_seq"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val latestRemovedAtMs = root["latest_removed_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val inlineItems = root["items"]?.jsonArray?.mapNotNull { el ->
+                            runCatching { ProtocolJson.codec.decodeFromJsonElement<HubSyncPulledItem>(el) }.getOrNull()
+                        } ?: emptyList()
+                        onHubChanged(HubWsChange(cursorFrom, latest, pruned, inlineItems, latestRemovedAtMs))
                     }
-                    "ack" -> {
-                        val ack = root["ack"]?.let { value ->
-                            runCatching { ProtocolJson.codec.decodeFromJsonElement<EventAck>(value) }.getOrNull()
-                        } ?: run { webSocket.close(1002, "invalid_ack"); return }
-                        if (runCatching { ack.validate() }.isFailure) { webSocket.close(1002, "invalid_ack"); return }
-                        onAck(ack)
+                    "space_reset" -> {
+                        val gen = root["space_reset_generation"]?.jsonPrimitive?.longOrNull ?: 1L
+                        val latest = root["latest_seq"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val pruned = root["pruned_through_seq"]?.jsonPrimitive?.longOrNull ?: 0L
+                        onSpaceReset(HubSpaceResetResult(gen, latest, pruned))
                     }
-                    "resume_required" -> onResumeRequired()
-                    "records_cleared" -> {
-                        val latest = root["latest_seq"]?.jsonPrimitive?.longOrNull ?: return
-                        val minimum = root["min_available_seq"]?.jsonPrimitive?.longOrNull ?: return
-                        if (latest < 0 || minimum !in 0..latest) { webSocket.close(1002, "invalid_boundary"); return }
-                        onRecordsCleared(latest, minimum)
+                    "epoch_cutover" -> {
+                        val toEpoch = root["key_epoch"]?.jsonPrimitive?.longOrNull
+                            ?: root["to_key_epoch"]?.jsonPrimitive?.longOrNull ?: return
+                        onEpochCutover(toEpoch)
                     }
                 }
             }
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = scheduleReconnect()
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { if (!stopped) scheduleReconnect() }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (webSocket !== socket) return
+                connectedMutable.value = false
+                val headerCode = response?.header("X-PurePaste-Error").orEmpty()
+                val body = runCatching { response?.body?.string().orEmpty() }.getOrDefault("")
+                if (response?.code == 403 && (headerCode == "device_revoked" || body.contains("\"device_revoked\""))) {
+                    stopped = true
+                    onDeviceRevoked()
+                    return
+                }
+                if (response?.code == 409 && (headerCode == "key_epoch_mismatch" || body.contains("\"key_epoch_mismatch\""))) {
+                    stopped = true
+                    onEpochCutover(0L)
+                    return
+                }
+                if (response?.code == 401) {
+                    // 凭证错误不自动退群，也不做无意义高频重连，等待用户更新配置
+                    stopped = true
+                    return
+                }
+                scheduleReconnect()
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (webSocket !== socket) return
+                connectedMutable.value = false
+                if (reason == "epoch_cutover") {
+                    stopped = true
+                    return
+                }
+                if (!stopped) scheduleReconnect()
+            }
         })
     }
 
-    @Synchronized private fun scheduleReconnect(immediate: Boolean = false) {
+    @Synchronized
+    private fun scheduleReconnect(immediate: Boolean = false) {
         if (stopped || reconnect?.isActive == true) return
-        val seconds = if (immediate) 0 else backoff[minOf(attempt++, backoff.lastIndex)]
-        reconnect = scope.launch { delay(seconds * 1000); open() }
+        val seconds = if (immediate) 0L else backoff[minOf(attempt++, backoff.lastIndex)]
+        reconnect = scope.launch { delay(seconds * 1000L); openWs() }
     }
 
     private fun execute(cfg: HubConfig, path: String, method: String, body: ByteArray? = null): Response {
-        require(path.startsWith("/v2/"))
+        require(path.startsWith("/v3/"))
         val requestBody = body?.toRequestBody("application/json".toMediaType())
-        return client.newCall(authorizedRequest(cfg, cfg.baseUrl.trimEnd('/') + path).method(method, requestBody).build()).execute()
+        return httpClient.newCall(authorizedRequest(cfg, cfg.baseUrl.trimEnd('/') + path).method(method, requestBody).build()).execute()
     }
 
     private fun authorizedRequest(cfg: HubConfig, url: String): Request.Builder = Request.Builder().url(url)
-        .header("X-PurePaste-Protocol", "2").header("X-Device-Id", cfg.deviceId)
-        .header("X-Space-Id", cfg.spaceId).header("X-Key-Epoch", cfg.keyEpoch.toString())
+        .header("X-PurePaste-Protocol", "3")
+        .header("X-Device-Id", cfg.deviceId)
+        .header("X-Space-Id", cfg.spaceId)
+        .header("X-Key-Epoch", cfg.keyEpoch.toString())
         .header("Authorization", "Bearer ${cfg.token}")
 
     private fun requireConfig(): HubConfig = config ?: throw IllegalStateException("hub_not_configured")
 }
-
-@Serializable
-data class HubEvent(@kotlinx.serialization.SerialName("hub_seq") val hubSeq: Long, val record: EventRecord)
-
-@Serializable
-data class HubBackfill(
-    @kotlinx.serialization.SerialName("protocol_version") val protocolVersion: Int,
-    val events: List<HubEvent>,
-    @kotlinx.serialization.SerialName("next_seq") val nextSeq: Long,
-    @kotlinx.serialization.SerialName("has_more") val hasMore: Boolean,
-    @kotlinx.serialization.SerialName("latest_seq") val latestSeq: Long,
-    @kotlinx.serialization.SerialName("min_available_seq") val minAvailableSeq: Long,
-    val trimmed: Boolean,
-)
-
-@Serializable
-private data class ApplyAckResponse(
-    @kotlinx.serialization.SerialName("protocol_version") val protocolVersion: Int,
-    val accepted: List<EventAck>,
-)

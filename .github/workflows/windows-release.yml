@@ -5,11 +5,13 @@ on:
     branches: [master]
     paths:
       - "windows/**"
+      - "spec/schema.sql"
       - ".github/workflows/windows-release.yml"
       - "scripts/ci/publish_client_release.py"
   pull_request:
     paths:
       - "windows/**"
+      - "spec/schema.sql"
       - ".github/workflows/windows-release.yml"
       - "scripts/ci/publish_client_release.py"
   workflow_dispatch:
@@ -64,7 +66,7 @@ jobs:
           [IO.File]::WriteAllText("$target.sha256", "$sha256  $fileName`n", [Text.UTF8Encoding]::new($false))
           $downloadUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/v$version/$fileName"
           $manifest = [ordered]@{
-            protocol_version = 2
+            protocol_version = 3
             windows = [ordered]@{
               version = $version
               download_url = $downloadUrl

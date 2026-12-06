@@ -7,9 +7,10 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/purepaste-hub ./cmd/hub
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata
+RUN adduser -D -H -u 10001 purepaste && mkdir -p /data && chown purepaste:purepaste /data
 WORKDIR /app
 COPY --from=builder /out/purepaste-hub /usr/local/bin/purepaste-hub
+USER purepaste
 VOLUME ["/data"]
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/purepaste-hub"]

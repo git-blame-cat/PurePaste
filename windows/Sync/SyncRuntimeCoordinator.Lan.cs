@@ -1,0 +1,359 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using PurePaste.Crypto;
+using PurePaste.Storage;
+
+namespace PurePaste.Sync;
+
+/// <summary>Protocol Suite v3 局域网纯 HTTP/1.1 Keep-Alive mTLS 同步循环与 mDNS 发现集成。</summary>
+public sealed partial class SyncRuntimeCoordinator
+{
+    private async Task LanLoopAsync(long generation, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && Generation == generation)
+        {
+            try
+            {
+                if (_lanServer is not null)
+                {
+                    if (_peerDirectory.PruneExpiredInboundRoutes())
+                        _onDataChanged?.Invoke();
+                    await _store.SealPendingItemsAsync(64, ct);
+                    // 对轮换期间离线的 LAN 对端自动补发密钥轮换包
+                    await _rotation.RetryPendingLanDistributionsAsync(_store, _peerDirectory, _certificate, _lanServer.Port, ct);
+
+                    var peers = await _store.GetPeerRoutesAsync(ct);
+                    // 并发同步所有局域网对端，未验证的 DB 历史冷路由施加 4s 短超时防止离线节点拖慢全局
+                    using var peerSem = new SemaphoreSlim(4, 4);
+                    var peerTasks = peers.Select(async peer =>
+                    {
+                        if (ct.IsCancellationRequested || Generation != generation) return;
+                        PeerRoute effectiveRoute;
+                        bool isColdRoute;
+                        if (_peerDirectory.TryGetVerifiedRoute(peer.DeviceId, out var live))
+                        {
+                            effectiveRoute = peer with { Host = live.Host, Port = live.Port };
+                            isColdRoute = false;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(peer.Host) && peer.Port > 0)
+                        {
+                            effectiveRoute = peer;
+                            isColdRoute = true;
+                        }
+                        else
+                        {
+                            return;
+                        }
+
+                        await peerSem.WaitAsync(ct);
+                        try
+                        {
+                            using var peerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            if (isColdRoute) peerCts.CancelAfter(TimeSpan.FromSeconds(4));
+                            await SyncPeerOnceAsync(effectiveRoute, peerCts.Token);
+                            _peerDirectory.RecordOutboundSuccess(effectiveRoute.DeviceId, effectiveRoute.Host, effectiveRoute.Port);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                        catch
+                        {
+                            _peerDirectory.MarkOffline(effectiveRoute.DeviceId);
+                            if (_peerClients.TryRemove(effectiveRoute.DeviceId, out var stale)) stale.Dispose();
+                        }
+                        finally
+                        {
+                            peerSem.Release();
+                        }
+                    }).ToArray();
+                    await Task.WhenAll(peerTasks);
+
+                    // 拉取需要下载且在线 LAN 对端可用的 Blob
+                    var pullNeeded = await _store.ItemsNeedingBlobPullAsync(16, ct);
+                    foreach (var si in pullNeeded)
+                    {
+                        if (ct.IsCancellationRequested || Generation != generation) break;
+                        try { await DownloadItemBlobsAsync(si.SyncKey, forceManual: false, ct); }
+                        catch { }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch { }
+
+            await WaitSignalOrDelayAsync(_lanWake, TimeSpan.FromSeconds(15), ct);
+        }
+    }
+
+    private async Task SyncPeerOnceAsync(PeerRoute peer, CancellationToken ct)
+    {
+        var state = await _database.GetSyncStateAsync(ct);
+        var keys = await _store.CurrentKeysAsync(ct);
+        if (keys is null || _lanServer is null || string.IsNullOrWhiteSpace(state.SpaceId)) return;
+
+        var targetId = "peer:" + peer.DeviceId;
+        var cursorRow = await _store.GetCursorAsync(targetId, ct);
+        var cursor = new SyncWindowCursor(cursorRow?.SyncedSeq ?? 0, cursorRow?.WindowHigh ?? 0, cursorRow?.CatchupBefore);
+        var removedWires = (await _store.ListRemovedPeersAsync(ct))
+            .Select(r => new HubRemovedPeerWire(r.DeviceId, r.TlsSpkiSha256, r.RemovedAtMs, r.RestoredAtMs)).ToArray();
+        var completedKeys = await _store.PendingCompleteAckSyncKeysAsync(targetId, ct);
+        var outAcks = new List<LanSyncAckItem>(completedKeys.Count);
+        foreach (var ck in completedKeys)
+        {
+            var si = await _store.GetSyncItemAsync(ck, ct);
+            var ik = si?.ItemKey ?? SyncCrypto.ItemKey(ck, keys.ItemKeySecret);
+            outAcks.Add(new LanSyncAckItem(ik, "complete"));
+        }
+
+        var client = GetOrCreatePeerClient(peer);
+        var autoDlLimit = AutoDownloadLimitBytes();
+        for (var pageIdx = 0; pageIdx < 20 && !ct.IsCancellationRequested; pageIdx++)
+        {
+            var pushRows = await _store.ItemsToPushAsync(targetId, state.KeyEpoch, _settings.SyncSensitive, 50, ct);
+            var (pushWires, sidecarMeta, sidecarBytes) = await _lanServer.BuildLanPushWireBatchAsync(
+                pushRows, state.SpaceId, state.KeyEpoch, keys, ct);
+
+            var reqObj = new LanSyncRequest(
+                3, 1, state.SpaceId, (int)state.KeyEpoch,
+                _identity.DeviceId, _identity.DeviceName, "windows", _lanServer.Port,
+                pushWires, sidecarMeta,
+                new SyncPullWindow(cursor.SyncedSeq, cursor.CatchupBefore, 50),
+                pageIdx == 0 ? outAcks : [],
+                pageIdx == 0 ? removedWires : []);
+            var reqJson = JsonSerializer.SerializeToUtf8Bytes(reqObj, ProtocolV3Constants.JsonOptions);
+
+            const string path = "/lan/v3/sync";
+            using var msg = new HttpRequestMessage(HttpMethod.Post, path);
+            if (sidecarBytes.Count > 0)
+            {
+                msg.Content = new ByteArrayContent(SyncBundleCodec.Encode(reqJson, sidecarBytes));
+                msg.Content.Headers.ContentType = new MediaTypeHeaderValue(ProtocolV3Constants.SyncBundleContentType);
+            }
+            else
+            {
+                msg.Content = new ByteArrayContent(reqJson);
+                msg.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            }
+            AddLanHeaders(msg, "POST", path, state.SpaceId, state.KeyEpoch, keys.LanAuthKey);
+
+            using var resp = await client.SendAsync(msg, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (resp.StatusCode == HttpStatusCode.UpgradeRequired)
+                throw new InvalidDataException("unsupported_protocol_version");
+            if (resp.StatusCode == HttpStatusCode.Forbidden)
+            {
+                var errText = string.Empty;
+                try { errText = await resp.Content.ReadAsStringAsync(ct); } catch { }
+                if (errText.Contains("device_revoked", StringComparison.OrdinalIgnoreCase))
+                {
+                    TriggerLeaveAfterRemoval(state.SpaceId);
+                    return;
+                }
+                _peerDirectory.MarkOffline(peer.DeviceId);
+                return;
+            }
+            if (resp.StatusCode == HttpStatusCode.Conflict)
+            {
+                // 对端已切至新代次并正在异步补发 /lan/v3/key-rotate，保持路由在线等待推送
+                return;
+            }
+            resp.EnsureSuccessStatusCode();
+
+            var rawResp = await resp.Content.ReadAsByteArrayAsync(ct);
+            var respCt = resp.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
+            LanSyncResponse parsed;
+            List<byte[]> respSidecars;
+            if (respCt == ProtocolV3Constants.SyncBundleContentType)
+            {
+                var jsonPrefix = SyncBundleCodec.ExtractJsonPrefix(rawResp);
+                parsed = JsonSerializer.Deserialize<LanSyncResponse>(jsonPrefix, ProtocolV3Constants.JsonOptions)
+                    ?? throw new InvalidDataException("invalid_lan_sync_response");
+                (_, respSidecars) = SyncBundleCodec.Decode(rawResp, parsed.InlineBlobs.Select(s => s.CiphertextBytes).ToArray());
+            }
+            else
+            {
+                parsed = JsonSerializer.Deserialize<LanSyncResponse>(rawResp, ProtocolV3Constants.JsonOptions)
+                    ?? throw new InvalidDataException("invalid_lan_sync_response");
+                respSidecars = [];
+            }
+
+            if (parsed.ProtocolVersion != 3) throw new InvalidDataException("unsupported_protocol_version");
+            var now = Rfc3339Milliseconds.Now();
+            var anyChanged = false;
+
+            if (pageIdx == 0 && completedKeys.Count > 0)
+            {
+                foreach (var ck in completedKeys)
+                {
+                    var oldT = await _store.GetTargetAsync(ck, targetId, ct);
+                    if (oldT is not null && oldT.PendingCompleteAck)
+                        await _store.UpsertTargetAsync(oldT with { PendingCompleteAck = false, UpdatedAt = now }, ct);
+                }
+            }
+
+            var pushedByItemKey = pushRows.ToDictionary(x => x.ItemKey ?? SyncCrypto.ItemKey(x.SyncKey, keys.ItemKeySecret), StringComparer.Ordinal);
+            foreach (var ack in parsed.Acks)
+            {
+                var si = pushedByItemKey.TryGetValue(ack.ItemKey, out var found)
+                    ? found
+                    : await _store.GetSyncItemByItemKeyAsync(ack.ItemKey, ct);
+                if (si is null) continue;
+                var oldT = await _store.GetTargetAsync(si.SyncKey, targetId, ct);
+                await _store.UpsertTargetAsync(new SyncItemTargetRecord(
+                    si.SyncKey, targetId, ack.ConfirmedContent, Math.Max(oldT?.PushedLocalSeq ?? 0, si.LocalSeq),
+                    oldT?.RemoteSeq ?? 0, false, null, 0, null, now), ct);
+                anyChanged = true;
+            }
+
+            foreach (var pull in parsed.PullItems)
+            {
+                try
+                {
+                    var env = SyncCrypto.FromBase64Url(pull.Envelope);
+                    var available = new HashSet<string>(pull.AvailableBlobIds ?? [], StringComparer.Ordinal);
+                    var outcome = await _store.MergeRemoteEnvelopeAsync(
+                        pull.EntityKind, pull.ItemKey, pull.Deleted, pull.Protected, env, targetId, pull.Seq, null, available, autoDlLimit, ct);
+                    if (outcome is not null)
+                    {
+                        await OnRemoteMergedAsync(outcome);
+                        anyChanged = true;
+                    }
+                }
+                catch { }
+            }
+
+            var readySidecarKeys = new HashSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < Math.Min(parsed.InlineBlobs.Count, respSidecars.Count); i++)
+            {
+                var meta = parsed.InlineBlobs[i];
+                var cipher = respSidecars[i];
+                try
+                {
+                    if (SyncCrypto.Sha256Hex(cipher) != meta.ChunkSha256.ToLowerInvariant()) continue;
+                    foreach (var blob in await _store.BlobsByBlobIdAsync(meta.BlobId, ct))
+                    {
+                        await _blobs.IngestSidecarBlobAsync(blob, cipher, state.SpaceId, state.KeyEpoch, keys, ct);
+                        // 仅主内容 Blob（optional == false）触发就绪与自动写回，隔离 source_icon
+                        if (!blob.Optional) readySidecarKeys.Add(blob.SyncKey);
+                    }
+                }
+                catch { }
+            }
+            foreach (var sk in readySidecarKeys)
+            {
+                await OnItemBlobsReadyAsync(sk, autoWriteEligible: true);
+                anyChanged = true;
+            }
+
+            if (parsed.RemovedDevices.Count > 0)
+            {
+                var localRevoked = await _store.MergeRemovedPeersAsync(parsed.RemovedDevices, ct);
+                foreach (var rem in parsed.RemovedDevices)
+                {
+                    if (rem.RestoredAtMs is null || rem.RemovedAtMs > rem.RestoredAtMs.Value)
+                        _peerDirectory.MarkOffline(rem.DeviceId);
+                }
+                if (localRevoked)
+                {
+                    TriggerLeaveAfterRemoval(state.SpaceId);
+                    return;
+                }
+            }
+
+            cursor.ApplyPullResponse(parsed.PreWriteLatestSeq, 0, parsed.HasMore, parsed.NextBeforeSeq);
+            await _store.UpsertCursorAsync(new SyncTargetCursorRecord(targetId, cursor.SyncedSeq, cursor.WindowHigh, cursor.CatchupBefore, now), ct);
+            if (anyChanged) _onDataChanged?.Invoke();
+
+            if (!parsed.HasMore && cursor.CatchupBefore is null)
+            {
+                var remaining = await _store.ItemsToPushAsync(targetId, state.KeyEpoch, _settings.SyncSensitive, 1, ct);
+                if (remaining.Count == 0) break;
+            }
+        }
+    }
+
+    /// <summary>LAN 下载完成后直发轻量 POST /lan/v3/acks，毫秒级点亮源端 Wi-Fi 绿标；失败时由调用方退回 pending_complete_ack。</summary>
+    private async Task<bool> SendLanCompleteAckNowAsync(string peerId, string syncKey, CancellationToken ct)
+    {
+        try
+        {
+            if (!_peerDirectory.TryGetVerifiedRoute(peerId, out var live)) return false;
+            var peer = await _store.FindPeerAsync(peerId, ct);
+            if (peer is null) return false;
+            var state = await _database.GetSyncStateAsync(ct);
+            var keys = await _store.CurrentKeysAsync(ct);
+            if (keys is null || string.IsNullOrWhiteSpace(state.SpaceId)) return false;
+            var si = await _store.GetSyncItemAsync(syncKey, ct);
+            var itemKey = si?.ItemKey ?? SyncCrypto.ItemKey(syncKey, keys.ItemKeySecret);
+
+            var route = peer with { Host = live.Host, Port = live.Port };
+            var client = GetOrCreatePeerClient(route);
+            const string path = "/lan/v3/acks";
+            var payload = JsonSerializer.SerializeToUtf8Bytes(
+                new LanAcksRequest(3, state.SpaceId, (int)state.KeyEpoch, [new LanSyncAckItem(itemKey, "complete")]),
+                ProtocolV3Constants.JsonOptions);
+            using var msg = new HttpRequestMessage(HttpMethod.Post, path);
+            msg.Content = new ByteArrayContent(payload);
+            msg.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            AddLanHeaders(msg, "POST", path, state.SpaceId, state.KeyEpoch, keys.LanAuthKey);
+            using var resp = await client.SendAsync(msg, HttpCompletionOption.ResponseHeadersRead, ct);
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void OnDiscovered(DiscoveredPeer peer, string spaceId, long generation)
+    {
+        if (Generation != generation) return;
+        PeerDiscovered?.Invoke(peer);
+        if (!string.Equals(peer.SpaceId, spaceId, StringComparison.OrdinalIgnoreCase)) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var known = await _store.FindPeerAsync(peer.DeviceId, CancellationToken.None);
+                if (known is null || Generation != generation) return;
+                // 严格边沿触发：仅首次上线或 IP/端口变化时写库并唤醒 LAN，避免每 20s mDNS 广播电平写库/唤醒 Hub
+                if (_peerDirectory.RecordMdns(peer.DeviceId, peer.Host, peer.Port))
+                {
+                    await _store.RefreshInboundRouteAsync(peer.DeviceId, peer.Host, peer.Port, CancellationToken.None);
+                    SignalLan();
+                }
+            }
+            catch { }
+        });
+    }
+
+    private HttpClient GetOrCreatePeerClient(PeerRoute peer)
+    {
+        if (_peerClients.TryGetValue(peer.DeviceId, out var existing))
+        {
+            if (existing.Host == peer.Host && existing.Port == peer.Port && existing.SpkiPin == peer.SpkiPin)
+                return existing.Client;
+            if (_peerClients.TryRemove(peer.DeviceId, out var stale)) stale.Dispose();
+        }
+        var handler = DeviceCertificateStore.CreatePinnedHandler(_certificate, peer.SpkiPin);
+        var client = new HttpClient(handler)
+        {
+            BaseAddress = new Uri($"https://{SyncTransportHelpers.FormatHost(peer.Host)}:{peer.Port}"),
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+        var cached = new CachedPeerClient(peer.Host, peer.Port, peer.SpkiPin, client);
+        _peerClients[peer.DeviceId] = cached;
+        return client;
+    }
+
+    private void AddLanHeaders(HttpRequestMessage request, string method, string rawTarget, string spaceId, long keyEpoch, byte[] lanAuthKey)
+    {
+        var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+        request.Headers.Add("X-PurePaste-Protocol", "3");
+        request.Headers.Add("X-Device-Id", _identity.DeviceId);
+        request.Headers.Add("X-Space-Id", spaceId);
+        request.Headers.Add("X-Key-Epoch", keyEpoch.ToString());
+        request.Headers.Add("X-Timestamp", ts);
+        request.Headers.Add("X-Lan-Port", LocalPort.ToString());
+        request.Headers.Add("X-Lan-Signature", SyncCrypto.LanHmacSignature(
+            method, rawTarget, ts, _identity.DeviceId, spaceId, keyEpoch, lanAuthKey));
+    }
+}

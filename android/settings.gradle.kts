@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "PurePaste"
-include(":app")
+include(":app", ":hidden-api-stubs")

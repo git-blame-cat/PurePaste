@@ -3,14 +3,17 @@ import Carbon
 import ServiceManagement
 import SwiftUI
 
-/// 原生 NSPanel 浮窗控制器（1:1 对齐原 EcoPaste macOS 窗口行为）：
-/// - 卡片滚动区保持原生实色表面，Glass 仅由 SwiftUI 顶栏/弹层按需使用；
-/// - 动态注册/注销「唤起剪贴板」与「打开偏好设置」双全局快捷键；
-/// - 面板本地键盘监控（支撑直接打字搜索、←/→/↑/↓/Enter/Space/Esc/⌘1~9 全套快捷键）；
+/// 原生 NSPanel 浮窗控制器（1:1 对齐 EcoPaste macOS 窗口行为）：
+/// - 使用物理屏幕边界 `screen.frame`，底部模式下横向铺满（左右各 16pt）且直接覆盖 Dock；
+/// - 独立无焦点系统级预览窗（不抢焦点、不截断鼠标事件）；
+/// - 动态注册/注销「唤起剪贴板」与「打开偏好设置」双全局快捷键 + LatencyCritical 防休眠保活；
 /// - SMAppService 真开机自启 + 辅助功能权限实时检测。
 @MainActor
 public final class FloatingPanelController: NSObject, NSWindowDelegate {
+    private static let rememberedFrameKey = "purepaste_remembered_dock_frame_v1"
+
     private var panel: NSPanel?
+    private var previewPanel: NSPanel?
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var statusItem: NSStatusItem?
@@ -18,11 +21,23 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var preferenceHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var localKeyMonitor: Any?
+    private var localScrollMonitor: Any?
+    private var globalMouseMonitor: Any?
     private var pasteTargetPID: pid_t?
+    private var latencyActivity: NSObjectProtocol?
+    private var currentPositionMode: WindowPositionMode = .followCursor
+    private var autoHideSuspendCount: Int = 0
+    private var resizeStartMouseY: CGFloat?
+    private var resizeStartHeight: CGFloat?
 
     public var isPinned: Bool = false
+    public var hasActiveModalOrPopover: Bool = false
+    public var isClipboardPaused: Bool = false
     public var onTogglePanel: (() -> Void)?
+    public var onPanelOpening: (() -> Void)?
     public var onOpenSettings: (() -> Void)?
+    public var onTogglePauseClipboard: (() -> Void)?
+    public var onCheckUpdate: (() -> Void)?
     public var onQuit: (() -> Void)?
     public var onWakeFromSleep: (() -> Void)?
     public var onPanelKeyDown: ((NSEvent) -> Bool)?
@@ -30,12 +45,22 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public var onPanelHidden: (() -> Void)?
     public var onPanelHeightChanged: ((Double) -> Void)?
 
-    public func setupPanel<Content: View>(rootView: Content, initialHeight: Double = 560) {
-        let hosting = NSHostingView(rootView: rootView)
-        hosting.autoresizingMask = [.width, .height]
+    public func setupPanel<Content: View>(rootView: Content, initialHeight: Double = 340) {
+        if latencyActivity == nil {
+            latencyActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "PurePaste Global Hotkey & Clipboard Listener"
+            )
+        }
 
+        let hosting = FirstMouseHostingView(rootView: rootView)
+        hosting.autoresizingMask = [.width, .height]
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+
+        let clampedHeight = min(680, max(250, initialHeight))
         let p = NonActivatingClipboardPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 1280, height: min(680, max(260, initialHeight))),
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: clampedHeight),
             styleMask: [.nonactivatingPanel, .borderless, .resizable],
             backing: .buffered,
             defer: false
@@ -43,24 +68,29 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         p.isFloatingPanel = true
         p.level = .popUpMenu
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        p.isOpaque = true
-        p.backgroundColor = .windowBackgroundColor
+        p.isOpaque = false
+        p.backgroundColor = .clear
         p.hasShadow = true
         p.hidesOnDeactivate = false
-        p.isMovableByWindowBackground = true
-        p.minSize = NSSize(width: 800, height: 260)
-        p.maxSize = NSSize(width: 2400, height: 680)
+        p.isMovableByWindowBackground = false
+        p.minSize = NSSize(width: 680, height: 250)
+        p.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: 680)
         p.delegate = self
 
-        let container = NSView(frame: p.contentRect(forFrameRect: p.frame))
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 26
-        container.layer?.masksToBounds = true
-        hosting.frame = container.bounds
+        let bounds = p.contentRect(forFrameRect: p.frame)
+        let glassView = NSGlassEffectView(frame: bounds)
+        glassView.style = .regular
+        glassView.cornerRadius = 26
+        glassView.tintColor = nil
+        glassView.autoresizingMask = [.width, .height]
+        hosting.frame = glassView.bounds
+        glassView.contentView = hosting
 
-        container.addSubview(hosting)
-
-        p.contentView = container
+        p.contentView = glassView
+        let preventsSel = NSSelectorFromString("_setPreventsActivation:")
+        if p.responds(to: preventsSel) {
+            p.perform(preventsSel, with: NSNumber(value: true))
+        }
         self.panel = p
 
         let wsCenter = NSWorkspace.shared.notificationCenter
@@ -75,7 +105,36 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             let pid = app.processIdentifier
             let ownPid = NSRunningApplication.current.processIdentifier
             if pid > 0 && pid != ownPid {
-                Task { @MainActor in self?.pasteTargetPID = pid }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pasteTargetPID = pid
+                    if self.autoHideSuspendCount == 0 && !self.hasActiveModalOrPopover {
+                        self.hidePanelIfUnpinned()
+                    }
+                }
+            }
+        }
+
+        // 全局外部点击兜底：截屏工具或非 key 状态下点按外部窗口时，非固定面板必须立即收起，绝不卡死在屏幕最顶层。
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let panel = self.panel, panel.isVisible,
+                      !self.isPinned, self.autoHideSuspendCount == 0, !self.hasActiveModalOrPopover else { return }
+                let loc = NSEvent.mouseLocation
+                let insideMain = panel.frame.contains(loc)
+                let insidePreview: Bool = {
+                    guard let pf = self.previewPanel, pf.isVisible else { return false }
+                    let visibleCard = NSRect(
+                        x: pf.frame.minX + Self.previewShadowInsetX,
+                        y: pf.frame.minY + Self.previewShadowInsetBottom,
+                        width: max(0, pf.frame.width - Self.previewShadowInsetX * 2),
+                        height: max(0, pf.frame.height - Self.previewShadowInsetTop - Self.previewShadowInsetBottom)
+                    )
+                    return visibleCard.contains(loc)
+                }()
+                if !insideMain && !insidePreview {
+                    self.hidePanelIfUnpinned()
+                }
             }
         }
 
@@ -92,13 +151,78 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             }
             return event
         }
+
+        // 鼠标垂直滚轮自动映射为卡片列表横向滚动（1:1 对齐 EcoPaste List.tsx 滚轮体验）。
+        localScrollMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel]) { [weak self] event in
+            guard let self, let panel = self.panel, panel.isVisible, event.window === panel else {
+                return event
+            }
+            let dy = event.scrollingDeltaY
+            let dx = event.scrollingDeltaX
+            guard abs(dy) > 0.01, abs(dx) < 0.01,
+                  let scrollView = Self.findHorizontalScrollView(in: panel.contentView) else {
+                return event
+            }
+            let clipView = scrollView.contentView
+            let docWidth = scrollView.documentView?.bounds.width ?? 0
+            let maxX = max(0, docWidth - clipView.bounds.width)
+            guard maxX > 0 else { return event }
+            let delta = event.hasPreciseScrollingDeltas ? -dy : -dy * 24.0
+            let targetX = min(maxX, max(0, clipView.bounds.origin.x + delta))
+            clipView.scroll(to: NSPoint(x: targetX, y: clipView.bounds.origin.y))
+            scrollView.reflectScrolledClipView(clipView)
+            return nil
+        }
+    }
+
+    private static func findHorizontalScrollView(in root: NSView?) -> NSScrollView? {
+        guard let root else { return nil }
+        if let sv = root as? NSScrollView,
+           let doc = sv.documentView,
+           doc.bounds.width > sv.contentView.bounds.width + 1 {
+            return sv
+        }
+        for child in root.subviews {
+            if let found = findHorizontalScrollView(in: child) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    isolated deinit {
+        if let localKeyMonitor { NSEvent.removeMonitor(localKeyMonitor) }
+        if let localScrollMonitor { NSEvent.removeMonitor(localScrollMonitor) }
+        if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        guard autoHideSuspendCount == 0, !hasActiveModalOrPopover else { return }
+        if NSApp.keyWindow === previewPanel { return }
+        if let panel, !panel.sheets.isEmpty {
+            return
+        }
         hidePanelIfUnpinned()
     }
 
-    public func setupTray(visible: Bool, clipboardShortcut: String = "Alt+C", preferenceShortcut: String = "Alt+X") {
+    public func windowDidMove(_ notification: Notification) {
+        guard currentPositionMode == .remember, let frame = panel?.frame else { return }
+        UserDefaults.standard.set(NSStringFromRect(frame), forKey: Self.rememberedFrameKey)
+    }
+
+    public func withAutoHideSuspended<T>(_ body: () -> T) -> T {
+        autoHideSuspendCount += 1
+        defer { autoHideSuspendCount = max(0, autoHideSuspendCount - 1) }
+        return body()
+    }
+
+    public func setupTray(
+        visible: Bool,
+        clipboardShortcut: String = "Alt+C",
+        preferenceShortcut: String = "Alt+X",
+        paused: Bool = false
+    ) {
+        isClipboardPaused = paused
         if !visible {
             if let statusItem {
                 NSStatusBar.system.removeStatusItem(statusItem)
@@ -108,25 +232,53 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
         let item = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "PurePaste")
+            if let trayURL = Bundle.main.url(forResource: "tray-mac", withExtension: "png"),
+               let trayImage = NSImage(contentsOf: trayURL) {
+                trayImage.isTemplate = true
+                trayImage.size = NSSize(width: 18, height: 18)
+                button.image = trayImage
+            } else {
+                button.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "PurePaste")
+            }
+            button.appearsDisabled = paused
+            button.toolTip = paused ? "PurePaste（剪贴板监听已暂停）" : "PurePaste"
         }
         let menu = NSMenu()
         menu.addItem(withTitle: "显示剪贴板 (\(ShortcutCodec.displayLabel(clipboardShortcut)))", action: #selector(handleToggle), keyEquivalent: "")
-        menu.addItem(withTitle: "偏好设置 (\(ShortcutCodec.displayLabel(preferenceShortcut)))", action: #selector(handleSettings), keyEquivalent: ",")
+        menu.addItem(withTitle: paused ? "恢复剪贴板监听" : "暂停剪贴板监听", action: #selector(handleTogglePause), keyEquivalent: "")
         menu.addItem(.separator())
+        menu.addItem(withTitle: "偏好设置 (\(ShortcutCodec.displayLabel(preferenceShortcut)))", action: #selector(handleSettings), keyEquivalent: ",")
+        menu.addItem(withTitle: "检查更新...", action: #selector(handleCheckUpdate), keyEquivalent: "")
+        let versionText = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.0.0"
+        let versionItem = NSMenuItem(title: "版本 \(versionText)", action: nil, keyEquivalent: "")
+        versionItem.isEnabled = false
+        menu.addItem(versionItem)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "重启 PurePaste", action: #selector(handleRestart), keyEquivalent: "")
         menu.addItem(withTitle: "退出 PurePaste", action: #selector(handleQuit), keyEquivalent: "q")
-        for m in menu.items { m.target = self }
+        for m in menu.items where m.action != nil { m.target = self }
         item.menu = menu
         self.statusItem = item
     }
 
     @objc private func handleToggle() { onTogglePanel?() }
+    @objc private func handleTogglePause() { onTogglePauseClipboard?() }
     @objc private func handleSettings() { onOpenSettings?() }
+    @objc private func handleCheckUpdate() { onCheckUpdate?() }
+    @objc private func handleRestart() {
+        let bundleURL = Bundle.main.bundleURL
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-n", bundleURL.path]
+        try? proc.run()
+        NSApp.terminate(nil)
+    }
     @objc private func handleQuit() { onQuit?() }
 
     public func togglePanel(positionMode: WindowPositionMode) {
         guard let panel else { return }
         if panel.isVisible {
+            hidePreview()
             panel.orderOut(nil)
             onPanelHidden?()
             return
@@ -135,13 +287,17 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
            front.processIdentifier != NSRunningApplication.current.processIdentifier {
             pasteTargetPID = front.processIdentifier
         }
+        currentPositionMode = positionMode
+        onPanelOpening?()
         positionPanel(panel, mode: positionMode)
+        if let cv = panel.contentView { panel.makeFirstResponder(cv) }
         panel.orderFrontRegardless()
         panel.makeKey()
     }
 
     public func hidePanelIfUnpinned() {
         guard !isPinned else { return }
+        hidePreview()
         if panel?.isVisible == true {
             panel?.orderOut(nil)
             onPanelHidden?()
@@ -149,65 +305,234 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public func forceHidePanel() {
+        hidePreview()
         if panel?.isVisible == true {
             panel?.orderOut(nil)
             onPanelHidden?()
         }
     }
 
-    /// Dock 顶边拖拽：底边固定，只改变顶边与高度。
-    public func resizePanelFromTop(translationY: CGFloat, startingHeight: CGFloat) {
+    /// Dock 顶边拖拽（采用全局屏幕纵坐标，彻底消除视图随窗体缩放引发的抖动）：底边固定，只改变顶边与高度。
+    public func updateTopEdgeResize() {
         guard let panel else { return }
-        let height = min(panel.maxSize.height, max(panel.minSize.height, startingHeight - translationY))
+        if previewPanel?.isVisible == true { hidePreview() }
+        let mouseY = NSEvent.mouseLocation.y
+        if resizeStartMouseY == nil || resizeStartHeight == nil {
+            resizeStartMouseY = mouseY
+            resizeStartHeight = panel.frame.height
+            return
+        }
+        guard let startMouseY = resizeStartMouseY, let startHeight = resizeStartHeight else { return }
+        let deltaY = mouseY - startMouseY
+        let screenMax = (panel.screen?.frame.height ?? 900) - 24
+        let upperBound = min(panel.maxSize.height, screenMax)
+        let height = min(upperBound, max(panel.minSize.height, startHeight + deltaY))
         var frame = panel.frame
-        frame.size.height = height
-        panel.setFrame(frame, display: true)
+        if abs(frame.size.height - height) >= 0.5 {
+            frame.size.height = height
+            panel.setFrame(frame, display: true)
+        }
     }
 
     public func finishPanelResize() {
+        resizeStartMouseY = nil
+        resizeStartHeight = nil
         guard let panel else { return }
+        if currentPositionMode == .remember {
+            UserDefaults.standard.set(NSStringFromRect(panel.frame), forKey: Self.rememberedFrameKey)
+        }
         onPanelHeightChanged?(Double(panel.frame.height))
     }
 
-    public func restorePasteTargetFocus() {
+    public func resetPanelLayout(defaultHeight: Double = 340) {
+        UserDefaults.standard.removeObject(forKey: Self.rememberedFrameKey)
+        guard let panel else { return }
+        let clamped = min(panel.maxSize.height, max(panel.minSize.height, CGFloat(defaultHeight)))
+        var frame = panel.frame
+        frame.size.height = clamped
+        panel.setFrame(frame, display: panel.isVisible)
+    }
+
+    /// 将焦点归还原目标应用并等待其真正成为前台应用后再执行粘贴；置顶模式粘贴后恢复面板键盘焦点。
+    public func pasteIntoTarget(isPinnedWindow: Bool, simulate: @escaping @MainActor () -> Void) {
+        if !Self.isAccessibilityTrusted() {
+            Self.openAccessibilitySettings()
+            return
+        }
+        let targetPID = pasteTargetPID
         panel?.resignKey()
-        if let pid = pasteTargetPID,
-           let target = NSRunningApplication(processIdentifier: pid),
-           !target.isTerminated {
-            target.activate(options: [])
+        guard let pid = targetPID,
+              let target = NSRunningApplication(processIdentifier: pid),
+              !target.isTerminated else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                simulate()
+                if isPinnedWindow {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        self?.panel?.makeKey()
+                    }
+                }
+            }
+            return
+        }
+        target.activate(options: [])
+        Task { @MainActor [weak self] in
+            let ownPid = NSRunningApplication.current.processIdentifier
+            let deadline = Date().addingTimeInterval(0.75)
+            while Date() < deadline {
+                let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                if target.isActive || frontPid == pid { break }
+                if let frontPid, frontPid != ownPid, frontPid != pid {
+                    // 用户手动切到了第 3 个应用，不抢回焦点直接停止自动粘贴
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+            simulate()
+            if isPinnedWindow {
+                try? await Task.sleep(for: .milliseconds(60))
+                self?.panel?.makeKey()
+            }
         }
     }
 
     private func positionPanel(_ panel: NSPanel, mode: WindowPositionMode) {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
-        guard let visible = screen?.visibleFrame else { return }
-        let width = visible.width - 24
-        let height: CGFloat = min(visible.height - 24, max(panel.minSize.height, panel.frame.height))
-        let x: CGFloat
-        let y: CGFloat
+        guard let screenFrame = screen?.frame else { return }
+        let fullWidth = max(680, screenFrame.width - 32)
+        let height: CGFloat = min(min(panel.maxSize.height, screenFrame.height - 24), max(panel.minSize.height, panel.frame.height))
+        panel.isMovableByWindowBackground = (mode == .remember)
         switch mode {
-        case .center, .followCursor:
-            x = visible.minX + 12
-            y = visible.minY + 12
+        case .followCursor:
+            // 对齐 EcoPaste position.rs：直接使用物理 screen.frame 贴底（minY）全宽铺满，直接覆盖在 Dock 上方！
+            panel.setFrame(NSRect(x: screenFrame.minX + 16, y: screenFrame.minY, width: fullWidth, height: height), display: true)
+        case .center:
+            let w = min(max(900, screenFrame.width - 120), fullWidth)
+            let x = screenFrame.midX - w / 2
+            let y = screenFrame.midY - height / 2
+            panel.setFrame(NSRect(x: x, y: y, width: w, height: height), display: true)
         case .remember:
-            x = panel.frame.origin.x == 0 ? (visible.minX + 12) : panel.frame.origin.x
-            y = panel.frame.origin.y == 0 ? (visible.minY + 12) : panel.frame.origin.y
+            if let savedStr = UserDefaults.standard.string(forKey: Self.rememberedFrameKey) {
+                let saved = NSRectFromString(savedStr)
+                if saved.width >= panel.minSize.width,
+                   saved.height >= panel.minSize.height,
+                   NSScreen.screens.contains(where: { $0.frame.intersects(saved) }) {
+                    panel.setFrame(NSRect(x: saved.minX, y: saved.minY, width: saved.width, height: height), display: true)
+                    return
+                }
+            }
+            let x = screenFrame.minX + 16
+            let y = screenFrame.minY
+            panel.setFrame(NSRect(x: x, y: y, width: fullWidth, height: height), display: true)
         }
-        panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+    }
+
+    public var panelFrame: NSRect? { panel?.frame }
+
+    // MARK: - 独立无焦点系统级预览浮窗（对齐 EcoPaste PreviewPanel：按内容自适应尺寸 + 指针锚定当前卡片）
+
+    /// 预览透明窗四周留白，避免 SwiftUI 柔和阴影与底部下指箭头被裁切。
+    public static let previewShadowInsetX: CGFloat = 28
+    public static let previewShadowInsetTop: CGFloat = 22
+    public static let previewShadowInsetBottom: CGFloat = 32
+    public static let previewPanelGap: CGFloat = 14
+    public static let previewHorizontalMargin: CGFloat = 32
+
+    public func computePreviewPlacement(cardSize: NSSize, anchorCenterXInPanel: CGFloat?) -> (windowFrame: NSRect, cardWidth: CGFloat, cardHeight: CGFloat, arrowOffsetX: CGFloat)? {
+        guard let parentPanel = panel, parentPanel.isVisible else { return nil }
+        let screenFrame = parentPanel.screen?.frame ?? NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let maxAvailW = max(320, screenFrame.width - Self.previewHorizontalMargin * 2)
+        let spaceAbove = screenFrame.maxY - parentPanel.frame.maxY - Self.previewPanelGap - 16
+        let maxAvailH = max(220, min(600, spaceAbove))
+        let cardW = min(cardSize.width, min(680, maxAvailW))
+        let cardH = min(cardSize.height, maxAvailH)
+
+        let anchorScreenX: CGFloat
+        if let localX = anchorCenterXInPanel {
+            anchorScreenX = parentPanel.frame.minX + localX
+        } else {
+            anchorScreenX = NSEvent.mouseLocation.x
+        }
+
+        let minLeft = screenFrame.minX + Self.previewHorizontalMargin
+        let maxLeft = max(minLeft, screenFrame.maxX - Self.previewHorizontalMargin - cardW)
+        let cardLeft = min(maxLeft, max(minLeft, anchorScreenX - cardW / 2))
+
+        let cardBottom: CGFloat
+        if spaceAbove >= cardH {
+            cardBottom = parentPanel.frame.maxY + Self.previewPanelGap
+        } else {
+            cardBottom = min(screenFrame.maxY - cardH - 16, max(screenFrame.minY + 16, screenFrame.midY - cardH / 2))
+        }
+
+        let arrowOffsetX = min(cardW - 24, max(24, anchorScreenX - cardLeft))
+        let windowFrame = NSRect(
+            x: cardLeft - Self.previewShadowInsetX,
+            y: cardBottom - Self.previewShadowInsetBottom,
+            width: cardW + Self.previewShadowInsetX * 2,
+            height: cardH + Self.previewShadowInsetTop + Self.previewShadowInsetBottom
+        )
+        return (windowFrame, cardW, cardH, arrowOffsetX)
+    }
+
+    public func showPreview<Content: View>(rootView: Content, windowFrame: NSRect) {
+        guard let parentPanel = panel, parentPanel.isVisible else { return }
+        let preview: NSPanel
+        if let existing = previewPanel {
+            preview = existing
+        } else {
+            let p = NonActivatingPreviewPanel(
+                contentRect: windowFrame,
+                styleMask: [.nonactivatingPanel, .borderless],
+                backing: .buffered,
+                defer: false
+            )
+            p.isFloatingPanel = true
+            p.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = false
+            p.ignoresMouseEvents = false
+            self.previewPanel = p
+            preview = p
+        }
+
+        let hosting = FirstMouseHostingView(rootView: rootView)
+        hosting.autoresizingMask = [.width, .height]
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.frame = NSRect(origin: .zero, size: windowFrame.size)
+        preview.contentView = hosting
+        preview.setFrame(windowFrame, display: true)
+        preview.orderFrontRegardless()
+    }
+
+    public func movePreviewWindow(to windowFrame: NSRect) {
+        guard let preview = previewPanel, preview.isVisible else { return }
+        preview.setFrame(windowFrame, display: true)
+    }
+
+    public func hidePreview() {
+        previewPanel?.orderOut(nil)
     }
 
     public func openSettingsWindow<Content: View>(rootView: Content) {
         if let existing = settingsWindow {
+            existing.contentViewController = NSHostingController(rootView: rootView)
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
         let hosting = NSHostingController(rootView: rootView)
         let w = NSWindow(contentViewController: hosting)
-        w.title = "PurePaste 偏好设置"
-        w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-        w.setContentSize(NSSize(width: 780, height: 580))
+        w.title = "PurePaste 设置"
+        w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        w.titlebarAppearsTransparent = true
+        w.toolbarStyle = .unified
+        w.setContentSize(NSSize(width: 880, height: 640))
+        w.minSize = NSSize(width: 760, height: 520)
         w.center()
         w.isReleasedWhenClosed = false
         w.makeKeyAndOrderFront(nil)
@@ -241,7 +566,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         if let ref = preferenceHotKeyRef { UnregisterEventHotKey(ref); preferenceHotKeyRef = nil }
     }
 
-    public func registerHotKeys(clipboard: String, preference: String) {
+    @discardableResult
+    public func registerHotKeys(clipboard: String, preference: String) -> String? {
         suspendHotKeys()
 
         if eventHandlerRef == nil {
@@ -271,23 +597,45 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             }, 1, &eventType, selfPtr, &eventHandlerRef)
         }
 
-        if let parsed = ShortcutCodec.parseCarbon(clipboard) {
+        var conflicts: [String] = []
+        let clipNorm = clipboard.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefNorm = preference.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clipNorm.isEmpty && clipNorm.caseInsensitiveCompare(prefNorm) == .orderedSame {
+            conflicts.append("「唤起剪贴板」与「打开偏好设置」不能使用同一快捷键")
+        }
+        if let parsed = ShortcutCodec.parseCarbon(clipNorm) {
             let id = EventHotKeyID(signature: 0x50505354, id: 1)
-            RegisterEventHotKey(parsed.keyCode, parsed.modifiers, id, GetApplicationEventTarget(), 0, &clipboardHotKeyRef)
+            let status = RegisterEventHotKey(parsed.keyCode, parsed.modifiers, id, GetApplicationEventTarget(), 0, &clipboardHotKeyRef)
+            if status != noErr {
+                conflicts.append("唤起剪贴板快捷键 \(ShortcutCodec.displayLabel(clipNorm)) 注册失败（可能已被其他应用占用）")
+            }
         }
-        if let parsed = ShortcutCodec.parseCarbon(preference) {
+        if !prefNorm.isEmpty, prefNorm.caseInsensitiveCompare(clipNorm) != .orderedSame,
+           let parsed = ShortcutCodec.parseCarbon(prefNorm) {
             let id = EventHotKeyID(signature: 0x50505354, id: 2)
-            RegisterEventHotKey(parsed.keyCode, parsed.modifiers, id, GetApplicationEventTarget(), 0, &preferenceHotKeyRef)
+            let status = RegisterEventHotKey(parsed.keyCode, parsed.modifiers, id, GetApplicationEventTarget(), 0, &preferenceHotKeyRef)
+            if status != noErr {
+                conflicts.append("偏好设置快捷键 \(ShortcutCodec.displayLabel(prefNorm)) 注册失败（可能已被其他应用占用）")
+            }
         }
+        return conflicts.isEmpty ? nil : conflicts.joined(separator: "；")
     }
 
     // MARK: - 真开机自启与辅助功能权限
 
-    public static func applyAutoStart(_ enabled: Bool) {
+    public static var isAutoStartEnabled: Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    public static func applyAutoStart(_ enabled: Bool) throws {
         if enabled {
-            try? SMAppService.mainApp.register()
+            if SMAppService.mainApp.status != .enabled {
+                try SMAppService.mainApp.register()
+            }
         } else {
-            try? SMAppService.mainApp.unregister()
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            }
         }
     }
 
@@ -296,6 +644,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public static func openAccessibilitySettings() {
+        let promptOptions = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(promptOptions)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
@@ -305,6 +655,21 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 private final class NonActivatingClipboardPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
+private final class NonActivatingPreviewPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
+private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// 全局快捷键编解码器：统一转换 NSEvent ↔ 规范串（如 "Alt+C" / "Cmd+Shift+V"）↔ 展示符号（"⌥C" / "⌘⇧V"）↔ Carbon 键码。

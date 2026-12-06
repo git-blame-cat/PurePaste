@@ -7,6 +7,7 @@ import android.util.AtomicFile
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.TlsIdentityStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -84,16 +85,16 @@ class PairingOrchestrator(
     private val pending = ConcurrentHashMap<String, Connection>()
 
     suspend fun begin(target: PairingQrTarget, replaceExistingSpace: Boolean): PendingPairing = withContext(Dispatchers.IO) {
-        require(target.protocolVersion == 2 && target.port in 1..65535 && ProtocolValidation.uuidV4(target.requestId))
-        require(ProtocolValidation.uuidV4(target.deviceId) && ProtocolCrypto.decodeBase64Url(target.tlsSpkiSha256).size == 32)
+        require(target.protocolVersion == 3 && target.port in 1..65535 && ProtocolValidation.canonicalUuid(target.requestId))
+        require(ProtocolValidation.canonicalUuid(target.deviceId) && ProtocolCrypto.decodeBase64Url(target.tlsSpkiSha256).size == 32)
         require(target.host.isNotBlank() && target.host.none { it.isISOControl() || it == '/' || it == '\\' })
         val client = PinnedLanClient(identity).client(target.host, target.tlsSpkiSha256)
         val base = "https://${target.host}:${target.port}"
         val request = applicant.createRequest(target.requestId, replaceExistingSpace)
-        val created = post(client, "$base/lan/v2/pair/request", request, expected = setOf(202))
+        val created = post(client, "$base/lan/v3/pair/request", request, expected = setOf(202))
         require(JSONObject(created.decodeToString()).getString("device_id") == target.deviceId) { "pair_target_mismatch" }
         applicant.acceptRequestResponse(target.requestId, created, target.tlsSpkiSha256)
-        val revealed = post(client, "$base/lan/v2/pair/reveal", applicant.revealRequest(target.requestId), expected = setOf(200))
+        val revealed = post(client, "$base/lan/v3/pair/reveal", applicant.revealRequest(target.requestId), expected = setOf(200))
         val sas = applicant.acceptReveal(target.requestId, revealed)
         pending[target.requestId] = Connection(target, client)
         PendingPairing(target.requestId, sas)
@@ -102,16 +103,38 @@ class PairingOrchestrator(
     suspend fun confirm(requestId: String, sasConfirmed: Boolean): Boolean = withContext(Dispatchers.IO) {
         val connection = pending[requestId] ?: throw ProtocolFailure("pair_request_not_found")
         val base = "https://${connection.target.host}:${connection.target.port}"
-        val response = post(connection.client, "$base/lan/v2/pair/approve", applicant.approveRequest(requestId, sasConfirmed), expected = setOf(200, 202, 403))
-        val status = JSONObject(response.decodeToString())
-        if (status.optString("state") == "pending") return@withContext false
-        require(status.optString("state") == "approved") { "pair_rejected" }
-        val confirmation = applicant.commitBootstrap(requestId, response)
+        val approveBody = applicant.approveRequest(requestId, sasConfirmed)
+        if (!sasConfirmed) {
+            runCatching { post(connection.client, "$base/lan/v3/pair/approve", approveBody, expected = setOf(200, 202, 403)) }
+            pending.remove(requestId)
+            return@withContext false
+        }
+        var approvedResponse: ByteArray? = null
+        for (attempt in 0 until 60) {
+            val response = post(connection.client, "$base/lan/v3/pair/approve", approveBody, expected = setOf(200, 202, 403))
+            val status = JSONObject(response.decodeToString())
+            val state = status.optString("state")
+            if (state == "approved") {
+                approvedResponse = response
+                break
+            }
+            if (state != "pending") throw ProtocolFailure("pair_rejected")
+            if (attempt < 59) delay(1_000)
+        }
+        val finalApprove = approvedResponse ?: throw ProtocolFailure("pair_approval_timeout")
+        val confirmation = applicant.commitBootstrap(
+            requestId = requestId,
+            body = finalApprove,
+            peerHost = connection.target.host,
+            peerPort = connection.target.port,
+        )
         confirms.write(PendingPairConfirm(requestId, connection.target.host, connection.target.port, connection.target.tlsSpkiSha256, confirmation))
         applicant.finish(requestId)
-        val committed = post(connection.client, "$base/lan/v2/pair/confirm", confirmation, expected = setOf(200))
-        val final = JSONObject(committed.decodeToString()).optString("status") == "committed"
-        if (final || JSONObject(committed.decodeToString()).optString("status") == "aborted") {
+        val committed = post(connection.client, "$base/lan/v3/pair/confirm", confirmation, expected = setOf(200))
+        val committedJson = JSONObject(committed.decodeToString())
+        val finalState = committedJson.optString("status").ifBlank { committedJson.optString("state") }
+        val final = finalState == "committed"
+        if (final || finalState == "aborted") {
             confirms.delete(requestId); pending.remove(requestId)
         }
         final
@@ -122,16 +145,23 @@ class PairingOrchestrator(
         var changed = false
         confirms.all().forEach { value ->
             val client = PinnedLanClient(identity).client(value.host, value.peerPin)
-            val body = runCatching { post(client, "https://${value.host}:${value.port}/lan/v2/pair/confirm", value.confirmation, expected = setOf(200)) }.getOrNull()
-                ?: return@forEach
-            val status = runCatching { JSONObject(body.decodeToString()).getString("status") }.getOrNull()
+            val result = runCatching { post(client, "https://${value.host}:${value.port}/lan/v3/pair/confirm", value.confirmation, expected = setOf(200)) }
+            val err = result.exceptionOrNull() as? ProtocolFailure
+            if (err != null && err.code in setOf("pair_http_400", "pair_http_403", "pair_http_404", "pair_http_409")) {
+                // 审批方明确返回终态错误（会话过期/已终止/不存在）时立刻清理，避免跨重启永久重放
+                confirms.delete(value.requestId)
+                return@forEach
+            }
+            val body = result.getOrNull() ?: return@forEach
+            val json = runCatching { JSONObject(body.decodeToString()) }.getOrNull() ?: return@forEach
+            val status = json.optString("status").ifBlank { json.optString("state") }
             if (status == "committed" || status == "aborted") { confirms.delete(value.requestId); changed = true }
         }
         changed
     }
 
     private fun post(client: OkHttpClient, url: String, body: ByteArray, expected: Set<Int>): ByteArray {
-        val request = Request.Builder().url(url).header("X-PurePaste-Protocol", "2")
+        val request = Request.Builder().url(url).header("X-PurePaste-Protocol", "3")
             .post(body.toRequestBody("application/json".toMediaType())).build()
         return client.newCall(request).execute().use { response ->
             val bytes = response.body?.bytes() ?: ByteArray(0)

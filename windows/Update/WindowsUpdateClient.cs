@@ -23,7 +23,7 @@ public sealed record UpdateDownloadProgress(long ReceivedBytes, long? TotalBytes
     public double? Percent => TotalBytes > 0 ? ReceivedBytes * 100d / TotalBytes.Value : null;
 }
 
-/// <summary>Windows v2 updater. Installers are handed to the shell; single-file app payloads use an external replacement handoff.</summary>
+/// <summary>Windows v3 updater. Installers are handed to the shell; single-file app payloads use an external replacement handoff.</summary>
 public sealed class WindowsUpdateClient
 {
     private static readonly byte[] DotNetBundleMarker =
@@ -52,7 +52,7 @@ public sealed class WindowsUpdateClient
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
         using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
         var root = document.RootElement;
-        if (!root.TryGetProperty("protocol_version", out var protocol) || protocol.GetInt32() != 2) throw new InvalidDataException("更新清单协议版本不是 v2。");
+        if (!root.TryGetProperty("protocol_version", out var protocol) || protocol.GetInt32() != 3) throw new InvalidDataException("更新清单协议版本不是 v3。");
         var entry = root.TryGetProperty("windows", out var windows) ? windows : root;
         var versionText = RequiredText(entry, "version").Trim().TrimStart('v', 'V');
         var prerelease = entry.TryGetProperty("prerelease", out var prereleaseValue) && prereleaseValue.ValueKind == JsonValueKind.True;
@@ -137,25 +137,64 @@ public sealed class WindowsUpdateClient
         var logPath = Path.Combine(_downloadDirectory, "handoff-error.log");
         File.WriteAllText(handoffPath, ReplacementScript, new UTF8Encoding(false));
 
-        var start = new ProcessStartInfo("powershell.exe")
+        string[] args =
+        [
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", handoffPath,
+            Environment.ProcessId.ToString(), currentPath, packagePath, backupPath, logPath
+        ];
+
+        var needsElevation = !CanWriteBeside(currentPath);
+        ProcessStartInfo start;
+        if (needsElevation)
         {
-            UseShellExecute = true,
-            WindowStyle = ProcessWindowStyle.Hidden
-        };
-        start.ArgumentList.Add("-NoLogo");
-        start.ArgumentList.Add("-NoProfile");
-        start.ArgumentList.Add("-NonInteractive");
-        start.ArgumentList.Add("-ExecutionPolicy");
-        start.ArgumentList.Add("Bypass");
-        start.ArgumentList.Add("-File");
-        start.ArgumentList.Add(handoffPath);
-        start.ArgumentList.Add(Environment.ProcessId.ToString());
-        start.ArgumentList.Add(currentPath);
-        start.ArgumentList.Add(packagePath);
-        start.ArgumentList.Add(backupPath);
-        start.ArgumentList.Add(logPath);
-        if (!CanWriteBeside(currentPath)) start.Verb = "runas";
+            // .NET 禁止 UseShellExecute=true 与 ArgumentList 混用，提权场景必须使用转义后的 Arguments 字符串
+            start = new ProcessStartInfo("powershell.exe")
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden,
+                Arguments = string.Join(' ', args.Select(QuoteWin32Arg))
+            };
+        }
+        else
+        {
+            start = new ProcessStartInfo("powershell.exe")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            foreach (var arg in args) start.ArgumentList.Add(arg);
+        }
         _ = Process.Start(start) ?? throw new InvalidOperationException("无法启动更新替换交接进程。");
+    }
+
+    private static string QuoteWin32Arg(string arg)
+    {
+        if (arg.Length > 0 && !arg.Any(c => char.IsWhiteSpace(c) || c == '"')) return arg;
+        var sb = new StringBuilder(arg.Length + 4);
+        sb.Append('"');
+        var backslashes = 0;
+        foreach (var ch in arg)
+        {
+            if (ch == '\\')
+            {
+                backslashes++;
+            }
+            else if (ch == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1).Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0) { sb.Append('\\', backslashes); backslashes = 0; }
+                sb.Append(ch);
+            }
+        }
+        if (backslashes > 0) sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
     }
 
     private static bool CanWriteBeside(string currentPath)

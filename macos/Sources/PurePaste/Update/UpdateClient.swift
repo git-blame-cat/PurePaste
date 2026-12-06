@@ -22,12 +22,17 @@ public struct UpdateManifest: Codable, Sendable {
 
 @MainActor
 public final class UpdateClient: ObservableObject {
+    public static var currentAppVersion: String {
+        let raw = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        return Self.parseSemanticVersion(raw) != nil ? raw : "3.0.0"
+    }
+
     @Published public private(set) var status = "尚未检查更新"
     @Published public private(set) var available: UpdateManifest?
     @Published public private(set) var progress: Double?
     @Published public private(set) var busy = false
     private var automaticTask: Task<Void, Never>?
-    private let lastCheckKey = "purepaste_update_last_check_v2"
+    private let lastCheckKey = "purepaste_update_last_check_v3"
 
     public func check(
         manifestURL: String, currentVersion: String,
@@ -72,7 +77,11 @@ public final class UpdateClient: ObservableObject {
             guard let self else { return }
             while !Task.isCancelled {
                 let settings = settingsProvider()
-                guard settings.autoCheckUpdate, !settings.updateManifestURL.isEmpty else { return }
+                let trimmedURL = settings.updateManifestURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard settings.autoCheckUpdate,
+                      let parsedURL = URL(string: trimmedURL),
+                      parsedURL.scheme?.lowercased() == "https",
+                      parsedURL.host != nil else { return }
                 let interval: TimeInterval
                 switch settings.updateFrequency {
                 case .daily: interval = 86_400
@@ -87,13 +96,19 @@ public final class UpdateClient: ObservableObject {
                 }
                 guard !Task.isCancelled else { return }
                 let current = settingsProvider()
+                let beforeCheck = UserDefaults.standard.object(forKey: self.lastCheckKey) as? Date
                 await self.check(
-                    manifestURL: current.updateManifestURL, currentVersion: currentVersion,
+                    manifestURL: current.updateManifestURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                    currentVersion: currentVersion,
                     includeBeta: current.includeBeta, skippedVersion: current.skippedVersion
                 )
                 if Task.isCancelled { return }
-                // 即使网络失败也避免紧密重试；失败后的下一次机会按当前频率调度。
-                UserDefaults.standard.set(Date(), forKey: self.lastCheckKey)
+                // 检查失败时避免锁死整个周期，改为 1 小时后再试。
+                let afterCheck = UserDefaults.standard.object(forKey: self.lastCheckKey) as? Date
+                if afterCheck == beforeCheck {
+                    do { try await Task.sleep(for: .seconds(3_600)) }
+                    catch { return }
+                }
             }
         }
     }
@@ -113,15 +128,50 @@ public final class UpdateClient: ObservableObject {
             try validate(manifest, includeBeta: true)
             guard let url = URL(string: manifest.url) else { throw URLError(.badURL) }
             status = "正在下载 \(manifest.version)…"
-            let (downloaded, response) = try await URLSession.shared.download(from: url)
-            temporary = downloaded
+            progress = 0
+            let (bytes, response) = try await URLSession.shared.bytes(from: url)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 throw URLError(.badServerResponse)
             }
+            let expectedBytes = manifest.size ?? (response.expectedContentLength > 0 ? response.expectedContentLength : nil)
+            let tempFile = FileManager.default.temporaryDirectory
+                .appendingPathComponent("PurePaste-\(UUID().uuidString).dmg")
+            FileManager.default.createFile(atPath: tempFile.path, contents: nil)
+            temporary = tempFile
+            let handle = try FileHandle(forWritingTo: tempFile)
+            var downloadedBytes: Int64 = 0
+            var buffer = Data()
+            buffer.reserveCapacity(131_072)
+            var lastProgressReport = Date.distantPast
+            do {
+                for try await byte in bytes {
+                    buffer.append(byte)
+                    if buffer.count >= 131_072 {
+                        try handle.write(contentsOf: buffer)
+                        downloadedBytes += Int64(buffer.count)
+                        buffer.removeAll(keepingCapacity: true)
+                        if let expectedBytes, expectedBytes > 0, Date().timeIntervalSince(lastProgressReport) >= 0.1 {
+                            progress = min(1.0, Double(downloadedBytes) / Double(expectedBytes))
+                            lastProgressReport = Date()
+                        }
+                    }
+                }
+                if !buffer.isEmpty {
+                    try handle.write(contentsOf: buffer)
+                    downloadedBytes += Int64(buffer.count)
+                }
+                try handle.close()
+            } catch {
+                try? handle.close()
+                throw error
+            }
+            progress = 1.0
+            let downloaded = tempFile
             let values = try downloaded.resourceValues(forKeys: [.fileSizeKey])
             let actualSize = Int64(values.fileSize ?? -1)
             if let expected = manifest.size, expected != actualSize { throw UpdateError.sizeMismatch }
-            guard try Self.fileSHA256(downloaded) == manifest.sha256 else { throw UpdateError.digestMismatch }
+            let digest = try await Task.detached(priority: .utility) { try Self.fileSHA256(downloaded) }.value
+            guard digest == manifest.sha256 else { throw UpdateError.digestMismatch }
 
             let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
             let expectedFilename = Self.expectedFilename(version: manifest.version)
@@ -143,7 +193,7 @@ public final class UpdateClient: ObservableObject {
     }
 
     private func validate(_ manifest: UpdateManifest, includeBeta: Bool) throws {
-        guard manifest.protocolVersion == 2,
+        guard manifest.protocolVersion == 3,
               !manifest.version.isEmpty, manifest.version.utf8.count <= 32,
               Self.parseSemanticVersion(manifest.version) != nil,
               manifest.sha256.count == 64, manifest.sha256 == manifest.sha256.lowercased(),
@@ -151,7 +201,7 @@ public final class UpdateClient: ObservableObject {
               let url = URL(string: manifest.url), url.scheme?.lowercased() == "https",
               url.lastPathComponent == Self.expectedFilename(version: manifest.version),
               manifest.size.map({ $0 > 0 }) ?? true,
-              manifest.arch.map({ $0 == "arm64" || $0 == "arm64-v8a" }) ?? true,
+              manifest.arch.map({ $0 == "arm64" }) ?? true,
               includeBeta || manifest.channel?.lowercased() != "beta" else {
             throw UpdateError.invalidManifest
         }
@@ -161,7 +211,7 @@ public final class UpdateClient: ObservableObject {
         "PurePaste-\(version)-arm64.dmg"
     }
 
-    private static func fileSHA256(_ url: URL) throws -> String {
+    nonisolated private static func fileSHA256(_ url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var digest = SHA256()

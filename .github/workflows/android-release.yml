@@ -141,7 +141,7 @@ jobs:
           version_name = os.environ["PUREPASTE_VERSION_NAME"]
           notes = f"PurePaste {version_name} Android 更新"
           manifest = {
-              "protocol_version": 2,
+              "protocol_version": 3,
               "android": {
                   "version_name": version_name,
                   "version_code": int(os.environ["PUREPASTE_VERSION_CODE"]),

@@ -1,5 +1,5 @@
 {
-  "originHash" : "f698800c398813b3d5ea3ee5c8638ba7ce54625d55143a6c56abfe73bdda82ec",
+  "originHash" : "b62db72b7229a7ea5fed0673a3fb553e30a39be987a8e864db57ea975529ca2c",
   "pins" : [
     {
       "identity" : "swift-asn1",
@@ -56,12 +56,12 @@
       }
     },
     {
-      "identity" : "swift-nio-transport-services",
+      "identity" : "swift-nio-ssl",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-nio-transport-services.git",
+      "location" : "https://github.com/apple/swift-nio-ssl.git",
       "state" : {
-        "revision" : "67787bb645a5e67d2edcdfbe48a216cc549222d5",
-        "version" : "1.28.0"
+        "revision" : "e6f8ff479955f619238063b7897269997e739fa6",
+        "version" : "2.37.8"
       }
     },
     {

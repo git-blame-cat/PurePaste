@@ -32,19 +32,23 @@ final class LocalNetworkPermissionProbe: ObservableObject {
         generation &+= 1
         let current = generation
         browser?.cancel()
+        browser = nil
         status = .checking
+
         let parameters = NWParameters.tcp
         parameters.includePeerToPeer = true
-        let browser = NWBrowser(for: .bonjour(type: "_purepaste._tcp", domain: nil), using: parameters)
-        self.browser = browser
-        browser.stateUpdateHandler = { [weak self] state in
+        let probe = NWBrowser(for: .bonjour(type: "_purepaste._tcp", domain: nil), using: parameters)
+        browser = probe
+        probe.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
                 guard let self, self.generation == current else { return }
                 switch state {
                 case .ready:
                     self.status = .granted
+                    self.stopProbe()
                 case .waiting(let error), .failed(let error):
                     self.status = Self.isPolicyDenied(error) ? .denied : .unavailable(error.localizedDescription)
+                    self.stopProbe()
                 case .cancelled:
                     break
                 default:
@@ -52,12 +56,21 @@ final class LocalNetworkPermissionProbe: ObservableObject {
                 }
             }
         }
-        browser.start(queue: .global(qos: .utility))
+        probe.start(queue: .global(qos: .utility))
+    }
+
+    private func stopProbe() {
+        browser?.cancel()
+        browser = nil
     }
 
     func openSystemSettings() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    isolated deinit {
+        browser?.cancel()
     }
 
     private nonisolated static func isPolicyDenied(_ error: NWError) -> Bool {

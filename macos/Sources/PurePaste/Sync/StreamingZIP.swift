@@ -203,14 +203,16 @@ public enum StreamingZIP {
                 ],
                 options: []
             ) else { return }
+            let resolvedRootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
+            let prefix = resolvedRootPath.hasSuffix("/") ? resolvedRootPath : resolvedRootPath + "/"
             for case let url as URL in enumerator {
                 let value = try url.resourceValues(forKeys: [
                     .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey
                 ])
                 if value.isSymbolicLink == true { enumerator.skipDescendants(); throw StreamingZIPError.symbolicLink(url.path) }
-                let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
-                guard url.path.hasPrefix(prefix) else { throw StreamingZIPError.unsafePath(url.path) }
-                let relative = String(url.path.dropFirst(prefix.count))
+                let resolvedPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+                guard resolvedPath.hasPrefix(prefix) else { throw StreamingZIPError.unsafePath(url.path) }
+                let relative = String(resolvedPath.dropFirst(prefix.count))
                 let name = try normalize(base + "/" + relative) + (value.isDirectory == true ? "/" : "")
                 if value.isDirectory == true {
                     try appendDirectory(name, entries: &entries, names: &names)
@@ -390,16 +392,21 @@ public enum StreamingZIP {
             let fixed = try handle.read(upToCount: 46) ?? Data()
             guard fixed.count == 46, fixed.leUInt32(0) == 0x02014b50 else { throw StreamingZIPError.malformedArchive }
             let flags = fixed.leUInt16(8), method = fixed.leUInt16(10)
-            guard flags & 0x0001 == 0, flags & 0x0008 == 0, flags & 0x0800 != 0,
-                  flags & ~UInt16(0x0806) == 0,
+            guard flags & 0x0001 == 0,
+                  flags & ~UInt16(0x080E) == 0,
                   (method == 8 || flags & 0x0006 == 0),
                   method == 0 || method == 8, fixed.leUInt16(34) == 0 else {
                 throw StreamingZIPError.malformedArchive
             }
             let nameLength = Int(fixed.leUInt16(28)), extraLength = Int(fixed.leUInt16(30)), commentLength = Int(fixed.leUInt16(32))
             let rest = try handle.read(upToCount: nameLength + extraLength + commentLength) ?? Data()
-            guard rest.count == nameLength + extraLength + commentLength,
-                  let name = String(data: rest.prefix(nameLength), encoding: .utf8) else { throw StreamingZIPError.malformedArchive }
+            guard rest.count == nameLength + extraLength + commentLength else { throw StreamingZIPError.malformedArchive }
+            let nameBytes = rest.prefix(nameLength)
+            // 非 ASCII 文件名必须携带 UTF-8 标志位（0x0800）；纯 ASCII 允许兼容 Windows .NET ZipArchive
+            if flags & 0x0800 == 0, nameBytes.contains(where: { $0 >= 0x80 }) {
+                throw StreamingZIPError.malformedArchive
+            }
+            guard let name = String(data: nameBytes, encoding: .utf8) else { throw StreamingZIPError.malformedArchive }
             let external = fixed.leUInt32(38)
             let unixMode = UInt16(external >> 16)
             guard unixMode & 0xF000 != 0xA000 else { throw StreamingZIPError.symbolicLink(name) }
@@ -424,7 +431,7 @@ public enum StreamingZIP {
             guard !payloadOverflow, offset < centralOffset, payloadEnd <= centralOffset else {
                 throw StreamingZIPError.malformedArchive
             }
-            if directory && (compressed != 0 || uncompressed != 0 || method != 0 || fixed.leUInt32(16) != 0) {
+            if directory && (uncompressed != 0 || fixed.leUInt32(16) != 0 || (method == 0 && compressed != 0) || (method == 8 && compressed > 2)) {
                 throw StreamingZIPError.malformedArchive
             }
             entries.append(.init(
@@ -440,9 +447,11 @@ public enum StreamingZIP {
     private static func readLocalHeader(_ handle: FileHandle, entry: CentralEntry) throws -> (dataOffset: UInt64, name: String) {
         try handle.seek(toOffset: entry.localOffset)
         let fixed = try handle.read(upToCount: 30) ?? Data()
+        let hasDataDescriptor = (entry.flags & 0x0008) != 0
+        let localCRC = fixed.leUInt32(14)
         guard fixed.count == 30, fixed.leUInt32(0) == 0x04034b50,
               fixed.leUInt16(6) == entry.flags, fixed.leUInt16(8) == entry.method,
-              fixed.leUInt32(14) == entry.crc32 else { throw StreamingZIPError.malformedArchive }
+              (localCRC == entry.crc32 || (hasDataDescriptor && localCRC == 0)) else { throw StreamingZIPError.malformedArchive }
         let nameLength = Int(fixed.leUInt16(26)), extraLength = Int(fixed.leUInt16(28))
         let rest = try handle.read(upToCount: nameLength + extraLength) ?? Data()
         guard rest.count == nameLength + extraLength,
@@ -462,7 +471,8 @@ public enum StreamingZIP {
         } else if extra.extraFieldCount(0x0001) != 0 {
             throw StreamingZIPError.malformedArchive
         }
-        guard compressed == entry.compressedSize, uncompressed == entry.uncompressedSize else { throw StreamingZIPError.malformedArchive }
+        guard (compressed == entry.compressedSize && uncompressed == entry.uncompressedSize) ||
+              (hasDataDescriptor && compressed == 0 && uncompressed == 0) else { throw StreamingZIPError.malformedArchive }
         let (headerEnd, headerOverflow) = entry.localOffset.addingReportingOverflow(30)
         let (dataOffset, offsetOverflow) = headerEnd.addingReportingOverflow(UInt64(nameLength + extraLength))
         let (dataEnd, dataOverflow) = dataOffset.addingReportingOverflow(entry.compressedSize)

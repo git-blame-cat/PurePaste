@@ -3,50 +3,108 @@ package com.purepaste.app.sync
 import com.purepaste.app.crypto.DerivedKeys
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.TlsIdentityStore
-import okhttp3.CertificatePinner
+import okhttp3.ConnectionPool
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.security.SecureRandom
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
-import java.util.Base64
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
+/** 共享底层 Dispatcher 与 ConnectionPool，并按 (host, spki) 复用 OkHttpClient，彻底消除线程池泄漏。 */
 class PinnedLanClient(private val identity: TlsIdentityStore) {
+    private val baseClient = OkHttpClient.Builder()
+        // LAN 严格走 HTTP/1.1 Keep-Alive，显式锁定跳过 ALPN h2 试探，并扩大连接池支撑多路并发块传输
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val probeTrustAll = object : X509TrustManager {
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+    }
+
+    private val probeSslFactory by lazy {
+        SSLContext.getInstance("TLS").apply {
+            init(identity.clientKeyManagers(), arrayOf(probeTrustAll), SecureRandom())
+        }.socketFactory
+    }
+
+    private val cacheLock = Any()
+    private val clients = object : LinkedHashMap<String, OkHttpClient>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OkHttpClient>?): Boolean = size > 16
+    }
+
     fun client(host: String, spkiBase64Url: String): OkHttpClient {
-        val digest = com.purepaste.app.crypto.ProtocolCrypto.decodeBase64Url(spkiBase64Url)
-        require(digest.size == 32)
-        val trust = object : X509TrustManager {
+        val key = "$host|$spkiBase64Url"
+        synchronized(cacheLock) {
+            clients[key]?.let { return it }
+        }
+        val expectedDigest = ProtocolCrypto.decodeBase64Url(spkiBase64Url)
+        require(expectedDigest.size == 32) { "invalid_spki_pin" }
+        // 在 TLS 握手阶段直接对对端叶证书公钥做常量时间 SPKI SHA-256 强固定，避免 OkHttp CertificateChainCleaner 误拒自签证书。
+        val pinningTrustManager = object : X509TrustManager {
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                val leaf = chain?.firstOrNull() ?: throw CertificateException("peer_certificate_missing")
+                val actualDigest = ProtocolCrypto.sha256(leaf.publicKey.encoded)
+                if (!ProtocolCrypto.constantTimeEquals(actualDigest, expectedDigest)) {
+                    throw CertificateException("tls_spki_pin_mismatch")
+                }
+            }
         }
-        val ssl = SSLContext.getInstance("TLS").apply { init(identity.clientKeyManagers(), arrayOf(trust), SecureRandom()) }
-        val pin = "sha256/${Base64.getEncoder().encodeToString(digest)}"
-        return OkHttpClient.Builder()
-            .sslSocketFactory(ssl.socketFactory, trust)
+        val sslFactory = SSLContext.getInstance("TLS").apply {
+            init(identity.clientKeyManagers(), arrayOf(pinningTrustManager), SecureRandom())
+        }.socketFactory
+        val created = baseClient.newBuilder()
+            .sslSocketFactory(sslFactory, pinningTrustManager)
             .hostnameVerifier { requested, _ -> requested == host }
-            .certificatePinner(CertificatePinner.Builder().add(host, pin).build())
-            .connectTimeout(10, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).writeTimeout(30, TimeUnit.SECONDS)
             .build()
+        synchronized(cacheLock) {
+            clients[key] = created
+        }
+        return created
+    }
+
+    /** 仅用于附近设备首次发起配对前读取对端叶证书 SPKI 指纹，后续所有配对请求立即强固定该指纹并通过 6 位 SAS 核验。 */
+    fun probePeerSpki(host: String, port: Int): String {
+        val raw = java.net.Socket()
+        raw.connect(java.net.InetSocketAddress(host, port), 5_000)
+        val ssl = probeSslFactory.createSocket(raw, host, port, true) as javax.net.ssl.SSLSocket
+        return ssl.use { socket ->
+            socket.soTimeout = 5_000
+            socket.enabledProtocols = socket.supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
+            socket.startHandshake()
+            val leaf = socket.session.peerCertificates.firstOrNull() as? X509Certificate
+                ?: throw ProtocolFailure("peer_certificate_missing")
+            ProtocolCrypto.base64Url(ProtocolCrypto.sha256(leaf.publicKey.encoded))
+        }
     }
 
     fun request(
         client: OkHttpClient, method: String, url: String, deviceId: String, spaceId: String,
         keyEpoch: Long, keys: DerivedKeys, body: ByteArray? = null, lanPort: Int? = null,
         extraHeaders: Map<String, String> = emptyMap(), contentType: String = "application/json",
+        onCallCreated: ((okhttp3.Call) -> Unit)? = null,
     ): Response {
         require(url.startsWith("https://"))
         val parsed = url.toHttpUrl()
         val target = parsed.encodedPath + (parsed.encodedQuery?.let { "?$it" } ?: "")
         val timestamp = (System.currentTimeMillis() / 1000).toString()
         val builder = Request.Builder().url(parsed)
-            .header("X-PurePaste-Protocol", "2").header("X-Device-Id", deviceId)
+            .header("X-PurePaste-Protocol", "3").header("X-Device-Id", deviceId)
             .header("X-Space-Id", spaceId).header("X-Key-Epoch", keyEpoch.toString())
             .header("X-Timestamp", timestamp)
             .header("X-Lan-Signature", ProtocolCrypto.lanSignature(method, target, timestamp, deviceId, spaceId, keyEpoch, keys.lanAuthKey))
@@ -54,6 +112,8 @@ class PinnedLanClient(private val identity: TlsIdentityStore) {
         extraHeaders.forEach(builder::header)
         val requestBody = body?.toRequestBody(contentType.toMediaType())
         builder.method(method, requestBody)
-        return client.newCall(builder.build()).execute()
+        val call = client.newCall(builder.build())
+        onCallCreated?.invoke(call)
+        return call.execute()
     }
 }

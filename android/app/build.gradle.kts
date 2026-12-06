@@ -34,8 +34,8 @@ android {
         applicationId = "com.purepaste.app"
         minSdk = 35
         targetSdk = 36
-        versionCode = 20000
-        versionName = "2.0.0"
+        versionCode = 30000
+        versionName = "3.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -90,18 +90,15 @@ android {
 }
 
 dependencies {
+    compileOnly(project(":hidden-api-stubs"))
     val composeBom = platform("androidx.compose:compose-bom:2025.04.01")
     implementation(composeBom)
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.0")
-    implementation("androidx.lifecycle:lifecycle-service:2.9.0")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.0")
     implementation("androidx.savedstate:savedstate-ktx:1.3.0")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
-    implementation("androidx.navigation:navigation-compose:2.9.0")
 
     // Room SQLite + FTS5
     implementation("androidx.room:room-runtime:2.7.1")
@@ -111,8 +108,8 @@ dependencies {
 
     // OkHttp (HTTP + WebSocket + 4 MiB 流式分块)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    // 纯 JVM Zstd；Android 端不引入自研或第三方 JNI/NDK 运行库。
-    implementation("io.airlift:aircompressor:2.0.3")
+    // 官方预编译 Zstd AAR（arm64-v8a，与 androidx.sqlite:sqlite-bundled 同属标准依赖，零自研 C/NDK/JNI，兼容 Android 15 ART）。
+    implementation("com.github.luben:zstd-jni:1.5.7-2@aar")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     implementation("androidx.exifinterface:exifinterface:1.4.1")
 

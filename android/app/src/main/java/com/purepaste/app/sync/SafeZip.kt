@@ -42,7 +42,15 @@ object SafeZip {
                     val name = validateName(canonical.relativeTo(canonicalRoot).invariantSeparatorsPath + if (canonical.isDirectory) "/" else "")
                     total += if (canonical.isFile) canonical.length() else 0
                     require(total <= limits.maxTotalBytes && canonical.length() <= limits.maxEntryBytes)
-                    zip.putNextEntry(ZipEntry(name))
+                    val entry = ZipEntry(name).apply {
+                        if (canonical.isDirectory) {
+                            method = ZipEntry.STORED
+                            size = 0L
+                            compressedSize = 0L
+                            crc = 0L
+                        }
+                    }
+                    zip.putNextEntry(entry)
                     if (canonical.isFile) canonical.inputStream().use { it.copyTo(zip, 128 * 1024) }
                     zip.closeEntry()
                 }

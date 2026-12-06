@@ -2,9 +2,7 @@ package hub
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -14,11 +12,22 @@ import (
 	"purepaste.local/server/internal/store"
 )
 
+const (
+	wsPingInterval = 30 * time.Second
+	wsPingTimeout  = 10 * time.Second
+)
+
+type wsOutbound struct {
+	data        []byte
+	closeReason string
+}
+
 type wsClient struct {
 	deviceID    string
 	spaceID     string
+	keyEpoch    int
 	helloLatest int64
-	send        chan []byte
+	send        chan wsOutbound
 	conn        *websocket.Conn
 	cancel      context.CancelFunc
 	closeOnce   sync.Once
@@ -26,11 +35,23 @@ type wsClient struct {
 }
 
 func (client *wsClient) enqueue(payload []byte) bool {
+	return client.enqueueMessage(wsOutbound{data: payload})
+}
+
+func (client *wsClient) enqueueAndClose(payload []byte, reason string) bool {
+	return client.enqueueMessage(wsOutbound{data: payload, closeReason: reason})
+}
+
+func (client *wsClient) enqueueMessage(msg wsOutbound) bool {
 	select {
-	case client.send <- payload:
+	case client.send <- msg:
 		return true
 	default:
-		client.closeAsync(websocket.StatusTryAgainLater, "resume_required")
+		reason := msg.closeReason
+		if reason == "" {
+			reason = "resume_required"
+		}
+		client.closeAsync(websocket.StatusTryAgainLater, reason)
 		return false
 	}
 }
@@ -43,32 +64,59 @@ func (client *wsClient) closeAsync(status websocket.StatusCode, reason string) {
 	})
 }
 
+func (s *Server) CloseAllWS(status websocket.StatusCode, reason string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, peers := range s.clients {
+		for client := range peers {
+			client.closeAsync(status, reason)
+		}
+	}
+}
+
+func (s *Server) WaitWS() {
+	s.wsWG.Wait()
+}
+
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, auth authContext) {
 	connection, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		return
 	}
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
+
 	connection.SetReadLimit(minimumWSReadLimit)
 	ctx, cancel := context.WithCancel(r.Context())
-	client := &wsClient{deviceID: auth.deviceID, spaceID: auth.spaceID, send: make(chan []byte, 128), conn: connection, cancel: cancel}
+	client := &wsClient{
+		deviceID: auth.deviceID,
+		spaceID:  auth.spaceID,
+		keyEpoch: auth.keyEpoch,
+		send:     make(chan wsOutbound, 128),
+		conn:     connection,
+		cancel:   cancel,
+	}
 
-	// The server mutex is the subscription generation boundary: hello is queued
-	// before this client becomes visible to any broadcaster.
+	// 持锁读空间水位 + 入队 hello，确保订阅边界严格一致，不遗漏也不重放。
 	s.mu.Lock()
-	latest, minimum, err := s.store.SequenceRange(ctx, auth.spaceID)
+	meta, err := s.store.SpaceMeta(ctx, auth.spaceID)
 	if err == nil {
-		client.helloLatest = latest
+		client.helloLatest = meta.LatestSeq
 		var hello []byte
 		hello, err = json.Marshal(map[string]any{
-			"type":              "hello",
-			"protocol_version":  ProtocolVersion,
-			"crypto_profile":    CryptoProfile,
-			"latest_seq":        latest,
-			"min_available_seq": minimum,
-			"server_time":       store.NowText(),
+			"type":                   "hello",
+			"protocol_version":       ProtocolVersion,
+			"crypto_profile":         CryptoProfile,
+			"space_id":               auth.spaceID,
+			"key_epoch":              meta.KeyEpoch,
+			"space_reset_generation": meta.SpaceResetGeneration,
+			"latest_seq":             meta.LatestSeq,
+			"pruned_through_seq":     meta.PrunedThroughSeq,
+			"latest_removed_at_ms":   meta.LatestRemovedAtMs,
+			"server_time":            store.NowText(),
 		})
 		if err == nil {
-			client.send <- hello
+			client.send <- wsOutbound{data: hello}
 			if s.clients[auth.spaceID] == nil {
 				s.clients[auth.spaceID] = make(map[*wsClient]struct{})
 			}
@@ -96,9 +144,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, auth authConte
 			select {
 			case <-ctx.Done():
 				return
-			case payload := <-client.send:
+			case msg := <-client.send:
 				writeCtx, writeCancel := context.WithTimeout(ctx, 15*time.Second)
-				err := connection.Write(writeCtx, websocket.MessageText, payload)
+				err := connection.Write(writeCtx, websocket.MessageText, msg.data)
 				writeCancel()
 				if err != nil {
 					cancel()
@@ -108,6 +156,32 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, auth authConte
 					first = false
 					client.healthy.Store(true)
 				}
+				if msg.closeReason != "" {
+					client.closeAsync(websocket.StatusPolicyViolation, msg.closeReason)
+					return
+				}
+			}
+		}
+	}()
+
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		ticker := time.NewTicker(wsPingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				pingCtx, pingCancel := context.WithTimeout(ctx, wsPingTimeout)
+				err := connection.Ping(pingCtx)
+				pingCancel()
+				if err != nil {
+					cancel()
+					return
+				}
+				_ = s.store.TouchDevice(ctx, auth.spaceID, auth.deviceID, auth.keyEpoch)
 			}
 		}
 	}()
@@ -121,22 +195,22 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, auth authConte
 			client.closeAsync(websocket.StatusUnsupportedData, "text_json_required")
 			break
 		}
-		if !s.processWSFrame(ctx, client, auth, payload) {
+		_ = s.store.TouchDevice(ctx, auth.spaceID, auth.deviceID, auth.keyEpoch)
+		if !s.processWSFrame(client, payload) {
 			break
 		}
 	}
 	cancel()
 	<-writerDone
+	<-pingDone
 }
 
 type incomingWSFrame struct {
-	Type            string          `json:"type"`
-	ProtocolVersion int             `json:"protocol_version"`
-	Record          json.RawMessage `json:"record,omitempty"`
-	Ack             *store.EventAck `json:"ack,omitempty"`
+	Type            string `json:"type"`
+	ProtocolVersion int    `json:"protocol_version"`
 }
 
-func (s *Server) processWSFrame(ctx context.Context, client *wsClient, auth authContext, payload []byte) bool {
+func (s *Server) processWSFrame(client *wsClient, payload []byte) bool {
 	var frame incomingWSFrame
 	if err := json.Unmarshal(payload, &frame); err != nil {
 		s.sendWSError(client, "invalid_json", "WebSocket 消息必须是有效 JSON")
@@ -149,66 +223,16 @@ func (s *Server) processWSFrame(ctx context.Context, client *wsClient, auth auth
 	switch frame.Type {
 	case "ping":
 		client.healthy.Store(true)
-		response, _ := json.Marshal(map[string]any{"type": "pong", "protocol_version": ProtocolVersion, "server_time": store.NowText()})
+		response, _ := json.Marshal(map[string]any{
+			"type":             "pong",
+			"protocol_version": ProtocolVersion,
+			"server_time":      store.NowText(),
+		})
 		client.enqueue(response)
 	case "pong":
 		client.healthy.Store(true)
-	case "push_event":
-		if len(frame.Record) == 0 || len(frame.Record) > maxEventRecordBytes {
-			s.sendWSError(client, "invalid_event_record", "push_event 缺少 record")
-			return true
-		}
-		var record store.EventRecord
-		if err := json.Unmarshal(frame.Record, &record); err != nil {
-			s.sendWSError(client, "invalid_event_record", "push_event 的 record JSON 无效")
-			return true
-		}
-		if apiErr := validateEventRecord(record, auth.spaceID, auth.deviceID, auth.keyEpoch); apiErr != nil {
-			s.sendWSError(client, apiErr.Code, apiErr.Message)
-			return true
-		}
-		result, err := s.store.AppendEvent(ctx, record)
-		if err != nil {
-			code, message := "storage_error", "Hub 无法持久化事件"
-			if errors.Is(err, store.ErrSenderSeqConflict) {
-				code, message = "sender_seq_conflict", "发送序号已绑定到另一事件"
-			} else if errors.Is(err, store.ErrEventIDConflict) {
-				code, message = "event_id_conflict", "事件 ID 已绑定到另一发送序号"
-			}
-			s.sendWSError(client, code, message)
-			return true
-		}
-		ack := s.store.IngestAck(result.Event, !result.Inserted)
-		ackFrame, _ := json.Marshal(map[string]any{"type": "ack", "protocol_version": ProtocolVersion, "ack": ack})
-		client.enqueue(ackFrame)
-		if result.Inserted {
-			s.broadcastEvent(result.Event)
-		}
-	case "ack":
-		if frame.Ack == nil {
-			s.sendWSError(client, "invalid_ack", "ack 消息缺少 ack 对象")
-			return true
-		}
-		if apiErr := validateApplyAck(*frame.Ack, auth.deviceID); apiErr != nil {
-			s.sendWSError(client, apiErr.Code, apiErr.Message)
-			return true
-		}
-		committed, senderID, err := s.store.CommitApplyAck(ctx, auth.spaceID, auth.deviceID, *frame.Ack)
-		if errors.Is(err, sql.ErrNoRows) {
-			s.sendWSError(client, "event_not_found", "ACK 对应的 Hub 事件不存在")
-			return true
-		}
-		if errors.Is(err, store.ErrManifestMismatch) {
-			s.sendWSError(client, "ack_event_mismatch", "ACK 与 Hub 事件身份不一致")
-			return true
-		}
-		if err != nil {
-			s.sendWSError(client, "storage_error", "无法持久化 Hub apply ACK")
-			return true
-		}
-		s.sendAckToDevice(auth.spaceID, senderID, committed)
 	default:
-		// Suite v2 explicitly permits ignoring unknown message types.
+		// Protocol Suite v3 允许忽略未知控制帧类型；数据同步统一走 POST /v3/sync
 	}
 	return true
 }
@@ -234,47 +258,66 @@ func (s *Server) unregisterClient(client *wsClient) {
 	}
 }
 
-func (s *Server) broadcastEvent(event store.StoredEvent) {
-	payload, err := json.Marshal(map[string]any{
-		"type":             "event",
-		"protocol_version": ProtocolVersion,
-		"hub_seq":          event.HubSeq,
-		"record":           event.Record,
-	})
+// BroadcastChange 推送 hub_changed 通知；仅当条数 <= 16 且总字节 <= 128 KiB 时内联 items，
+// 否则推送轻量通知（items: []）引导客户端调用 POST /v3/sync 补洞。
+func (s *Server) BroadcastChange(change store.SpaceChangeNotification) {
+	items := change.Items
+	if len(items) > wsInlineMaxItems {
+		items = nil
+	}
+	makePayload := func(inline []store.WireSyncItem) ([]byte, error) {
+		if inline == nil {
+			inline = []store.WireSyncItem{}
+		}
+		return json.Marshal(map[string]any{
+			"type":                   "hub_changed",
+			"protocol_version":       ProtocolVersion,
+			"space_reset_generation": change.SpaceResetGeneration,
+			"cursor_from_seq":        change.CursorFromSeq,
+			"latest_seq":             change.LatestSeq,
+			"pruned_through_seq":     change.PrunedThroughSeq,
+			"latest_removed_at_ms":   change.LatestRemovedAtMs,
+			"items":                  inline,
+		})
+	}
+	payload, err := makePayload(items)
 	if err != nil {
 		return
 	}
+	if len(payload) > wsInlineMaxBytes && len(items) > 0 {
+		payload, err = makePayload(nil)
+		if err != nil {
+			return
+		}
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for client := range s.clients[event.Record.SpaceID] {
-		if client.deviceID == event.Record.SenderDeviceID || event.HubSeq <= client.helloLatest {
+	for client := range s.clients[change.SpaceID] {
+		if change.ExcludeDeviceID != "" && client.deviceID == change.ExcludeDeviceID {
+			continue
+		}
+		if change.LatestSeq > 0 && change.LatestSeq <= client.helloLatest && change.LatestRemovedAtMs == 0 {
 			continue
 		}
 		client.enqueue(payload)
 	}
 }
 
-func (s *Server) sendAckToDevice(spaceID, deviceID string, ack store.EventAck) {
-	payload, err := json.Marshal(map[string]any{"type": "ack", "protocol_version": ProtocolVersion, "ack": ack})
-	if err != nil {
-		return
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for client := range s.clients[spaceID] {
-		if client.deviceID == deviceID {
-			client.enqueue(payload)
-		}
+func (s *Server) BroadcastChanges(changes []store.SpaceChangeNotification) {
+	for _, c := range changes {
+		s.BroadcastChange(c)
 	}
 }
 
-func (s *Server) broadcastRecordsCleared(spaceID string, result store.ClearResult) {
+func (s *Server) broadcastSpaceReset(spaceID string, res store.ResetSpaceResult) {
 	payload, err := json.Marshal(map[string]any{
-		"type":                "records_cleared",
-		"protocol_version":    ProtocolVersion,
-		"cleared_through_seq": result.ClearedThroughSeq,
-		"latest_seq":          result.LatestSeq,
-		"min_available_seq":   result.MinAvailableSeq,
+		"type":                   "space_reset",
+		"protocol_version":       ProtocolVersion,
+		"space_reset_generation": res.SpaceResetGeneration,
+		"latest_seq":             res.LatestSeq,
+		"pruned_through_seq":     res.PrunedThroughSeq,
+		"server_time":            store.NowText(),
 	})
 	if err != nil {
 		return
@@ -283,6 +326,30 @@ func (s *Server) broadcastRecordsCleared(spaceID string, result store.ClearResul
 	defer s.mu.RUnlock()
 	for client := range s.clients[spaceID] {
 		client.enqueue(payload)
+	}
+}
+
+func (s *Server) broadcastEpochCutover(spaceID string, res store.EpochCutoverResult) {
+	payload, err := json.Marshal(map[string]any{
+		"type":               "epoch_cutover",
+		"protocol_version":   ProtocolVersion,
+		"key_epoch":          res.KeyEpoch,
+		"latest_seq":         res.LatestSeq,
+		"pruned_through_seq": res.PrunedThroughSeq,
+		"server_time":        store.NowText(),
+	})
+	if err != nil {
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for client := range s.clients[spaceID] {
+		if client.keyEpoch < res.KeyEpoch {
+			// 旧代次连接先投递 epoch_cutover 通知再主动断开，防止保活心跳持续回写旧 key_epoch
+			client.enqueueAndClose(payload, "epoch_cutover")
+		} else {
+			client.enqueue(payload)
+		}
 	}
 }
 

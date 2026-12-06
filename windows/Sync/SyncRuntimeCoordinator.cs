@@ -1,167 +1,593 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
 using PurePaste.Crypto;
 using PurePaste.Storage;
 
 namespace PurePaste.Sync;
 
-/// <summary>Owns exactly one transport generation. Space, epoch and token transitions replace the whole generation.</summary>
-public sealed class SyncRuntimeCoordinator : IAsyncDisposable
+/// <summary>Protocol Suite v3 统一运行时协调器（核心生命周期、公共 API、只读云端解密与设备撤销退出）。</summary>
+public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
 {
+    private sealed record CachedPeerClient(string Host, int Port, string SpkiPin, HttpClient Client) : IDisposable
+    {
+        public void Dispose() => Client.Dispose();
+    }
+
     private readonly string _dataRoot;
     private readonly PurePasteDatabase _database;
     private readonly SyncStore _store;
     private readonly DpapiSecretVault _vault;
     private readonly LocalIdentity _identity;
     private readonly X509Certificate2 _certificate;
-    private readonly LanRouteGenerations _routes;
-    private readonly InboundPayloadMaterializer _materializer;
     private readonly PairingService _pairing;
     private readonly KeyRotationService _rotation;
-    private readonly BlobStore _blobStore;
+    private readonly BlobTransferRuntime _blobs;
     private readonly DiskQuotaLeaseManager _quota;
-    private readonly Func<ItemPayload,Task> _autoWrite;
-    private readonly Func<string,string,Task> _blobAutoWrite;
-    private readonly SemaphoreSlim _transition=new(1,1);
-    private RuntimeSettings _settings=new();
+    private readonly PeerDirectory _peerDirectory = new();
+    private readonly Func<ClipboardItemRow, Task> _onAutoWriteItem;
+    private readonly Func<string, string, string, bool, Task> _onBlobDownloaded;
+    private readonly Action? _onDataChanged;
+    private readonly Action<RuntimeSettings>? _onSettingsChanged;
+    private readonly SemaphoreSlim _transition = new(1, 1);
+    private readonly SemaphoreSlim _hubSyncGate = new(1, 1);
+    private readonly SemaphoreSlim _hubWake = new(0, 1);
+    private readonly SemaphoreSlim _lanWake = new(0, 1);
+    private readonly ConcurrentDictionary<string, CachedPeerClient> _peerClients = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (Task Done, bool ForceManual)> _inFlightDownloads = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, int> _optionalIconAttempts = new(StringComparer.Ordinal);
+
+    private RuntimeSettings _settings = new();
     private long _generation;
+    private long _lastObservedRemovedAtMs;
+    private int _leavingAfterRemoval;
+    private volatile bool _hubEpochStale;
+    private CancellationTokenSource? _genCts;
     private LanSyncServer? _lanServer;
     private LanDiscoveryService? _discovery;
-    private LanBackfillClient? _backfill;
     private HubClient? _hub;
-    private OutboxDispatcher? _outbox;
-    private BlobTransferRuntime? _blobs;
-    private SourceAppIconService? _icons;
+    private Task? _hubLoop;
+    private Task? _lanLoop;
+
     public event Action<DiscoveredPeer>? PeerDiscovered;
 
-    public SyncRuntimeCoordinator(string dataRoot,PurePasteDatabase database,SyncStore store,DpapiSecretVault vault,LocalIdentity identity,X509Certificate2 certificate,LanRouteGenerations routes,InboundPayloadMaterializer materializer,PairingService pairing,KeyRotationService rotation,BlobStore blobStore,DiskQuotaLeaseManager quota,Func<ItemPayload,Task> autoWrite,Func<string,string,Task> blobAutoWrite)
-    {_dataRoot=dataRoot;_database=database;_store=store;_vault=vault;_identity=identity;_certificate=certificate;_routes=routes;_materializer=materializer;_pairing=pairing;_rotation=rotation;_blobStore=blobStore;_quota=quota;_autoWrite=autoWrite;_blobAutoWrite=blobAutoWrite;}
-
-    public long Generation=>Interlocked.Read(ref _generation);
-    public int LocalPort=>_lanServer?.Port??0;
-    public bool HubConfigured=>_hub is not null;
-    public SourceAppPayload? TryGetIcon(string? path)=>_icons?.TryGet(path);
-    public void QueueIcon(string? path)=>_icons?.Queue(path);
-    public void QueueInboundIcon(SourceAppPayload? app,string sender,string source,string space,long epoch)=>_icons?.QueueInbound(app,sender,source,space,epoch);
-    public void Signal(){_outbox?.Signal();_blobs?.Signal();_icons?.Signal();}
-    public void ForceReconnect(){_hub?.ForceReconnect();Signal();}
-    public Task<HubTokenHandoff?> ReadHubTokenHandoffAsync(CancellationToken ct=default)=>_rotation.ReadHubTokenHandoffAsync(ct);
-    public void ClearHubTokenHandoff()=>_rotation.ClearHubTokenHandoff();
-    public Task ValidateHubHealthAsync(CancellationToken ct)=>RequireHub().ValidateHealthAsync(ct);
-    public Task<System.Text.Json.JsonDocument> ListHubDevicesAsync(CancellationToken ct)=>RequireHub().ListDevicesAsync(ct);
-    public Task<System.Text.Json.JsonDocument> ListCloudRecordsAsync(long? before,int limit,CancellationToken ct)=>RequireHub().ListCloudRecordsAsync(before,limit,ct);
-    public Task RegisterHubDeviceAsync(string appVersion,CancellationToken ct)=>RequireHub().RegisterCurrentDeviceAsync(appVersion,ct);
-    public Task RevokeHubDeviceAsync(string deviceId,CancellationToken ct)=>RequireHub().RevokeDeviceAsync(deviceId,ct);
-    public Task DeleteCloudRecordAsync(long sequence,CancellationToken ct)=>RequireHub().DeleteCloudRecordAsync(sequence,ct);
-    public Task<System.Text.Json.JsonDocument> ClearCloudRecordsAsync(long through,string space,bool deleteBlobs,CancellationToken ct)=>RequireHub().ClearCloudRecordsAsync(through,space,deleteBlobs,ct);
-
-    public async Task StartAsync(RuntimeSettings settings,CancellationToken ct)
+    public SyncRuntimeCoordinator(
+        string dataRoot,
+        PurePasteDatabase database,
+        SyncStore store,
+        DpapiSecretVault vault,
+        LocalIdentity identity,
+        X509Certificate2 certificate,
+        PairingService pairing,
+        KeyRotationService rotation,
+        BlobTransferRuntime blobs,
+        DiskQuotaLeaseManager quota,
+        Func<ClipboardItemRow, Task> onAutoWriteItem,
+        Func<string, string, string, bool, Task> onBlobDownloaded,
+        Action? onDataChanged = null,
+        Action<RuntimeSettings>? onSettingsChanged = null)
     {
-        _settings=settings;await _transition.WaitAsync(ct);try{await BuildLockedAsync(ct);}finally{_transition.Release();}
+        _dataRoot = dataRoot;
+        _database = database;
+        _store = store;
+        _vault = vault;
+        _identity = identity;
+        _certificate = certificate;
+        _pairing = pairing;
+        _rotation = rotation;
+        _blobs = blobs;
+        _quota = quota;
+        _onAutoWriteItem = onAutoWriteItem;
+        _onBlobDownloaded = onBlobDownloaded;
+        _onDataChanged = onDataChanged;
+        _onSettingsChanged = onSettingsChanged;
+    }
+
+    public long Generation => Interlocked.Read(ref _generation);
+    public int LocalPort => _lanServer?.Port ?? 0;
+    public bool HubConfigured => _hub is not null;
+    public bool IsHubConnected => _hub?.IsConnected == true;
+    public int OnlinePeerCount => _peerDirectory.OnlineCount;
+    public IReadOnlySet<string> OnlinePeerIds => _peerDirectory.OnlinePeerIds();
+
+    private long AutoDownloadLimitBytes() => (long)_settings.AutoDownloadMb * 1024 * 1024;
+
+    public IReadOnlyList<LiveTransferState> SnapshotTransfers() => _blobs.SnapshotTransfers();
+    public LiveTransferState? ActiveTransferFor(string syncKey) => _blobs.ActiveTransferFor(syncKey);
+    public int ClearCompletedTransfers() => _blobs.ClearCompleted();
+
+    public void Signal()
+    {
+        SignalHub();
+        SignalLan();
+    }
+
+    private void SignalHub()
+    {
+        if (_hubEpochStale) return;
+        try { _hubWake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    private void SignalLan()
+    {
+        try { _lanWake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    public void ForceReconnect()
+    {
+        _hubEpochStale = false;
+        _hub?.ForceReconnect();
+        DisposePeerClients();
+        Signal();
+    }
+
+    public Task<HubTokenHandoff?> ReadHubTokenHandoffAsync(CancellationToken ct = default) =>
+        _rotation.ReadHubTokenHandoffAsync(ct);
+
+    public void ClearHubTokenHandoff() => _rotation.ClearHubTokenHandoff();
+    public Task<HubHealthResponse> ValidateHubHealthAsync(CancellationToken ct) => RequireHub().ValidateHealthAsync(ct);
+    public Task<HubDevicesResponse> ListHubDevicesAsync(CancellationToken ct) => RequireHub().ListDevicesAsync(ct);
+    public Task RegisterHubDeviceAsync(string appVersion, CancellationToken ct) => RequireHub().RegisterCurrentDeviceAsync(appVersion, ct);
+
+    public async Task RevokeHubDeviceAsync(string deviceId, CancellationToken ct)
+    {
+        await RequireHub().RevokeDeviceAsync(deviceId, ct);
+        if (!string.Equals(deviceId, _identity.DeviceId, StringComparison.OrdinalIgnoreCase))
+        {
+            await _store.RevokePeerAsync(deviceId, ct);
+            _peerDirectory.MarkOffline(deviceId);
+            if (_peerClients.TryRemove(deviceId, out var client)) client.Dispose();
+        }
+        Signal();
+        _onDataChanged?.Invoke();
+    }
+
+    public async Task RequestManualSyncAsync(string syncKey, string channel, CancellationToken ct = default)
+    {
+        await _store.RequestManualSyncAsync(syncKey, channel, ct);
+        Signal();
+        _onDataChanged?.Invoke();
+    }
+
+    public async Task RequestRemoteFileAsync(string syncKey, CancellationToken ct = default)
+    {
+        // 仅置 needs_blob_pull=1 并保持远端态为 available，下载中状态完全由 Stage 2 内存传输层提供
+        await _store.MarkNeedsBlobPullAsync(syncKey, ct);
+        _onDataChanged?.Invoke();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await DownloadItemBlobsAsync(syncKey, forceManual: true, CancellationToken.None);
+            }
+            catch (OperationCanceledException)
+            {
+                _onDataChanged?.Invoke();
+            }
+            catch
+            {
+                await _store.UpdateRemoteFileStateAsync(syncKey, "failed", null, CancellationToken.None);
+                _onDataChanged?.Invoke();
+            }
+        });
+    }
+
+    public async Task CancelTransferAsync(string syncKey, CancellationToken ct = default)
+    {
+        _blobs.CancelBySyncKey(syncKey);
+        await _store.ClearNeedsBlobPullAsync(syncKey, ct);
+        _onDataChanged?.Invoke();
+    }
+
+    public async Task RevokePeerAsync(string deviceId, CancellationToken ct = default)
+    {
+        await _store.RevokePeerAsync(deviceId, ct);
+        _peerDirectory.MarkOffline(deviceId);
+        if (_peerClients.TryRemove(deviceId, out var client)) client.Dispose();
+        if (_hub is { } hub)
+        {
+            try { await hub.RevokeDeviceAsync(deviceId, ct); }
+            catch (DeviceRevokedException) { throw; }
+            catch { }
+        }
+        Signal();
+        _onDataChanged?.Invoke();
+    }
+
+    public async Task RestorePeerAsync(string deviceId, CancellationToken ct = default)
+    {
+        await _store.RestorePeerAsync(deviceId, ct);
+        Signal();
+        _onDataChanged?.Invoke();
+    }
+
+    /// <summary>只读端到端解密云端剪贴板记录分页查询。</summary>
+    public async Task<CloudRecordsPage> FetchDecryptedCloudRecordsAsync(long? before = null, int limit = 30, CancellationToken ct = default)
+    {
+        var hub = RequireHub();
+        var state = await _database.GetSyncStateAsync(ct);
+        var keys = await _store.CurrentKeysAsync(ct) ?? throw new InvalidOperationException("missing_epoch_key");
+        var resp = await hub.ListRecordsAsync(before, limit, ct);
+        HubSpaceStatus? hubStatus = resp.HubStatus;
+        if (hubStatus is null)
+        {
+            try { hubStatus = (await hub.ListDevicesAsync(ct)).HubStatus; } catch { }
+        }
+        var records = new List<DecryptedCloudRecord>();
+
+        foreach (var raw in resp.Records ?? [])
+        {
+            try
+            {
+                var env = SyncCrypto.FromBase64Url(raw.Envelope);
+                var (plain, _) = SyncCrypto.OpenEnvelope(env, keys.EncKey, f =>
+                    SyncCrypto.ItemSnapshotAadBytes(state.SpaceId, state.KeyEpoch, raw.ItemKey, raw.EntityKind, raw.Deleted, raw.Protected, f));
+                var snap = JsonSerializer.Deserialize<ItemSnapshotPayload>(plain, ProtocolV3Constants.JsonOptions);
+                if (snap is null || !snap.IsPresent || snap.Item is null) continue;
+
+                var item = snap.Item;
+                var presentSet = new HashSet<string>(raw.AvailableBlobIds ?? [], StringComparer.Ordinal);
+                var imgBlob = snap.Blobs.FirstOrDefault(b => b.Role == "image" && !b.Optional);
+                var fileBlob = snap.Blobs.FirstOrDefault(b => b.Role == "file" && !b.Optional);
+                records.Add(new DecryptedCloudRecord(
+                    raw.Seq, raw.ItemKey, snap.SyncKey, item.Kind, item.SubKind,
+                    item.Summary, item.Content, item.ContentDeviceName, item.Platform, item.CreatedAt,
+                    item.SizeBytes, item.IsSensitive, item.IsFavorite, item.IsPinned, item.Note,
+                    fileBlob?.FileName ?? imgBlob?.FileName,
+                    imgBlob?.BlobId, imgBlob is not null && presentSet.Contains(imgBlob.BlobId),
+                    imgBlob?.PlaintextSha256, imgBlob?.ChunkCount ?? 0));
+            }
+            catch { }
+        }
+
+        var status = hubStatus ?? new HubSpaceStatus(
+            state.SpaceId, state.KeyEpoch, state.SpaceResetGeneration, 0, 0, resp.Total, 0, 0, 0, 0, 0);
+        return new CloudRecordsPage(records, resp.Total, resp.HasMore, resp.NextBeforeSeq, status);
+    }
+
+    /// <summary>按需解密云端图片记录并缓存到 cloud-preview（50 MiB LRU）。</summary>
+    public async Task<string?> LoadCloudRecordImageAsync(DecryptedCloudRecord record, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(record.ImageBlobId) || !record.ImageBlobAvailable || record.ImageChunkCount <= 0)
+            return null;
+
+        var cacheDir = Path.Combine(_dataRoot, "cloud-preview");
+        Directory.CreateDirectory(cacheDir);
+        var cachedPath = Path.Combine(cacheDir, record.ImageBlobId + ".img");
+        if (File.Exists(cachedPath))
+        {
+            try { File.SetLastWriteTimeUtc(cachedPath, DateTime.UtcNow); } catch { }
+            return cachedPath;
+        }
+
+        var hub = RequireHub();
+        var state = await _database.GetSyncStateAsync(ct);
+        var keys = await _store.CurrentKeysAsync(ct) ?? throw new InvalidOperationException("missing_epoch_key");
+
+        using var ms = new MemoryStream();
+        for (var idx = 0; idx < record.ImageChunkCount; idx++)
+        {
+            var chunk = await hub.GetBlobChunkAsync(record.ImageBlobId, idx, ct: ct);
+            if (chunk.DeclaredSha256.Length == 64 && SyncCrypto.Sha256Hex(chunk.Bytes) != chunk.DeclaredSha256)
+                throw new InvalidDataException("chunk_sha256_mismatch");
+            var (plain, _) = SyncCrypto.OpenEnvelope(
+                chunk.Bytes, keys.EncKey,
+                f => SyncCrypto.BlobAadBytes(state.SpaceId, state.KeyEpoch, record.ImageBlobId, idx, record.ImageChunkCount, f));
+            ms.Write(plain, 0, plain.Length);
+        }
+
+        var full = ms.ToArray();
+        if (!string.IsNullOrWhiteSpace(record.ImagePlaintextSha256)
+            && SyncCrypto.Sha256Hex(full) != record.ImagePlaintextSha256.ToLowerInvariant())
+        {
+            throw new InvalidDataException("cloud_preview_sha256_mismatch");
+        }
+
+        var tmp = cachedPath + ".tmp";
+        await File.WriteAllBytesAsync(tmp, full, ct);
+        File.Move(tmp, cachedPath, true);
+        TrimCloudPreviewCache(cacheDir, 50L * 1024 * 1024);
+        return cachedPath;
+    }
+
+    /// <summary>二次确认逃生阀：清空云端空间数据并推进 space_reset_generation 与拉取游标基线，绝不自动回推旧历史。</summary>
+    public async Task ResetCloudSpaceAsync(CancellationToken ct = default)
+    {
+        var hub = RequireHub();
+        var state = await _database.GetSyncStateAsync(ct);
+        if (string.IsNullOrWhiteSpace(state.SpaceId)) throw new InvalidOperationException("space_not_initialized");
+        var reset = await hub.ResetSpaceAsync(state.SpaceId, ct);
+        await _database.ApplyCloudSpaceResetAsync(reset.SpaceResetGeneration, reset.LatestSeq, reset.PrunedThroughSeq, ct);
+        _onDataChanged?.Invoke();
+    }
+
+    public async Task StartAsync(RuntimeSettings settings, CancellationToken ct)
+    {
+        _settings = settings;
+        await _transition.WaitAsync(ct);
+        try { await BuildLockedAsync(ct); }
+        finally { _transition.Release(); }
     }
 
     public async Task SuspendAsync(CancellationToken ct)
     {
-        await _transition.WaitAsync(ct);try{Interlocked.Increment(ref _generation);await StopLockedAsync();}finally{_transition.Release();}
+        await _transition.WaitAsync(ct);
+        try
+        {
+            Interlocked.Increment(ref _generation);
+            await StopLockedAsync();
+        }
+        finally { _transition.Release(); }
     }
 
-    public async Task RebuildAsync(RuntimeSettings settings,CancellationToken ct)
+    public async Task RebuildAsync(RuntimeSettings settings, CancellationToken ct)
     {
-        _settings=settings;await _transition.WaitAsync(ct);try{Interlocked.Increment(ref _generation);await StopLockedAsync();await BuildLockedAsync(ct);}finally{_transition.Release();}
+        _settings = settings;
+        await _transition.WaitAsync(ct);
+        try
+        {
+            Interlocked.Increment(ref _generation);
+            await StopLockedAsync();
+            await BuildLockedAsync(ct);
+        }
+        finally { _transition.Release(); }
     }
 
-    public Task SetLanEnabledAsync(bool enabled,CancellationToken ct)=>RebuildAsync(_settings with{LanEnabled=enabled},ct);
+    public Task SetLanEnabledAsync(bool enabled, CancellationToken ct) =>
+        RebuildAsync(_settings with { LanEnabled = enabled }, ct);
 
-    public async Task<long> RotateAsync(string? newHubToken,CancellationToken ct)
+    public async Task<long> RotateAsync(string? newHubToken, CancellationToken ct)
     {
         await _transition.WaitAsync(ct);
         try
         {
-            var oldPort=LocalPort;var hubConfigured=_settings.HubEnabled&&!string.IsNullOrWhiteSpace(_settings.HubUrl);Interlocked.Increment(ref _generation);
-            await StopClientsLockedAsync();
-            var epoch=await _rotation.RotateAndDistributeAsync(_store,_certificate,oldPort,hubConfigured,hubConfigured?_settings.HubUrl:null,newHubToken,ct);
-            if(_lanServer is not null){await _lanServer.DisposeAsync();_lanServer=null;}
-            await BuildLockedAsync(ct);return epoch;
+            var oldPort = LocalPort;
+            var hubConfigured = _settings.HubEnabled && !string.IsNullOrWhiteSpace(_settings.HubUrl);
+            var oldHub = _hub;
+            Interlocked.Increment(ref _generation);
+            await StopBackgroundLoopsLockedAsync();
+
+            var epoch = await _rotation.RotateAndDistributeAsync(
+                _store, _peerDirectory, _certificate, oldPort, hubConfigured,
+                hubConfigured ? _settings.HubUrl : null,
+                hubConfigured ? _settings.HubTlsSpkiPin : null,
+                newHubToken, oldHub, ct);
+
+            await StopLockedAsync();
+            await BuildLockedAsync(ct);
+            return epoch;
         }
         catch
         {
-            if(_lanServer is not null){await _lanServer.DisposeAsync();_lanServer=null;}await BuildLockedAsync(CancellationToken.None);
+            await StopLockedAsync();
+            await BuildLockedAsync(CancellationToken.None);
             throw;
         }
-        finally{_transition.Release();}
+        finally
+        {
+            _transition.Release();
+        }
     }
+
+    /// <summary>本机被 Hub 403 device_revoked 或对端 removed_devices 撤销后：按 expectedSpaceId 校验防旧代次误删，自动退回全新独立本地空间并停用同步开关。</summary>
+    private void TriggerLeaveAfterRemoval(string? expectedSpaceId = null)
+    {
+        if (Interlocked.CompareExchange(ref _leavingAfterRemoval, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            await _transition.WaitAsync();
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(expectedSpaceId))
+                {
+                    var cur = await _database.GetSyncStateAsync(CancellationToken.None);
+                    if (!string.Equals(cur.SpaceId, expectedSpaceId, StringComparison.OrdinalIgnoreCase))
+                        return;
+                }
+                Interlocked.Increment(ref _generation);
+                Interlocked.Exchange(ref _lastObservedRemovedAtMs, 0);
+                _hubEpochStale = false;
+                _optionalIconAttempts.Clear();
+                await StopLockedAsync();
+                await _store.LeaveToFreshLocalSpaceAsync(CancellationToken.None);
+                _settings = _settings with { LanEnabled = false, HubEnabled = false, HubUrl = null, HubTlsSpkiPin = null };
+                RuntimeSettingsStore.Save(_dataRoot, _settings);
+                _onSettingsChanged?.Invoke(_settings);
+                await BuildLockedAsync(CancellationToken.None);
+                _onDataChanged?.Invoke();
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref _leavingAfterRemoval, 0);
+                _transition.Release();
+            }
+        });
+    }
+
+    private void EnterHubEpochStaleState(long generation)
+    {
+        if (Generation != generation) return;
+        _hubEpochStale = true;
+        // 停止撞 Hub 409，仅唤醒 LAN 等待发起端推送 /lan/v3/key-rotate
+        SignalLan();
+        _onDataChanged?.Invoke();
+    }
+
     private async Task BuildLockedAsync(CancellationToken ct)
     {
         try
         {
-        var generation=Interlocked.Increment(ref _generation);var state=await _database.GetSyncStateAsync(ct);var hubConfiguration=CreateHub(state);
-        _icons=new SourceAppIconService(_dataRoot,_database,_store,_vault,_identity,_certificate,hubConfiguration,()=>LocalPort);
-        _blobs=new BlobTransferRuntime(_dataRoot,_database,_store,_identity,_certificate,_vault,hubConfiguration,_quota,()=>LocalPort,_blobAutoWrite);_blobs.Start();
-        if(_settings.LanEnabled)
-        {
-            _lanServer=new LanSyncServer(_identity,_database,_store,_vault,_certificate,_pairing,_rotation,_blobStore,_dataRoot,_routes,_materializer,_autoWrite,()=>_blobs?.Signal(),hubUrl=>_ = Task.Run(()=>RebuildForEpochAsync(generation,hubUrl)));
-            await _lanServer.StartAsync(ct);
-        }
-        if(hubConfiguration is not null)
-        {
-            _hub=new HubClient(hubConfiguration,_identity,_database,_store,_vault,_materializer,_autoWrite,()=>_blobs?.Signal());_hub.Start();await _store.AddPendingRouteAsync("hub",ct);
-        }
-        _outbox=new OutboxDispatcher(_store,_database,_identity,_certificate,_vault,_hub,_routes,()=>LocalPort,generation,()=>Generation,state.SpaceId);_outbox.Start();
-        if(_lanServer is not null)
-        {
-            _backfill=new LanBackfillClient(_database,_store,_identity,_certificate,_vault,_materializer,_autoWrite,()=>_blobs?.Signal(),()=>LocalPort);
-            _discovery=new LanDiscoveryService(_identity.DeviceId,state.SpaceId,_identity.DeviceName,_lanServer.Port,peer=>OnDiscovered(peer,state.SpaceId,generation));_discovery.Start();
-        }
-        _rotation.MarkRuntimeAdopted(state.KeyEpoch);
-        }
-        catch{await StopLockedAsync();throw;}
-    }
+            var generation = Interlocked.Increment(ref _generation);
+            Interlocked.Exchange(ref _lastObservedRemovedAtMs, 0);
+            _hubEpochStale = false;
+            _genCts = new CancellationTokenSource();
+            var genCt = _genCts.Token;
 
-    private async Task RebuildForEpochAsync(long originatingGeneration,string? hubUrl)
-    {
-        try{if(Generation!=originatingGeneration)return;if(hubUrl is not null){_settings=_settings with{HubUrl=hubUrl};RuntimeSettingsStore.Save(_dataRoot,_settings);}await RebuildAsync(_settings,CancellationToken.None);}catch{}
-    }
+            var state = await _database.GetSyncStateAsync(ct);
+            var expectedSpaceId = state.SpaceId;
+            var hubConfig = CreateHub(state);
 
-    private void OnDiscovered(DiscoveredPeer peer,string spaceId,long generation)
-    {
-        if(Generation!=generation)return;
-        PeerDiscovered?.Invoke(peer);
-        if(peer.SpaceId!=spaceId)return;
-        _=Task.Run(async()=>
-        {
-            try
+            if (_settings.LanEnabled)
             {
-                var known=await _store.FindPeerAsync(peer.DeviceId,CancellationToken.None);if(known is null||Generation!=generation)return;
-                await _store.RefreshInboundRouteAsync(peer.DeviceId,peer.Host,peer.Port,CancellationToken.None);await _store.AddPendingRouteAsync("peer:"+peer.DeviceId,CancellationToken.None);
-                if(Generation!=generation)return;_outbox?.Signal();_blobs?.Signal();_icons?.Signal();_backfill?.Trigger(known with{Host=peer.Host,Port=peer.Port});
+                _lanServer = new LanSyncServer(
+                    _identity, _database, _store, _vault, _certificate, _pairing, _rotation, _blobs, _peerDirectory,
+                    () => _settings.SyncSensitive,
+                    AutoDownloadLimitBytes,
+                    OnRemoteMergedAsync,
+                    OnItemBlobsReadyAsync,
+                    Signal,
+                    (hubUrl, hubPin) => _ = Task.Run(() => RebuildForEpochAsync(generation, hubUrl, hubPin)),
+                    () => TriggerLeaveAfterRemoval(expectedSpaceId),
+                    _onDataChanged);
+                await _lanServer.StartAsync(ct);
+
+                _discovery = new LanDiscoveryService(
+                    _identity.DeviceId, state.SpaceId, _identity.DeviceName, _lanServer.Port,
+                    peer => OnDiscovered(peer, state.SpaceId, generation));
+                _discovery.Start();
             }
-            catch{}
-        });
+
+            if (hubConfig is not null)
+            {
+                _hub = new HubClient(
+                    hubConfig, _identity, _database,
+                    info => _ = Task.Run(() => OnHubHelloAsync(info, generation)),
+                    change => _ = Task.Run(() => OnHubWsChangedAsync(change, generation)),
+                    reset => _ = Task.Run(() => OnHubSpaceResetAsync(reset, generation)),
+                    _ => EnterHubEpochStaleState(generation),
+                    () => TriggerLeaveAfterRemoval(expectedSpaceId));
+                _hub.Start();
+                _hubLoop = Task.Run(() => HubLoopAsync(generation, genCt), genCt);
+            }
+
+            if (_lanServer is not null)
+                _lanLoop = Task.Run(() => LanLoopAsync(generation, genCt), genCt);
+
+            _rotation.MarkRuntimeAdopted(state.KeyEpoch);
+            Signal();
+        }
+        catch
+        {
+            await StopLockedAsync();
+            throw;
+        }
+    }
+
+    private async Task RebuildForEpochAsync(long originatingGeneration, string? hubUrl, string? hubPin)
+    {
+        try
+        {
+            if (Generation != originatingGeneration) return;
+            var changed = false;
+            var next = _settings;
+            if (hubUrl is not null && hubUrl != next.HubUrl) { next = next with { HubUrl = hubUrl }; changed = true; }
+            if (hubPin is not null && hubPin != next.HubTlsSpkiPin) { next = next with { HubTlsSpkiPin = hubPin }; changed = true; }
+            if (changed)
+            {
+                _settings = next;
+                RuntimeSettingsStore.Save(_dataRoot, _settings);
+                _onSettingsChanged?.Invoke(_settings);
+            }
+            await RebuildAsync(_settings, CancellationToken.None);
+        }
+        catch { }
     }
 
     private HubConfiguration? CreateHub(SyncState state)
     {
-        if(!_settings.HubEnabled)return null;var token=_vault.TryGet(state.SpaceId,state.KeyEpoch,"hub_token");if(token is null||!Uri.TryCreate(_settings.HubUrl,UriKind.Absolute,out var uri)||!string.Equals(uri.Scheme,Uri.UriSchemeHttps,StringComparison.OrdinalIgnoreCase))return null;return new HubConfiguration(uri,Encoding.UTF8.GetString(token));
+        if (!_settings.HubEnabled) return null;
+        var token = _vault.TryGet(state.SpaceId, state.KeyEpoch, "hub_token");
+        if (token is null
+            || !Uri.TryCreate(_settings.HubUrl, UriKind.Absolute, out var uri)
+            || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+        return new HubConfiguration(uri, Encoding.UTF8.GetString(token), _settings.HubTlsSpkiPin);
     }
-    private HubClient RequireHub()=>_hub??throw new InvalidOperationException("hub_not_configured");
 
-    private async Task StopClientsLockedAsync()
+    private HubClient RequireHub() => _hub ?? throw new InvalidOperationException("Hub 尚未配置或未启用");
+
+    private static async Task WaitSignalOrDelayAsync(SemaphoreSlim sem, TimeSpan delay, CancellationToken ct)
     {
-        if(_discovery is not null){await _discovery.DisposeAsync();_discovery=null;}
-        if(_backfill is not null){await _backfill.DisposeAsync();_backfill=null;}
-        if(_icons is not null){await _icons.DisposeAsync();_icons=null;}
-        if(_blobs is not null){await _blobs.DisposeAsync();_blobs=null;}
-        if(_outbox is not null){await _outbox.DisposeAsync();_outbox=null;}
-        if(_hub is not null){await _hub.DisposeAsync();_hub=null;}
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var t1 = sem.WaitAsync(linked.Token);
+        var t2 = Task.Delay(delay, linked.Token);
+        var winner = await Task.WhenAny(t1, t2);
+        linked.Cancel();
+        try { await winner; } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+    }
+
+    private static void TrimCloudPreviewCache(string dir, long maxBytes)
+    {
+        try
+        {
+            var files = new DirectoryInfo(dir).GetFiles("*.img").OrderByDescending(f => f.LastWriteTimeUtc).ToArray();
+            long total = 0;
+            foreach (var f in files)
+            {
+                total += f.Length;
+                if (total > maxBytes)
+                {
+                    try { f.Delete(); } catch { }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void DisposePeerClients()
+    {
+        foreach (var kv in _peerClients.ToArray())
+        {
+            if (_peerClients.TryRemove(kv.Key, out var c)) c.Dispose();
+        }
+    }
+
+    private async Task StopBackgroundLoopsLockedAsync()
+    {
+        if (_genCts is not null)
+        {
+            _genCts.Cancel();
+            try
+            {
+                if (_hubLoop is not null) await _hubLoop;
+                if (_lanLoop is not null) await _lanLoop;
+            }
+            catch { }
+            _genCts.Dispose();
+            _genCts = null;
+            _hubLoop = null;
+            _lanLoop = null;
+        }
     }
 
     private async Task StopLockedAsync()
     {
-        await StopClientsLockedAsync();if(_lanServer is not null){await _lanServer.DisposeAsync();_lanServer=null;}
+        await StopBackgroundLoopsLockedAsync();
+        if (_discovery is not null) { await _discovery.DisposeAsync(); _discovery = null; }
+        if (_hub is not null) { await _hub.DisposeAsync(); _hub = null; }
+        if (_lanServer is not null) { await _lanServer.DisposeAsync(); _lanServer = null; }
+        DisposePeerClients();
+        _peerDirectory.Clear();
     }
 
     public async ValueTask DisposeAsync()
     {
-        await _transition.WaitAsync();try{Interlocked.Increment(ref _generation);await StopLockedAsync();}finally{_transition.Release();_transition.Dispose();}
+        await _transition.WaitAsync();
+        try
+        {
+            Interlocked.Increment(ref _generation);
+            await StopLockedAsync();
+        }
+        finally
+        {
+            _transition.Release();
+            _transition.Dispose();
+            _hubWake.Dispose();
+            _lanWake.Dispose();
+        }
     }
 }

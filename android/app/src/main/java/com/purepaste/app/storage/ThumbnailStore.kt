@@ -20,31 +20,51 @@ class ThumbnailStore(
 ) {
     init { cacheDir.mkdirs() }
 
+    /** 降采样解码防 OOM，并把方向校正后的原图真实分辨率回填到数据库。 */
     suspend fun ensureImageThumbnail(item: ClipboardItemEntity, uri: Uri): String? {
         require(item.kind == "image")
         val safeRevision = item.sourceRevision.replace("-", "")
         val finalFile = File(cacheDir, "${item.id}-$safeRevision.webp")
         if (item.thumbnailFile == finalFile.name && finalFile.isFile && finalFile.length() > 0) return finalFile.name
 
-        val orientation = resolver.openInputStream(uri)?.use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }
-            ?: ExifInterface.ORIENTATION_NORMAL
-        val decoded = resolver.openInputStream(uri)?.use(BitmapFactory::decodeStream) ?: return null
+        val orientation = resolver.openInputStream(uri)?.use {
+            ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        } ?: ExifInterface.ORIENTATION_NORMAL
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val rawWidth = bounds.outWidth
+        val rawHeight = bounds.outHeight
+        if (rawWidth <= 0 || rawHeight <= 0) return null
+
+        val swapped = orientation in setOf(
+            ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_ROTATE_270,
+            ExifInterface.ORIENTATION_TRANSPOSE, ExifInterface.ORIENTATION_TRANSVERSE,
+        )
+        val originalWidth = if (swapped) rawHeight else rawWidth
+        val originalHeight = if (swapped) rawWidth else rawHeight
+
+        var sample = 1
+        while (max(rawWidth / sample, rawHeight / sample) > 960) sample *= 2
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) } ?: return null
         val oriented = applyOrientation(decoded, orientation)
         if (oriented !== decoded) decoded.recycle()
+
         val scale = minOf(1.0, 480.0 / max(oriented.width, oriented.height).toDouble())
-        val width = max(1, (oriented.width * scale).roundToInt())
-        val height = max(1, (oriented.height * scale).roundToInt())
-        val thumbnail = if (width == oriented.width && height == oriented.height) oriented else Bitmap.createScaledBitmap(oriented, width, height, true)
+        val thumbW = max(1, (oriented.width * scale).roundToInt())
+        val thumbH = max(1, (oriented.height * scale).roundToInt())
+        val thumbnail = if (thumbW == oriented.width && thumbH == oriented.height) oriented
+            else Bitmap.createScaledBitmap(oriented, thumbW, thumbH, true)
         if (thumbnail !== oriented) oriented.recycle()
 
         val temporary = File(cacheDir, ".${finalFile.name}.${System.nanoTime()}.tmp")
         try {
             FileOutputStream(temporary).use { stream ->
                 check(thumbnail.compress(Bitmap.CompressFormat.WEBP_LOSSY, 84, stream))
-                stream.fd.sync()
             }
             Files.move(temporary.toPath(), finalFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            val committed = dao.commitThumbnail(item.id, item.sourceRevision, finalFile.name, width, height)
+            val committed = dao.commitThumbnail(item.id, item.sourceRevision, finalFile.name, originalWidth, originalHeight)
             if (committed != 1) {
                 finalFile.delete()
                 return null

@@ -17,6 +17,11 @@ public static partial class Win32Native
     public const int GWL_EXSTYLE = -20;
     public const int WS_EX_NOACTIVATE = 0x08000000;
     public const int WS_EX_TOOLWINDOW = 0x00000080;
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOMOVE = 0x0002;
+    public const uint SWP_NOZORDER = 0x0004;
+    public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_FRAMECHANGED = 0x0020;
     public const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     public const int DWMSBT_NONE = 1;
@@ -28,13 +33,17 @@ public static partial class Win32Native
     public const uint MOD_SHIFT = 0x0004;
     public const uint MOD_WIN = 0x0008;
     public const uint MOD_NOREPEAT = 0x4000;
+    public const ushort VK_SHIFT = 0x10;
     public const ushort VK_CONTROL = 0x11;
     public const ushort VK_MENU = 0x12;
+    public const ushort VK_LMENU = 0xA4;
+    public const ushort VK_RMENU = 0xA5;
     public const ushort VK_LWIN = 0x5B;
     public const ushort VK_RWIN = 0x5C;
     public const ushort VK_V = 0x56;
     public const uint KEYEVENTF_KEYUP = 0x0002;
-    public const uint SHGFI_ICON=0x000000100;public const uint SHGFI_LARGEICON=0;
+    public const uint SHGFI_ICON = 0x000000100;
+    public const uint SHGFI_LARGEICON = 0;
 
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -57,6 +66,15 @@ public static partial class Win32Native
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool SetForegroundWindow(IntPtr hWnd);
 
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool SetWindowPos(
+        IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetCursorPos(out POINT point);
+
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint virtualKey);
@@ -75,7 +93,8 @@ public static partial class Win32Native
     public static partial uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
-    public static partial IntPtr OpenProcess(uint desiredAccess, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, uint processId);
+    public static partial IntPtr OpenProcess(
+        uint desiredAccess, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, uint processId);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -83,7 +102,8 @@ public static partial class Win32Native
 
     [DllImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW", SetLastError = true, CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref uint size);
+    private static extern bool QueryFullProcessImageName(
+        IntPtr process, uint flags, StringBuilder path, ref uint size);
 
     [LibraryImport("dwmapi.dll")]
     public static partial int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
@@ -103,12 +123,14 @@ public static partial class Win32Native
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool GetTokenInformation(IntPtr token, int tokenInformationClass, out TOKEN_ELEVATION elevation, uint elevationSize, out uint returnLength);
+    public static partial bool GetTokenInformation(
+        IntPtr token, int tokenInformationClass, out TOKEN_ELEVATION elevation, uint elevationSize, out uint returnLength);
 
     public delegate IntPtr LowLevelKeyboardProc(int code, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr SetWindowsHookEx(int hook, LowLevelKeyboardProc callback, IntPtr module, uint threadId);
+    public static extern IntPtr SetWindowsHookEx(
+        int hook, LowLevelKeyboardProc callback, IntPtr module, uint threadId);
 
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -118,10 +140,24 @@ public static partial class Win32Native
     public static partial IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct KBDLLHOOKSTRUCT { public uint VkCode; public uint ScanCode; public uint Flags; public uint Time; public IntPtr ExtraInfo; }
+    public struct POINT { public int X; public int Y; }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct INPUT { public uint Type; public InputUnion Data; }
+    public struct KBDLLHOOKSTRUCT
+    {
+        public uint VkCode;
+        public uint ScanCode;
+        public uint Flags;
+        public uint Time;
+        public IntPtr ExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct INPUT
+    {
+        public uint Type;
+        public InputUnion Data;
+    }
 
     [StructLayout(LayoutKind.Explicit)]
     public struct InputUnion
@@ -143,17 +179,45 @@ public static partial class Win32Native
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct KEYBDINPUT { public ushort Vk; public ushort Scan; public uint Flags; public uint Time; public IntPtr ExtraInfo; }
+    public struct KEYBDINPUT
+    {
+        public ushort Vk;
+        public ushort Scan;
+        public uint Flags;
+        public uint Time;
+        public IntPtr ExtraInfo;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct HARDWAREINPUT { public uint Msg; public ushort ParamL; public ushort ParamH; }
+    public struct HARDWAREINPUT
+    {
+        public uint Msg;
+        public ushort ParamL;
+        public ushort ParamH;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct TOKEN_ELEVATION { public int TokenIsElevated; }
 
-    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]public struct SHFILEINFO{public IntPtr hIcon;public int iIcon;public uint dwAttributes;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string szDisplayName;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=80)]public string szTypeName;}
-    [DllImport("shell32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr SHGetFileInfo(string path,uint attributes,ref SHFILEINFO info,uint size,uint flags);
-    [LibraryImport("user32.dll")][return:MarshalAs(UnmanagedType.Bool)]public static partial bool DestroyIcon(IntPtr icon);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct SHFILEINFO
+    {
+        public IntPtr hIcon;
+        public int iIcon;
+        public uint dwAttributes;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szDisplayName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)]
+        public string szTypeName;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr SHGetFileInfo(
+        string path, uint attributes, ref SHFILEINFO info, uint size, uint flags);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool DestroyIcon(IntPtr icon);
 
     public static string? TryGetForegroundProcessPath()
     {
@@ -166,20 +230,34 @@ public static partial class Win32Native
         if (process == IntPtr.Zero) return null;
         try
         {
-            var size = 32768u; var path = new StringBuilder((int)size);
+            var size = 32768u;
+            var path = new StringBuilder((int)size);
             return QueryFullProcessImageName(process, 0, path, ref size) ? path.ToString() : null;
         }
-        finally { CloseHandle(process); }
+        finally
+        {
+            CloseHandle(process);
+        }
     }
 
     public static void SendPasteShortcut()
     {
         var inputs = new[]
         {
-            Key(VK_CONTROL, false), Key(VK_V, false), Key(VK_V, true), Key(VK_CONTROL, true)
+            Key(VK_CONTROL, false),
+            Key(VK_V, false),
+            Key(VK_V, true),
+            Key(VK_CONTROL, true)
         };
         if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>()) != (uint)inputs.Length)
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    public static void SendNeutralKeyMask()
+    {
+        // Sends an unassigned VK (0xE8) up event so releasing Alt does not focus the active app's menu bar.
+        var inputs = new[] { Key(0xE8, true) };
+        _ = SendInput(1, inputs, Marshal.SizeOf<INPUT>());
     }
 
     public static bool IsCurrentProcessElevated() => IsProcessElevated(GetCurrentProcess());
@@ -200,13 +278,24 @@ public static partial class Win32Native
         const uint Query = 0x0008;
         const int TokenElevation = 20;
         if (!OpenProcessToken(process, Query, out var token)) return false;
-        try { return GetTokenInformation(token, TokenElevation, out var elevation, (uint)Marshal.SizeOf<TOKEN_ELEVATION>(), out _) && elevation.TokenIsElevated != 0; }
-        finally { CloseHandle(token); }
+        try
+        {
+            return GetTokenInformation(
+                token, TokenElevation, out var elevation, (uint)Marshal.SizeOf<TOKEN_ELEVATION>(), out _)
+                && elevation.TokenIsElevated != 0;
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
     }
 
     private static INPUT Key(ushort virtualKey, bool up) => new()
     {
         Type = 1,
-        Data = new InputUnion { Keyboard = new KEYBDINPUT { Vk = virtualKey, Flags = up ? KEYEVENTF_KEYUP : 0 } }
+        Data = new InputUnion
+        {
+            Keyboard = new KEYBDINPUT { Vk = virtualKey, Flags = up ? KEYEVENTF_KEYUP : 0 }
+        }
     };
 }

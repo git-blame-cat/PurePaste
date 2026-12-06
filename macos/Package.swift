@@ -11,20 +11,23 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/facebook/zstd.git", exact: "1.5.7"),
+        .package(url: "https://github.com/apple/swift-asn1.git", .upToNextMajor(from: "1.3.0")),
         .package(url: "https://github.com/apple/swift-certificates.git", .upToNextMajor(from: "1.21.0")),
         .package(url: "https://github.com/apple/swift-nio.git", .upToNextMajor(from: "2.86.0")),
-        .package(url: "https://github.com/apple/swift-nio-transport-services.git", .upToNextMajor(from: "1.26.0"))
+        .package(url: "https://github.com/apple/swift-nio-ssl.git", .upToNextMajor(from: "2.29.0"))
     ],
     targets: [
         .executableTarget(
             name: "PurePaste",
             dependencies: [
                 .product(name: "libzstd", package: "zstd"),
+                .product(name: "SwiftASN1", package: "swift-asn1"),
                 .product(name: "X509", package: "swift-certificates"),
                 .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
                 .product(name: "NIOHTTP1", package: "swift-nio"),
-                .product(name: "NIOWebSocket", package: "swift-nio"),
-                .product(name: "NIOTransportServices", package: "swift-nio-transport-services")
+                .product(name: "NIOTLS", package: "swift-nio"),
+                .product(name: "NIOSSL", package: "swift-nio-ssl")
             ],
             path: "Sources/PurePaste",
             resources: [
