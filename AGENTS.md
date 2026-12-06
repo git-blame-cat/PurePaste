@@ -26,6 +26,9 @@ PurePaste 是一款面向 **macOS + Windows + Android** 的三端纯原生、本
 - **硬件级密钥托管**：`group_key` 与 `hub_token` 严禁明文落盘普通 JSON，统一使用 macOS 硬件 `IOPlatformUUID` 绑定 AES-256-GCM 密文库 `vault.enc`（`0600`，避免自签包触发传统 `login.keychain-db` 覆盖升级弹窗）/ Windows DPAPI / Android Keystore。
 - **敏感内容与密码管理器保护可配置**：保留用户开关控制（忽略密码管理器/系统敏感标记、敏感条目脱敏展示、敏感条目禁止同步）。
 - **按端独立 CI**：GitHub Actions 按 `server/`、`macos/`、`windows/`、`android/` 路径独立触发构建与发布各自更新清单，避免三端陪跑。
+- **提交与发版门禁（推送 `master` 前必检）**：
+  - 提交标题必须严格符合 `Repository Checks` 的 Conventional Commits 正则（`^(feat|fix|docs|style|refactor|perf|build|ci|chore|revert|spec|merge)(\([A-Za-z0-9._/-]+\))?!?: .+`），**scope 括号内严禁使用逗号**（如禁止 `feat(ui,sync):`）；
+  - 因 `scripts/ci/publish_client_release.py` 强制校验已发布 Release 资产不可变（同版本号 SHA-256 不同直接失败），凡推送 `macos/`、`windows/`、`android/` 改动到 `master` 触发发布前，**必须递增对应受影响客户端的版本号**（`macos/scripts/package_macos.sh`、`windows/PurePaste.csproj`、`android/app/build.gradle.kts` 的 `versionName` 与 `versionCode`）。
 - **AI 默认不打包运行**：除非用户明确要求，否则不在本机执行正式安装包打包、安装或启动服务。
 
 ## 架构硬约束（Per-Item State v3 + 历史实战坑点，禁止违背）
