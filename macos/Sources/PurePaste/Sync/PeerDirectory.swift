@@ -161,6 +161,76 @@ public final class PeerDirectory {
         }
     }
 
+    /// 返回尚未从 `.service(...)` 解析为 `.hostPort(...)` 的同空间已配对设备，供后台异步直解并晋升。
+    public func unresolvedMDNSPeers() -> [NearbyLanDevice] {
+        entries.values.compactMap { entry in
+            guard case .service = entry.device.endpoint else { return nil }
+            return entry.device
+        }
+    }
+
+    /// 将 `.service(...)` 端点升级为已解析的直连 `.hostPort(...)`，保留 `.mdns` 退网感知来源并刷新在线展示列表。
+    @discardableResult
+    public func promoteResolvedEndpoint(
+        peerId: String,
+        host: NWEndpoint.Host,
+        port: Int,
+        activePeersById: [String: StoredSyncPeer]
+    ) -> Bool {
+        let lower = peerId.lowercased()
+        guard var entry = entries[lower],
+              (1...65535).contains(port),
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { return false }
+        let hostText = "\(host)"
+        if let prevHost = Self.hostString(from: entry.device.endpoint),
+           prevHost == hostText, entry.device.port == port {
+            return false
+        }
+        let dev = entry.device
+        let upgraded = NearbyLanDevice(
+            deviceId: dev.deviceId,
+            deviceName: dev.deviceName,
+            platform: dev.platform,
+            spaceId: dev.spaceId,
+            port: port,
+            isSameSpace: dev.isSameSpace,
+            endpoint: .hostPort(host: host, port: nwPort),
+            tlsSPKIPin: activePeersById[lower]?.tlsSPKISHA256 ?? dev.tlsSPKIPin
+        )
+        entry.device = upgraded
+        entries[lower] = entry
+        if let idx = nearbyDevices.firstIndex(where: { $0.deviceId == lower }) {
+            nearbyDevices[idx] = upgraded
+        }
+        rebuildLanPeers(activePeersById: activePeersById)
+        return true
+    }
+
+    /// 返回接近或超过 TTL（默认 90s 起即进入探活续期窗口）的非 mDNS 入站实测路由，避免 120s 时误驱逐在线跨子网/热点设备。
+    public func inboundRoutesNeedingRenewal(renewAfterSeconds: TimeInterval = 90) -> [NearbyLanDevice] {
+        let now = Date()
+        return entries.values.compactMap { entry in
+            guard case .inboundVerified(let verifiedAt) = entry.source,
+                  now.timeIntervalSince(verifiedAt) >= renewAfterSeconds else { return nil }
+            return entry.device
+        }
+    }
+
+    /// 对通过 `/lan/v3/health` 探活的入站实测路由续期 `verifiedAt = Date()`。
+    public func renewInboundRoute(_ peerId: String) {
+        let lower = peerId.lowercased()
+        guard var entry = entries[lower], case .inboundVerified = entry.source else { return }
+        entry.source = .inboundVerified(Date())
+        entries[lower] = entry
+        if let idx = lanPeers.firstIndex(where: { $0.deviceId == lower }) {
+            let old = lanPeers[idx]
+            lanPeers[idx] = SyncPeer(
+                deviceId: old.deviceId, deviceName: old.deviceName, platform: old.platform,
+                lanHost: old.lanHost, lanPort: old.lanPort, isOnline: true, lastSeenAt: Date()
+            )
+        }
+    }
+
     /// 定时主动驱逐超过 120s TTL 的非 mDNS 入站路由（热点/跨子网直连），返回是否有在线集合变化。
     public func pruneExpiredInboundRoutes(ttlSeconds: TimeInterval = 120) -> Bool {
         let now = Date()

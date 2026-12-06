@@ -604,38 +604,16 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         val heightPct = prefs.int(PurePastePreferences.OVERLAY_HEIGHT, 64).coerceIn(35, 90)
         val panelH = (bounds.height() * heightPct / 100f).toInt()
 
-        // 1. 面板外透明触控拦截层（对齐 EcoPaste：无暗幕，支持轻触关闭与左右侧边横滑关闭）
+        // 1. 面板外透明触控拦截层（无暗幕，触碰面板外部任意区域在 ACTION_DOWN 即刻 0ms 关闭）
         val density = resources.displayMetrics.density
-        val edgeWidthPx = 32f * density
-        val dismissDeltaPx = 48f * density
-        var downX = 0f
-        var downY = 0f
-        var edgeTracking = false
         val scrim = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             setOnTouchListener { _, ev ->
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        downX = ev.rawX
-                        downY = ev.rawY
-                        edgeTracking = downX <= edgeWidthPx || downX >= bounds.width() - edgeWidthPx
-                        true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (edgeTracking && kotlin.math.abs(ev.rawX - downX) > dismissDeltaPx &&
-                            kotlin.math.abs(ev.rawX - downX) > kotlin.math.abs(ev.rawY - downY) * 1.2f
-                        ) {
-                            edgeTracking = false
-                            hidePanel()
-                        }
-                        true
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        val moved = kotlin.math.hypot((ev.rawX - downX).toDouble(), (ev.rawY - downY).toDouble())
-                        if (moved < 20f * density || edgeTracking) hidePanel()
-                        true
-                    }
-                    else -> false
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                    hidePanel()
+                    true
+                } else {
+                    false
                 }
             }
         }

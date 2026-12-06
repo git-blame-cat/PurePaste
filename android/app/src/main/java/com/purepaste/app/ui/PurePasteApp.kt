@@ -38,6 +38,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.purepaste.app.MainActivity
 import com.purepaste.app.platform.AndroidModeManager
 import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.platform.ResolvedFileEntry
@@ -84,6 +85,8 @@ private val BUILTIN_TABS = listOf(
 fun PurePasteApp(
     runtime: PurePasteRuntime,
     preferences: PurePastePreferences,
+    pendingRoute: String? = null,
+    onConsumePendingRoute: () -> Unit = {},
     onOpenFiles: () -> Unit,
     onOpenFolder: () -> Unit,
     onSaveFile: (File, String) -> Unit,
@@ -95,22 +98,54 @@ fun PurePasteApp(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val dark = isSystemInDarkTheme()
+    val colors = PurePasteColors.current(dark)
     val prefGen by preferences.generation.collectAsState()
     val permStatus by AndroidModeManager.snapshot.collectAsState()
     val incomingApprovals by runtime.incomingPairApprovals.collectAsState()
+    val peers by runtime.database.syncDao().observeActivePeers().collectAsState(initial = emptyList())
 
-    var currentPage by remember { mutableStateOf(AppPage.HOME) }
+    // 标准页面返回栈：HOME -> SETTINGS -> PERMISSIONS 返回时精确退回 SETTINGS
+    val backStack = remember { mutableStateListOf(AppPage.HOME) }
+    val currentPage = backStack.lastOrNull() ?: AppPage.HOME
     var settingsInitialDetail by remember { mutableStateOf<SettingsDetail?>(null) }
+    var syncSheetTab by remember { mutableStateOf<String?>(null) } // "lan" or "hub"
     var showScannerSheet by remember { mutableStateOf(false) }
     var outgoingPairing by remember { mutableStateOf<Pair<String, PendingPairing>?>(null) }
     var pairingBusy by remember { mutableStateOf(false) }
+    var spaceConflictConfirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+
+    fun pushPage(page: AppPage) {
+        if (backStack.lastOrNull() != page) backStack.add(page)
+    }
+
+    fun popPage() {
+        if (backStack.size > 1) {
+            val popped = backStack.removeAt(backStack.lastIndex)
+            if (popped == AppPage.SETTINGS) settingsInitialDetail = null
+        }
+    }
 
     fun openSettings(detail: SettingsDetail? = null) {
         settingsInitialDetail = detail
-        currentPage = AppPage.SETTINGS
+        pushPage(AppPage.SETTINGS)
     }
 
-    fun launchPairWithDiscovered(peer: DiscoveredPeer) {
+    LaunchedEffect(pendingRoute) {
+        when (pendingRoute) {
+            MainActivity.ROUTE_SYNC -> {
+                onConsumePendingRoute()
+                openSettings(SettingsDetail.SYNC)
+            }
+            MainActivity.ROUTE_CLOUD -> {
+                onConsumePendingRoute()
+                backStack.clear()
+                backStack.add(AppPage.HOME)
+                syncSheetTab = "hub"
+            }
+        }
+    }
+
+    fun executePairWithDiscovered(peer: DiscoveredPeer) {
         if (pairingBusy) return
         pairingBusy = true
         scope.launch {
@@ -125,7 +160,7 @@ fun PurePasteApp(
         }
     }
 
-    fun launchPairWithPayload(raw: String) {
+    fun executePairWithPayload(raw: String) {
         if (pairingBusy) return
         pairingBusy = true
         scope.launch {
@@ -142,31 +177,76 @@ fun PurePasteApp(
         }
     }
 
+    fun launchPairWithDiscovered(peer: DiscoveredPeer) {
+        if (pairingBusy) return
+        if (peers.isNotEmpty()) {
+            spaceConflictConfirm = (peer.name.ifBlank { peer.host }) to { executePairWithDiscovered(peer) }
+        } else {
+            executePairWithDiscovered(peer)
+        }
+    }
+
+    fun launchPairWithPayload(raw: String) {
+        if (pairingBusy) return
+        if (peers.isNotEmpty()) {
+            spaceConflictConfirm = "目标设备" to { executePairWithPayload(raw) }
+        } else {
+            executePairWithPayload(raw)
+        }
+    }
+
+    // 已有已配对设备时加入新空间前的空间冲突确认弹窗
+    spaceConflictConfirm?.let { (targetLabel, proceed) ->
+        AlertDialog(
+            onDismissRequest = { spaceConflictConfirm = null },
+            title = { Text("确认加入新同步空间？", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = {
+                Text(
+                    text = "当前设备已与 ${peers.size} 台设备配对。与「$targetLabel」配对将退出当前同步空间并清除旧配对列表，但本机已保存的剪贴板历史会完整保留。",
+                    fontSize = 13.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        spaceConflictConfirm = null
+                        proceed()
+                    },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
+                ) { Text("继续配对") }
+            },
+            dismissButton = {
+                TextButton(onClick = { spaceConflictConfirm = null }) { Text("取消") }
+            },
+        )
+    }
+
     // 全局入站配对审批弹窗
     incomingApprovals.firstOrNull()?.let { req ->
-        val formattedSas = req.sas?.let { if (it.length == 6) "${it.take(3)} ${it.drop(3)}" else it } ?: "------"
+        val formattedSas = formatSasCode(req.sas)
         AlertDialog(
             onDismissRequest = {},
             icon = {
                 Box(
-                    modifier = Modifier.size(44.dp).clip(CircleShape).background(Color(0xFF007AFF).copy(alpha = 0.12f)),
+                    modifier = Modifier.size(44.dp).clip(CircleShape).background(colors.primary.copy(alpha = 0.12f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(LucideIcons.MonitorSmartphone, null, tint = Color(0xFF007AFF), modifier = Modifier.size(24.dp))
+                    Icon(LucideIcons.MonitorSmartphone, null, tint = colors.primary, modifier = Modifier.size(24.dp))
                 }
             },
             title = { Text("收到局域网配对请求", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
             text = {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "${req.deviceName} (${platformDisplayName(req.platform)}) 请求加入你的同步空间，请核对两端 6 位安全码一致：",
+                        text = "${req.deviceName} (${platformDisplayName(req.platform)}) 请求加入你的同步空间，请核对两端 6 位比对码一致：",
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
                     )
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = Color(0xFF007AFF).copy(alpha = 0.10f),
+                        color = colors.primary.copy(alpha = 0.10f),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
@@ -175,7 +255,7 @@ fun PurePasteApp(
                             fontSize = 28.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 3.sp,
-                            color = Color(0xFF007AFF),
+                            color = colors.primary,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.padding(vertical = 14.dp),
                         )
@@ -190,12 +270,12 @@ fun PurePasteApp(
                     },
                     enabled = req.sas != null,
                     shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF007AFF)),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
                 ) { Text("确认同意") }
             },
             dismissButton = {
                 TextButton(onClick = { runtime.approvePairing(req.requestId, false) }) {
-                    Text("拒绝", color = Color(0xFFFF3B30))
+                    Text("拒绝", color = colors.danger)
                 }
             },
         )
@@ -204,18 +284,18 @@ fun PurePasteApp(
     // 全局出站配对 SAS 确认弹窗
     outgoingPairing?.let { (targetName, pending) ->
         var confirming by remember(pending.requestId) { mutableStateOf(false) }
-        val formattedSas = if (pending.sas.length == 6) "${pending.sas.take(3)} ${pending.sas.drop(3)}" else pending.sas
+        val formattedSas = formatSasCode(pending.sas)
         AlertDialog(
             onDismissRequest = { if (!confirming) outgoingPairing = null },
             icon = {
                 Box(
-                    modifier = Modifier.size(44.dp).clip(CircleShape).background(Color(0xFF34C759).copy(alpha = 0.12f)),
+                    modifier = Modifier.size(44.dp).clip(CircleShape).background(colors.success.copy(alpha = 0.12f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(LucideIcons.ShieldCheck, null, tint = Color(0xFF34C759), modifier = Modifier.size(24.dp))
+                    Icon(LucideIcons.ShieldCheck, null, tint = colors.success, modifier = Modifier.size(24.dp))
                 }
             },
-            title = { Text("核对安全配对码", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+            title = { Text("核对 6 位比对码", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
             text = {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     Text(
@@ -226,7 +306,7 @@ fun PurePasteApp(
                     )
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = Color(0xFF007AFF).copy(alpha = 0.10f),
+                        color = colors.primary.copy(alpha = 0.10f),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
@@ -235,7 +315,7 @@ fun PurePasteApp(
                             fontSize = 28.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 3.sp,
-                            color = Color(0xFF007AFF),
+                            color = colors.primary,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.padding(vertical = 14.dp),
                         )
@@ -270,7 +350,7 @@ fun PurePasteApp(
                     },
                     enabled = !confirming,
                     shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF007AFF)),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
                 ) { Text("比对一致，确认配对") }
             },
             dismissButton = {
@@ -286,12 +366,8 @@ fun PurePasteApp(
     }
 
     if (currentPage == AppPage.PERMISSIONS) {
-        BackHandler { currentPage = AppPage.HOME }
-        AndroidPermissionsScreen(
-            preferences = preferences,
-            onKeepAliveChanged = onKeepAliveChanged,
-            onClose = { currentPage = AppPage.HOME },
-        )
+        BackHandler { popPage() }
+        AndroidPermissionsScreen(onClose = ::popPage)
         return
     }
 
@@ -300,17 +376,14 @@ fun PurePasteApp(
             runtime = runtime,
             preferences = preferences,
             initialDetail = settingsInitialDetail,
-            onOpenPermissions = { currentPage = AppPage.PERMISSIONS },
+            onOpenPermissions = { pushPage(AppPage.PERMISSIONS) },
             onOpenScanner = { showScannerSheet = true },
             onPairDiscoveredPeer = ::launchPairWithDiscovered,
             onPairWithPayload = ::launchPairWithPayload,
             pairingBusy = pairingBusy,
             onShowOverlayNow = onShowOverlayNow,
             onKeepAliveChanged = onKeepAliveChanged,
-            onBack = {
-                settingsInitialDetail = null
-                currentPage = AppPage.HOME
-            },
+            onBack = ::popPage,
         )
         if (showScannerSheet) {
             ModalBottomSheet(onDismissRequest = { showScannerSheet = false }) {
@@ -339,7 +412,6 @@ fun PurePasteApp(
     val groups by runtime.clipboardRepository.observeGroups().collectAsState(initial = emptyList())
     val visibleGroups = remember(groups) { groups.filter { !it.isHidden } }
     val apps by runtime.clipboardRepository.observeApps().collectAsState(initial = emptyList())
-    val peers by runtime.database.syncDao().observeActivePeers().collectAsState(initial = emptyList())
     val onlinePeerIds by runtime.onlinePeerIds.collectAsState()
     val discoveredPeers by runtime.discoveredPeers.collectAsState()
     val transfers by runtime.transfers.collectAsState()
@@ -367,7 +439,6 @@ fun PurePasteApp(
     var showSortSheet by remember { mutableStateOf(false) }
     var showAppFilterSheet by remember { mutableStateOf(false) }
     var showGroupManagerSheet by remember { mutableStateOf(false) }
-    var syncSheetTab by remember { mutableStateOf<String?>(null) } // "lan" or "hub"
     var showTransferSheet by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var deleteConfirmTarget by remember { mutableStateOf<ClipboardListItem?>(null) }
@@ -398,9 +469,9 @@ fun PurePasteApp(
         }
     }
 
-    val pageBg = if (dark) Color(0xFF121212) else Color(0xFFF2F2F7)
-    val surfaceBg = if (dark) Color(0xFF262626) else Color.White
-    val hairline = if (dark) Color.White.copy(alpha = 0.08f) else Color(0xFF0F172A).copy(alpha = 0.07f)
+    val pageBg = colors.pageBg
+    val surfaceBg = colors.surfaceBg
+    val hairline = colors.hairline
 
     fun isFavoriteTabActive(): Boolean = activeGroupId == null && BUILTIN_TABS[pagerState.currentPage].category == "favorite"
 
@@ -643,19 +714,19 @@ fun PurePasteApp(
                 modifier = Modifier.weight(1f),
             )
 
-            // LAN 状态图标（EcoPaste 语义：正常不加绿点，仅发现新设备时加蓝点；严格以 PeerDirectory 在线集合为准）
+            // LAN 状态图标（与悬浮窗严格统一语义：在线显绿、发现未配对设备显蓝与蓝点）
             val lanOnline = onlinePeerIds.isNotEmpty()
             val pairedIds = remember(peers) { peers.map { it.deviceId }.toSet() }
             val hasUnpaired = discoveredPeers.any { it.deviceId !in pairedIds }
-            IconButton(onClick = { syncSheetTab = "lan" }, modifier = Modifier.size(32.dp)) {
+            IconButton(onClick = { syncSheetTab = "lan" }, modifier = Modifier.size(38.dp)) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = if (!lanEnabledPref) LucideIcons.WifiOff else LucideIcons.Wifi,
                         contentDescription = "局域网同步",
                         tint = when {
                             !lanEnabledPref -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
-                            lanOnline -> Color(0xFF52C41A)
-                            hasUnpaired -> Color(0xFF1677FF)
+                            lanOnline -> colors.success
+                            hasUnpaired -> colors.primary
                             else -> MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         modifier = Modifier.size(16.dp),
@@ -667,21 +738,21 @@ fun PurePasteApp(
                                 .offset(x = 3.dp, y = (-1).dp)
                                 .size(5.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF1677FF)),
+                                .background(colors.primary),
                         )
                     }
                 }
             }
-            // Cloud 状态图标（已配置在线显纯绿，离线/异常显橙色与提示点）
-            IconButton(onClick = { syncSheetTab = "hub" }, modifier = Modifier.size(32.dp)) {
+            // Cloud 状态图标（已配置在线显绿，离线/异常显橙色与提示点）
+            IconButton(onClick = { syncSheetTab = "hub" }, modifier = Modifier.size(38.dp)) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = if (hubConfigured) LucideIcons.Cloud else LucideIcons.CloudOff,
                         contentDescription = "Go Hub 云端状态",
                         tint = when {
                             !hubConfigured -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
-                            hubConnected -> Color(0xFF52C41A)
-                            else -> Color(0xFFFAAD14)
+                            hubConnected -> colors.success
+                            else -> colors.warning
                         },
                         modifier = Modifier.size(16.dp),
                     )
@@ -692,7 +763,7 @@ fun PurePasteApp(
                                 .offset(x = 3.dp, y = (-1).dp)
                                 .size(5.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFFFAAD14)),
+                                .background(colors.warning),
                         )
                     }
                 }
@@ -700,14 +771,14 @@ fun PurePasteApp(
             // 传输中心图标（失败显红点，进行中显蓝点）
             val activeTransfers = transfers.count { it.state in setOf("pending", "running") }
             val failedTransfers = transfers.count { it.state == "failed" }
-            IconButton(onClick = { showTransferSheet = true }, modifier = Modifier.size(32.dp)) {
+            IconButton(onClick = { showTransferSheet = true }, modifier = Modifier.size(38.dp)) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         LucideIcons.ArrowUpDown,
                         contentDescription = "传输中心",
                         tint = when {
-                            failedTransfers > 0 -> Color(0xFFFF4D4F)
-                            activeTransfers > 0 -> Color(0xFF1677FF)
+                            failedTransfers > 0 -> colors.danger
+                            activeTransfers > 0 -> colors.primary
                             else -> MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         modifier = Modifier.size(16.dp),
@@ -719,21 +790,21 @@ fun PurePasteApp(
                                 .offset(x = 3.dp, y = (-1).dp)
                                 .size(5.dp)
                                 .clip(CircleShape)
-                                .background(if (failedTransfers > 0) Color(0xFFFF4D4F) else Color(0xFF1677FF)),
+                                .background(if (failedTransfers > 0) colors.danger else colors.primary),
                         )
                     }
                 }
             }
             // ⋮ 更多菜单
             Box {
-                IconButton(onClick = { showMoreMenu = true }, modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = { showMoreMenu = true }, modifier = Modifier.size(38.dp)) {
                     Icon(LucideIcons.MoreVertical, contentDescription = "更多", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
                 }
                 DropdownMenu(expanded = showMoreMenu, onDismissRequest = { showMoreMenu = false }) {
                     DropdownMenuItem(
-                        leadingIcon = { Icon(LucideIcons.ShieldCheck, null, tint = Color(0xFF007AFF)) },
+                        leadingIcon = { Icon(LucideIcons.ShieldCheck, null, tint = colors.primary) },
                         text = { Text("运行模式与权限") },
-                        onClick = { showMoreMenu = false; currentPage = AppPage.PERMISSIONS },
+                        onClick = { showMoreMenu = false; pushPage(AppPage.PERMISSIONS) },
                     )
                     DropdownMenuItem(
                         leadingIcon = { Icon(LucideIcons.Settings, null) },
@@ -774,8 +845,8 @@ fun PurePasteApp(
                     )
                     HorizontalDivider()
                     DropdownMenuItem(
-                        leadingIcon = { Icon(LucideIcons.Eraser, null, tint = Color(0xFFFF3B30)) },
-                        text = { Text("清空历史记录...", color = Color(0xFFFF3B30)) },
+                        leadingIcon = { Icon(LucideIcons.Eraser, null, tint = colors.danger) },
+                        text = { Text("清空历史记录...", color = colors.danger) },
                         onClick = { showMoreMenu = false; showClearConfirm = true },
                     )
                 }
@@ -786,23 +857,23 @@ fun PurePasteApp(
         if (!permStatus.modeSelected) {
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = Color(0xFF007AFF).copy(alpha = if (dark) 0.22f else 0.10f),
+                color = colors.primary.copy(alpha = if (dark) 0.22f else 0.10f),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 4.dp)
-                    .clickable { currentPage = AppPage.PERMISSIONS },
+                    .clickable { pushPage(AppPage.PERMISSIONS) },
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(LucideIcons.Zap, null, tint = Color(0xFF007AFF), modifier = Modifier.size(20.dp))
+                    Icon(LucideIcons.Zap, null, tint = colors.primary, modifier = Modifier.size(20.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("选择运行模式（完整模式 Root / 基础模式）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF007AFF))
+                        Text("选择运行模式（完整模式 Root / 基础模式）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.primary)
                         Text("完成权限认证后即可后台自动监听剪贴板与手势呼出", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Text("去配置 ›", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF007AFF))
+                    Text("去配置 ›", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = colors.primary)
                 }
             }
         }
@@ -1329,10 +1400,13 @@ fun PurePasteApp(
         GroupManagerSheet(groups = groups, runtime = runtime, onDismiss = { showGroupManagerSheet = false })
     }
 
-    // 合并局域网 / 云端同步状态弹窗（对齐 EcoPaste SyncMobileSheets + Protocol v3 只读云端记录）
+    // 合并局域网 / 云端同步状态弹窗（LazyColumn 虚拟化列表 + 未配置 Hub 空态引导）
     syncSheetTab?.let { activeTab ->
         ModalBottomSheet(onDismissRequest = { syncSheetTab = null }) {
             val pairedIds = remember(peers) { peers.map { it.deviceId }.toSet() }
+            val onlineCount = remember(peers, onlinePeerIds) {
+                peers.count { it.deviceId.lowercase() in onlinePeerIds }
+            }
             var hubDevices by remember { mutableStateOf<List<HubDeviceItem>>(emptyList()) }
             var hubStatus by remember { mutableStateOf<HubSpaceStatus?>(null) }
             var cloudRecords by remember { mutableStateOf<List<DecryptedCloudRecord>>(emptyList()) }
@@ -1371,42 +1445,49 @@ fun PurePasteApp(
                 if (activeTab == "hub" && hubConfigured) loadHubManagement(append = false)
             }
 
-            Column(
-                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 620.dp),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                MobileSheetHeader(
-                    icon = if (activeTab == "lan") LucideIcons.Wifi else LucideIcons.Cloud,
-                    iconBg = if (activeTab == "lan") Color(0xFF007AFF) else Color(0xFF34C759),
-                    title = if (activeTab == "lan") "局域网直连" else "Go Hub 云端中转",
-                    subtitle = if (activeTab == "lan") {
-                        "已配对 ${peers.size} · 附近 ${discoveredPeers.size} · #${syncState?.spaceId?.take(6)?.ifBlank { "未加入" } ?: "未加入"}"
-                    } else {
-                        if (hubConfigured) runtime.configuredHubUrl() else "纯局域网模式（未配置 Hub）"
-                    },
-                    extraActions = {
-                        if (activeTab == "lan") {
-                            TextButton(onClick = {
-                                runtime.refreshLanDiscovery()
-                                Toast.makeText(context, "正在重新扫描局域网设备…", Toast.LENGTH_SHORT).show()
-                            }) { Text("扫描", fontSize = 12.sp) }
-                        } else if (hubConfigured) {
-                            TextButton(onClick = { scope.launch { loadHubManagement() } }) { Text("刷新", fontSize = 12.sp) }
-                        }
-                    },
-                    onClose = { syncSheetTab = null },
-                )
+                item(key = "sync_header") {
+                    MobileSheetHeader(
+                        icon = if (activeTab == "lan") LucideIcons.Wifi else LucideIcons.Cloud,
+                        iconBg = if (activeTab == "lan") colors.primary else colors.success,
+                        title = if (activeTab == "lan") "局域网直连" else "Go Hub 云端中转",
+                        subtitle = if (activeTab == "lan") {
+                            "在线 $onlineCount / 已配对 ${peers.size} · #${syncState?.spaceId?.take(8)?.ifBlank { "未加入" } ?: "未加入"}"
+                        } else {
+                            if (hubConfigured) runtime.configuredHubUrl() else "纯局域网模式（未配置 Hub）"
+                        },
+                        extraActions = {
+                            if (activeTab == "lan") {
+                                TextButton(onClick = {
+                                    runtime.refreshLanDiscovery()
+                                    Toast.makeText(context, "正在重新扫描局域网设备…", Toast.LENGTH_SHORT).show()
+                                }) { Text("扫描", fontSize = 12.sp) }
+                            } else if (hubConfigured) {
+                                TextButton(onClick = { scope.launch { loadHubManagement() } }) { Text("刷新", fontSize = 12.sp) }
+                            }
+                        },
+                        onClose = { syncSheetTab = null },
+                    )
+                }
 
-                SegmentedSyncTabs(
-                    active = activeTab,
-                    onSelect = { syncSheetTab = it },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                item(key = "sync_tabs") {
+                    SegmentedSyncTabs(
+                        active = activeTab,
+                        onSelect = { syncSheetTab = it },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
 
                 if (activeTab == "lan") {
                     if (discoveredPeers.isNotEmpty()) {
-                        Text("附近发现设备", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        discoveredPeers.forEach { d ->
+                        item(key = "lan_discovered_title") {
+                            Text("附近发现设备", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        items(discoveredPeers, key = { "disc_${it.deviceId}" }) { d ->
                             val alreadyPaired = d.deviceId in pairedIds
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
@@ -1418,14 +1499,14 @@ fun PurePasteApp(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Icon(platformDeviceIcon(d.platform), null, tint = Color(0xFF007AFF), modifier = Modifier.size(22.dp))
+                                    Icon(platformDeviceIcon(d.platform), null, tint = colors.primary, modifier = Modifier.size(22.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(d.name.ifBlank { d.host }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text("${platformDisplayName(d.platform)} · ${d.host}:${d.port}", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     if (alreadyPaired) {
-                                        Surface(shape = CircleShape, color = Color(0xFF52C41A).copy(alpha = 0.14f)) {
-                                            Text("已配对", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF52C41A), modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
+                                        Surface(shape = CircleShape, color = colors.success.copy(alpha = 0.14f)) {
+                                            Text("已配对", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = colors.success, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
                                         }
                                     } else {
                                         Button(
@@ -1436,7 +1517,7 @@ fun PurePasteApp(
                                             enabled = !pairingBusy,
                                             shape = CircleShape,
                                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF007AFF)),
+                                            colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
                                             modifier = Modifier.height(32.dp),
                                         ) { Text("配对", fontSize = 12.sp) }
                                     }
@@ -1446,8 +1527,10 @@ fun PurePasteApp(
                     }
 
                     if (peers.isNotEmpty()) {
-                        Text("已配对设备", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        peers.forEach { peer ->
+                        item(key = "lan_peers_title") {
+                            Text("配对设备（在线 $onlineCount / 已配对 ${peers.size}）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        items(peers, key = { "peer_${it.deviceId}" }) { peer ->
                             val isOnline = peer.deviceId.lowercase() in onlinePeerIds
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
@@ -1461,7 +1544,7 @@ fun PurePasteApp(
                                 ) {
                                     Box(
                                         modifier = Modifier.size(8.dp).clip(CircleShape)
-                                            .background(if (isOnline) Color(0xFF52C41A) else Color(0xFF8E8E93)),
+                                            .background(if (isOnline) colors.success else colors.muted),
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(peer.deviceName, fontSize = 14.sp, fontWeight = FontWeight.Medium)
@@ -1478,105 +1561,87 @@ fun PurePasteApp(
                     }
 
                     if (discoveredPeers.isEmpty() && peers.isEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = surfaceBg,
-                            modifier = Modifier.fillMaxWidth().border(0.6.dp, hairline, RoundedCornerShape(14.dp)),
-                        ) {
-                            Text(
-                                "暂未发现同局域网内的其他 PurePaste 设备，请确认两端连在同一 Wi-Fi，或扫码配对。",
-                                fontSize = 12.5.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(14.dp),
-                            )
-                        }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { syncSheetTab = null; openSettings(SettingsDetail.SYNC) },
-                            shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF007AFF)),
-                            modifier = Modifier.weight(1f),
-                        ) { Text("多端同步设置") }
-                        OutlinedButton(
-                            onClick = { syncSheetTab = null; showScannerSheet = true },
-                            shape = CircleShape,
-                            modifier = Modifier.weight(1f),
-                        ) { Text("扫码配对") }
-                    }
-                } else {
-                    hubErrorMsg?.let { Text(it, fontSize = 12.sp, color = Color(0xFFFF4D4F)) }
-                    hubStatus?.let { st ->
-                        val ratio = if (st.maxBytes > 0L) (st.usedBytes.toFloat() / st.maxBytes.toFloat()).coerceIn(0f, 1f) else 0f
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = surfaceBg,
-                            modifier = Modifier.fillMaxWidth().border(0.6.dp, hairline, RoundedCornerShape(14.dp)),
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text("云端空间配额", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                                    Text(
-                                        "${formatBytesCompact(st.usedBytes)} / ${formatBytesCompact(st.maxBytes)}",
-                                        fontSize = 11.5.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = Color(0xFF007AFF),
-                                    )
-                                }
-                                LinearProgressIndicator(
-                                    progress = { ratio },
-                                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
-                                    color = if (ratio > 0.85f) Color(0xFFFF9500) else Color(0xFF007AFF),
-                                )
-                                Text(
-                                    "记录 ${st.itemCount} 条 · 大文件 ${st.blobCount} 个 · 保留 ${st.retentionDays} 天 · ${if (hubConnected) "在线" else "重连中"}",
-                                    fontSize = 11.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                    if (hubDevices.isNotEmpty()) {
-                        Text("云端设备 (${hubDevices.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = surfaceBg,
-                            modifier = Modifier.fillMaxWidth().border(0.6.dp, hairline, RoundedCornerShape(14.dp)),
-                        ) {
-                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                                hubDevices.forEach { dev ->
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Box(Modifier.size(7.dp).clip(CircleShape).background(if (dev.online) Color(0xFF52C41A) else Color(0xFF8E8E93)))
-                                        Text(dev.deviceName.ifBlank { dev.deviceId.take(8) }, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(platformDisplayName(dev.platform), fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (hubConfigured) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("云端剪贴板记录（只读 · $cloudTotal 条）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-                            if (cloudLoading) {
-                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp)
-                            }
-                        }
-                        if (cloudRecords.isEmpty() && !cloudLoading) {
+                        item(key = "lan_empty") {
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = surfaceBg,
                                 modifier = Modifier.fillMaxWidth().border(0.6.dp, hairline, RoundedCornerShape(14.dp)),
                             ) {
                                 Text(
-                                    "云端暂无存活记录（端到端加密存储，本机自动解密预览）",
-                                    fontSize = 12.sp,
+                                    "暂未发现同局域网内的其他 PurePaste 设备，请确认两端连在同一 Wi-Fi，或扫码配对。",
+                                    fontSize = 12.5.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(12.dp),
+                                    modifier = Modifier.padding(14.dp),
                                 )
                             }
+                        }
+                    }
+
+                    item(key = "lan_actions") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { syncSheetTab = null; openSettings(SettingsDetail.SYNC) },
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("多端同步设置") }
+                            OutlinedButton(
+                                onClick = { syncSheetTab = null; showScannerSheet = true },
+                                shape = CircleShape,
+                                modifier = Modifier.weight(1f),
+                            ) { Text("扫码加入") }
+                        }
+                    }
+                } else {
+                    if (!hubConfigured) {
+                        item(key = "hub_unconfigured") {
+                            CloudHubUnconfiguredCard(
+                                colors = colors,
+                                onConfigure = { syncSheetTab = null; openSettings(SettingsDetail.SYNC) },
+                            )
+                        }
+                    } else {
+                        hubErrorMsg?.let { msg ->
+                            item(key = "hub_error") { Text(msg, fontSize = 12.sp, color = colors.danger) }
+                        }
+                        hubStatus?.let { st ->
+                            item(key = "hub_quota") {
+                                CloudQuotaSummaryCard(st = st, hubConnected = hubConnected, colors = colors)
+                            }
+                        }
+                        if (hubDevices.isNotEmpty()) {
+                            item(key = "hub_devices_title") {
+                                Text("云端设备 (${hubDevices.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            item(key = "hub_devices_list") {
+                                CloudDevicesCard(devices = hubDevices, colors = colors)
+                            }
+                        }
+                        item(key = "hub_records_title") {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("云端剪贴板记录（只读 · $cloudTotal 条）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                                if (cloudLoading) {
+                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp)
+                                }
+                            }
+                        }
+                        if (cloudRecords.isEmpty() && !cloudLoading) {
+                            item(key = "hub_records_empty") {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = surfaceBg,
+                                    modifier = Modifier.fillMaxWidth().border(0.6.dp, hairline, RoundedCornerShape(14.dp)),
+                                ) {
+                                    Text(
+                                        "云端暂无存活记录（端到端加密存储，本机自动解密预览）",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(12.dp),
+                                    )
+                                }
+                            }
                         } else {
-                            cloudRecords.forEach { rec ->
+                            items(cloudRecords, key = { it.itemKey }) { rec ->
                                 CloudRecordPreviewCard(
                                     record = rec,
                                     runtime = runtime,
@@ -1586,22 +1651,25 @@ fun PurePasteApp(
                                 )
                             }
                             if (cloudHasMore && !cloudLoading) {
-                                OutlinedButton(
-                                    onClick = { scope.launch { loadHubManagement(append = true) } },
-                                    shape = CircleShape,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) { Text("加载更多云端记录", fontSize = 12.sp) }
+                                item(key = "hub_load_more") {
+                                    OutlinedButton(
+                                        onClick = { scope.launch { loadHubManagement(append = true) } },
+                                        shape = CircleShape,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) { Text("加载更多云端记录", fontSize = 12.sp) }
+                                }
                             }
                         }
+                        item(key = "hub_manage_btn") {
+                            Button(
+                                onClick = { syncSheetTab = null; openSettings(SettingsDetail.SYNC) },
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("管理 Go Hub 配置") }
+                        }
                     }
-                    Button(
-                        onClick = { syncSheetTab = null; openSettings(SettingsDetail.SYNC) },
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF007AFF)),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(if (hubConfigured) "管理 Go Hub 配置" else "配置 Go Hub 云端中转") }
                 }
-                Spacer(Modifier.height(16.dp))
             }
         }
     }
@@ -1649,7 +1717,7 @@ fun PurePasteApp(
             ) {
                 MobileSheetHeader(
                     icon = LucideIcons.ArrowUpDown,
-                    iconBg = if (failedList.isNotEmpty()) Color(0xFFFF4D4F) else Color(0xFF007AFF),
+                    iconBg = if (failedList.isNotEmpty()) colors.danger else colors.primary,
                     title = "传输中心",
                     subtitle = when {
                         activeList.isNotEmpty() -> "正在传输 ${activeList.size} 项"
@@ -1695,7 +1763,7 @@ fun PurePasteApp(
                         }
                     }
                     if (failedList.isNotEmpty()) {
-                        Text("待处理 / 失败 (${failedList.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFFF4D4F))
+                        Text("待处理 / 失败 (${failedList.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = colors.danger)
                         failedList.forEach { task ->
                             TransferTaskRow(
                                 task = task,

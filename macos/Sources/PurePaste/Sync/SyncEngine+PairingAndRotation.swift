@@ -285,6 +285,7 @@ extension SyncEngine {
                 db.clearPendingRotationPlan()
                 hubEpochStale = false
                 activeSpaceId = newState.spaceId
+                activeSpaceName = newState.spaceName
                 activeKeyEpoch = newState.keyEpoch
                 keys = newKeys
 
@@ -606,6 +607,7 @@ extension SyncEngine {
         let fresh = try db.resetToFreshLocalSpace(spaceId: newSpaceId, spaceName: "\(deviceName) 的同步空间", newKeys: freshKeys)
         keys = freshKeys
         activeSpaceId = fresh.spaceId
+        activeSpaceName = fresh.spaceName
         activeKeyEpoch = fresh.keyEpoch
         hubEpochStale = false
         hubLatestSeq = 0

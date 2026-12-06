@@ -2,6 +2,7 @@ package com.purepaste.app.sync
 
 import android.content.Context
 import android.net.Uri
+import android.os.PowerManager
 import android.util.Log
 import com.purepaste.app.BuildConfig
 import com.purepaste.app.clipboard.CapturedClipboardItem
@@ -80,6 +81,9 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
 
     val deviceId: String = preferences.getString("device_id", null)
         ?: UUID.randomUUID().toString().also { preferences.edit().putString("device_id", it).apply() }
+
+    val boundLanPort: Int
+        get() = if (::lanServer.isInitialized) lanServer.boundPort else 0
 
     fun resolvedDeviceName(): String = appPrefs.resolvedDeviceName()
 
@@ -469,6 +473,17 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         runCatching { cleanupAccordingToPreferences(50) }
     }
 
+    suspend fun updateSpaceName(raw: String): String {
+        val trimmed = raw.trim().take(80)
+        val effective = trimmed.ifEmpty { "我的同步空间" }
+        withContext(Dispatchers.IO) {
+            database.syncDao().updateSpaceName(effective, ProtocolTime.now())
+            val refreshed = syncRepository.activeState()
+            stateSnapshot.set(refreshed)
+        }
+        return effective
+    }
+
     suspend fun updateDeviceName(raw: String) {
         val trimmed = raw.trim().take(80)
         appPrefs.putString(PurePastePreferences.CUSTOM_DEVICE_NAME, trimmed)
@@ -730,6 +745,28 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     val incomingPairApprovals: StateFlow<List<PairingEngine.ApprovalRequest>>
         get() = pairing.incomingApprovals
 
+    fun onAppForegrounded() {
+        if (!started || !syncEnabled) return
+        if (lanEnabled) {
+            discovery.refreshLease()
+            wakeLan()
+        }
+    }
+
+    suspend fun reconnectAll() = withContext(Dispatchers.IO) {
+        if (!started || !syncEnabled) return@withContext
+        if (lanEnabled) {
+            discovery.refreshLease()
+            database.syncDao().activePeers().forEach { peer ->
+                scope.launch(Dispatchers.IO) {
+                    runCatching { lanRunner.syncPeerOnce(peer, allowFallbackDbHint = true) }
+                }
+            }
+        }
+        connectHubIfConfigured()
+        wakeAll()
+    }
+
     fun refreshLanDiscovery() {
         if (!lanEnabled) return
         peerDirectory.clearDiscovered()
@@ -777,20 +814,22 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             val decoded = runCatching { ProtocolCrypto.decodeBase64Url(cleanPin) }.getOrNull()
             require(decoded != null && decoded.size == 32) { "Hub 证书指纹格式无效（需 32 字节 Base64URL SPKI 指纹）" }
         }
+        val cleanToken = token.trim()
         var state = syncRepository.activeState()
         if (state.spaceId.isBlank() || state.keyEpoch < 1L) {
-            state = createSpace(hubUrl = normalized, hubToken = token)
+            state = createSpace(hubUrl = normalized, hubToken = cleanToken)
             preferences.edit().apply {
                 if (cleanPin.isEmpty()) remove("hub_tls_spki_pin") else putString("hub_tls_spki_pin", cleanPin)
             }.apply()
             if (syncEnabled) { connectHubIfConfigured(); wakeAll() }
         } else {
-            require(token.isNotBlank()) { "hub_token_required" }
-            secrets.put(state.spaceId, state.keyEpoch, SecretPurpose.HUB_TOKEN, token.toByteArray())
+            require(cleanToken.isNotBlank()) { "hub_token_required" }
+            secrets.put(state.spaceId, state.keyEpoch, SecretPurpose.HUB_TOKEN, cleanToken.toByteArray())
             preferences.edit().putString("hub_url", normalized).apply {
                 if (cleanPin.isEmpty()) remove("hub_tls_spki_pin") else putString("hub_tls_spki_pin", cleanPin)
             }.apply()
-            if (syncEnabled) { connectHubIfConfigured(); wakeAll() }
+            // 仅重连 Hub 与触发云端同步，严禁触碰或重启 lanServer / discovery
+            if (syncEnabled) { connectHubIfConfigured(); wakeHub(); wakeBlobs() }
         }
     }
 
@@ -805,6 +844,13 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
 
     fun configuredHubUrl(): String = preferences.getString("hub_url", "").orEmpty()
     fun configuredHubSpkiPin(): String = preferences.getString("hub_tls_spki_pin", "").orEmpty()
+    suspend fun configuredHubToken(): String {
+        val state = runCatching { syncRepository.activeState() }.getOrNull() ?: return ""
+        if (state.spaceId.isBlank() || state.keyEpoch < 1L) return ""
+        return runCatching {
+            secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.HUB_TOKEN)?.decodeToString()
+        }.getOrNull().orEmpty()
+    }
 
     suspend fun pairingQrPayload(): String {
         var state = syncRepository.activeState()
@@ -1169,9 +1215,29 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                     networkMonitor.start()
                     peerSweepJob?.cancel()
                     peerSweepJob = scope.launch(Dispatchers.IO) {
+                        val powerManager = context.getSystemService(PowerManager::class.java)
                         while (isActive) {
                             delay(30_000L)
-                            peerDirectory.pruneExpiredInboundRoutes()
+                            val expired = peerDirectory.expiredInboundRoutes(120_000L)
+                            if (expired.isEmpty()) continue
+                            val interactive = powerManager?.isInteractive != false
+                            for ((peerId, route) in expired) {
+                                if (!interactive) {
+                                    peerDirectory.markOffline(peerId)
+                                    continue
+                                }
+                                val peer = runCatching { database.syncDao().activePeer(peerId) }.getOrNull()
+                                if (peer == null) {
+                                    peerDirectory.markOffline(peerId)
+                                    continue
+                                }
+                                val alive = pinnedLan.probeHealth(route.host, route.port, peer.tlsSpkiSha256, timeoutMs = 2_000L)
+                                if (alive) {
+                                    peerDirectory.renewInboundRoute(peerId)
+                                } else {
+                                    peerDirectory.markOffline(peerId)
+                                }
+                            }
                         }
                     }
                     wakeLan()

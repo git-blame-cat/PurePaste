@@ -40,14 +40,18 @@ final class PurePasteAppDelegate: NSObject, NSApplicationDelegate {
                 guard request.comparisonCode != "------",
                       self.promptedPairRequestId != request.requestId else { return }
                 self.promptedPairRequestId = request.requestId
+                // 若用户当前已在「设置 -> 多端同步」页面内看到内联审批横幅，则不重复弹出悬浮配对窗避免重叠干扰。
+                if vm.panelController.isSettingsWindowOnSyncSection {
+                    return
+                }
                 self.presentPairApprovalPanel(request: request, vm: vm)
             }
     }
 
     private func presentPairApprovalPanel(request: IncomingPairRequest, vm: AppViewModel) {
         dismissPairApprovalPanel()
-        let raw = request.comparisonCode
-        let formattedCode = raw.count == 6 ? "\(raw.prefix(3)) \(raw.suffix(3))" : raw
+        let formattedCode = SyncEngine.formatSASCode(request.comparisonCode)
+        let platformLabel = SyncEngine.formatPlatformName(request.platform)
         let content = VStack(spacing: 14) {
             HStack(spacing: 10) {
                 Image(systemName: "checkmark.shield.fill")
@@ -56,7 +60,7 @@ final class PurePasteAppDelegate: NSObject, NSApplicationDelegate {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("收到局域网配对请求")
                         .font(.system(size: 15, weight: .bold))
-                    Text("「\(request.deviceName)」(\(request.platform)) 请求加入同步空间")
+                    Text("「\(request.deviceName)」（\(platformLabel)）请求加入同步空间")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -116,7 +120,7 @@ final class PurePasteAppDelegate: NSObject, NSApplicationDelegate {
             if !vm.settings.onboardingCompleted {
                 vm.panelController.openOnboardingWindow(rootView: OnboardingView(vm: vm))
             } else if !flag {
-                vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm))
+                vm.panelController.openSettingsWindow(vm: vm)
             }
         }
         return true

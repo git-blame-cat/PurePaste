@@ -209,6 +209,9 @@ interface SyncDao {
     @Query("UPDATE sync_state SET space_id = :spaceId, space_name = :spaceName, key_epoch = :keyEpoch, space_reset_generation = 0, storage_generation = storage_generation + 1, updated_at = :now WHERE singleton_id = 1")
     suspend fun switchSpaceState(spaceId: String, spaceName: String, keyEpoch: Long, now: String): Int
 
+    @Query("UPDATE sync_state SET space_name = :spaceName, updated_at = :now WHERE singleton_id = 1")
+    suspend fun updateSpaceName(spaceName: String, now: String): Int
+
     @Query("UPDATE sync_state SET key_epoch = :toEpoch, storage_generation = storage_generation + 1, updated_at = :now WHERE singleton_id = 1 AND space_id = :spaceId AND key_epoch = :fromEpoch")
     suspend fun rotateKeyEpoch(spaceId: String, fromEpoch: Long, toEpoch: Long, now: String): Int
 

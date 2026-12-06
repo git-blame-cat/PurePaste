@@ -3,6 +3,16 @@ import Carbon
 import ServiceManagement
 import SwiftUI
 
+/// 单例设置窗口的持久化路由状态，避免重复打开设置窗口时重建视图树或丢失未保存表单输入。
+@MainActor
+public final class SettingsWindowRouter: ObservableObject {
+    @Published public var section: SettingsView.SettingsSection
+
+    public init(section: SettingsView.SettingsSection = .general) {
+        self.section = section
+    }
+}
+
 /// 原生 NSPanel 浮窗控制器（1:1 对齐 EcoPaste macOS 窗口行为）：
 /// - 使用物理屏幕边界 `screen.frame`，底部模式下横向铺满（左右各 16pt）且直接覆盖 Dock；
 /// - 独立无焦点系统级预览窗（不抢焦点、不截断鼠标事件）；
@@ -22,7 +32,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var eventHandlerRef: EventHandlerRef?
     private var localKeyMonitor: Any?
     private var localScrollMonitor: Any?
+    private var localMouseMonitor: Any?
     private var globalMouseMonitor: Any?
+    public let settingsRouter = SettingsWindowRouter()
     private var pasteTargetPID: pid_t?
     private var latencyActivity: NSObjectProtocol?
     private var currentPositionMode: WindowPositionMode = .followCursor
@@ -66,6 +78,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             defer: false
         )
         p.isFloatingPanel = true
+        p.animationBehavior = .none
         p.level = .popUpMenu
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         p.isOpaque = false
@@ -115,9 +128,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             }
         }
 
-        // 全局外部点击兜底：截屏工具或非 key 状态下点按外部窗口时，非固定面板必须立即收起，绝不卡死在屏幕最顶层。
+        // 全局外部点击 0ms 立即收起：addGlobalMonitorForEvents 已在主线程投递，严禁再套 Task 异步跳帧。
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self, let panel = self.panel, panel.isVisible,
                       !self.isPinned, self.autoHideSuspendCount == 0, !self.hasActiveModalOrPopover else { return }
                 let loc = NSEvent.mouseLocation
@@ -136,6 +149,22 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                     self.hidePanelIfUnpinned()
                 }
             }
+        }
+
+        // 应用内其他窗口（如「PurePaste 设置」）点击时同样 0ms 同步收起未固定浮窗，且不拦截原点击事件。
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            guard let self, let panel = self.panel, panel.isVisible,
+                  !self.isPinned, self.autoHideSuspendCount == 0, !self.hasActiveModalOrPopover else {
+                return event
+            }
+            if let win = event.window,
+               win !== panel,
+               win !== self.previewPanel,
+               win.parent !== panel,
+               win.sheetParent !== panel {
+                self.hidePanelIfUnpinned()
+            }
+            return event
         }
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
@@ -193,6 +222,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     isolated deinit {
         if let localKeyMonitor { NSEvent.removeMonitor(localKeyMonitor) }
         if let localScrollMonitor { NSEvent.removeMonitor(localScrollMonitor) }
+        if let localMouseMonitor { NSEvent.removeMonitor(localMouseMonitor) }
         if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
     }
 
@@ -247,7 +277,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         menu.addItem(withTitle: "显示剪贴板 (\(ShortcutCodec.displayLabel(clipboardShortcut)))", action: #selector(handleToggle), keyEquivalent: "")
         menu.addItem(withTitle: paused ? "恢复剪贴板监听" : "暂停剪贴板监听", action: #selector(handleTogglePause), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "偏好设置 (\(ShortcutCodec.displayLabel(preferenceShortcut)))", action: #selector(handleSettings), keyEquivalent: ",")
+        menu.addItem(withTitle: "设置 (\(ShortcutCodec.displayLabel(preferenceShortcut)))", action: #selector(handleSettings), keyEquivalent: ",")
         menu.addItem(withTitle: "检查更新...", action: #selector(handleCheckUpdate), keyEquivalent: "")
         let versionText = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.0.0"
         let versionItem = NSMenuItem(title: "版本 \(versionText)", action: nil, keyEquivalent: "")
@@ -280,7 +310,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         if panel.isVisible {
             hidePreview()
             panel.orderOut(nil)
-            onPanelHidden?()
+            DispatchQueue.main.async { [weak self] in self?.onPanelHidden?() }
             return
         }
         if let front = NSWorkspace.shared.frontmostApplication,
@@ -300,7 +330,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         hidePreview()
         if panel?.isVisible == true {
             panel?.orderOut(nil)
-            onPanelHidden?()
+            DispatchQueue.main.async { [weak self] in self?.onPanelHidden?() }
         }
     }
 
@@ -308,7 +338,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         hidePreview()
         if panel?.isVisible == true {
             panel?.orderOut(nil)
-            onPanelHidden?()
+            DispatchQueue.main.async { [weak self] in self?.onPanelHidden?() }
         }
     }
 
@@ -489,6 +519,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 defer: false
             )
             p.isFloatingPanel = true
+            p.animationBehavior = .none
             p.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             p.isOpaque = false
@@ -518,14 +549,21 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         previewPanel?.orderOut(nil)
     }
 
-    public func openSettingsWindow<Content: View>(rootView: Content) {
+    public var isSettingsWindowOnSyncSection: Bool {
+        guard let w = settingsWindow, w.isVisible else { return false }
+        return settingsRouter.section == .sync && (w.isKeyWindow || NSApp.isActive)
+    }
+
+    public func openSettingsWindow(vm: AppViewModel, initialSection: SettingsView.SettingsSection? = nil) {
+        if let initialSection {
+            settingsRouter.section = initialSection
+        }
         if let existing = settingsWindow {
-            existing.contentViewController = NSHostingController(rootView: rootView)
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let hosting = NSHostingController(rootView: rootView)
+        let hosting = NSHostingController(rootView: SettingsView(vm: vm, router: settingsRouter))
         let w = NSWindow(contentViewController: hosting)
         w.title = "PurePaste 设置"
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
@@ -601,7 +639,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         let clipNorm = clipboard.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefNorm = preference.trimmingCharacters(in: .whitespacesAndNewlines)
         if !clipNorm.isEmpty && clipNorm.caseInsensitiveCompare(prefNorm) == .orderedSame {
-            conflicts.append("「唤起剪贴板」与「打开偏好设置」不能使用同一快捷键")
+            conflicts.append("「唤起剪贴板」与「打开设置」不能使用同一快捷键")
         }
         if let parsed = ShortcutCodec.parseCarbon(clipNorm) {
             let id = EventHotKeyID(signature: 0x50505354, id: 1)
@@ -615,7 +653,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             let id = EventHotKeyID(signature: 0x50505354, id: 2)
             let status = RegisterEventHotKey(parsed.keyCode, parsed.modifiers, id, GetApplicationEventTarget(), 0, &preferenceHotKeyRef)
             if status != noErr {
-                conflicts.append("偏好设置快捷键 \(ShortcutCodec.displayLabel(prefNorm)) 注册失败（可能已被其他应用占用）")
+                conflicts.append("设置快捷键 \(ShortcutCodec.displayLabel(prefNorm)) 注册失败（可能已被其他应用占用）")
             }
         }
         return conflicts.isEmpty ? nil : conflicts.joined(separator: "；")

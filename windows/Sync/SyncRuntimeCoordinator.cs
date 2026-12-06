@@ -40,10 +40,12 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
 
     private RuntimeSettings _settings = new();
     private long _generation;
+    private long _hubGeneration;
     private long _lastObservedRemovedAtMs;
     private int _leavingAfterRemoval;
     private volatile bool _hubEpochStale;
-    private CancellationTokenSource? _genCts;
+    private CancellationTokenSource? _lanCts;
+    private CancellationTokenSource? _hubCts;
     private LanSyncServer? _lanServer;
     private LanDiscoveryService? _discovery;
     private HubClient? _hub;
@@ -85,11 +87,14 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     }
 
     public long Generation => Interlocked.Read(ref _generation);
+    public long HubGeneration => Interlocked.Read(ref _hubGeneration);
     public int LocalPort => _lanServer?.Port ?? 0;
     public bool HubConfigured => _hub is not null;
     public bool IsHubConnected => _hub?.IsConnected == true;
     public int OnlinePeerCount => _peerDirectory.OnlineCount;
     public IReadOnlySet<string> OnlinePeerIds => _peerDirectory.OnlinePeerIds();
+
+    public void UpdateSettings(RuntimeSettings settings) => _settings = settings;
 
     private long AutoDownloadLimitBytes() => (long)_settings.AutoDownloadMb * 1024 * 1024;
 
@@ -328,8 +333,47 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
         try
         {
             Interlocked.Increment(ref _generation);
+            Interlocked.Increment(ref _hubGeneration);
             await StopLockedAsync();
             await BuildLockedAsync(ct);
+        }
+        finally { _transition.Release(); }
+    }
+
+    /// <summary>正交重建 Go Hub 客户端与 WSS 循环，绝不中断正在运行的 LanSyncServer 与 LanDiscoveryService。</summary>
+    public async Task RebuildHubOnlyAsync(RuntimeSettings settings, CancellationToken ct = default)
+    {
+        _settings = settings;
+        await _transition.WaitAsync(ct);
+        try
+        {
+            await StopHubLockedAsync();
+            var state = await _database.GetSyncStateAsync(ct);
+            BuildHubLocked(state, state.SpaceId);
+            SignalHub();
+            _onDataChanged?.Invoke();
+        }
+        finally { _transition.Release(); }
+    }
+
+    /// <summary>用户主动离开当前同步空间：保留全部本地剪贴板历史，清理旧空间密钥并创建全新独立本地空间。</summary>
+    public async Task LeaveSpaceAsync(CancellationToken ct = default)
+    {
+        await _transition.WaitAsync(ct);
+        try
+        {
+            Interlocked.Increment(ref _generation);
+            Interlocked.Increment(ref _hubGeneration);
+            Interlocked.Exchange(ref _lastObservedRemovedAtMs, 0);
+            _hubEpochStale = false;
+            _optionalIconAttempts.Clear();
+            await StopLockedAsync();
+            await _store.LeaveToFreshLocalSpaceAsync(ct);
+            _settings = _settings with { HubEnabled = false, HubUrl = null, HubTlsSpkiPin = null };
+            RuntimeSettingsStore.Save(_dataRoot, _settings);
+            _onSettingsChanged?.Invoke(_settings);
+            await BuildLockedAsync(ct);
+            _onDataChanged?.Invoke();
         }
         finally { _transition.Release(); }
     }
@@ -406,9 +450,9 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
         });
     }
 
-    private void EnterHubEpochStaleState(long generation)
+    private void EnterHubEpochStaleState(long hubGeneration)
     {
-        if (Generation != generation) return;
+        if (HubGeneration != hubGeneration) return;
         _hubEpochStale = true;
         // 停止撞 Hub 409，仅唤醒 LAN 等待发起端推送 /lan/v3/key-rotate
         SignalLan();
@@ -422,12 +466,11 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
             var generation = Interlocked.Increment(ref _generation);
             Interlocked.Exchange(ref _lastObservedRemovedAtMs, 0);
             _hubEpochStale = false;
-            _genCts = new CancellationTokenSource();
-            var genCt = _genCts.Token;
+            _lanCts = new CancellationTokenSource();
+            var lanCt = _lanCts.Token;
 
             var state = await _database.GetSyncStateAsync(ct);
             var expectedSpaceId = state.SpaceId;
-            var hubConfig = CreateHub(state);
 
             if (_settings.LanEnabled)
             {
@@ -449,21 +492,10 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
                 _discovery.Start();
             }
 
-            if (hubConfig is not null)
-            {
-                _hub = new HubClient(
-                    hubConfig, _identity, _database,
-                    info => _ = Task.Run(() => OnHubHelloAsync(info, generation)),
-                    change => _ = Task.Run(() => OnHubWsChangedAsync(change, generation)),
-                    reset => _ = Task.Run(() => OnHubSpaceResetAsync(reset, generation)),
-                    _ => EnterHubEpochStaleState(generation),
-                    () => TriggerLeaveAfterRemoval(expectedSpaceId));
-                _hub.Start();
-                _hubLoop = Task.Run(() => HubLoopAsync(generation, genCt), genCt);
-            }
+            BuildHubLocked(state, expectedSpaceId);
 
             if (_lanServer is not null)
-                _lanLoop = Task.Run(() => LanLoopAsync(generation, genCt), genCt);
+                _lanLoop = Task.Run(() => LanLoopAsync(generation, lanCt), lanCt);
 
             _rotation.MarkRuntimeAdopted(state.KeyEpoch);
             Signal();
@@ -473,6 +505,26 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
             await StopLockedAsync();
             throw;
         }
+    }
+
+    private void BuildHubLocked(SyncState state, string expectedSpaceId)
+    {
+        var hubGen = Interlocked.Increment(ref _hubGeneration);
+        _hubEpochStale = false;
+        var hubConfig = CreateHub(state);
+        if (hubConfig is null) return;
+
+        _hubCts = new CancellationTokenSource();
+        var hubCt = _hubCts.Token;
+        _hub = new HubClient(
+            hubConfig, _identity, _database,
+            info => _ = Task.Run(() => OnHubHelloAsync(info, hubGen)),
+            change => _ = Task.Run(() => OnHubWsChangedAsync(change, hubGen)),
+            reset => _ = Task.Run(() => OnHubSpaceResetAsync(reset, hubGen)),
+            _ => EnterHubEpochStaleState(hubGen),
+            () => TriggerLeaveAfterRemoval(expectedSpaceId));
+        _hub.Start();
+        _hubLoop = Task.Run(() => HubLoopAsync(hubGen, hubCt), hubCt);
     }
 
     private async Task RebuildForEpochAsync(long originatingGeneration, string? hubUrl, string? hubPin)
@@ -546,20 +598,53 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
         }
     }
 
-    private async Task StopBackgroundLoopsLockedAsync()
+    private async Task StopHubLockedAsync()
     {
-        if (_genCts is not null)
+        Interlocked.Increment(ref _hubGeneration);
+        _hubEpochStale = false;
+        if (_hubCts is not null)
         {
-            _genCts.Cancel();
+            _hubCts.Cancel();
             try
             {
                 if (_hubLoop is not null) await _hubLoop;
+            }
+            catch { }
+            _hubCts.Dispose();
+            _hubCts = null;
+            _hubLoop = null;
+        }
+        if (_hub is not null)
+        {
+            await _hub.DisposeAsync();
+            _hub = null;
+        }
+    }
+
+    private async Task StopBackgroundLoopsLockedAsync()
+    {
+        if (_hubCts is not null)
+        {
+            _hubCts.Cancel();
+            try
+            {
+                if (_hubLoop is not null) await _hubLoop;
+            }
+            catch { }
+            _hubCts.Dispose();
+            _hubCts = null;
+            _hubLoop = null;
+        }
+        if (_lanCts is not null)
+        {
+            _lanCts.Cancel();
+            try
+            {
                 if (_lanLoop is not null) await _lanLoop;
             }
             catch { }
-            _genCts.Dispose();
-            _genCts = null;
-            _hubLoop = null;
+            _lanCts.Dispose();
+            _lanCts = null;
             _lanLoop = null;
         }
     }

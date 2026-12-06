@@ -30,7 +30,7 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
         ClipboardPolicy Policy);
 
     private readonly string _deviceId;
-    private readonly string _deviceName;
+    private volatile string _deviceName;
     private readonly string _dataRoot;
     private readonly string _contentRoot;
     private readonly string _iconRoot;
@@ -77,6 +77,11 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
     }
 
     public void UpdatePolicy(ClipboardPolicy value) => _policy = value;
+
+    public void UpdateDeviceName(string deviceName)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceName)) _deviceName = deviceName.Trim();
+    }
 
     public void NotifyClipboardChanged(uint sequence)
     {

@@ -50,18 +50,26 @@ public struct OnboardingView: View {
                     Button("继续") { withAnimation(.easeInOut(duration: 0.16)) { state.step += 1 } }
                         .buttonStyle(.borderedProminent)
                 } else {
-                    Button("开始使用 PurePaste") {
-                        vm.settings.onboardingCompleted = true
-                        vm.saveSettings()
-                        vm.panelController.closeOnboardingWindow()
+                    HStack(spacing: 10) {
+                        Button("打开多端同步设置") {
+                            vm.settings.onboardingCompleted = true
+                            vm.saveSettings()
+                            vm.panelController.closeOnboardingWindow()
+                            vm.panelController.openSettingsWindow(vm: vm, initialSection: .sync)
+                        }
+                        Button("开始使用 PurePaste") {
+                            vm.settings.onboardingCompleted = true
+                            vm.saveSettings()
+                            vm.panelController.closeOnboardingWindow()
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
         }
-        .frame(width: 660, height: 490)
+        .frame(width: 680, height: 500)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { localNetworkProbe.refresh() }
     }
@@ -96,17 +104,17 @@ public struct OnboardingView: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
-            permissionRow("辅助功能", detail: "用于把选中的剪贴板条目自动粘贴回当前活跃应用", granted: state.accessibilityTrusted) {
+            permissionRow("辅助功能", detail: "用于把选中的剪贴板条目自动粘贴回当前活跃应用", state: state.accessibilityTrusted ? .granted : .needsAttention) {
                 FloatingPanelController.openAccessibilitySettings()
             }
             permissionRow(
                 "本地网络",
                 detail: "用于发现局域网设备并满速直传 · \(localNetworkProbe.status.title)",
-                granted: localNetworkProbe.status.granted
+                state: localNetworkRowState
             ) {
                 localNetworkProbe.openSystemSettings()
             }
-            permissionRow("剪贴板与文件", detail: "首次读取或打开文件时由系统按需提示", granted: true) {}
+            permissionRow("剪贴板与文件", detail: "首次读取或打开文件时由系统按需提示", state: .granted) {}
             HStack {
                 Button("刷新权限状态") {
                     state.accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted()
@@ -118,19 +126,46 @@ public struct OnboardingView: View {
         }
     }
 
+    private enum PermissionRowState {
+        case granted
+        case checking
+        case needsAttention
+    }
+
+    private var localNetworkRowState: PermissionRowState {
+        switch localNetworkProbe.status {
+        case .granted: return .granted
+        case .unknown, .checking: return .checking
+        case .denied, .unavailable: return .needsAttention
+        }
+    }
+
     private func permissionRow(
-        _ title: String, detail: String, granted: Bool, action: @escaping () -> Void
+        _ title: String, detail: String, state: PermissionRowState, action: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .foregroundStyle(granted ? .green : .orange)
-                .font(.system(size: 20))
+            Group {
+                switch state {
+                case .granted:
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.system(size: 20))
+                case .checking:
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 20, height: 20)
+                case .needsAttention:
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.system(size: 20))
+                }
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 13.5, weight: .semibold))
                 Text(detail).font(.system(size: 11.5)).foregroundStyle(.secondary)
             }
             Spacer()
-            if !granted {
+            if state == .needsAttention {
                 Button("前往设置", action: action)
                     .controlSize(.small)
             }
@@ -167,7 +202,7 @@ public struct OnboardingView: View {
                 .padding(14)
                 Divider().padding(.leading, 14)
                 HStack {
-                    Text("打开偏好设置").font(.system(size: 13.5))
+                    Text("打开设置").font(.system(size: 13.5))
                     Spacer()
                     ShortcutRecorderButton(shortcut: $vm.settings.openPreferenceShortcut) { recording in
                         if recording {

@@ -24,6 +24,8 @@ class LanDiscovery(
     private val nsd = context.getSystemService(NsdManager::class.java)
     private val wifi = context.getSystemService(WifiManager::class.java)
     private val executor: Executor = context.mainExecutor
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val releaseMulticastTask = Runnable { releaseMulticast() }
     private val callbacks = ConcurrentHashMap<String, NsdManager.ServiceInfoCallback>()
     private val serviceDeviceIds = ConcurrentHashMap<String, String>()
     private var registration: NsdManager.RegistrationListener? = null
@@ -58,6 +60,8 @@ class LanDiscovery(
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
                 unregisterInfo(serviceInfo.serviceName)
                 serviceDeviceIds.remove(serviceInfo.serviceName)?.let(onPeerLost)
+                // 对端重启 LAN 时先发 goodbye 再立刻重广播，续期 15s 组播锁避免错过瞬时重发现
+                acquireMulticastLease()
             }
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 if (serviceInfo.serviceName == info.serviceName || callbacks.containsKey(serviceInfo.serviceName)) return
@@ -75,6 +79,7 @@ class LanDiscovery(
         serviceDeviceIds.clear()
         registration?.let { runCatching { nsd.unregisterService(it) } }
         registration = null
+        mainHandler.removeCallbacks(releaseMulticastTask)
         releaseMulticast()
     }
 
@@ -98,6 +103,7 @@ class LanDiscovery(
             override fun onServiceLost() {
                 callbacks.remove(service.serviceName)
                 serviceDeviceIds.remove(service.serviceName)?.let(onPeerLost)
+                acquireMulticastLease()
             }
             override fun onServiceInfoCallbackUnregistered() = Unit
         }
@@ -110,9 +116,10 @@ class LanDiscovery(
     }
 
     private fun acquireMulticastLease() {
+        mainHandler.removeCallbacks(releaseMulticastTask)
         if (multicast == null) multicast = wifi.createMulticastLock("purepaste-mdns-v3").apply { setReferenceCounted(false) }
-        if (multicast?.isHeld != true) multicast?.acquire()
-        executor.execute { android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(::releaseMulticast, 15_000) }
+        if (multicast?.isHeld != true) runCatching { multicast?.acquire() }
+        mainHandler.postDelayed(releaseMulticastTask, 15_000L)
     }
 
     private fun releaseMulticast() { if (multicast?.isHeld == true) runCatching { multicast?.release() } }

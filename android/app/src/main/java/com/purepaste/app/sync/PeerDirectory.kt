@@ -77,6 +77,26 @@ class PeerDirectory {
         }
     }
 
+    /** 列出超过 ttlMs 未续期的非 mDNS 入站路由（不立即删除），供上层亮屏时做轻量 /lan/v3/health 探活。 */
+    fun expiredInboundRoutes(ttlMs: Long = 120_000L): List<Pair<String, ActiveLanRoute>> {
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            return routes.entries
+                .filter { !it.value.fromMdns && now - it.value.verifiedAtMs > ttlMs }
+                .map { it.key to it.value }
+        }
+    }
+
+    /** 探活通过后刷新已有路由的 verifiedAtMs，避免在同 Wi-Fi 存活对端每 120s 误判离线。 */
+    fun renewInboundRoute(deviceId: String): Boolean {
+        val lower = deviceId.lowercase()
+        synchronized(lock) {
+            val prev = routes[lower] ?: return false
+            routes[lower] = prev.copy(verifiedAtMs = System.currentTimeMillis())
+            return true
+        }
+    }
+
     /** 主动清理超过 ttlMs 未续期的非 mDNS 入站路由；mDNS 路由按发现/丢失事件驱动不受此 TTL 限制。 */
     fun pruneExpiredInboundRoutes(ttlMs: Long = 120_000L): Boolean {
         val now = System.currentTimeMillis()

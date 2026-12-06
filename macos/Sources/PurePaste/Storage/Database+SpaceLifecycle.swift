@@ -47,6 +47,24 @@ extension Database {
         try writeQueue.sync { try readSyncStateUnlocked() }
     }
 
+    /// 更新当前同步空间的显示名称（上限 80 字符），供设置页展示与后续新设备配对 bootstrap 使用。
+    public func updateSpaceName(_ spaceName: String) throws -> ActiveSyncState {
+        try writeQueue.sync {
+            let clean = String(spaceName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+            let effective = clean.isEmpty ? "我的同步空间" : clean
+            let now = Self.timestamp(Date())
+            try withThrowingStatement(
+                "UPDATE sync_state SET space_name=?, updated_at=? WHERE singleton_id=1;",
+                on: writeDB
+            ) { st in
+                bindText(st, 1, effective)
+                bindText(st, 2, now)
+                try requireDone(st)
+            }
+            return try readSyncStateUnlocked()
+        }
+    }
+
     public func hubCursor() -> (observed: Int64, applied: Int64, minimum: Int64) {
         readQueue.sync {
             let c = readTargetCursorReadUnlocked(targetId: "hub")

@@ -204,7 +204,7 @@ public final class AppViewModel: ObservableObject {
         }
         panel.onCheckUpdate = { [weak self] in
             guard let self else { return }
-            self.panelController.openSettingsWindow(rootView: SettingsView(vm: self, initialSection: .update))
+            self.panelController.openSettingsWindow(vm: self, initialSection: .update)
             Task {
                 await self.updater.check(
                     manifestURL: self.settings.updateManifestURL.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -216,7 +216,7 @@ public final class AppViewModel: ObservableObject {
         }
         panel.onOpenSettings = { [weak self] in
             guard let self else { return }
-            self.panelController.openSettingsWindow(rootView: SettingsView(vm: self))
+            self.panelController.openSettingsWindow(vm: self)
         }
         panel.onQuit = {
             NSApp.terminate(nil)
@@ -650,7 +650,7 @@ public final class AppViewModel: ObservableObject {
                 selectedGroupId = nil; reloadItems(); return true
             case "n": groupCreationRequested.toggle(); return true
             case "k": shortcutGuidePresented.toggle(); return true
-            case ",": panelController.openSettingsWindow(rootView: SettingsView(vm: self)); return true
+            case ",": panelController.openSettingsWindow(vm: self); return true
             default: break
             }
         }

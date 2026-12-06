@@ -6,10 +6,10 @@ namespace PurePaste.Sync;
 /// <summary>Protocol Suite v3 Go Hub HTTP/WSS 同步循环与纯 Blob 上传队列。</summary>
 public sealed partial class SyncRuntimeCoordinator
 {
-    private async Task HubLoopAsync(long generation, CancellationToken ct)
+    private async Task HubLoopAsync(long hubGeneration, CancellationToken ct)
     {
         var registered = false;
-        while (!ct.IsCancellationRequested && Generation == generation)
+        while (!ct.IsCancellationRequested && HubGeneration == hubGeneration)
         {
             try
             {
@@ -25,7 +25,7 @@ public sealed partial class SyncRuntimeCoordinator
                             registered = true;
                         }
                         catch (DeviceRevokedException) { break; }
-                        catch (KeyEpochStaleException) { EnterHubEpochStaleState(generation); break; }
+                        catch (KeyEpochStaleException) { EnterHubEpochStaleState(hubGeneration); break; }
                         catch (HubUnauthorizedException) { break; }
                         catch { }
                     }
@@ -37,7 +37,7 @@ public sealed partial class SyncRuntimeCoordinator
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (DeviceRevokedException) { break; }
-            catch (KeyEpochStaleException) { EnterHubEpochStaleState(generation); break; }
+            catch (KeyEpochStaleException) { EnterHubEpochStaleState(hubGeneration); break; }
             catch (HubUnauthorizedException) { break; }
             catch { }
 
@@ -354,9 +354,9 @@ public sealed partial class SyncRuntimeCoordinator
 
     // --- Hub WS Callbacks ---
 
-    private async Task OnHubHelloAsync(HubHelloInfo info, long generation)
+    private async Task OnHubHelloAsync(HubHelloInfo info, long hubGeneration)
     {
-        if (Generation != generation) return;
+        if (HubGeneration != hubGeneration) return;
         await EnsureRemovedCursorInitializedAsync(CancellationToken.None);
         var state = await _database.GetSyncStateAsync();
         if (info.SpaceResetGeneration > state.SpaceResetGeneration)
@@ -367,13 +367,13 @@ public sealed partial class SyncRuntimeCoordinator
         Signal();
     }
 
-    private async Task OnHubWsChangedAsync(HubWsChange change, long generation)
+    private async Task OnHubWsChangedAsync(HubWsChange change, long hubGeneration)
     {
-        if (Generation != generation) return;
+        if (HubGeneration != hubGeneration) return;
         await _hubSyncGate.WaitAsync();
         try
         {
-            if (Generation != generation) return;
+            if (HubGeneration != hubGeneration) return;
             await EnsureRemovedCursorInitializedAsync(CancellationToken.None);
             var cursorRow = await _store.GetCursorAsync("hub");
             var cursor = new SyncWindowCursor(cursorRow?.SyncedSeq ?? 0, cursorRow?.WindowHigh ?? 0, cursorRow?.CatchupBefore);
@@ -414,9 +414,9 @@ public sealed partial class SyncRuntimeCoordinator
         }
     }
 
-    private async Task OnHubSpaceResetAsync(HubSpaceResetInfo reset, long generation)
+    private async Task OnHubSpaceResetAsync(HubSpaceResetInfo reset, long hubGeneration)
     {
-        if (Generation != generation) return;
+        if (HubGeneration != hubGeneration) return;
         await _database.ApplyCloudSpaceResetAsync(reset.SpaceResetGeneration, reset.LatestSeq, reset.PrunedThroughSeq);
         _onDataChanged?.Invoke();
     }

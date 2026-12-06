@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -13,6 +14,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
 using ColorConverter = System.Windows.Media.ColorConverter;
@@ -30,7 +32,7 @@ public sealed record CardActionModel(string Name, Geometry IconGeometry, Brush? 
 public sealed record GroupTabModel(string Id, string DisplayName, bool IsActive)
 {
     public Brush TabBackground => IsActive ? new SolidColorBrush(Color.FromRgb(0x00, 0x7A, 0xFF)) : Brushes.Transparent;
-    public Brush TabForeground => IsActive ? Brushes.White : SystemColors.ControlTextBrush;
+    public Brush TabForeground => IsActive ? Brushes.White : (Application.Current?.TryFindResource("TextFillColorPrimaryBrush") as Brush ?? SystemColors.ControlTextBrush);
     public FontWeight TabFontWeight => IsActive ? FontWeights.SemiBold : FontWeights.Normal;
 }
 
@@ -499,6 +501,9 @@ public partial class DockWindow : Window
     private ClipboardCardModel? _hoverCard;
     private Window? _hoverPreviewWindow;
     private IntPtr _returnForeground;
+    private IntPtr _dockHwnd;
+    private IntPtr _mouseHook;
+    private Win32Native.LowLevelMouseProc? _mouseProc;
     private string _scope = "全部";
     private string? _groupId;
     private string? _sourceAppId;
@@ -574,6 +579,7 @@ public partial class DockWindow : Window
         CaptureReturnForeground();
         PositionWindow();
         Show();
+        InstallOutsideClickHook();
         ScheduleReload();
         if (_settings.FocusSearchOnOpen) OpenSearchAndFocus();
     }
@@ -585,6 +591,7 @@ public partial class DockWindow : Window
             CaptureReturnForeground();
             PositionWindow();
             Show();
+            InstallOutsideClickHook();
         }
         ScheduleReload();
     }
@@ -632,7 +639,7 @@ public partial class DockWindow : Window
     {
         var activeBg = new SolidColorBrush(Color.FromRgb(0x00, 0x7A, 0xFF));
         var activeFg = Brushes.White;
-        var normalFg = SystemColors.ControlTextBrush;
+        var normalFg = TryFindResource("TextFillColorPrimaryBrush") as Brush ?? SystemColors.ControlTextBrush;
 
         void StylePill(Button btn, string scope)
         {
@@ -652,12 +659,14 @@ public partial class DockWindow : Window
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         var hwnd = new WindowInteropHelper(this).Handle;
+        _dockHwnd = hwnd;
         SetNoActivate(hwnd, true);
         _materialEnabled = WindowMaterialService.Apply(hwnd);
         ApplyMaterialBackground();
         Win32Native.RegisterClipboardFormat(ClipboardCaptureService.OriginFormat);
         Win32Native.AddClipboardFormatListener(hwnd);
         HwndSource.FromHwnd(hwnd)?.AddHook(WndProc);
+        SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         _shortcuts = new GlobalShortcutService(this, ToggleVisibility, AppHost.ShowSettings);
         _shortcuts.Configure(_settings);
         PositionWindow();
@@ -665,6 +674,8 @@ public partial class DockWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        UninstallOutsideClickHook();
+        SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         CloseHoverPreview();
         _shortcuts?.Dispose();
         var hwnd = new WindowInteropHelper(this).Handle;
@@ -673,13 +684,102 @@ public partial class DockWindow : Window
         _reloadCancellation?.Dispose();
     }
 
+    private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle)
+        {
+            Dispatcher.BeginInvoke(RefreshBackdropAndTheme);
+        }
+    }
+
+    private void RefreshBackdropAndTheme()
+    {
+        var hwnd = _dockHwnd != IntPtr.Zero ? _dockHwnd : new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        _materialEnabled = WindowMaterialService.Apply(hwnd);
+        ApplyMaterialBackground();
+        UpdateScopePills();
+    }
+
     private IntPtr WndProc(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (message == Win32Native.WM_CLIPBOARDUPDATE)
             _capture.NotifyClipboardChanged(Win32Native.GetClipboardSequenceNumber());
+        if (message == Win32Native.WM_SETTINGCHANGE)
+            Dispatcher.BeginInvoke(RefreshBackdropAndTheme);
         if (message is Win32Native.WM_SYSKEYDOWN or Win32Native.WM_SYSKEYUP)
             handled = true;
         return IntPtr.Zero;
+    }
+
+    private void InstallOutsideClickHook()
+    {
+        if (_isPinned || !IsVisible || _mouseHook != IntPtr.Zero) return;
+        _mouseProc ??= MouseHookCallback;
+        _mouseHook = Win32Native.SetWindowsHookEx(Win32Native.WH_MOUSE_LL, _mouseProc, IntPtr.Zero, 0);
+    }
+
+    private void UninstallOutsideClickHook()
+    {
+        if (_mouseHook == IntPtr.Zero) return;
+        Win32Native.UnhookWindowsHookEx(_mouseHook);
+        _mouseHook = IntPtr.Zero;
+    }
+
+    private IntPtr MouseHookCallback(int code, IntPtr wParam, IntPtr lParam)
+    {
+        if (code >= 0 && !_isPinned)
+        {
+            var msg = wParam.ToInt32();
+            if (msg is Win32Native.WM_LBUTTONDOWN or Win32Native.WM_RBUTTONDOWN or Win32Native.WM_MBUTTONDOWN)
+            {
+                var data = Marshal.PtrToStructure<Win32Native.MSLLHOOKSTRUCT>(lParam);
+                var pt = data.Pt;
+                // 先在钩子内快筛主窗口矩形，命中窗口内部零调度成本；落点在外部时再切回 UI 线程复核悬浮预览/菜单/子对话框
+                if (_dockHwnd == IntPtr.Zero || !Win32Native.GetWindowRect(_dockHwnd, out var rect) || !rect.Contains(pt.X, pt.Y))
+                {
+                    Dispatcher.BeginInvoke(() => CheckOutsideClickAndHide(pt), DispatcherPriority.Send);
+                }
+            }
+        }
+        return Win32Native.CallNextHookEx(_mouseHook, code, wParam, lParam);
+    }
+
+    private void CheckOutsideClickAndHide(Win32Native.POINT pt)
+    {
+        if (!IsVisible || _isPinned) return;
+
+        var dockHwnd = _dockHwnd != IntPtr.Zero ? _dockHwnd : new WindowInteropHelper(this).Handle;
+        if (dockHwnd != IntPtr.Zero && Win32Native.GetWindowRect(dockHwnd, out var dockRect) && dockRect.Contains(pt.X, pt.Y))
+            return;
+
+        if (_hoverPreviewWindow is { IsVisible: true })
+        {
+            var previewHwnd = new WindowInteropHelper(_hoverPreviewWindow).Handle;
+            if (previewHwnd != IntPtr.Zero && Win32Native.GetWindowRect(previewHwnd, out var previewRect) && previewRect.Contains(pt.X, pt.Y))
+                return;
+        }
+
+        // 若存在本窗口拥有的对话框（如备注/预览/确认框），保持可见不误隐藏
+        foreach (Window owned in OwnedWindows)
+        {
+            if (owned.IsVisible && owned != _hoverPreviewWindow) return;
+        }
+
+        // 若点击落在当前打开的右键菜单或下拉 Popup 内，保持可见以免吞掉菜单点击
+        foreach (PresentationSource source in PresentationSource.CurrentSources)
+        {
+            if (source is HwndSource hs && hs.RootVisual is FrameworkElement fe
+                && fe.GetType().Name.Contains("PopupRoot", StringComparison.Ordinal)
+                && hs.Handle != IntPtr.Zero
+                && Win32Native.GetWindowRect(hs.Handle, out var popupRect)
+                && popupRect.Contains(pt.X, pt.Y))
+            {
+                return;
+            }
+        }
+
+        HideDock();
     }
 
     private void PositionWindow()
@@ -779,6 +879,9 @@ public partial class DockWindow : Window
 
     private void HideDock()
     {
+        // 0ms 隐藏：先卸载鼠标钩子并立即 Hide()，再清理悬浮预览与搜索框
+        UninstallOutsideClickHook();
+        Hide();
         CloseHoverPreview();
         EndEditing(true);
         if (_settings.ClearSearchOnHide)
@@ -786,7 +889,6 @@ public partial class DockWindow : Window
             SearchBox.Clear();
             SearchCapsule.Visibility = Visibility.Collapsed;
         }
-        Hide();
     }
 
     private ClipboardCardModel? Selected => _items.FirstOrDefault(item => item.IsSelected);
@@ -912,13 +1014,15 @@ public partial class DockWindow : Window
 
         await WriteClipboardAsync(detail, plain, paths);
         await _mutations.RecordReuseAsync(detail.Id, _settings.UpdateOnReuse);
+        UninstallOutsideClickHook();
+        Hide();
         CloseHoverPreview();
         EndEditing(false);
-        Hide();
 
         if (!await RestoreForegroundAsync(_returnForeground))
         {
             Show();
+            InstallOutsideClickHook();
             MessageBox.Show(this, "Windows 未能在限定时间内恢复目标窗口焦点，已取消按键注入。", "无法粘贴", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
@@ -1142,6 +1246,8 @@ public partial class DockWindow : Window
     private void PinButton_Click(object sender, RoutedEventArgs e)
     {
         _isPinned = !_isPinned;
+        if (_isPinned) UninstallOutsideClickHook();
+        else if (IsVisible) InstallOutsideClickHook();
         PinButton.Background = _isPinned ? new SolidColorBrush(Color.FromArgb(0x30, 0x00, 0x7A, 0xFF)) : Brushes.Transparent;
         PinButton.ToolTip = _isPinned ? "取消窗口置顶（Ctrl+P）" : "窗口置顶（Ctrl+P）";
     }

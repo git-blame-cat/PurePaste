@@ -93,6 +93,24 @@ class PinnedLanClient(private val identity: TlsIdentityStore) {
         }
     }
 
+    /** 轻量级 2s 超时 /lan/v3/health 探活（复用 SPKI 强固定客户端与连接池），避免同网段存活对端因入站 TTL 过期误掉线。 */
+    fun probeHealth(host: String, port: Int, spkiBase64Url: String, timeoutMs: Long = 2_000L): Boolean {
+        val probeClient = client(host, spkiBase64Url).newBuilder()
+            .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+        val request = Request.Builder()
+            .url("https://$host:$port/lan/v3/health")
+            .header("X-PurePaste-Protocol", "3")
+            .get()
+            .build()
+        return runCatching {
+            probeClient.newCall(request).execute().use { resp -> resp.code == 200 }
+        }.getOrDefault(false)
+    }
+
     fun request(
         client: OkHttpClient, method: String, url: String, deviceId: String, spaceId: String,
         keyEpoch: Long, keys: DerivedKeys, body: ByteArray? = null, lanPort: Int? = null,

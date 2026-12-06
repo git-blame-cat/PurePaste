@@ -15,6 +15,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -36,6 +37,13 @@ class MainActivity : ComponentActivity() {
     private var pendingExportSource: File? = null
     private var pendingExportZip: File? = null
     private var pendingRemoteDownloadSyncKey: String? = null
+    private val pendingRouteState = mutableStateOf<String?>(null)
+
+    companion object {
+        const val EXTRA_OPEN_ROUTE = "com.purepaste.app.extra.OPEN_ROUTE"
+        const val ROUTE_SYNC = "sync"
+        const val ROUTE_CLOUD = "cloud"
+    }
 
     private val openDocuments = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         importSaf(uris)
@@ -88,6 +96,7 @@ class MainActivity : ComponentActivity() {
         app.ensureRuntimeStarted()
         AndroidModeManager.reconcileBackgroundServices(this)
         app.importShareIntent(intent)
+        consumeRouteIntent(intent)
 
         setContent {
             val feedback = app.importFeedback.collectAsState().value
@@ -142,6 +151,8 @@ class MainActivity : ComponentActivity() {
                 PurePasteApp(
                     runtime = remember { app.runtime },
                     preferences = remember { preferences },
+                    pendingRoute = pendingRouteState.value,
+                    onConsumePendingRoute = { pendingRouteState.value = null },
                     onOpenFiles = { openDocuments.launch(arrayOf("*/*")) },
                     onOpenFolder = { openImportTree.launch(null) },
                     onSaveFile = { source, suggestedName ->
@@ -169,14 +180,22 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         app.importShareIntent(intent)
+        consumeRouteIntent(intent)
+    }
+
+    private fun consumeRouteIntent(intent: Intent?) {
+        val route = intent?.getStringExtra(EXTRA_OPEN_ROUTE)?.takeIf(String::isNotBlank) ?: return
+        pendingRouteState.value = route
+        intent.removeExtra(EXTRA_OPEN_ROUTE)
     }
 
     override fun onResume() {
         super.onResume()
-        // 返回前台时立即重新认证全部系统权限并同步悬浮/保活服务状态
+        // 返回前台时立即重新认证全部系统权限、续期 mDNS 组播租约并同步悬浮/保活服务状态
         AndroidModeManager.refreshStatus(this)
         app.resumeAfterPlatformTimeout()
         app.ensureRuntimeStarted()
+        app.runtime.onAppForegrounded()
         AndroidModeManager.reconcileBackgroundServices(this)
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching { app.runtime.clipboard.requestSnapshotOnResume() }

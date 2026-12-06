@@ -91,23 +91,27 @@ public final class SyncEngine: ObservableObject {
     @Published public var hubLatestSeq: Int64 = 0
     @Published public var localLanPort: UInt16 = 0
     @Published public var lanNetworkDetails = "正在读取网络接口…"
+    @Published public internal(set) var activeSpaceId: String
+    @Published public internal(set) var activeSpaceName: String
+    @Published public internal(set) var activeKeyEpoch: Int
 
     let db: Database
     let deviceId: String
+    public var localDeviceId: String { deviceId }
     public var deviceName: String { settingsProvider().resolvedDeviceName }
     let identity: DeviceIdentity
     let identityPin: String
+    public var localTLSSPKIPin: String { identityPin }
     let lanClient: LANHTTPClient
     let blobService: BlobTransferService
     let pairing: PairingCoordinator
     let peerDirectory = PeerDirectory()
 
-    var activeSpaceId: String
-    var activeKeyEpoch: Int
     var keys: DerivedKeys
     var browser: NWBrowser?
     var lanServer: LANHTTPServer?
     var lanGeneration: UInt64 = 0
+    var resolvingPeerIds: Set<String> = []
     var pendingJoinDevice: NearbyLanDevice?
     var activeJoinEphemeral: PairingEphemeral?
     var activeJoinSessionKeys: PairingSessionKeys?
@@ -162,6 +166,7 @@ public final class SyncEngine: ObservableObject {
         let initialName = settingsProvider().resolvedDeviceName
         let state = try db.loadOrCreateLocalSyncState(spaceName: "\(initialName) 的同步空间")
         activeSpaceId = state.spaceId
+        activeSpaceName = state.spaceName
         activeKeyEpoch = state.keyEpoch
         if SyncCrypto.loadGroupKey(spaceId: state.spaceId, keyEpoch: state.keyEpoch) == nil {
             try SyncCrypto.saveGroupKey(SyncCrypto.generateGroupKey(), spaceId: state.spaceId, keyEpoch: state.keyEpoch)
@@ -169,7 +174,7 @@ public final class SyncEngine: ObservableObject {
         guard let groupKey = SyncCrypto.loadGroupKey(spaceId: state.spaceId, keyEpoch: state.keyEpoch) else {
             throw SyncCryptoError.invalidGroupKey
         }
-        keys = try SyncCrypto.deriveKeys(groupKey: groupKey, spaceId: activeSpaceId, keyEpoch: activeKeyEpoch)
+        keys = try SyncCrypto.deriveKeys(groupKey: groupKey, spaceId: state.spaceId, keyEpoch: state.keyEpoch)
         identity = try SyncCrypto.loadOrCreateDeviceIdentity(deviceId: self.deviceId)
         identityPin = identity.spkiPin
         lanClient = LANHTTPClient(identity: identity)
@@ -249,6 +254,28 @@ public final class SyncEngine: ObservableObject {
     public func currentHubToken() -> String { SyncCrypto.loadHubToken(spaceId: activeSpaceId, keyEpoch: activeKeyEpoch) ?? "" }
     public func updateHubToken(_ token: String) { try? SyncCrypto.saveHubToken(token, spaceId: activeSpaceId, keyEpoch: activeKeyEpoch) }
 
+    public func updateSpaceName(_ rawName: String) {
+        let trimmed = String(rawName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        let effective = trimmed.isEmpty ? "我的同步空间" : trimmed
+        if let updated = try? db.updateSpaceName(effective) {
+            activeSpaceName = updated.spaceName
+        }
+    }
+
+    public static func formatSASCode(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 6 else { return trimmed }
+        return "\(trimmed.prefix(3)) \(trimmed.suffix(3))"
+    }
+
+    public static func formatPlatformName(_ platform: String) -> String {
+        let lower = platform.lowercased()
+        if lower.contains("mac") { return "macOS" }
+        if lower.contains("win") { return "Windows" }
+        if lower.contains("android") { return "Android" }
+        return platform.isEmpty ? "未知设备" : platform
+    }
+
     public func pairingQrPayload() -> String {
         let s = settingsProvider()
         let host = Self.primaryLocalIPv4() ?? ProcessInfo.processInfo.hostName
@@ -314,6 +341,20 @@ public final class SyncEngine: ObservableObject {
         hubReconnectTask?.cancel(); hubReconnectTask = nil
         stop()
         start()
+    }
+
+    /// 仅重连自建 Go Hub，不中断局域网监听与 mDNS 发现。
+    public func reconnectHubOnly() {
+        hubEpochStale = false
+        reconnectDelayIndex = 0
+        hubReconnectTask?.cancel(); hubReconnectTask = nil
+        disconnectHub(scheduleReconnect: false)
+        let s = settingsProvider()
+        if s.syncEnabled && s.cloudEnabled && !s.hubUrl.isEmpty {
+            connectHub()
+            scheduleSyncPump()
+        }
+        onSyncStatusChanged?()
     }
 
     public func reconnectAllLANPeers() {

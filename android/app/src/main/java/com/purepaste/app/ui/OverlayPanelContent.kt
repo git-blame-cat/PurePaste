@@ -40,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.purepaste.app.MainActivity
 import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.platform.SafFileHelper
 import com.purepaste.app.storage.ClipboardItemEntity
@@ -82,6 +83,7 @@ fun OverlayClipboardPanel(
     val focusManager = LocalFocusManager.current
     val searchFocusRequester = remember { FocusRequester() }
     val dark = isSystemInDarkTheme()
+    val colors = PurePasteColors.current(dark)
     val prefGen by preferences.generation.collectAsState()
     val pairedPeers by runtime.pairedPeers.collectAsState(initial = emptyList())
     val onlinePeerIds by runtime.onlinePeerIds.collectAsState()
@@ -287,8 +289,8 @@ fun OverlayClipboardPanel(
         blurBehindEnabled -> Color(0xD0F2F2F7)
         else -> Color(0xF8F2F2F7)
     }
-    val surfaceBg = if (dark) Color(0xFF262626) else Color.White
-    val sheetSurfaceBg = if (dark) Color(0xFF1E1F24) else Color.White
+    val surfaceBg = colors.surfaceBg
+    val sheetSurfaceBg = colors.elevatedSurfaceBg
 
     val cardCallbacks = remember(prefGen, activeGroupId, pagerState.currentPage) {
         CardActionCallbacks(
@@ -401,7 +403,7 @@ fun OverlayClipboardPanel(
                             onValueChange = { keyword = it },
                             singleLine = true,
                             textStyle = TextStyle(fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface),
-                            cursorBrush = SolidColor(Color(0xFF007AFF)),
+                            cursorBrush = SolidColor(colors.primary),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .focusRequester(searchFocusRequester)
@@ -421,17 +423,18 @@ fun OverlayClipboardPanel(
                         )
                     }
                 }
-                // LAN 按钮（EcoPaste 语义：正常不加绿点，有发现新设备显示蓝点）
+                // LAN 按钮（与主页语义完全一致：在线显绿、发现未配对设备显蓝与蓝点）
                 val pairedIds = remember(pairedPeers) { pairedPeers.map { it.deviceId }.toSet() }
                 val hasUnpaired = discoveredPeers.any { it.deviceId !in pairedIds }
-                IconButton(onClick = { syncSheetTab = "lan" }, modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = { syncSheetTab = "lan" }, modifier = Modifier.size(36.dp)) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = if (!lanEnabled) LucideIcons.WifiOff else LucideIcons.Wifi,
-                            contentDescription = "局域网状态",
+                            contentDescription = "局域网同步",
                             tint = when {
                                 !lanEnabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
-                                lanOnline -> Color(0xFF52C41A)
+                                lanOnline -> colors.success
+                                hasUnpaired -> colors.primary
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
                             modifier = Modifier.size(16.dp),
@@ -443,21 +446,21 @@ fun OverlayClipboardPanel(
                                     .offset(x = 3.dp, y = (-1).dp)
                                     .size(5.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0xFF1677FF)),
+                                    .background(colors.primary),
                             )
                         }
                     }
                 }
-                // Cloud 按钮（仅已配置但离线时显橙色告警点）
-                IconButton(onClick = { syncSheetTab = "hub" }, modifier = Modifier.size(32.dp)) {
+                // Cloud 按钮（已配置在线显绿，离线/异常显橙色与提示点）
+                IconButton(onClick = { syncSheetTab = "hub" }, modifier = Modifier.size(36.dp)) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = if (hubConfigured) LucideIcons.Cloud else LucideIcons.CloudOff,
-                            contentDescription = "云同步状态",
+                            contentDescription = "Go Hub 云端状态",
                             tint = when {
                                 !hubConfigured -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
-                                hubConnected -> Color(0xFF52C41A)
-                                else -> Color(0xFFFAAD14)
+                                hubConnected -> colors.success
+                                else -> colors.warning
                             },
                             modifier = Modifier.size(16.dp),
                         )
@@ -468,7 +471,7 @@ fun OverlayClipboardPanel(
                                     .offset(x = 3.dp, y = (-1).dp)
                                     .size(5.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0xFFFAAD14)),
+                                    .background(colors.warning),
                             )
                         }
                     }
@@ -717,10 +720,14 @@ fun OverlayClipboardPanel(
                                 pairedPeers.forEach { peer ->
                                     val isOnline = peer.deviceId.lowercase() in onlinePeerIds
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Box(Modifier.size(8.dp).clip(CircleShape).background(if (isOnline) Color(0xFF52C41A) else Color.Gray))
+                                        Box(Modifier.size(8.dp).clip(CircleShape).background(if (isOnline) colors.success else colors.muted))
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(peer.deviceName, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                                            Text(if (isOnline) peer.lanHost?.let { "$it:${peer.lanPort ?: 0}" } ?: "在线" else "离线", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Text(
+                                                "${platformDisplayName(peer.platform)} · ${if (isOnline) peer.lanHost?.let { "$it:${peer.lanPort ?: 0}" } ?: "在线" else "离线"}",
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
                                         }
                                         TextButton(onClick = { scope.launch { runtime.reconnectPeer(peer.deviceId) } }) { Text("重连", fontSize = 12.sp) }
                                     }
@@ -735,6 +742,25 @@ fun OverlayClipboardPanel(
                                 },
                                 fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                val targetRoute = if (activeTab == "hub") MainActivity.ROUTE_CLOUD else MainActivity.ROUTE_SYNC
+                                syncSheetTab = null
+                                onDismiss()
+                                val intent = Intent(context, MainActivity::class.java)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                    .putExtra(MainActivity.EXTRA_OPEN_ROUTE, targetRoute)
+                                runCatching { context.startActivity(intent) }
+                            },
+                            shape = CircleShape,
+                            modifier = Modifier.fillMaxWidth().height(38.dp),
+                        ) {
+                            Text(
+                                text = if (activeTab == "hub") "前往主界面查看云端记录与设备" else "打开完整多端同步管理",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
                             )
                         }
                     }

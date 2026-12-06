@@ -81,6 +81,7 @@ internal fun CloudRecordPreviewCard(
     }
     val bmp = rememberCachedBitmap(imageFilePath)
     val redacted = record.isSensitive && redactSecrets && !revealed
+    val colors = PurePasteColors.current()
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -89,17 +90,17 @@ internal fun CloudRecordPreviewCard(
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Surface(shape = CircleShape, color = Color(0xFF007AFF).copy(alpha = 0.12f)) {
+                Surface(shape = CircleShape, color = colors.primary.copy(alpha = 0.12f)) {
                     Text(
                         text = itemTypeLabel(record.kind, record.subKind),
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFF007AFF),
+                        color = colors.primary,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                     )
                 }
-                if (record.isPinned) Icon(LucideIcons.Pin, null, tint = Color(0xFF007AFF), modifier = Modifier.size(12.dp))
-                if (record.isFavorite) Icon(LucideIcons.StarFilled, null, tint = Color(0xFFF59E0B), modifier = Modifier.size(12.dp))
+                if (record.isPinned) Icon(LucideIcons.Pin, null, tint = colors.primary, modifier = Modifier.size(12.dp))
+                if (record.isFavorite) Icon(LucideIcons.StarFilled, null, tint = colors.warning, modifier = Modifier.size(12.dp))
                 Text(
                     text = "${record.contentDeviceName} · ${formatCardTime(record.createdAt)}",
                     fontSize = 11.sp,
@@ -116,12 +117,12 @@ internal fun CloudRecordPreviewCard(
                 Text(
                     text = "••••••••（敏感内容，点击临时查看）",
                     fontSize = 12.5.sp,
-                    color = Color(0xFFFF9500),
+                    color = colors.warning,
                     modifier = Modifier.clickable { revealed = true },
                 )
             } else {
                 if (!record.note.isNullOrBlank()) {
-                    Text("备注：${record.note}", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Color(0xFF007AFF), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text("备注：${record.note}", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 if (record.kind == "image" && bmp != null) {
                     Box(modifier = Modifier.fillMaxWidth().height(110.dp).clip(RoundedCornerShape(8.dp))) {
@@ -163,6 +164,7 @@ internal fun TransferTaskRow(
     }
     val progress = task.progress
     val pct = (progress * 100).toInt()
+    val colors = PurePasteColors.current()
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -177,9 +179,9 @@ internal fun TransferTaskRow(
                         .clip(RoundedCornerShape(8.dp))
                         .background(
                             when (task.state) {
-                                "completed" -> Color(0xFF52C41A).copy(alpha = 0.14f)
-                                "failed" -> Color(0xFFFF4D4F).copy(alpha = 0.14f)
-                                else -> Color(0xFF1677FF).copy(alpha = 0.14f)
+                                "completed" -> colors.success.copy(alpha = 0.14f)
+                                "failed" -> colors.danger.copy(alpha = 0.14f)
+                                else -> colors.primary.copy(alpha = 0.14f)
                             },
                         ),
                     contentAlignment = Alignment.Center,
@@ -193,9 +195,9 @@ internal fun TransferTaskRow(
                         },
                         contentDescription = null,
                         tint = when (task.state) {
-                            "completed" -> Color(0xFF52C41A)
-                            "failed" -> Color(0xFFFF4D4F)
-                            else -> Color(0xFF1677FF)
+                            "completed" -> colors.success
+                            "failed" -> colors.danger
+                            else -> colors.primary
                         },
                         modifier = Modifier.size(16.dp),
                     )
@@ -214,7 +216,7 @@ internal fun TransferTaskRow(
                     }
                 } else if (task.state == "running" || task.state == "pending") {
                     TextButton(onClick = onCancel, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Text("取消", fontSize = 12.sp, color = Color(0xFFFF3B30))
+                        Text("取消", fontSize = 12.sp, color = colors.danger)
                     }
                 }
             }
@@ -229,7 +231,7 @@ internal fun TransferTaskRow(
                     Text(
                         label,
                         fontSize = 11.sp,
-                        color = Color(0xFF0A84FF),
+                        color = colors.primary,
                         style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                     )
                 }
@@ -238,7 +240,7 @@ internal fun TransferTaskRow(
                 Text(
                     text = "原因：${humanTransferError(task.lastError)}",
                     fontSize = 11.sp,
-                    color = Color(0xFFFF4D4F),
+                    color = colors.danger,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -507,7 +509,7 @@ internal fun MobileSheetHeader(
             }
         }
         extraActions()
-        IconButton(onClick = onClose, modifier = Modifier.size(30.dp)) {
+        IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
             Icon(LucideIcons.X, contentDescription = "关闭", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
         }
     }
@@ -708,20 +710,28 @@ internal fun GroupManagerSheet(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val colors = PurePasteColors.current()
     val palette = listOf("#007AFF", "#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#0D9488")
     var newName by remember { mutableStateOf("") }
     var newColor by remember { mutableStateOf(palette.first()) }
     var editingGroup by remember { mutableStateOf<ClipboardGroupEntity?>(null) }
     var editName by remember { mutableStateOf("") }
+    var editColor by remember { mutableStateOf(palette.first()) }
     var deleteGroupTarget by remember { mutableStateOf<ClipboardGroupEntity?>(null) }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             MobileSheetHeader(
                 icon = LucideIcons.Bookmark,
-                iconBg = Color(0xFF007AFF),
+                iconBg = colors.primary,
                 title = "自定义分组管理",
-                subtitle = "支持排序、显隐、颜色标记与跨端同步",
+                subtitle = "支持排序、显隐、颜色标记与多端同步",
                 onClose = onDismiss,
             )
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -741,69 +751,126 @@ internal fun GroupManagerSheet(
                         }
                     },
                     shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
                 ) { Text("添加") }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("标记色", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 palette.forEach { hex ->
+                    val selected = newColor.equals(hex, ignoreCase = true)
                     Box(
                         modifier = Modifier
-                            .size(20.dp)
+                            .size(22.dp)
                             .clip(CircleShape)
-                            .background(parseHexColor(hex) ?: Color(0xFF007AFF))
-                            .border(if (newColor == hex) 2.dp else 0.dp, Color.Black.copy(alpha = 0.65f), CircleShape)
+                            .background(parseHexColor(hex) ?: colors.primary)
+                            .border(
+                                width = if (selected) 2.2.dp else 0.dp,
+                                color = if (selected) MaterialTheme.colorScheme.onSurface else Color.Transparent,
+                                shape = CircleShape,
+                            )
                             .clickable { newColor = hex },
                     )
                 }
             }
+            if (groups.isEmpty()) {
+                Text(
+                    text = "暂无自定义分组，可先在上方新建一个常用分组。",
+                    fontSize = 12.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            }
             groups.forEachIndexed { idx, group ->
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Box(Modifier.size(10.dp).clip(CircleShape).background(parseHexColor(group.icon) ?: Color(0xFF007AFF)))
-                    Spacer(Modifier.width(4.dp))
-                    Text(group.name, modifier = Modifier.weight(1f), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    IconButton(
-                        onClick = {
-                            if (idx > 0) {
-                                val prev = groups[idx - 1]
-                                scope.launch {
-                                    runtime.saveGroup(group.id, group.name, group.icon, group.isHidden, idx - 1)
-                                    runtime.saveGroup(prev.id, prev.name, prev.icon, prev.isHidden, idx)
-                                }
+                var menuExpanded by remember(group.id) { mutableStateOf(false) }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.surfaceBg,
+                    modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(12.dp)),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(10.dp).clip(CircleShape).background(parseHexColor(group.icon) ?: colors.primary))
+                        Spacer(Modifier.width(9.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = group.name,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (group.isHidden) {
+                                Text("已在顶栏隐藏", fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                        },
-                        enabled = idx > 0,
-                        modifier = Modifier.size(28.dp),
-                    ) {
-                        Icon(LucideIcons.ChevronUp, contentDescription = "上移", modifier = Modifier.size(17.dp))
-                    }
-                    IconButton(
-                        onClick = {
-                            if (idx < groups.lastIndex) {
-                                val next = groups[idx + 1]
-                                scope.launch {
-                                    runtime.saveGroup(group.id, group.name, group.icon, group.isHidden, idx + 1)
-                                    runtime.saveGroup(next.id, next.name, next.icon, next.isHidden, idx)
+                        }
+                        IconButton(
+                            onClick = {
+                                if (idx > 0) {
+                                    val prev = groups[idx - 1]
+                                    scope.launch {
+                                        runtime.saveGroup(group.id, group.name, group.icon, group.isHidden, idx - 1)
+                                        runtime.saveGroup(prev.id, prev.name, prev.icon, prev.isHidden, idx)
+                                    }
                                 }
+                            },
+                            enabled = idx > 0,
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            Icon(LucideIcons.ChevronUp, contentDescription = "上移", modifier = Modifier.size(17.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                if (idx < groups.lastIndex) {
+                                    val next = groups[idx + 1]
+                                    scope.launch {
+                                        runtime.saveGroup(group.id, group.name, group.icon, group.isHidden, idx + 1)
+                                        runtime.saveGroup(next.id, next.name, next.icon, next.isHidden, idx)
+                                    }
+                                }
+                            },
+                            enabled = idx < groups.lastIndex,
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            Icon(LucideIcons.ChevronDown, contentDescription = "下移", modifier = Modifier.size(17.dp))
+                        }
+                        IconButton(
+                            onClick = { scope.launch { runtime.saveGroup(group.id, group.name, group.icon, !group.isHidden, group.sortOrder) } },
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (group.isHidden) LucideIcons.EyeOff else LucideIcons.Eye,
+                                contentDescription = "显示/隐藏",
+                                tint = if (group.isHidden) MaterialTheme.colorScheme.onSurfaceVariant else colors.primary,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        Box {
+                            IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(38.dp)) {
+                                Icon(LucideIcons.MoreVertical, contentDescription = "更多操作", modifier = Modifier.size(17.dp))
                             }
-                        },
-                        enabled = idx < groups.lastIndex,
-                        modifier = Modifier.size(28.dp),
-                    ) {
-                        Icon(LucideIcons.ChevronDown, contentDescription = "下移", modifier = Modifier.size(17.dp))
-                    }
-                    IconButton(
-                        onClick = { scope.launch { runtime.saveGroup(group.id, group.name, group.icon, !group.isHidden, group.sortOrder) } },
-                        modifier = Modifier.size(28.dp),
-                    ) {
-                        Icon(if (group.isHidden) LucideIcons.EyeOff else LucideIcons.Eye, contentDescription = "显示/隐藏", modifier = Modifier.size(16.dp))
-                    }
-                    IconButton(
-                        onClick = { editingGroup = group; editName = group.name },
-                        modifier = Modifier.size(28.dp),
-                    ) {
-                        Icon(LucideIcons.Pencil, contentDescription = "重命名", modifier = Modifier.size(16.dp))
-                    }
-                    IconButton(onClick = { deleteGroupTarget = group }, modifier = Modifier.size(28.dp)) {
-                        Icon(LucideIcons.Trash2, contentDescription = "删除", tint = Color(0xFFFF3B30), modifier = Modifier.size(16.dp))
+                            DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                                DropdownMenuItem(
+                                    leadingIcon = { Icon(LucideIcons.Pencil, null, modifier = Modifier.size(16.dp)) },
+                                    text = { Text("编辑名称与颜色") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        editingGroup = group
+                                        editName = group.name
+                                        editColor = group.icon.takeIf { parseHexColor(it) != null } ?: palette.first()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    leadingIcon = { Icon(LucideIcons.Trash2, null, tint = colors.danger, modifier = Modifier.size(16.dp)) },
+                                    text = { Text("删除分组", color = colors.danger) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        deleteGroupTarget = group
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -814,13 +881,43 @@ internal fun GroupManagerSheet(
     editingGroup?.let { target ->
         AlertDialog(
             onDismissRequest = { editingGroup = null },
-            title = { Text("编辑分组") },
-            text = { OutlinedTextField(value = editName, onValueChange = { editName = it }, singleLine = true) },
+            title = { Text("编辑分组", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = editName,
+                        onValueChange = { editName = it },
+                        label = { Text("分组名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("分组颜色", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            palette.forEach { hex ->
+                                val selected = editColor.equals(hex, ignoreCase = true)
+                                Box(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .background(parseHexColor(hex) ?: colors.primary)
+                                        .border(
+                                            width = if (selected) 2.2.dp else 0.dp,
+                                            color = if (selected) MaterialTheme.colorScheme.onSurface else Color.Transparent,
+                                            shape = CircleShape,
+                                        )
+                                        .clickable { editColor = hex },
+                                )
+                            }
+                        }
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     val trimmed = editName.trim()
                     if (trimmed.isNotEmpty()) {
-                        scope.launch { runtime.saveGroup(target.id, trimmed, target.icon, target.isHidden, target.sortOrder) }
+                        scope.launch { runtime.saveGroup(target.id, trimmed, editColor, target.isHidden, target.sortOrder) }
                     }
                     editingGroup = null
                 }) { Text("保存") }
@@ -838,9 +935,274 @@ internal fun GroupManagerSheet(
                 TextButton(onClick = {
                     deleteGroupTarget = null
                     scope.launch { runtime.deleteGroup(target.id) }
-                }) { Text("删除", color = Color(0xFFFF3B30)) }
+                }) { Text("删除", color = colors.danger) }
             },
             dismissButton = { TextButton(onClick = { deleteGroupTarget = null }) { Text("取消") } },
         )
+    }
+}
+
+/** 可复用的只读端到端解密「云端剪贴板记录与设备」底部抽屉（LazyColumn 虚拟化列表，供主页与设置页共用）。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun CloudRecordsBottomSheet(
+    runtime: PurePasteRuntime,
+    redactSecrets: Boolean,
+    hubConfigured: Boolean,
+    hubConnected: Boolean,
+    onManageHub: (() -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val colors = PurePasteColors.current()
+    var hubDevices by remember { mutableStateOf<List<HubDeviceItem>>(emptyList()) }
+    var hubStatus by remember { mutableStateOf<HubSpaceStatus?>(null) }
+    var cloudRecords by remember { mutableStateOf<List<DecryptedCloudRecord>>(emptyList()) }
+    var cloudTotal by remember { mutableIntStateOf(0) }
+    var cloudHasMore by remember { mutableStateOf(false) }
+    var cloudNextBefore by remember { mutableStateOf<Long?>(null) }
+    var cloudLoading by remember { mutableStateOf(false) }
+    var hubErrorMsg by remember { mutableStateOf<String?>(null) }
+
+    suspend fun load(append: Boolean = false) {
+        if (!hubConfigured) return
+        cloudLoading = true
+        hubErrorMsg = null
+        runCatching {
+            if (!append) {
+                val dResp = runtime.hubManagement.devices()
+                hubDevices = dResp.devices
+                hubStatus = dResp.hubStatus
+            }
+            val page = runtime.fetchDecryptedCloudRecords(
+                before = if (append) cloudNextBefore else null,
+                limit = 20,
+            ).getOrThrow()
+            hubStatus = page.hubStatus
+            cloudTotal = page.total
+            cloudHasMore = page.hasMore
+            cloudNextBefore = page.nextBeforeSeq
+            cloudRecords = if (append) cloudRecords + page.records else page.records
+        }.onFailure { err ->
+            hubErrorMsg = "快照读取失败：${err.message ?: err.javaClass.simpleName}"
+        }
+        cloudLoading = false
+    }
+
+    LaunchedEffect(hubConfigured) {
+        if (hubConfigured) load(append = false)
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 620.dp),
+            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item(key = "header") {
+                MobileSheetHeader(
+                    icon = LucideIcons.Cloud,
+                    iconBg = colors.success,
+                    title = "云端剪贴板记录与设备",
+                    subtitle = if (hubConfigured) runtime.configuredHubUrl() else "纯局域网模式（未配置 Go Hub）",
+                    extraActions = {
+                        if (hubConfigured) {
+                            TextButton(onClick = { scope.launch { load(append = false) } }) {
+                                Text("刷新", fontSize = 12.sp)
+                            }
+                        }
+                    },
+                    onClose = onDismiss,
+                )
+            }
+
+            if (!hubConfigured) {
+                item(key = "unconfigured") {
+                    CloudHubUnconfiguredCard(
+                        colors = colors,
+                        onConfigure = onManageHub?.let { fn -> { onDismiss(); fn() } },
+                    )
+                }
+            } else {
+                hubErrorMsg?.let { msg ->
+                    item(key = "error") {
+                        Text(msg, fontSize = 12.sp, color = colors.danger)
+                    }
+                }
+                hubStatus?.let { st ->
+                    item(key = "quota") {
+                        CloudQuotaSummaryCard(st = st, hubConnected = hubConnected, colors = colors)
+                    }
+                }
+                if (hubDevices.isNotEmpty()) {
+                    item(key = "devices_header") {
+                        Text("云端设备 (${hubDevices.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    item(key = "devices_card") {
+                        CloudDevicesCard(devices = hubDevices, colors = colors)
+                    }
+                }
+                item(key = "records_header") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "云端剪贴板记录（只读 · $cloudTotal 条）",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (cloudLoading) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp)
+                        }
+                    }
+                }
+                if (cloudRecords.isEmpty() && !cloudLoading) {
+                    item(key = "records_empty") {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = colors.surfaceBg,
+                            modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
+                        ) {
+                            Text(
+                                text = "云端暂无存活记录（端到端加密存储，本机自动解密预览）",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    }
+                } else {
+                    items(cloudRecords, key = { it.itemKey }) { rec ->
+                        CloudRecordPreviewCard(
+                            record = rec,
+                            runtime = runtime,
+                            redactSecrets = redactSecrets,
+                            surfaceBg = colors.surfaceBg,
+                            hairline = colors.hairline,
+                        )
+                    }
+                    if (cloudHasMore && !cloudLoading) {
+                        item(key = "load_more") {
+                            OutlinedButton(
+                                onClick = { scope.launch { load(append = true) } },
+                                shape = CircleShape,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("加载更多云端记录", fontSize = 12.sp) }
+                        }
+                    }
+                }
+                if (onManageHub != null) {
+                    item(key = "manage_cta") {
+                        Button(
+                            onClick = { onDismiss(); onManageHub() },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("管理 Go Hub 配置") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CloudHubUnconfiguredCard(
+    colors: PurePastePalette,
+    onConfigure: (() -> Unit)? = null,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = colors.surfaceBg,
+        modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier.size(44.dp).clip(CircleShape).background(colors.primary.copy(alpha = 0.10f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(LucideIcons.CloudOff, contentDescription = null, tint = colors.primary, modifier = Modifier.size(22.dp))
+            }
+            Text("当前处于纯局域网模式", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = "未配置 Go Hub 时，同一 Wi-Fi / 热点下仍可满速端到端加密直连同步；配置自建 Go Hub 后可补充跨公网与离线中转能力，并在此解密查看云端记录与设备。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                lineHeight = 17.sp,
+            )
+            if (onConfigure != null) {
+                Button(
+                    onClick = onConfigure,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
+                    modifier = Modifier.padding(top = 4.dp).fillMaxWidth(),
+                ) { Text("前往配置 Go Hub", fontSize = 13.sp) }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CloudQuotaSummaryCard(
+    st: HubSpaceStatus,
+    hubConnected: Boolean,
+    colors: PurePastePalette,
+) {
+    val ratio = if (st.maxBytes > 0L) (st.usedBytes.toFloat() / st.maxBytes.toFloat()).coerceIn(0f, 1f) else 0f
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = colors.surfaceBg,
+        modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("云端空间配额", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text(
+                    text = "${formatBytesCompact(st.usedBytes)} / ${formatBytesCompact(st.maxBytes)}",
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = colors.primary,
+                )
+            }
+            LinearProgressIndicator(
+                progress = { ratio },
+                modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                color = if (ratio > 0.85f) colors.warning else colors.primary,
+            )
+            Text(
+                text = "记录 ${st.itemCount} 条 · 大文件 ${st.blobCount} 个 · 保留 ${st.retentionDays} 天 · ${if (hubConnected) "在线" else "重连中"}",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun CloudDevicesCard(
+    devices: List<HubDeviceItem>,
+    colors: PurePastePalette,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = colors.surfaceBg,
+        modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            devices.forEach { dev ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(if (dev.online) colors.success else colors.muted))
+                    Text(dev.deviceName.ifBlank { dev.deviceId.take(8) }, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(platformDisplayName(dev.platform), fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
     }
 }

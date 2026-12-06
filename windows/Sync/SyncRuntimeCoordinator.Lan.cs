@@ -17,7 +17,7 @@ public sealed partial class SyncRuntimeCoordinator
             {
                 if (_lanServer is not null)
                 {
-                    if (_peerDirectory.PruneExpiredInboundRoutes())
+                    if (await PruneAndProbeExpiredRoutesAsync(ct))
                         _onDataChanged?.Invoke();
                     await _store.SealPendingItemsAsync(64, ct);
                     // 对轮换期间离线的 LAN 对端自动补发密钥轮换包
@@ -301,6 +301,57 @@ public sealed partial class SyncRuntimeCoordinator
         {
             return false;
         }
+    }
+
+    /// <summary>淘汰超时 mDNS 路由；对超时（>=120s）非 mDNS 路由先发一次轻量 GET /lan/v3/health (2s 超时)，存活则续期，不可达则标记离线。</summary>
+    private async Task<bool> PruneAndProbeExpiredRoutesAsync(CancellationToken ct)
+    {
+        var changed = _peerDirectory.PruneExpiredMdnsRoutes();
+        var expiredNonMdns = _peerDirectory.GetExpiredNonMdnsRoutes();
+        if (expiredNonMdns.Count == 0) return changed;
+
+        var probeChanged = 0;
+        var tasks = expiredNonMdns.Select(async route =>
+        {
+            try
+            {
+                var peer = await _store.FindPeerAsync(route.DeviceId, ct);
+                if (peer is null)
+                {
+                    _peerDirectory.MarkOffline(route.DeviceId);
+                    if (_peerClients.TryRemove(route.DeviceId, out var removed)) removed.Dispose();
+                    Interlocked.Exchange(ref probeChanged, 1);
+                    return;
+                }
+
+                var client = GetOrCreatePeerClient(peer with { Host = route.Host, Port = route.Port });
+                using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                probeCts.CancelAfter(TimeSpan.FromSeconds(2));
+                using var req = new HttpRequestMessage(HttpMethod.Get, "/lan/v3/health");
+                req.Headers.Add("X-PurePaste-Protocol", "3");
+                using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, probeCts.Token);
+                if (resp.IsSuccessStatusCode)
+                {
+                    _peerDirectory.RenewRoute(route.DeviceId);
+                }
+                else
+                {
+                    _peerDirectory.MarkOffline(route.DeviceId);
+                    if (_peerClients.TryRemove(route.DeviceId, out var stale)) stale.Dispose();
+                    Interlocked.Exchange(ref probeChanged, 1);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch
+            {
+                _peerDirectory.MarkOffline(route.DeviceId);
+                if (_peerClients.TryRemove(route.DeviceId, out var stale)) stale.Dispose();
+                Interlocked.Exchange(ref probeChanged, 1);
+            }
+        }).ToArray();
+
+        await Task.WhenAll(tasks);
+        return changed || Volatile.Read(ref probeChanged) != 0;
     }
 
     private void OnDiscovered(DiscoveredPeer peer, string spaceId, long generation)

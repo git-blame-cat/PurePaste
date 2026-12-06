@@ -1,0 +1,88 @@
+using System.Windows;
+using System.Windows.Interop;
+using Microsoft.Win32;
+
+namespace PurePaste.Platform;
+
+/// <summary>
+/// Windows 10/11 原生 DWM 暗色标题栏与材质服务：
+/// - DockWindow 使用 DWMSBT_TRANSIENTWINDOW (Acrylic)；
+/// - 设置页、引导页与各管理窗口使用 DWMSBT_MAINWINDOW (Mica)，在 Windows 10 或禁用透明时平滑回退到暗/浅色标题栏与实色背景。
+/// </summary>
+public static class WindowMaterialService
+{
+    public static bool Apply(IntPtr hwnd) => ApplyBackdrop(hwnd, Win32Native.DWMSBT_TRANSIENTWINDOW);
+
+    public static bool ApplyMica(IntPtr hwnd) => ApplyBackdrop(hwnd, Win32Native.DWMSBT_MAINWINDOW);
+
+    public static void AttachMica(Window window)
+    {
+        void Refresh()
+        {
+            var hwnd = new WindowInteropHelper(window).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            var mica = ApplyMica(hwnd);
+            if (mica)
+            {
+                window.Background = Brushes.Transparent;
+            }
+            else
+            {
+                window.SetResourceReference(Control.BackgroundProperty, "ApplicationBackgroundBrush");
+            }
+        }
+
+        void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
+        {
+            if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle)
+            {
+                window.Dispatcher.BeginInvoke(Refresh);
+            }
+        }
+
+        if (new WindowInteropHelper(window).Handle != IntPtr.Zero)
+        {
+            Refresh();
+        }
+        else
+        {
+            window.SourceInitialized += (_, _) => Refresh();
+        }
+
+        SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+        window.Closed += (_, _) => SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+    }
+
+    public static bool IsDarkMode()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        return Convert.ToInt32(key?.GetValue("AppsUseLightTheme", 1)) == 0;
+    }
+
+    private static bool ApplyBackdrop(IntPtr hwnd, int targetBackdrop)
+    {
+        var darkValue = IsDarkMode() ? 1 : 0;
+        _ = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkValue, sizeof(int));
+
+        var backdropAllowed = Environment.OSVersion.Version.Build >= 22621
+            && !SystemParameters.HighContrast
+            && IsTransparencyEnabled()
+            && Win32Native.DwmIsCompositionEnabled(out var composition) == 0
+            && composition;
+
+        var backdrop = backdropAllowed ? targetBackdrop : Win32Native.DWMSBT_NONE;
+        var result = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
+        if (backdropAllowed && result != 0)
+        {
+            backdrop = Win32Native.DWMSBT_NONE;
+            _ = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
+        }
+        return backdropAllowed && result == 0;
+    }
+
+    private static bool IsTransparencyEnabled()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        return Convert.ToInt32(key?.GetValue("EnableTransparency", 1)) != 0;
+    }
+}

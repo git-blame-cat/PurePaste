@@ -7,43 +7,6 @@ using PurePaste.Storage;
 
 namespace PurePaste.Platform;
 
-public static class WindowMaterialService
-{
-    public static bool Apply(IntPtr hwnd)
-    {
-        var dark = IsDarkMode();
-        var darkValue = dark ? 1 : 0;
-        _ = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkValue, sizeof(int));
-
-        var acrylicAllowed = Environment.OSVersion.Version.Build >= 22621
-            && !SystemParameters.HighContrast
-            && IsTransparencyEnabled()
-            && Win32Native.DwmIsCompositionEnabled(out var composition) == 0
-            && composition;
-
-        var backdrop = acrylicAllowed ? Win32Native.DWMSBT_TRANSIENTWINDOW : Win32Native.DWMSBT_NONE;
-        var result = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
-        if (acrylicAllowed && result != 0)
-        {
-            backdrop = Win32Native.DWMSBT_NONE;
-            _ = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
-        }
-        return acrylicAllowed && result == 0;
-    }
-
-    public static bool IsDarkMode()
-    {
-        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-        return Convert.ToInt32(key?.GetValue("AppsUseLightTheme", 1)) == 0;
-    }
-
-    private static bool IsTransparencyEnabled()
-    {
-        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-        return Convert.ToInt32(key?.GetValue("EnableTransparency", 1)) != 0;
-    }
-}
-
 public readonly record struct ParsedShortcut(bool Ctrl, bool Alt, bool Shift, bool Win, uint VirtualKey)
 {
     public static bool TryParse(string? text, out ParsedShortcut parsed)

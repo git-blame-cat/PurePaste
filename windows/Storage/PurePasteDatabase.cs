@@ -692,6 +692,18 @@ public sealed class PurePasteDatabase : IAsyncDisposable
             }
         }, ct);
 
+    public Task UpdateSpaceNameAsync(string spaceName, CancellationToken ct = default) =>
+        WriteAsync(async (c, tx) =>
+        {
+            var now = Rfc3339Milliseconds.Now();
+            await using var cmd = c.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "UPDATE sync_state SET space_name = $sname, updated_at = $now WHERE singleton_id = 1";
+            Add(cmd, "$sname", spaceName);
+            Add(cmd, "$now", now);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }, ct);
+
     public Task RotateEpochAsync(long fromEpoch, long toEpoch, DerivedKeys newKeys, CancellationToken ct = default) =>
         WriteAsync(async (c, tx) =>
         {

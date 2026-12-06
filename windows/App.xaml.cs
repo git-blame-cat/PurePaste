@@ -46,9 +46,15 @@ public partial class App : Application
     public WindowsUiStore UiStore => _uiStore ?? throw new InvalidOperationException("UI 数据存储尚未初始化");
     public RuntimeSettings CurrentSettings => _settings;
     public WindowsUpdateClient UpdateClient { get; private set; } = null!;
+    public bool HubConfigured => _runtime?.HubConfigured == true;
     public bool IsHubConnected => _runtime?.IsHubConnected == true;
+    public int LocalPort => _runtime?.LocalPort ?? 0;
     public int OnlinePeerCount => _runtime?.OnlinePeerCount ?? 0;
     public IReadOnlySet<string> OnlinePeerIds => _runtime?.OnlinePeerIds ?? (IReadOnlySet<string>)new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    public event Action? TransfersUpdated;
+    public event Action? SyncStatusUpdated;
+    public event Action<RuntimeSettings>? SettingsChanged;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -101,8 +107,17 @@ public partial class App : Application
                 state = await _database.GetSyncStateAsync(_shutdown.Token);
             }
 
-            void NotifyDockChanged() => Dispatcher.BeginInvoke(() => _dockWindow?.ScheduleReload());
-            void NotifyTransferProgress(string syncKey) => Dispatcher.BeginInvoke(() => _dockWindow?.UpdateCardTransferProgress(syncKey));
+            void NotifyDockChanged() => Dispatcher.BeginInvoke(() =>
+            {
+                _dockWindow?.ScheduleReload();
+                TransfersUpdated?.Invoke();
+                SyncStatusUpdated?.Invoke();
+            });
+            void NotifyTransferProgress(string syncKey) => Dispatcher.BeginInvoke(() =>
+            {
+                _dockWindow?.UpdateCardTransferProgress(syncKey);
+                TransfersUpdated?.Invoke();
+            });
 
             _store = new SyncStore(_database, _vault, Identity.DeviceId, DataRoot);
             _blobs = new BlobTransferRuntime(DataRoot, _store, NotifyTransferProgress, NotifyDockChanged);
@@ -221,6 +236,8 @@ public partial class App : Application
                 {
                     _settings = updatedSettings;
                     _dockWindow?.ApplySettings(updatedSettings);
+                    SettingsChanged?.Invoke(updatedSettings);
+                    SyncStatusUpdated?.Invoke();
                 }));
             _runtime = runtime;
             runtime.PeerDiscovered += peer => _nearby[peer.DeviceId] = peer;
@@ -356,18 +373,95 @@ public partial class App : Application
     public Task CopyTextWithOriginAsync(string text, string attributionId, CancellationToken ct = default) =>
         _capture?.WriteTextAsync(text, attributionId, ct) ?? throw new InvalidOperationException("剪贴板服务尚未初始化");
 
+    public async Task<string> ReadCurrentHubTokenAsync(CancellationToken ct = default)
+    {
+        if (_database is null || _vault is null) return string.Empty;
+        var state = await _database.GetSyncStateAsync(ct);
+        if (string.IsNullOrWhiteSpace(state.SpaceId) || state.KeyEpoch < 1) return string.Empty;
+        var bytes = _vault.TryGet(state.SpaceId, state.KeyEpoch, "hub_token");
+        return bytes is null || bytes.Length == 0 ? string.Empty : Encoding.UTF8.GetString(bytes);
+    }
+
     public async Task ConfigureHubAsync(Uri baseUri, string hubToken, string? tlsSpkiPin = null, CancellationToken ct = default)
     {
         var secure = SecureEndpoint.RequireHttps(baseUri, "hub_url");
-        if (string.IsNullOrWhiteSpace(hubToken) || _database is null || _vault is null)
+        var cleanToken = hubToken?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(cleanToken) || _database is null || _vault is null)
             throw new ArgumentException("hub_token_required", nameof(hubToken));
         var pin = string.IsNullOrWhiteSpace(tlsSpkiPin) ? null : tlsSpkiPin.Trim();
         if (pin is not null) DeviceCertificateStore.RequirePin(pin, "hub_tls_spki_pin");
         var state = await _database.GetSyncStateAsync(ct);
-        _vault.Put(state.SpaceId, state.KeyEpoch, "hub_token", Encoding.UTF8.GetBytes(hubToken));
+        _vault.Put(state.SpaceId, state.KeyEpoch, "hub_token", Encoding.UTF8.GetBytes(cleanToken));
         _settings = _settings with { HubUrl = secure.AbsoluteUri, HubTlsSpkiPin = pin, HubEnabled = true };
         RuntimeSettingsStore.Save(DataRoot, _settings);
-        await RequireRuntime().RebuildAsync(_settings, ct);
+        await RequireRuntime().RebuildHubOnlyAsync(_settings, ct);
+        SettingsChanged?.Invoke(_settings);
+        SyncStatusUpdated?.Invoke();
+    }
+
+    public async Task DisableHubAsync(CancellationToken ct = default)
+    {
+        if (_database is not null && _vault is not null)
+        {
+            var state = await _database.GetSyncStateAsync(ct);
+            if (!string.IsNullOrWhiteSpace(state.SpaceId) && state.KeyEpoch >= 1)
+                _vault.Delete(state.SpaceId, state.KeyEpoch, "hub_token");
+        }
+        _settings = _settings with { HubEnabled = false, HubUrl = null, HubTlsSpkiPin = null };
+        RuntimeSettingsStore.Save(DataRoot, _settings);
+        if (_runtime is not null) await _runtime.RebuildHubOnlyAsync(_settings, ct);
+        SettingsChanged?.Invoke(_settings);
+        SyncStatusUpdated?.Invoke();
+    }
+
+    public async Task LeaveSpaceAsync(CancellationToken ct = default)
+    {
+        await RequireRuntime().LeaveSpaceAsync(ct);
+        _nearby.Clear();
+        SyncStatusUpdated?.Invoke();
+    }
+
+    public async Task<string> UpdateSpaceNameAsync(string newName, CancellationToken ct = default)
+    {
+        if (_database is null) throw new InvalidOperationException("数据库尚未初始化");
+        var trimmed = (newName ?? string.Empty).Trim();
+        if (trimmed.Length > 80) trimmed = trimmed[..80];
+        var effective = string.IsNullOrWhiteSpace(trimmed) ? "我的同步空间" : trimmed;
+        await _database.UpdateSpaceNameAsync(effective, ct);
+        SyncStatusUpdated?.Invoke();
+        return effective;
+    }
+
+    public async Task UpdateDeviceNameAsync(string newName, CancellationToken ct = default)
+    {
+        var trimmed = newName?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(trimmed))
+            throw new ArgumentException("设备名称不能为空。", nameof(newName));
+        if (trimmed.Length > 64)
+            throw new ArgumentException("设备名称不能超过 64 个字符。", nameof(newName));
+        if (string.Equals(Identity.DeviceName, trimmed, StringComparison.Ordinal)) return;
+
+        Identity.DeviceName = trimmed;
+        LocalIdentityStore.Save(DataRoot, Identity);
+        _capture?.UpdateDeviceName(trimmed);
+
+        if (_runtime is not null)
+        {
+            if (_settings.LanEnabled)
+            {
+                await _runtime.RebuildAsync(_settings, ct);
+            }
+            else if (_runtime.HubConfigured)
+            {
+                try
+                {
+                    var ver = typeof(App).Assembly.GetName().Version?.ToString(3) ?? "3.0.0";
+                    await _runtime.RegisterHubDeviceAsync(ver, ct);
+                }
+                catch { }
+            }
+        }
+        SyncStatusUpdated?.Invoke();
     }
 
     public Task<HubHealthResponse> ValidateHubHealthAsync(CancellationToken ct = default) =>
@@ -432,14 +526,27 @@ public partial class App : Application
         _dockWindow?.ApplySettings(settings);
         if (_trayIcon is not null) _trayIcon.Visible = settings.ShowTrayIcon;
 
-        if (_runtime is not null
-            && (previous.LanEnabled != settings.LanEnabled
-                || previous.HubEnabled != settings.HubEnabled
-                || previous.HubUrl != settings.HubUrl
-                || previous.HubTlsSpkiPin != settings.HubTlsSpkiPin))
+        if (_runtime is not null)
         {
-            await _runtime.RebuildAsync(settings, ct);
+            _runtime.UpdateSettings(settings);
+            if (previous.LanEnabled != settings.LanEnabled)
+            {
+                await _runtime.RebuildAsync(settings, ct);
+            }
+            else if (previous.HubEnabled != settings.HubEnabled
+                || previous.HubUrl != settings.HubUrl
+                || previous.HubTlsSpkiPin != settings.HubTlsSpkiPin)
+            {
+                await _runtime.RebuildHubOnlyAsync(settings, ct);
+            }
+            else if (previous.SyncSensitive != settings.SyncSensitive
+                || previous.AutoUploadMb != settings.AutoUploadMb
+                || previous.AutoDownloadMb != settings.AutoDownloadMb)
+            {
+                _runtime.Signal();
+            }
         }
+        SyncStatusUpdated?.Invoke();
     }
 
     public void ShowSettings()
@@ -616,9 +723,10 @@ public partial class App : Application
 
     private void OnIncomingPairApproval(IncomingPairApproval request) => Dispatcher.BeginInvoke(() =>
     {
+        var formattedSas = DialogSupport.FormatSas(request.Sas);
         var accepted = MessageBox.Show(
-            $"设备“{request.DeviceName}”（{request.Platform}）请求加入当前空间。\n\n请在两台设备上核对六位码：\n\n{request.Sas}\n\n两端完全一致吗？",
-            "SAS 配对确认", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
+            $"设备“{request.DeviceName}”（{request.Platform}）请求加入当前空间。\n\n请在两台设备上核对六位码：\n\n        {formattedSas}\n\n两端完全一致吗？",
+            "SAS 六位码确认", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
         try { ConfirmIncomingPair(request.RequestId, accepted); }
         catch (KeyNotFoundException) { }
         catch (InvalidOperationException) { }

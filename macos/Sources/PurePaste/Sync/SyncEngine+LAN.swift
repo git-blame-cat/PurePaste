@@ -48,15 +48,58 @@ extension SyncEngine {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled, let self, self.lanGeneration == gen else { break }
-                if self.peerDirectory.pruneExpiredInboundRoutes() {
-                    self.publishPeerDirectoryState()
+                await self.renewOrPruneInboundRoutes(generation: gen)
+            }
+        }
+    }
+
+    /// 针对接近或超过 120s TTL 的入站实测路由先发 1 次轻量 `/lan/v3/health`（2s 超时）续期；仅在真实不可达时置离线。
+    private func renewOrPruneInboundRoutes(generation: UInt64) async {
+        let candidates = peerDirectory.inboundRoutesNeedingRenewal(renewAfterSeconds: 90)
+        var changed = false
+        if !candidates.isEmpty {
+            let activePeersById = Dictionary(uniqueKeysWithValues: db.listSyncPeers(includeRevoked: false).map { ($0.deviceId, $0) })
+            for dev in candidates {
+                guard !Task.isCancelled, lanGeneration == generation else { return }
+                let pin = dev.tlsSPKIPin ?? activePeersById[dev.deviceId]?.tlsSPKISHA256
+                do {
+                    let resp = try await lanClient.send(
+                        endpoint: dev.endpoint,
+                        peerId: dev.deviceId,
+                        pinnedSPKI: pin,
+                        method: .GET,
+                        pathAndQuery: "/lan/v3/health",
+                        headers: [],
+                        body: Data(),
+                        timeoutSeconds: 2
+                    )
+                    guard lanGeneration == generation else { return }
+                    if resp.status == .ok {
+                        peerDirectory.renewInboundRoute(dev.deviceId)
+                    } else {
+                        peerDirectory.markPeerOffline(dev.deviceId)
+                        changed = true
+                    }
+                } catch is CancellationError {
+                    continue
+                } catch {
+                    guard lanGeneration == generation else { return }
+                    peerDirectory.markPeerOffline(dev.deviceId)
+                    changed = true
                 }
             }
+        }
+        if peerDirectory.pruneExpiredInboundRoutes() {
+            changed = true
+        }
+        if changed {
+            publishPeerDirectoryState()
         }
     }
 
     func stopLAN() {
         lanGeneration &+= 1
+        resolvingPeerIds.removeAll()
         peerSweepTask?.cancel(); peerSweepTask = nil
         browser?.cancel(); browser = nil
         lanScanning = false
@@ -89,6 +132,36 @@ extension SyncEngine {
             results, localDeviceId: deviceId, activeSpaceId: activeSpaceId, activePeersById: activePeersById
         )
         publishPeerDirectoryState()
+
+        // 后台将仍为 `.service(...)` 的同空间已配对设备直解为 IPv4 `.hostPort`，持久化实测路由并唤醒同步泵
+        let gen = lanGeneration
+        for dev in peerDirectory.unresolvedMDNSPeers() {
+            guard !resolvingPeerIds.contains(dev.deviceId) else { continue }
+            resolvingPeerIds.insert(dev.deviceId)
+            Task { [weak self] in
+                let resolved = try? await LANServiceResolver.resolve(dev.endpoint, timeoutSeconds: 2.5)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.resolvingPeerIds.remove(dev.deviceId)
+                    guard self.lanGeneration == gen,
+                          let resolved,
+                          case .hostPort(let host, let nwPort) = resolved else { return }
+                    let effectivePort = dev.port > 0 ? dev.port : Int(nwPort.rawValue)
+                    let peersById = Dictionary(uniqueKeysWithValues: self.db.listSyncPeers(includeRevoked: false).map { ($0.deviceId, $0) })
+                    if self.peerDirectory.promoteResolvedEndpoint(
+                        peerId: dev.deviceId,
+                        host: host,
+                        port: effectivePort,
+                        activePeersById: peersById
+                    ) {
+                        try? self.db.refreshPeerRoute(deviceId: dev.deviceId, host: "\(host)", port: effectivePort)
+                        self.publishPeerDirectoryState()
+                        self.scheduleSyncPump()
+                    }
+                }
+            }
+        }
+
         // 严格边沿触发：仅在有设备从离线跃迁为在线，或存在待补发配对 confirm 时唤醒同步泵
         if !newlyOnline.isEmpty || db.loadPendingPairConfirm() != nil {
             scheduleSyncPump()

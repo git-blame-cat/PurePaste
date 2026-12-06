@@ -35,6 +35,29 @@ public static class LucideIcons
     public static readonly Geometry NotebookPen = Freeze("M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4 M2 6h4 M2 10h4 M2 14h4 M2 18h4 M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-0.506 0.854l-0.837 2.87a0.5 0.5 0 0 0 0.62 0.62l2.87-0.837a2 2 0 0 0 0.854-0.506z");
     public static readonly Geometry Trash2 = Freeze("M3 6h18 M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6 M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2 M10 11v6 M14 11v6");
 
+    // 设置页导航与管理窗口矢量图标
+    public static readonly Geometry Settings = Freeze("M12.22 2h-0.44a2 2 0 0 0-2 2v0.18a2 2 0 0 1-1 1.73l-0.43 0.25a2 2 0 0 1-2 0l-0.15-0.08a2 2 0 0 0-2.73 0.73l-0.22 0.38a2 2 0 0 0 0.73 2.73l0.15 0.1a2 2 0 0 1 1 1.72v0.51a2 2 0 0 1-1 1.74l-0.15 0.09a2 2 0 0 0-0.73 2.73l0.22 0.38a2 2 0 0 0 2.73 0.73l0.15-0.08a2 2 0 0 1 2 0l0.43 0.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h0.44a2 2 0 0 0 2-2v-0.18a2 2 0 0 1 1-1.73l0.43-0.25a2 2 0 0 1 2 0l0.15 0.08a2 2 0 0 0 2.73-0.73l0.22-0.39a2 2 0 0 0-0.73-2.73l-0.15-0.08a2 2 0 0 1-1-1.74v-0.5a2 2 0 0 1 1-1.74l0.15-0.09a2 2 0 0 0 0.73-2.73l-0.22-0.38a2 2 0 0 0-2.73-0.73l-0.15 0.08a2 2 0 0 1-2 0l-0.43-0.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6z");
+    public static readonly Geometry Shield = Freeze("M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-0.67-0.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z");
+    public static readonly Geometry Sparkles = Freeze("M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a0.5 0.5 0 0 1 0-0.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a0.5 0.5 0 0 1 0.963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a0.5 0.5 0 0 1 0 0.964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a0.5 0.5 0 0 1-0.963 0z M20 3v4 M22 5h-4 M4 17v2 M5 18H3");
+    public static readonly Geometry HardDrive = Freeze("M22 12H2 M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z M6 16h0.01 M10 16h0.01");
+    public static readonly Geometry RefreshCw = Freeze("M3 12a9 9 0 0 1 9-9a9.75 9.75 0 0 1 6.74 2.74L21 8 M21 3v5h-5 M21 12a9 9 0 0 1-9 9a9.75 9.75 0 0 1-6.74-2.74L3 16 M8 16H3v5");
+    public static readonly Geometry Info = Freeze("M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20z M12 16v-4 M12 8h0.01");
+    public static readonly Geometry ChevronUp = Freeze("M18 15l-6-6l-6 6");
+    public static readonly Geometry ChevronDown = Freeze("M6 9l6 6l6-6");
+    public static readonly Geometry Keyboard = Freeze("M10 8h0.01 M12 12h0.01 M14 8h0.01 M16 12h0.01 M18 8h0.01 M6 8h0.01 M7 16h10 M8 12h0.01 M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z");
+    public static readonly Geometry QrCode = Freeze("M3 3h5v5H3z M16 3h5v5h-5z M3 16h5v5H3z M21 16h-3a2 2 0 0 0-2 2v3 M21 21v0.01 M12 7v3a2 2 0 0 1-2 2H7 M3 12h0.01 M12 3h0.01 M12 16v0.01 M16 12h1 M21 12v0.01 M12 21v-1");
+    public static readonly Geometry Check = Freeze("M20 6L9 17l-5-5");
+    public static readonly Geometry AlertTriangle = Freeze("M21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3z M12 9v4 M12 17h0.01");
+    public static readonly Geometry KeyRound = Freeze("M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h0.172a2 2 0 0 0 1.414-0.586l0.814-0.814a6.5 6.5 0 1 0-4-4z M16.5 7.5a1 1 0 1 0 0-2a1 1 0 1 0 0 2z");
+    public static readonly Geometry LogOut = Freeze("M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4 M16 17l5-5l-5-5 M21 12H9");
+    public static readonly Geometry Unlink = Freeze("M18.84 12.25l1.72-1.71h-0.02a5.004 5.004 0 0 0-0.12-7.07a5.006 5.006 0 0 0-6.95 0l-1.72 1.71 M5.17 11.75l-1.71 1.71a5.004 5.004 0 0 0 0.12 7.07a5.006 5.006 0 0 0 6.95 0l1.71-1.71 M8 2v3 M2 8h3 M16 19v3 M19 16h3");
+    public static readonly Geometry Monitor = Freeze("M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M8 21h8 M12 17v4");
+    public static readonly Geometry Smartphone = Freeze("M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M12 18h0.01");
+    public static readonly Geometry Laptop = Freeze("M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9 M20 16H4 M20 16l1.28 2.55a1 1 0 0 1-0.9 1.45H3.62a1 1 0 0 1-0.9-1.45L4 16");
+    public static readonly Geometry SlidersHorizontal = Freeze("M21 4h-7 M10 4H3 M21 12h-9 M8 12H3 M21 20h-5 M12 20H3 M14 2v4 M8 10v4 M16 18v4");
+    public static readonly Geometry Upload = Freeze("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5l-5 5 M12 3v12");
+    public static readonly Geometry Download = Freeze("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5l5-5 M12 15V3");
+
     private static Geometry Freeze(string data)
     {
         var g = Geometry.Parse(data);
@@ -64,6 +87,27 @@ public static class LucideIcons
         "FolderOpen" => FolderOpen,
         "NotebookPen" => NotebookPen,
         "Trash2" => Trash2,
+        "Settings" => Settings,
+        "Shield" => Shield,
+        "Sparkles" => Sparkles,
+        "HardDrive" => HardDrive,
+        "RefreshCw" => RefreshCw,
+        "Info" => Info,
+        "ChevronUp" => ChevronUp,
+        "ChevronDown" => ChevronDown,
+        "Keyboard" => Keyboard,
+        "QrCode" => QrCode,
+        "Check" => Check,
+        "AlertTriangle" => AlertTriangle,
+        "KeyRound" => KeyRound,
+        "LogOut" => LogOut,
+        "Unlink" => Unlink,
+        "Monitor" => Monitor,
+        "Smartphone" => Smartphone,
+        "Laptop" => Laptop,
+        "SlidersHorizontal" => SlidersHorizontal,
+        "Upload" => Upload,
+        "Download" => Download,
         _ => Copy,
     };
 }

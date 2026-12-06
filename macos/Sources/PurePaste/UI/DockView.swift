@@ -10,6 +10,7 @@ final class DockUIState: ObservableObject {
     @Published var newGroupName = ""
     @Published var newGroupColor = "#007AFF"
     @Published var cloudTab = 0
+    @Published var cloudRefreshing = false
     @Published var cloudSnapshot = "点击刷新读取 Hub 快照"
     @Published var hubDevices: [HubDeviceSnapshot] = []
     @Published var hubRecords: [DecryptedCloudRecord] = []
@@ -129,6 +130,9 @@ public struct DockView: View {
             }
             .padding(16)
             .frame(width: 360)
+        }
+        .sheet(isPresented: $ui.showGroupManager) {
+            GroupManagerView(vm: vm)
         }
         .alert("确认删除画板？", isPresented: Binding(
             get: { vm.deleteGroupCandidate != nil },
@@ -478,7 +482,7 @@ public struct DockView: View {
                     Divider()
                     Button("当前共 \(vm.totalCount) 条记录") {}.disabled(true)
                     Button("清空历史记录...", role: .destructive) { vm.clearCurrentHistory() }
-                    Button("偏好设置... (⌘,)") { vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm)) }
+                    Button("设置... (⌘,)") { vm.panelController.openSettingsWindow(vm: vm) }
                     Button("退出 PurePaste") { NSApp.terminate(nil) }
                 } label: {
                     Image(nsImage: LucideIcon.templateNSImage(.moreHorizontal, size: 16, strokeWidth: 2.0))
@@ -491,9 +495,6 @@ public struct DockView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .frame(width: 28, height: 28)
-                .popover(isPresented: $ui.showGroupManager) {
-                    GroupManagerView(vm: vm)
-                }
                 .popover(isPresented: $vm.shortcutGuidePresented) {
                     ShortcutGuideView()
                 }
@@ -585,6 +586,9 @@ public struct DockView: View {
             ui.cloudSnapshot = "尚未开启或配置自建 Go Hub（纯局域网模式下无需配置）"
             return
         }
+        guard !ui.cloudRefreshing else { return }
+        ui.cloudRefreshing = true
+        defer { ui.cloudRefreshing = false }
         do {
             let before = resetRecords ? nil : ui.hubRecordsNextBefore
             async let devices = vm.sync.hubDeviceSnapshot()
@@ -688,7 +692,7 @@ public struct DockView: View {
 
                 Button {
                     ui.showLanPopover = false
-                    vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm, initialSection: .sync))
+                    vm.panelController.openSettingsWindow(vm: vm, initialSection: .sync)
                 } label: {
                     Image(systemName: "gearshape").font(.system(size: 12))
                 }
@@ -722,7 +726,7 @@ public struct DockView: View {
                     if !lanEnabled {
                         Button("前往同步设置") {
                             ui.showLanPopover = false
-                            vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm, initialSection: .sync))
+                            vm.panelController.openSettingsWindow(vm: vm, initialSection: .sync)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
@@ -823,7 +827,7 @@ public struct DockView: View {
             if hasUnpairedNearby {
                 Button {
                     ui.showLanPopover = false
-                    vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm, initialSection: .sync))
+                    vm.panelController.openSettingsWindow(vm: vm, initialSection: .sync)
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "radar").font(.system(size: 11))
@@ -844,7 +848,6 @@ public struct DockView: View {
     @ViewBuilder
     private var cloudPopoverContent: some View {
         let cloudConfigured = vm.settings.syncEnabled && vm.settings.cloudEnabled && !vm.settings.hubUrl.isEmpty
-        let onlineDevices = ui.hubDevices.filter(\.online).count
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
@@ -859,22 +862,29 @@ public struct DockView: View {
                 Spacer()
 
                 if cloudConfigured {
-                    Button { vm.sync.reconnectNow() } label: {
+                    Button { vm.sync.reconnectHubOnly() } label: {
                         Image(systemName: "bolt.horizontal").font(.system(size: 12))
                     }
                     .buttonStyle(.borderless)
                     .help("立即重连 Hub")
 
-                    Button { Task { await refreshHubSnapshot(resetRecords: true) } } label: {
-                        Image(systemName: "arrow.clockwise").font(.system(size: 12))
+                    if ui.cloudRefreshing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.75)
+                            .frame(width: 16, height: 16)
+                    } else {
+                        Button { Task { await refreshHubSnapshot(resetRecords: true) } } label: {
+                            Image(systemName: "arrow.clockwise").font(.system(size: 12))
+                        }
+                        .buttonStyle(.borderless)
+                        .help("刷新快照")
                     }
-                    .buttonStyle(.borderless)
-                    .help("刷新快照")
                 }
 
                 Button {
                     ui.showCloudPopover = false
-                    vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm, initialSection: .sync))
+                    vm.panelController.openSettingsWindow(vm: vm, initialSection: .sync)
                 } label: {
                     Image(systemName: "gearshape").font(.system(size: 12))
                 }
@@ -931,7 +941,7 @@ public struct DockView: View {
                                 .foregroundStyle(.secondary)
                             Button("前往同步设置") {
                                 ui.showCloudPopover = false
-                                vm.panelController.openSettingsWindow(rootView: SettingsView(vm: vm, initialSection: .sync))
+                                vm.panelController.openSettingsWindow(vm: vm, initialSection: .sync)
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
@@ -961,44 +971,27 @@ public struct DockView: View {
                     }
                     .padding(10)
                     .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else if cloudConfigured && ui.cloudRefreshing {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在读取云端空间配额与快照…")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
                 }
 
                 if cloudConfigured {
-                    HStack(spacing: 8) {
-                        Button { ui.cloudTab = 1 } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "laptopcomputer.and.iphone").font(.system(size: 13))
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("已登记设备").font(.system(size: 11.5, weight: .medium))
-                                    Text(ui.hubDevices.isEmpty ? "点击查看" : "\(onlineDevices)/\(ui.hubDevices.count) 在线")
-                                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                            }
-                            .padding(8)
-                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-
-                        Button { ui.cloudTab = 2 } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "tray.full").font(.system(size: 13))
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("云端记录").font(.system(size: 11.5, weight: .medium))
-                                    Text(ui.hubStatus.map { "共 \($0.itemCount) 条" } ?? "查看列表")
-                                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                            }
-                            .padding(8)
-                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
                     Text(ui.cloudSnapshot).font(.system(size: 10.5)).foregroundStyle(.tertiary)
                 }
             } else if ui.cloudTab == 1 {
-                if ui.hubDevices.isEmpty {
+                if ui.cloudRefreshing && ui.hubDevices.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在加载云端设备列表…").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 12)
+                } else if ui.hubDevices.isEmpty {
                     Text("Hub 暂未返回设备记录").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
                 } else {
                     ScrollView {
@@ -1029,7 +1022,13 @@ public struct DockView: View {
                 }
             } else {
                 Text(ui.cloudSnapshot).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                if ui.hubRecords.isEmpty {
+                if ui.cloudRefreshing && ui.hubRecords.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在端到端解密云端记录…").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 12)
+                } else if ui.hubRecords.isEmpty {
                     Text("当前无云端剪贴板记录").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
                 } else {
                     ScrollView {
@@ -1041,7 +1040,12 @@ public struct DockView: View {
                     }
                     .frame(maxHeight: 240)
                     if ui.hubRecordsHasMore {
-                        Button("加载更多") { Task { await refreshHubSnapshot(resetRecords: false) } }.font(.caption)
+                        HStack(spacing: 8) {
+                            Button("加载更多") { Task { await refreshHubSnapshot(resetRecords: false) } }
+                                .font(.caption)
+                                .disabled(ui.cloudRefreshing)
+                            if ui.cloudRefreshing { ProgressView().controlSize(.mini) }
+                        }
                     }
                 }
             }
@@ -1288,17 +1292,99 @@ final class GroupManagerState: ObservableObject {
     @Published var draft: [ClipboardGroup] = []
     @Published var newName: String = ""
     @Published var newColor: String = "#007AFF"
+    @Published var lastRemoved: (group: ClipboardGroup, index: Int)? = nil
+}
+
+@MainActor
+private final class ColorDotPickerState: ObservableObject {
+    @Published var open = false
+}
+
+private struct GroupColorDotPicker: View {
+    @Binding var selectedHex: String
+    let palette: [(hex: String, name: String)]
+    @StateObject private var state = ColorDotPickerState()
+
+    var body: some View {
+        Button { state.open.toggle() } label: {
+            Circle()
+                .fill(Color(hex: selectedHex))
+                .frame(width: 16, height: 16)
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75))
+        }
+        .buttonStyle(.plain)
+        .frame(width: 24, height: 24)
+        .help("选择画板颜色")
+        .popover(isPresented: $state.open, arrowEdge: .bottom) {
+            HStack(spacing: 8) {
+                ForEach(palette, id: \.hex) { entry in
+                    Button {
+                        selectedHex = entry.hex
+                        state.open = false
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(Color(hex: entry.hex))
+                                .frame(width: 20, height: 20)
+                            if selectedHex.caseInsensitiveCompare(entry.hex) == .orderedSame {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help(entry.name)
+                }
+            }
+            .padding(10)
+        }
+    }
 }
 
 struct GroupManagerView: View {
     @ObservedObject var vm: AppViewModel
     @StateObject private var state = GroupManagerState()
     @Environment(\.dismiss) private var dismiss
-    private let colors = ["#007AFF", "#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#0D9488"]
+    private let palette: [(hex: String, name: String)] = [
+        ("#007AFF", "蓝色"),
+        ("#34C759", "绿色"),
+        ("#FF9500", "橙色"),
+        ("#AF52DE", "紫色"),
+        ("#FF2D55", "玫红"),
+        ("#0D9488", "青色")
+    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("画板管理").font(.headline)
+            HStack {
+                Text("管理画板").font(.headline)
+                Spacer()
+                Text("共 \(state.draft.count) 个")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            if let removed = state.lastRemoved {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("已移除画板「\(removed.group.name)」，点击保存后生效（原记录会保留在历史中）")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("撤销") {
+                        let insertIndex = min(removed.index, state.draft.count)
+                        state.draft.insert(removed.group, at: insertIndex)
+                        state.lastRemoved = nil
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
 
             if state.draft.isEmpty {
                 Text("暂无自定义画板，可在下方直接新建。")
@@ -1310,40 +1396,32 @@ struct GroupManagerView: View {
                     VStack(spacing: 8) {
                         ForEach(state.draft.indices, id: \.self) { index in
                             HStack(spacing: 8) {
-                                Menu {
-                                    ForEach(colors, id: \.self) { color in
-                                        Button(color) { state.draft[index].icon = color }
-                                    }
-                                } label: {
-                                    Circle().fill(Color(hex: state.draft[index].icon)).frame(width: 16, height: 16)
-                                }
-                                .menuStyle(.borderlessButton)
-                                .frame(width: 24)
+                                GroupColorDotPicker(selectedHex: $state.draft[index].icon, palette: palette)
                                 TextField("画板名称", text: $state.draft[index].name)
                                     .textFieldStyle(.roundedBorder)
                                 Toggle("隐藏", isOn: $state.draft[index].isHidden).toggleStyle(.checkbox)
-                                Button { move(index, -1) } label: { Image(systemName: "chevron.up") }.disabled(index == 0)
-                                Button { move(index, 1) } label: { Image(systemName: "chevron.down") }.disabled(index == state.draft.count - 1)
-                                Button(role: .destructive) { state.draft.remove(at: index) } label: { Image(systemName: "trash") }
+                                Button { move(index, -1) } label: { Image(systemName: "chevron.up") }
+                                    .controlSize(.small)
+                                    .disabled(index == 0)
+                                Button { move(index, 1) } label: { Image(systemName: "chevron.down") }
+                                    .controlSize(.small)
+                                    .disabled(index == state.draft.count - 1)
+                                Button(role: .destructive) {
+                                    let target = state.draft.remove(at: index)
+                                    state.lastRemoved = (target, index)
+                                } label: { Image(systemName: "trash") }
+                                    .controlSize(.small)
                             }
                         }
                     }
                 }
-                .frame(maxHeight: 220)
+                .frame(maxHeight: 240)
             }
 
             Divider()
 
             HStack(spacing: 8) {
-                Menu {
-                    ForEach(colors, id: \.self) { color in
-                        Button(color) { state.newColor = color }
-                    }
-                } label: {
-                    Circle().fill(Color(hex: state.newColor)).frame(width: 16, height: 16)
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 24)
+                GroupColorDotPicker(selectedHex: $state.newColor, palette: palette)
                 TextField("输入新画板名称…", text: $state.newName)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { appendNewDraft() }
@@ -1359,12 +1437,17 @@ struct GroupManagerView: View {
                     for id in removed { if let group = vm.groups.first(where: { $0.id == id }) { vm.deleteGroup(group) } }
                     vm.saveGroups(state.draft)
                     dismiss()
-                }.keyboardShortcut(.defaultAction)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(16)
+        .padding(18)
         .frame(width: 520)
-        .onAppear { state.draft = vm.groups.sorted { $0.sortOrder < $1.sortOrder } }
+        .onAppear {
+            state.draft = vm.groups.sorted { $0.sortOrder < $1.sortOrder }
+            state.lastRemoved = nil
+        }
     }
 
     private func appendNewDraft() {
@@ -1379,7 +1462,7 @@ struct GroupManagerView: View {
             sortOrder: state.draft.count
         ))
         state.newName = ""
-        state.newColor = colors[state.draft.count % colors.count]
+        state.newColor = palette[state.draft.count % palette.count].hex
     }
 
     private func move(_ index: Int, _ offset: Int) {
@@ -2825,7 +2908,7 @@ private final class CloudRecordImageState: ObservableObject {
     @Published var loadingImage = false
 }
 
-private struct CloudRecordRowView: View {
+struct CloudRecordRowView: View {
     let record: DecryptedCloudRecord
     let redactSecrets: Bool
     @ObservedObject var sync: SyncEngine

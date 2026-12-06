@@ -5,10 +5,13 @@ using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
 using PurePaste.Crypto;
+using PurePaste.Platform;
 using PurePaste.Storage;
 using PurePaste.Sync;
 
@@ -16,16 +19,95 @@ namespace PurePaste.Views;
 
 public static class ManagementWindows
 {
-    public static void ShowShortcutHelp(Window owner) => MessageBox.Show(
-        owner,
-        "Ctrl+F 搜索　Ctrl+K 快捷键\nCtrl+1…0 粘贴前十项　Enter 粘贴　Ctrl+Enter 纯文本粘贴\nCtrl+C 复制　Ctrl+O 打开链接　Ctrl+M 备注\nCtrl+D 收藏　Ctrl+T 置顶　Delete 删除\nCtrl+Q 收藏范围　Ctrl+N 分组　Ctrl+P 窗口置顶　Ctrl+, 设置\n←→ 切换卡片　↑↓ 切换分类　Space 预览　Esc 退出",
-        "PurePaste 快捷键", MessageBoxButton.OK, MessageBoxImage.Information);
+    public static void ShowShortcutHelp(Window owner)
+    {
+        var window = new Window
+        {
+            Owner = owner,
+            Title = "PurePaste 快捷键一览",
+            Width = 640,
+            SizeToContent = SizeToContent.Height,
+            ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ShowInTaskbar = false
+        };
+        WindowMaterialService.AttachMica(window);
+
+        var root = new StackPanel { Margin = new Thickness(22, 18, 22, 20) };
+        root.Children.Add(new TextBlock
+        {
+            Text = "键盘快捷键",
+            FontSize = 18,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 14)
+        });
+
+        var columns = new Grid();
+        columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+        columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var leftCol = new StackPanel();
+        var rightCol = new StackPanel();
+
+        leftCol.Children.Add(BuildShortcutSection("窗口与导航", [
+            (["Ctrl", "F"], "聚焦搜索框"),
+            (["←", "→"], "切换选中卡片"),
+            (["↑", "↓"], "切换内容分类"),
+            (["Space"], "预览当前条目"),
+            (["Ctrl", "P"], "窗口置顶 / 取消置顶"),
+            (["Esc"], "清空搜索或隐藏窗口"),
+        ]));
+        leftCol.Children.Add(BuildShortcutSection("筛选与管理", [
+            (["Ctrl", "Q"], "切换收藏范围"),
+            (["Ctrl", "N"], "管理自定义分组"),
+            (["Ctrl", ","], "打开设置窗口"),
+            (["Ctrl", "K"], "显示快捷键一览"),
+        ]));
+
+        rightCol.Children.Add(BuildShortcutSection("粘贴与复制", [
+            (["Enter"], "粘贴选中条目"),
+            (["Ctrl", "Enter"], "纯文本粘贴"),
+            (["Ctrl", "1…0"], "快速粘贴前十项"),
+            (["Ctrl", "C"], "复制到剪贴板"),
+            (["Ctrl", "O"], "打开链接"),
+        ]));
+        rightCol.Children.Add(BuildShortcutSection("条目整理", [
+            (["Ctrl", "M"], "添加或编辑备注"),
+            (["Ctrl", "D"], "收藏 / 取消收藏"),
+            (["Ctrl", "T"], "置顶 / 取消置顶"),
+            (["Delete"], "删除选中条目"),
+        ]));
+
+        Grid.SetColumn(leftCol, 0);
+        Grid.SetColumn(rightCol, 2);
+        columns.Children.Add(leftCol);
+        columns.Children.Add(rightCol);
+        root.Children.Add(columns);
+
+        var closeBtn = new Button
+        {
+            Content = "知道了",
+            MinWidth = 92,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 8, 0, 0),
+            IsDefault = true,
+            IsCancel = true
+        };
+        closeBtn.SetResourceReference(FrameworkElement.StyleProperty, "AccentButtonStyle");
+        root.Children.Add(closeBtn);
+
+        window.Content = root;
+        window.ShowDialog();
+    }
 
     public static void ShowTransferCenter(App app, Window? owner)
     {
-        var window = ListWindow(owner, "传输中心", 920, 520);
+        var window = ListWindow(owner, "传输中心", 920, 560);
         var root = (DockPanel)window.Content;
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(12) };
+
+        var topBar = new DockPanel { Margin = new Thickness(16, 14, 16, 10) };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal };
         var refresh = new Button { Content = "刷新" };
         var retry = new Button { Content = "重试选中项", Margin = new Thickness(8, 0, 0, 0) };
         var cancel = new Button { Content = "取消选中项", Margin = new Thickness(8, 0, 0, 0) };
@@ -34,14 +116,68 @@ public static class ManagementWindows
         actions.Children.Add(retry);
         actions.Children.Add(cancel);
         actions.Children.Add(clearDone);
-        DockPanel.SetDock(actions, Dock.Top);
-        root.Children.Add(actions);
+        topBar.Children.Add(actions);
 
-        var list = new ListView { Margin = new Thickness(12, 0, 12, 12) };
-        root.Children.Add(list);
+        var liveBadge = new TextBlock
+        {
+            Text = "● 实时刷新中",
+            FontSize = 12,
+            Opacity = 0.72,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+        DockPanel.SetDock(liveBadge, Dock.Right);
+        topBar.Children.Add(liveBadge);
+        DockPanel.SetDock(topBar, Dock.Top);
+        root.Children.Add(topBar);
 
-        void Load() =>
-            list.ItemsSource = app.SnapshotTransfers().Select(row => new TransferDisplay(row)).ToArray();
+        var host = new Grid { Margin = new Thickness(16, 0, 16, 16) };
+        var list = new ListBox
+        {
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            ItemTemplate = ParseDataTemplate(TransferItemTemplateXaml)
+        };
+        var emptyState = BuildEmptyPlaceholder("ArrowUpDown", "暂无活跃或近期的文件传输记录", "大文件或图片同步时的分块上传与下载进度会实时显示在此处。");
+        host.Children.Add(list);
+        host.Children.Add(emptyState);
+        root.Children.Add(host);
+
+        void Load()
+        {
+            var selectedId = (list.SelectedItem as TransferDisplay)?.Row.TransferId;
+            var rows = app.SnapshotTransfers().Select(row => new TransferDisplay(row)).ToArray();
+            list.ItemsSource = rows;
+            emptyState.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            var activeCount = rows.Count(r => r.Row.State is "running" or "pending");
+            liveBadge.Text = activeCount > 0 ? $"● 正在传输 {activeCount} 项" : $"共 {rows.Length} 项记录 · 实时监听";
+            if (selectedId is not null)
+            {
+                var match = rows.FirstOrDefault(r => r.Row.TransferId == selectedId);
+                if (match is not null) list.SelectedItem = match;
+            }
+        }
+
+        // 250ms 合并定时器，避免高频分块进度回调阻塞 UI 线程
+        var coalesceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        coalesceTimer.Tick += (_, _) =>
+        {
+            coalesceTimer.Stop();
+            if (window.IsVisible) Load();
+        };
+        void OnTransfersUpdated()
+        {
+            if (!window.IsVisible) return;
+            if (!coalesceTimer.IsEnabled) coalesceTimer.Start();
+        }
+
+        app.TransfersUpdated += OnTransfersUpdated;
+        window.Closed += (_, _) =>
+        {
+            coalesceTimer.Stop();
+            app.TransfersUpdated -= OnTransfersUpdated;
+        };
 
         refresh.Click += (_, _) => Load();
         retry.Click += async (_, _) =>
@@ -77,20 +213,23 @@ public static class ManagementWindows
         window.Show();
     }
 
-    public static async void ShowLanStatus(App app, Window? owner)
+    public static void ShowLanStatus(App app, Window? owner)
     {
-        var window = ListWindow(owner, "局域网与已配对设备", 880, 500);
+        var window = ListWindow(owner, "局域网与已配对设备", 880, 520);
         var root = (DockPanel)window.Content;
+
         var header = new TextBlock
         {
-            Margin = new Thickness(12),
+            Margin = new Thickness(16, 14, 16, 8),
             Text = "已配对设备固定校验 P-256 证书 SPKI（纯 HTTP/1.1 Keep-Alive mTLS）；撤销后同步全空间，可随时恢复信任或重新配对。",
+            Opacity = 0.78,
+            FontSize = 12.5,
             TextWrapping = TextWrapping.Wrap
         };
         DockPanel.SetDock(header, Dock.Top);
         root.Children.Add(header);
 
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(12, 0, 12, 10) };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(16, 0, 16, 10) };
         var refresh = new Button { Content = "刷新" };
         var reconnect = new Button { Content = "立即重连", Margin = new Thickness(8, 0, 0, 0) };
         var remove = new Button { Content = "撤销选中设备", Margin = new Thickness(8, 0, 0, 0) };
@@ -99,17 +238,48 @@ public static class ManagementWindows
         DockPanel.SetDock(buttons, Dock.Top);
         root.Children.Add(buttons);
 
-        var list = new ListView { Margin = new Thickness(12, 0, 12, 12) };
-        root.Children.Add(list);
-
-        async Task Load()
+        var host = new Grid { Margin = new Thickness(16, 0, 16, 16) };
+        var list = new ListBox
         {
-            var online = app.OnlinePeerIds;
-            list.ItemsSource = (await app.UiStore.GetPeersAsync())
-                .Select(row => new PeerDisplay(row, online.Contains(row.DeviceId))).ToArray();
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            ItemTemplate = ParseDataTemplate(PeerItemTemplateXaml)
+        };
+        var loading = BuildLoadingOverlay("正在加载已配对设备…");
+        var emptyState = BuildEmptyPlaceholder("Wifi", "暂无已配对的局域网设备", "在「设置 → 多端同步」中点击「添加设备 / 配对」即可扫码或发现附近设备。");
+        emptyState.Visibility = Visibility.Collapsed;
+        host.Children.Add(list);
+        host.Children.Add(emptyState);
+        host.Children.Add(loading);
+        root.Children.Add(host);
+
+        async Task LoadAsync()
+        {
+            try
+            {
+                var online = app.OnlinePeerIds;
+                var rows = (await app.UiStore.GetPeersAsync())
+                    .Select(row => new PeerDisplay(row, online.Contains(row.DeviceId))).ToArray();
+                list.ItemsSource = rows;
+                loading.Visibility = Visibility.Collapsed;
+                emptyState.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            }
+            catch (Exception ex)
+            {
+                loading.Visibility = Visibility.Collapsed;
+                Error(window, ex);
+            }
         }
 
-        refresh.Click += async (_, _) => await Load();
+        void OnSyncStatusUpdated()
+        {
+            if (window.IsVisible) _ = window.Dispatcher.InvokeAsync(LoadAsync);
+        }
+        app.SyncStatusUpdated += OnSyncStatusUpdated;
+        window.Closed += (_, _) => app.SyncStatusUpdated -= OnSyncStatusUpdated;
+
+        refresh.Click += async (_, _) => await LoadAsync();
         reconnect.Click += (_, _) =>
         {
             app.ForceReconnect();
@@ -120,22 +290,30 @@ public static class ManagementWindows
             if (list.SelectedItem is not PeerDisplay item || item.Row.IsRevoked) return;
             if (MessageBox.Show(window, $"确定撤销设备“{item.Row.DeviceName}”的局域网信任吗？", "撤销设备", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
                 return;
-            await app.RevokePeerAsync(item.Row.DeviceId);
-            await Load();
+            try
+            {
+                await app.RevokePeerAsync(item.Row.DeviceId);
+                await LoadAsync();
+            }
+            catch (Exception ex) { Error(window, ex); }
         };
         restore.Click += async (_, _) =>
         {
             if (list.SelectedItem is not PeerDisplay item || !item.Row.IsRevoked) return;
-            await app.RestorePeerAsync(item.Row.DeviceId);
-            await Load();
+            try
+            {
+                await app.RestorePeerAsync(item.Row.DeviceId);
+                await LoadAsync();
+            }
+            catch (Exception ex) { Error(window, ex); }
         };
 
-        await Load();
+        window.Loaded += async (_, _) => await LoadAsync();
         window.Show();
     }
 
-    /// <summary>只读端到端解密云端剪贴板记录 + 云端设备 + 顶部配额卡（无单条删除/清空按钮）。</summary>
-    public static async void ShowCloudStatus(App app, Window? owner)
+    /// <summary>只读端到端解密云端剪贴板记录 + 云端设备 + 顶部配额卡（登记本机/撤销设备仅位于「云端设备」Tab 内）。</summary>
+    public static void ShowCloudStatus(App app, Window? owner)
     {
         var window = ListWindow(owner, "云端剪贴板记录与设备", 960, 680);
         var root = (DockPanel)window.Content;
@@ -143,71 +321,96 @@ public static class ManagementWindows
         // 顶部配额卡
         var quotaCard = new Border
         {
-            Margin = new Thickness(12, 12, 12, 8),
-            Padding = new Thickness(14, 10, 14, 10),
+            Margin = new Thickness(16, 14, 16, 10),
+            Padding = new Thickness(16, 12, 16, 12),
             CornerRadius = new CornerRadius(10),
-            BorderThickness = new Thickness(1),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x38, 0x80, 0x80, 0x80)),
-            Background = new SolidColorBrush(Color.FromArgb(0x12, 0x00, 0x7A, 0xFF))
+            BorderThickness = new Thickness(1)
         };
+        quotaCard.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
+        quotaCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+
         var quotaStack = new StackPanel();
-        var quotaTitle = new TextBlock { Text = "云端空间配额", FontWeight = FontWeights.SemiBold, FontSize = 13.5 };
-        var quotaBar = new System.Windows.Controls.ProgressBar { Height = 8, Minimum = 0, Maximum = 100, Value = 0, Margin = new Thickness(0, 6, 0, 6) };
-        var quotaSummary = new TextBlock { Text = "正在连接 Go Hub v3…", FontSize = 12, Opacity = 0.85, TextWrapping = TextWrapping.Wrap };
-        quotaStack.Children.Add(quotaTitle);
+        var quotaHeader = new DockPanel();
+        var quotaTitle = new TextBlock { Text = "云端空间配额", FontWeight = FontWeights.SemiBold, FontSize = 14, VerticalAlignment = VerticalAlignment.Center };
+        var refreshAllBtn = new Button { Content = "刷新" };
+        DockPanel.SetDock(refreshAllBtn, Dock.Right);
+        quotaHeader.Children.Add(refreshAllBtn);
+        quotaHeader.Children.Add(quotaTitle);
+
+        var quotaBar = new ProgressBar { Height = 6, Minimum = 0, Maximum = 100, Value = 0, Margin = new Thickness(0, 8, 0, 8) };
+        var quotaSummary = new TextBlock { Text = "正在连接 Go Hub v3…", FontSize = 12, Opacity = 0.8, TextWrapping = TextWrapping.Wrap };
+        quotaStack.Children.Add(quotaHeader);
         quotaStack.Children.Add(quotaBar);
         quotaStack.Children.Add(quotaSummary);
         quotaCard.Child = quotaStack;
         DockPanel.SetDock(quotaCard, Dock.Top);
         root.Children.Add(quotaCard);
 
-        // 操作栏（仅刷新、登记本机、撤销设备；绝不提供记录删除/清空按钮）
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(12, 0, 12, 8) };
-        var refresh = new Button { Content = "刷新" };
-        var register = new Button { Content = "登记本机", Margin = new Thickness(8, 0, 0, 0) };
-        var revoke = new Button { Content = "撤销选中设备", Margin = new Thickness(8, 0, 0, 0) };
-        var readonlyHint = new TextBlock
-        {
-            Text = "云端记录为只读端到端解密视图；如需清空云端空间请前往「设置 → 跨端同步」。",
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(14, 0, 0, 0),
-            FontSize = 11.5,
-            Opacity = 0.68
-        };
-        buttons.Children.Add(refresh);
-        buttons.Children.Add(register);
-        buttons.Children.Add(revoke);
-        buttons.Children.Add(readonlyHint);
-        DockPanel.SetDock(buttons, Dock.Top);
-        root.Children.Add(buttons);
-
-        var tabs = new System.Windows.Controls.TabControl { Margin = new Thickness(12, 0, 12, 12) };
+        var tabs = new TabControl { Margin = new Thickness(16, 0, 16, 16) };
         root.Children.Add(tabs);
 
-        // Tab 1: 只读端到端解密云端剪贴板记录
-        var recordsContainer = new DockPanel();
+        // Tab 1: 只读端到端解密云端剪贴板记录（严禁单条删除/清空按钮）
+        var recordsContainer = new DockPanel { Margin = new Thickness(4, 8, 4, 4) };
+        var readonlyHint = new TextBlock
+        {
+            Text = "云端记录为只读端到端解密视图；如需清空云端空间，请前往「设置 → 多端同步 → 安全与危险操作」。",
+            FontSize = 12,
+            Opacity = 0.68,
+            Margin = new Thickness(4, 0, 4, 8),
+            TextWrapping = TextWrapping.Wrap
+        };
+        DockPanel.SetDock(readonlyHint, Dock.Top);
+        recordsContainer.Children.Add(readonlyHint);
+
         var loadMoreBtn = new Button
         {
             Content = "加载更多云端记录",
-            Margin = new Thickness(0, 8, 0, 0),
+            Margin = new Thickness(0, 10, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Center,
             Visibility = Visibility.Collapsed
         };
         DockPanel.SetDock(loadMoreBtn, Dock.Bottom);
         recordsContainer.Children.Add(loadMoreBtn);
 
-        var recordsPanel = new StackPanel { Margin = new Thickness(4) };
+        var recordsHost = new Grid();
+        var recordsPanel = new StackPanel { Margin = new Thickness(2) };
         var recordsScroll = new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             Content = recordsPanel
         };
-        recordsContainer.Children.Add(recordsScroll);
+        var recordsLoading = BuildLoadingOverlay("正在加载并端到端解密云端记录…");
+        recordsHost.Children.Add(recordsScroll);
+        recordsHost.Children.Add(recordsLoading);
+        recordsContainer.Children.Add(recordsHost);
         tabs.Items.Add(new TabItem { Header = "云端剪贴板记录", Content = recordsContainer });
 
-        // Tab 2: 云端设备
-        var deviceList = new ListView { Margin = new Thickness(4) };
-        tabs.Items.Add(new TabItem { Header = "云端设备", Content = deviceList });
+        // Tab 2: 云端设备（登记本机与撤销设备仅位于此 Tab 内）
+        var devicesContainer = new DockPanel { Margin = new Thickness(4, 8, 4, 4) };
+        var deviceActions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 0, 4, 10) };
+        var registerBtn = new Button { Content = "登记本机" };
+        var revokeBtn = new Button { Content = "撤销选中设备", Margin = new Thickness(8, 0, 0, 0) };
+        deviceActions.Children.Add(registerBtn);
+        deviceActions.Children.Add(revokeBtn);
+        DockPanel.SetDock(deviceActions, Dock.Top);
+        devicesContainer.Children.Add(deviceActions);
+
+        var devicesHost = new Grid();
+        var deviceList = new ListBox
+        {
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            ItemTemplate = ParseDataTemplate(HubDeviceItemTemplateXaml)
+        };
+        var devicesLoading = BuildLoadingOverlay("正在加载云端设备列表…");
+        var devicesEmpty = BuildEmptyPlaceholder("Cloud", "暂无已登记的云端设备", "点击上方「登记本机」即可向 Go Hub 注册当前设备。");
+        devicesEmpty.Visibility = Visibility.Collapsed;
+        devicesHost.Children.Add(deviceList);
+        devicesHost.Children.Add(devicesEmpty);
+        devicesHost.Children.Add(devicesLoading);
+        devicesContainer.Children.Add(devicesHost);
+        tabs.Items.Add(new TabItem { Header = "云端设备", Content = devicesContainer });
 
         long? nextBefore = null;
         var loadedRecords = new List<DecryptedCloudRecord>();
@@ -221,7 +424,7 @@ public static class ManagementWindows
             var limitItemsText = status.MaxItems > 0 ? $"{status.MaxItems} 条" : "不限";
             var retText = status.RetentionDays > 0 ? $"{status.RetentionDays} 天" : "永久";
             quotaSummary.Text =
-                $"已用 {FormatBytes(status.UsedBytes)} / {limitBytesText}（{pct:F1}%） · 记录 {status.ItemCount} / {limitItemsText} · Blob {status.BlobCount} 个 · 保留 {retText} · 纪元 #{status.KeyEpoch} · Reset #{status.SpaceResetGeneration}";
+                $"已用 {FormatBytes(status.UsedBytes)} / {limitBytesText}（{pct:F1}%） · 记录 {status.ItemCount} / {limitItemsText} · Blob {status.BlobCount} 个 · 保留 {retText} · Epoch #{status.KeyEpoch} · Reset #{status.SpaceResetGeneration}";
         }
 
         UIElement BuildRecordCard(DecryptedCloudRecord rec)
@@ -229,38 +432,43 @@ public static class ManagementWindows
             var card = new Border
             {
                 Margin = new Thickness(0, 0, 0, 8),
-                Padding = new Thickness(12, 10, 12, 10),
+                Padding = new Thickness(14, 10, 14, 10),
                 CornerRadius = new CornerRadius(9),
-                BorderThickness = new Thickness(1),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(0x30, 0x80, 0x80, 0x80)),
-                Background = new SolidColorBrush(Color.FromArgb(0x0A, 0x80, 0x80, 0x80))
+                BorderThickness = new Thickness(1)
             };
-            var stack = new StackPanel();
+            card.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
+            card.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
 
-            var top = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            var stack = new StackPanel();
+            var top = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            var leftPills = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             var kindText = rec.Kind switch { "image" => "图片", "files" => "文件", _ => rec.SubKind is "html" or "rtf" ? "富文本" : "文本" };
-            var badges = $"{kindText}{(rec.IsPinned ? " 📌" : "")}{(rec.IsFavorite ? " ★" : "")}{(rec.IsSensitive ? " 🔒敏感" : "")}";
-            top.Children.Add(new TextBlock { Text = badges, FontWeight = FontWeights.SemiBold, FontSize = 12.5 });
+            leftPills.Children.Add(BuildPill(kindText, Color.FromArgb(0x22, 0x02, 0x84, 0xC7), Color.FromRgb(0x02, 0x84, 0xC7)));
+            if (rec.IsPinned) leftPills.Children.Add(BuildPill("置顶", Color.FromArgb(0x22, 0x25, 0x63, 0xEB), Color.FromRgb(0x25, 0x63, 0xEB)));
+            if (rec.IsFavorite) leftPills.Children.Add(BuildPill("收藏", Color.FromArgb(0x22, 0xD9, 0x77, 0x06), Color.FromRgb(0xD9, 0x77, 0x06)));
+            if (rec.IsSensitive) leftPills.Children.Add(BuildPill("敏感", Color.FromArgb(0x22, 0xDC, 0x26, 0x26), Color.FromRgb(0xDC, 0x26, 0x26)));
+
             var meta = new TextBlock
             {
                 Text = $"#{rec.Seq} · {rec.ContentDeviceName} ({rec.Platform}) · {FriendlyTime(rec.CreatedAt)} · {FormatBytes(rec.SizeBytes)}",
                 HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
                 FontSize = 11.5,
                 Opacity = 0.72
             };
             DockPanel.SetDock(meta, Dock.Right);
             top.Children.Add(meta);
+            top.Children.Add(leftPills);
             stack.Children.Add(top);
 
             if (!string.IsNullOrWhiteSpace(rec.Note))
             {
-                stack.Children.Add(new TextBlock
-                {
-                    Text = "✎ " + rec.Note,
-                    Foreground = new SolidColorBrush(Color.FromRgb(0x00, 0x7A, 0xFF)),
-                    FontSize = 11.5,
-                    Margin = new Thickness(0, 0, 0, 4)
-                });
+                var noteRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
+                noteRow.Children.Add(new LucideIcon { Glyph = "NotebookPen", Size = 12, Margin = new Thickness(0, 0, 5, 0) });
+                var noteText = new TextBlock { Text = rec.Note, FontSize = 11.5, FontWeight = FontWeights.Medium };
+                noteText.SetResourceReference(TextBlock.ForegroundProperty, "AccentTextFillColorPrimaryBrush");
+                noteRow.Children.Add(noteText);
+                stack.Children.Add(noteRow);
             }
 
             var textContent = rec.IsSensitive && app.CurrentSettings.RedactSecrets
@@ -273,13 +481,14 @@ public static class ManagementWindows
                 Text = textContent.Length > 360 ? textContent[..360] + "…" : textContent,
                 TextWrapping = TextWrapping.Wrap,
                 FontSize = 12.5,
+                LineHeight = 19,
                 Margin = new Thickness(0, 0, 0, 4)
             });
 
             if (rec.Kind == "image" && rec.ImageBlobAvailable)
             {
                 var imgHolder = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(0, 4, 0, 0) };
-                var loadBtn = new Button { Content = "加载加密图片预览", HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(10, 3, 10, 3) };
+                var loadBtn = new Button { Content = "加载加密图片预览", HorizontalAlignment = HorizontalAlignment.Left };
                 loadBtn.Click += async (_, _) =>
                 {
                     loadBtn.IsEnabled = false;
@@ -303,6 +512,7 @@ public static class ManagementWindows
                         else
                         {
                             loadBtn.Content = "图片预览解码失败";
+                            loadBtn.IsEnabled = true;
                         }
                     }
                     catch (Exception ex)
@@ -324,13 +534,7 @@ public static class ManagementWindows
             recordsPanel.Children.Clear();
             if (loadedRecords.Count == 0)
             {
-                recordsPanel.Children.Add(new TextBlock
-                {
-                    Text = "云端暂无可展示的剪贴板记录。",
-                    Margin = new Thickness(12, 24, 12, 12),
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    Opacity = 0.65
-                });
+                recordsPanel.Children.Add(BuildEmptyPlaceholder("Cloud", "云端暂无可展示的剪贴板记录", "当有剪贴板条目同步至 Go Hub 后，将在此处完成端到端解密并展示。"));
             }
             else
             {
@@ -341,13 +545,19 @@ public static class ManagementWindows
 
         async Task LoadInitialAsync()
         {
+            recordsLoading.Visibility = Visibility.Visible;
+            devicesLoading.Visibility = Visibility.Visible;
+            refreshAllBtn.IsEnabled = false;
             try
             {
                 quotaSummary.Text = "正在加载云端状态与端到端解密记录…";
                 var devicesResp = await app.ListHubDevicesAsync();
                 UpdateQuota(devicesResp.HubStatus);
-                deviceList.ItemsSource = (devicesResp.Devices ?? [])
-                    .Select(d => new HubDeviceDisplay(d)).ToArray();
+                var devRows = (devicesResp.Devices ?? [])
+                    .Select(d => new HubDeviceDisplay(d, string.Equals(d.DeviceId, app.Identity.DeviceId, StringComparison.OrdinalIgnoreCase)))
+                    .ToArray();
+                deviceList.ItemsSource = devRows;
+                devicesEmpty.Visibility = devRows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
 
                 var page = await app.FetchDecryptedCloudRecordsAsync(null, 30);
                 UpdateQuota(page.HubStatus);
@@ -360,11 +570,17 @@ public static class ManagementWindows
             {
                 quotaSummary.Text = "读取失败：" + ex.Message;
                 recordsPanel.Children.Clear();
-                recordsPanel.Children.Add(new TextBlock { Text = "加载云端记录失败：" + ex.Message, Margin = new Thickness(12), TextWrapping = TextWrapping.Wrap });
+                recordsPanel.Children.Add(BuildEmptyPlaceholder("AlertTriangle", "无法连接 Go Hub", ex.Message));
+            }
+            finally
+            {
+                recordsLoading.Visibility = Visibility.Collapsed;
+                devicesLoading.Visibility = Visibility.Collapsed;
+                refreshAllBtn.IsEnabled = true;
             }
         }
 
-        refresh.Click += async (_, _) => await LoadInitialAsync();
+        refreshAllBtn.Click += async (_, _) => await LoadInitialAsync();
         loadMoreBtn.Click += async (_, _) =>
         {
             if (nextBefore is not > 0) return;
@@ -380,7 +596,7 @@ public static class ManagementWindows
             catch (Exception ex) { Error(window, ex); }
             finally { loadMoreBtn.IsEnabled = true; }
         };
-        register.Click += async (_, _) =>
+        registerBtn.Click += async (_, _) =>
         {
             try
             {
@@ -389,7 +605,7 @@ public static class ManagementWindows
             }
             catch (Exception ex) { Error(window, ex); }
         };
-        revoke.Click += async (_, _) =>
+        revokeBtn.Click += async (_, _) =>
         {
             var id = (deviceList.SelectedItem as HubDeviceDisplay)?.Device.DeviceId
                 ?? DialogSupport.Prompt(window, "撤销云端设备", "设备 ID：");
@@ -404,73 +620,129 @@ public static class ManagementWindows
             catch (Exception ex) { Error(window, ex); }
         };
 
-        await LoadInitialAsync();
+        window.Loaded += async (_, _) => await LoadInitialAsync();
         window.Show();
     }
 
-    public static async void ShowGroupManager(App app, Window? owner)
+    public static void ShowGroupManager(App app, Window? owner)
     {
-        var window = ListWindow(owner, "分组管理", 620, 440);
+        var window = ListWindow(owner, "自定义分组管理", 680, 480);
         var root = (DockPanel)window.Content;
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(12) };
-        var add = new Button { Content = "新建分组" };
-        var rename = new Button { Content = "重命名", Margin = new Thickness(8, 0, 0, 0) };
-        var hide = new Button { Content = "显示/隐藏", Margin = new Thickness(8, 0, 0, 0) };
-        var remove = new Button { Content = "删除", Margin = new Thickness(8, 0, 0, 0) };
-        foreach (var button in new[] { add, rename, hide, remove }) buttons.Children.Add(button);
-        DockPanel.SetDock(buttons, Dock.Top);
-        root.Children.Add(buttons);
 
-        var list = new ListView { Margin = new Thickness(12, 0, 12, 12) };
-        root.Children.Add(list);
+        var topBar = new DockPanel { Margin = new Thickness(16, 14, 16, 10) };
+        var titleHint = new TextBlock
+        {
+            Text = "自定义分组会在剪贴板顶部标签栏展示，并通过端到端同步到所有设备。",
+            FontSize = 12.5,
+            Opacity = 0.75,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.Wrap
+        };
+        var addBtn = new Button { Content = "新建分组", Margin = new Thickness(12, 0, 0, 0) };
+        addBtn.SetResourceReference(FrameworkElement.StyleProperty, "AccentButtonStyle");
+        DockPanel.SetDock(addBtn, Dock.Right);
+        topBar.Children.Add(addBtn);
+        topBar.Children.Add(titleHint);
+        DockPanel.SetDock(topBar, Dock.Top);
+        root.Children.Add(topBar);
+
+        var host = new Grid { Margin = new Thickness(16, 0, 16, 16) };
+        var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var itemsPanel = new StackPanel();
+        scroll.Content = itemsPanel;
+        var loading = BuildLoadingOverlay("正在加载分组…");
+        var emptyState = BuildEmptyPlaceholder("FolderOpen", "还没有自定义分组", "点击右上角「新建分组」可创建常用片段、代码或工作专属分组。");
+        emptyState.Visibility = Visibility.Collapsed;
+        host.Children.Add(scroll);
+        host.Children.Add(emptyState);
+        host.Children.Add(loading);
+        root.Children.Add(host);
+
         IReadOnlyList<ClipboardGroupRow> groups = [];
 
-        async Task Load()
-        {
-            groups = await app.UiStore.GetGroupsAsync();
-            list.ItemsSource = groups.Select(row => new GroupDisplay(row)).ToArray();
-            app.RefreshDock();
-        }
-
-        async Task Save(ClipboardGroupRow? current, string name, bool hidden)
+        async Task SaveGroupAsync(ClipboardGroupRow? current, string name, string icon, bool hidden, int sortOrder)
         {
             var now = Rfc3339Milliseconds.Now();
             var id = current?.Id ?? Uuid7.NewString();
             var createdAt = current?.CreatedAt ?? now;
             await app.Mutations.UpsertGroupAsync(
-                new GroupUpsertInput(id, name, current?.Icon ?? "📋", hidden, current?.SortOrder ?? groups.Count, createdAt, now));
+                new GroupUpsertInput(id, name, icon, hidden, sortOrder, createdAt, now));
             app.SignalSync();
-            await Load();
         }
 
-        add.Click += async (_, _) =>
+        async Task LoadAsync()
         {
-            var name = DialogSupport.Prompt(window, "新建分组", "分组名称：");
-            if (!string.IsNullOrWhiteSpace(name)) await Save(null, name.Trim(), false);
-        };
-        rename.Click += async (_, _) =>
-        {
-            if (list.SelectedItem is not GroupDisplay item) return;
-            var name = DialogSupport.Prompt(window, "重命名分组", "分组名称：", item.Row.Name);
-            if (!string.IsNullOrWhiteSpace(name)) await Save(item.Row, name.Trim(), item.Row.IsHidden);
-        };
-        hide.Click += async (_, _) =>
-        {
-            if (list.SelectedItem is GroupDisplay item)
-                await Save(item.Row, item.Row.Name, !item.Row.IsHidden);
-        };
-        remove.Click += async (_, _) =>
-        {
-            if (list.SelectedItem is not GroupDisplay item
-                || MessageBox.Show(window, $"确定删除分组“{item.Row.Name}”吗？条目不会被删除。", "删除分组", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            try
             {
-                return;
+                groups = await app.UiStore.GetGroupsAsync();
+                loading.Visibility = Visibility.Collapsed;
+                itemsPanel.Children.Clear();
+                emptyState.Visibility = groups.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+                for (var i = 0; i < groups.Count; i++)
+                {
+                    var row = groups[i];
+                    var idx = i;
+                    itemsPanel.Children.Add(BuildGroupRowCard(
+                        row,
+                        canMoveUp: idx > 0,
+                        canMoveDown: idx < groups.Count - 1,
+                        onMoveUp: async () =>
+                        {
+                            var prev = groups[idx - 1];
+                            await SaveGroupAsync(row, row.Name, row.Icon, row.IsHidden, idx - 1);
+                            await SaveGroupAsync(prev, prev.Name, prev.Icon, prev.IsHidden, idx);
+                            await LoadAsync();
+                        },
+                        onMoveDown: async () =>
+                        {
+                            var next = groups[idx + 1];
+                            await SaveGroupAsync(row, row.Name, row.Icon, row.IsHidden, idx + 1);
+                            await SaveGroupAsync(next, next.Name, next.Icon, next.IsHidden, idx);
+                            await LoadAsync();
+                        },
+                        onEdit: async () =>
+                        {
+                            var edited = DialogSupport.PromptGroupEditor(window, "编辑分组", row);
+                            if (edited is null) return;
+                            await SaveGroupAsync(row, edited.Value.Name, edited.Value.Icon, edited.Value.IsHidden, row.SortOrder);
+                            await LoadAsync();
+                        },
+                        onToggleHidden: async () =>
+                        {
+                            await SaveGroupAsync(row, row.Name, row.Icon, !row.IsHidden, row.SortOrder);
+                            await LoadAsync();
+                        },
+                        onDelete: async () =>
+                        {
+                            if (MessageBox.Show(window, $"确定删除分组“{row.Name}”吗？分组内的剪贴板条目不会被删除。", "删除分组", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+                                return;
+                            await app.Mutations.DeleteGroupAsync(row.Id);
+                            await LoadAsync();
+                        }));
+                }
+                app.RefreshDock();
             }
-            await app.Mutations.DeleteGroupAsync(item.Row.Id);
-            await Load();
+            catch (Exception ex)
+            {
+                loading.Visibility = Visibility.Collapsed;
+                Error(window, ex);
+            }
+        }
+
+        addBtn.Click += async (_, _) =>
+        {
+            var created = DialogSupport.PromptGroupEditor(window, "新建分组");
+            if (created is null) return;
+            try
+            {
+                await SaveGroupAsync(null, created.Value.Name, created.Value.Icon, created.Value.IsHidden, groups.Count);
+                await LoadAsync();
+            }
+            catch (Exception ex) { Error(window, ex); }
         };
 
-        await Load();
+        window.Loaded += async (_, _) => await LoadAsync();
         window.Show();
     }
 
@@ -499,6 +771,7 @@ public static class ManagementWindows
             ShowInTaskbar = false,
             ShowActivated = modal
         };
+        WindowMaterialService.AttachMica(window);
 
         var root = new DockPanel();
         window.Content = root;
@@ -587,6 +860,277 @@ public static class ManagementWindows
         return window;
     }
 
+    private static UIElement BuildShortcutSection(string title, (string[] Keys, string Label)[] rows)
+    {
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(14, 10, 14, 10),
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        card.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
+        card.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+
+        var stack = new StackPanel();
+        stack.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontWeight = FontWeights.SemiBold,
+            FontSize = 13,
+            Margin = new Thickness(0, 0, 0, 8)
+        });
+
+        foreach (var (keys, label) in rows)
+        {
+            var row = new DockPanel { Margin = new Thickness(0, 3, 0, 3) };
+            var caps = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            for (var i = 0; i < keys.Length; i++)
+            {
+                if (i > 0)
+                    caps.Children.Add(new TextBlock { Text = "+", Opacity = 0.5, Margin = new Thickness(3, 0, 3, 0), VerticalAlignment = VerticalAlignment.Center, FontSize = 11 });
+                var cap = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(7, 2, 7, 2),
+                    Child = new TextBlock { Text = keys[i], FontFamily = new FontFamily("Consolas"), FontSize = 11.5, FontWeight = FontWeights.SemiBold }
+                };
+                cap.SetResourceReference(Border.BackgroundProperty, "SubtleFillColorSecondaryBrush");
+                cap.SetResourceReference(Border.BorderBrushProperty, "ControlStrokeColorDefaultBrush");
+                caps.Children.Add(cap);
+            }
+            DockPanel.SetDock(caps, Dock.Right);
+            row.Children.Add(caps);
+            row.Children.Add(new TextBlock { Text = label, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Opacity = 0.88 });
+            stack.Children.Add(row);
+        }
+
+        card.Child = stack;
+        return card;
+    }
+
+    private static UIElement BuildGroupRowCard(
+        ClipboardGroupRow row,
+        bool canMoveUp,
+        bool canMoveDown,
+        Func<Task> onMoveUp,
+        Func<Task> onMoveDown,
+        Func<Task> onEdit,
+        Func<Task> onToggleHidden,
+        Func<Task> onDelete)
+    {
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 8, 12, 8),
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        card.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
+        card.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+
+        var dock = new DockPanel();
+
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var upBtn = new Button { Width = 30, Height = 28, Padding = new Thickness(0), ToolTip = "上移", IsEnabled = canMoveUp, Content = new LucideIcon { Glyph = "ChevronUp", Size = 14 } };
+        var downBtn = new Button { Width = 30, Height = 28, Padding = new Thickness(0), Margin = new Thickness(4, 0, 0, 0), ToolTip = "下移", IsEnabled = canMoveDown, Content = new LucideIcon { Glyph = "ChevronDown", Size = 14 } };
+        var editBtn = new Button { Content = "编辑", Margin = new Thickness(8, 0, 0, 0) };
+        var toggleBtn = new Button { Content = row.IsHidden ? "显示" : "隐藏", Margin = new Thickness(6, 0, 0, 0) };
+        var delBtn = new Button { Content = "删除", Margin = new Thickness(6, 0, 0, 0), Foreground = FrozenBrush(Color.FromRgb(0xDC, 0x26, 0x26)) };
+
+        upBtn.Click += async (_, _) => await onMoveUp();
+        downBtn.Click += async (_, _) => await onMoveDown();
+        editBtn.Click += async (_, _) => await onEdit();
+        toggleBtn.Click += async (_, _) => await onToggleHidden();
+        delBtn.Click += async (_, _) => await onDelete();
+
+        foreach (var b in new[] { upBtn, downBtn, editBtn, toggleBtn, delBtn }) actions.Children.Add(b);
+        DockPanel.SetDock(actions, Dock.Right);
+        dock.Children.Add(actions);
+
+        var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var iconBadge = new Border
+        {
+            Width = 34,
+            Height = 34,
+            CornerRadius = new CornerRadius(8),
+            Margin = new Thickness(0, 0, 12, 0),
+            Background = GroupAccentBackground(row.Icon),
+            Child = new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(row.Icon) ? "📋" : row.Icon,
+                FontSize = 16,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        left.Children.Add(iconBadge);
+
+        var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal };
+        titleRow.Children.Add(new TextBlock { Text = row.Name, FontWeight = FontWeights.SemiBold, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center });
+        titleRow.Children.Add(BuildPill(
+            row.IsHidden ? "已隐藏" : "顶部显示",
+            row.IsHidden ? Color.FromArgb(0x20, 0x80, 0x80, 0x80) : Color.FromArgb(0x22, 0x16, 0xA3, 0x4A),
+            row.IsHidden ? Color.FromRgb(0x6B, 0x72, 0x80) : Color.FromRgb(0x16, 0xA3, 0x4A)));
+        textStack.Children.Add(titleRow);
+        left.Children.Add(textStack);
+
+        dock.Children.Add(left);
+        card.Child = dock;
+        return card;
+    }
+
+    private static Brush GroupAccentBackground(string icon)
+    {
+        var hash = Math.Abs(StringComparer.Ordinal.GetHashCode(icon ?? string.Empty));
+        Color[] palette =
+        [
+            Color.FromArgb(0x24, 0x02, 0x84, 0xC7),
+            Color.FromArgb(0x24, 0x16, 0xA3, 0x4A),
+            Color.FromArgb(0x24, 0xD9, 0x77, 0x06),
+            Color.FromArgb(0x24, 0x7C, 0x3A, 0xED),
+            Color.FromArgb(0x24, 0xE1, 0x1D, 0x48),
+            Color.FromArgb(0x24, 0x0D, 0x94, 0x88),
+        ];
+        return FrozenBrush(palette[hash % palette.Length]);
+    }
+
+    private static Border BuildPill(string text, Color bg, Color fg) => new()
+    {
+        CornerRadius = new CornerRadius(10),
+        Padding = new Thickness(7, 1.5, 7, 1.5),
+        Margin = new Thickness(6, 0, 0, 0),
+        Background = FrozenBrush(bg),
+        VerticalAlignment = VerticalAlignment.Center,
+        Child = new TextBlock
+        {
+            Text = text,
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = FrozenBrush(fg)
+        }
+    };
+
+    private static UIElement BuildLoadingOverlay(string text)
+    {
+        var panel = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        panel.Children.Add(new ProgressBar { IsIndeterminate = true, Width = 180, Height = 4, Margin = new Thickness(0, 0, 0, 10) });
+        panel.Children.Add(new TextBlock { Text = text, FontSize = 12.5, Opacity = 0.75, HorizontalAlignment = HorizontalAlignment.Center });
+        return panel;
+    }
+
+    private static UIElement BuildEmptyPlaceholder(string glyph, string title, string subtitle)
+    {
+        var panel = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(24)
+        };
+        panel.Children.Add(new LucideIcon { Glyph = glyph, Size = 32, Opacity = 0.45, Margin = new Thickness(0, 0, 0, 10) });
+        panel.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, Opacity = 0.85 });
+        panel.Children.Add(new TextBlock { Text = subtitle, FontSize = 12, Opacity = 0.65, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center, MaxWidth = 420, Margin = new Thickness(0, 6, 0, 0) });
+        return panel;
+    }
+
+    private static DataTemplate ParseDataTemplate(string xaml) =>
+        (DataTemplate)XamlReader.Parse(xaml);
+
+    private const string TransferItemTemplateXaml = """
+        <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                      xmlns:local="clr-namespace:PurePaste.Views;assembly=PurePaste">
+            <Border CornerRadius="8" BorderThickness="1" Padding="12,10" Margin="0,0,0,8"
+                    Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <DockPanel Grid.Row="0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <local:LucideIcon Glyph="{Binding DirectionGlyph}" Size="15" Margin="0,0,8,0" />
+                            <TextBlock Text="{Binding TitleText}" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" />
+                            <Border CornerRadius="10" Padding="7,1.5" Margin="8,0,0,0" Background="{Binding StateBgBrush}" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding StateLabel}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding StateFgBrush}" />
+                            </Border>
+                        </StackPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding RightMetaText}" FontSize="12" Opacity="0.78"
+                                   HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </DockPanel>
+                    <ProgressBar Grid.Row="1" Minimum="0" Maximum="100" Value="{Binding PercentValue}" Height="5" Margin="0,8,0,6" />
+                    <DockPanel Grid.Row="2">
+                        <TextBlock Text="{Binding SubMetaText}" FontSize="11.5" Opacity="0.7" FontFamily="Consolas" />
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding ErrorText}" FontSize="11.5" Foreground="#DC2626"
+                                   HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" MaxWidth="360" />
+                    </DockPanel>
+                </Grid>
+            </Border>
+        </DataTemplate>
+        """;
+
+    private const string PeerItemTemplateXaml = """
+        <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                      xmlns:local="clr-namespace:PurePaste.Views;assembly=PurePaste">
+            <Border CornerRadius="8" BorderThickness="1" Padding="12,10" Margin="0,0,0,8"
+                    Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+                <DockPanel>
+                    <local:LucideIcon DockPanel.Dock="Left" Glyph="{Binding PlatformGlyph}" Size="20" Margin="0,0,12,0" VerticalAlignment="Center" />
+                    <StackPanel DockPanel.Dock="Right" HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding EndpointText}" FontFamily="Consolas" FontSize="11.5" Opacity="0.78" HorizontalAlignment="Right" />
+                        <TextBlock Text="{Binding LastSeenText}" FontSize="11" Opacity="0.6" HorizontalAlignment="Right" Margin="0,2,0,0" />
+                    </StackPanel>
+                    <StackPanel VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="13.5" VerticalAlignment="Center" />
+                            <Border CornerRadius="10" Padding="7,1.5" Margin="8,0,0,0" Background="{Binding StatusBgBrush}" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding StatusLabel}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding StatusFgBrush}" />
+                            </Border>
+                        </StackPanel>
+                        <TextBlock Text="{Binding Subtitle}" FontSize="11.5" Opacity="0.68" Margin="0,3,0,0" />
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+        </DataTemplate>
+        """;
+
+    private const string HubDeviceItemTemplateXaml = """
+        <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                      xmlns:local="clr-namespace:PurePaste.Views;assembly=PurePaste">
+            <Border CornerRadius="8" BorderThickness="1" Padding="12,10" Margin="0,0,0,8"
+                    Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+                <DockPanel>
+                    <local:LucideIcon DockPanel.Dock="Left" Glyph="{Binding PlatformGlyph}" Size="20" Margin="0,0,12,0" VerticalAlignment="Center" />
+                    <StackPanel DockPanel.Dock="Right" HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding LastSeenText}" FontSize="11.5" Opacity="0.72" HorizontalAlignment="Right" />
+                        <TextBlock Text="{Binding DeviceIdShort}" FontFamily="Consolas" FontSize="11" Opacity="0.58" HorizontalAlignment="Right" Margin="0,2,0,0" />
+                    </StackPanel>
+                    <StackPanel VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="13.5" VerticalAlignment="Center" />
+                            <Border CornerRadius="10" Padding="7,1.5" Margin="8,0,0,0" Background="{Binding StatusBgBrush}" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding StatusLabel}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding StatusFgBrush}" />
+                            </Border>
+                            <Border CornerRadius="10" Padding="7,1.5" Margin="6,0,0,0" Background="#220284C7" Visibility="{Binding SelfBadgeVisibility}" VerticalAlignment="Center">
+                                <TextBlock Text="本机" FontSize="11" FontWeight="SemiBold" Foreground="#0284C7" />
+                            </Border>
+                        </StackPanel>
+                        <TextBlock Text="{Binding PlatformVersionText}" FontSize="11.5" Opacity="0.68" Margin="0,3,0,0" />
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+        </DataTemplate>
+        """;
+
     private static FlowDocument HtmlDocument(string html)
     {
         var document = new FlowDocument();
@@ -620,16 +1164,35 @@ public static class ManagementWindows
         return document;
     }
 
-    private static Window ListWindow(Window? owner, string title, double width, double height) => new()
+    private static Window ListWindow(Window? owner, string title, double width, double height)
     {
-        Owner = owner,
-        Title = title,
-        Width = width,
-        Height = height,
-        MinWidth = 520,
-        MinHeight = 340,
-        WindowStartupLocation = owner is null ? WindowStartupLocation.CenterScreen : WindowStartupLocation.CenterOwner,
-        Content = new DockPanel()
+        var window = new Window
+        {
+            Owner = owner,
+            Title = title,
+            Width = width,
+            Height = height,
+            MinWidth = 540,
+            MinHeight = 360,
+            WindowStartupLocation = owner is null ? WindowStartupLocation.CenterScreen : WindowStartupLocation.CenterOwner,
+            Content = new DockPanel()
+        };
+        WindowMaterialService.AttachMica(window);
+        return window;
+    }
+
+    private static Brush FrozenBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
+    private static string PlatformToGlyph(string platform) => platform.ToLowerInvariant() switch
+    {
+        "android" => "Smartphone",
+        "macos" => "Laptop",
+        _ => "Monitor"
     };
 
     private static string FormatBytes(long bytes) =>
@@ -638,44 +1201,90 @@ public static class ManagementWindows
         : bytes < 1024L * 1024 * 1024 ? $"{bytes / 1024d / 1024d:F1} MiB"
         : $"{bytes / 1024d / 1024d / 1024d:F2} GiB";
 
-    private static string FriendlyTime(string value) =>
-        DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dt)
+    private static string FriendlyTime(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dt)
             ? dt.ToLocalTime().ToString("MM-dd HH:mm:ss")
-            : value;
+            : (value ?? "未知");
 
     private static void Error(Window owner, Exception ex) =>
         MessageBox.Show(owner, ex.Message, "PurePaste", MessageBoxButton.OK, MessageBoxImage.Error);
 
-    private sealed record TransferDisplay(LiveTransferState Row)
+    public sealed record TransferDisplay(LiveTransferState Row)
     {
-        public override string ToString()
+        public string DirectionGlyph => Row.Direction == "upload" ? "Upload" : "Download";
+        public string TitleText => $"{(Row.SourceKind == "lan" ? "局域网" : "云端")}{(Row.Direction == "upload" ? "上传" : "下载")} · {FormatBytes(Row.PlaintextBytes)}";
+        public double PercentValue => Math.Clamp(Row.Progress * 100.0, 0, 100);
+        public string StateLabel => Row.State switch
         {
-            var dir = Row.Direction == "upload" ? "上传" : "下载";
-            var src = Row.SourceKind == "lan" ? "LAN" : "云端";
-            var pct = (int)Math.Round(Row.Progress * 100);
-            var err = string.IsNullOrWhiteSpace(Row.LastError) ? string.Empty : $" · {Row.LastError}";
-            return $"{Row.State,-10} {dir}({src})　{pct,3}% ({Row.DoneChunks}/{Row.TotalChunks}块)　{FormatBytes(Row.PlaintextBytes)}　{Row.SyncKey[..Math.Min(8, Row.SyncKey.Length)]}{err}";
-        }
-    }
-
-    private sealed record PeerDisplay(PeerRow Row, bool IsOnline)
-    {
-        public override string ToString()
+            "running" => "传输中",
+            "pending" => "等待中",
+            "completed" => "已完成",
+            "failed" => "失败",
+            "canceled" => "已取消",
+            _ => Row.State
+        };
+        public Brush StateBgBrush => Row.State switch
         {
-            var status = Row.IsRevoked ? "已撤销" : IsOnline ? "● 在线" : "○ 离线";
-            return $"{status}　{Row.DeviceName}　{Row.Platform}　{Row.Host}:{Row.Port}　{Row.LastSeenAt}";
+            "completed" => FrozenBrush(Color.FromArgb(0x22, 0x16, 0xA3, 0x4A)),
+            "running" or "pending" => FrozenBrush(Color.FromArgb(0x22, 0x02, 0x84, 0xC7)),
+            "failed" => FrozenBrush(Color.FromArgb(0x22, 0xDC, 0x26, 0x26)),
+            _ => FrozenBrush(Color.FromArgb(0x22, 0x80, 0x80, 0x80))
+        };
+        public Brush StateFgBrush => Row.State switch
+        {
+            "completed" => FrozenBrush(Color.FromRgb(0x16, 0xA3, 0x4A)),
+            "running" or "pending" => FrozenBrush(Color.FromRgb(0x02, 0x84, 0xC7)),
+            "failed" => FrozenBrush(Color.FromRgb(0xDC, 0x26, 0x26)),
+            _ => FrozenBrush(Color.FromRgb(0x6B, 0x72, 0x80))
+        };
+        public string RightMetaText
+        {
+            get
+            {
+                var pct = (int)Math.Round(PercentValue);
+                var speed = Row.FormattedSpeed();
+                return speed is not null ? $"{pct}% · {speed}" : $"{pct}%";
+            }
         }
+        public string SubMetaText => $"块进度 {Row.DoneChunks}/{Row.TotalChunks} · Key {Row.SyncKey[..Math.Min(8, Row.SyncKey.Length)]}";
+        public string ErrorText => Row.LastError ?? string.Empty;
     }
 
-    private sealed record HubDeviceDisplay(HubDeviceItem Device)
+    public sealed record PeerDisplay(PeerRow Row, bool IsOnline)
     {
-        public override string ToString() =>
-            $"{(Device.Online ? "● 在线" : "○ 离线")}　{Device.DeviceName}　({Device.Platform} v{Device.AppVersion})　最后活跃 {FriendlyTime(Device.LastSeenAt)}　[{Device.DeviceId}]";
+        public string Name => Row.DeviceName;
+        public string PlatformGlyph => PlatformToGlyph(Row.Platform);
+        public string StatusLabel => Row.IsRevoked ? "已撤销" : IsOnline ? "● 在线" : "○ 离线";
+        public Brush StatusBgBrush => Row.IsRevoked
+            ? FrozenBrush(Color.FromArgb(0x22, 0xDC, 0x26, 0x26))
+            : IsOnline
+                ? FrozenBrush(Color.FromArgb(0x22, 0x16, 0xA3, 0x4A))
+                : FrozenBrush(Color.FromArgb(0x20, 0x80, 0x80, 0x80));
+        public Brush StatusFgBrush => Row.IsRevoked
+            ? FrozenBrush(Color.FromRgb(0xDC, 0x26, 0x26))
+            : IsOnline
+                ? FrozenBrush(Color.FromRgb(0x16, 0xA3, 0x4A))
+                : FrozenBrush(Color.FromRgb(0x6B, 0x72, 0x80));
+        public string Subtitle => $"{Row.Platform} · ID {Row.DeviceId[..Math.Min(8, Row.DeviceId.Length)]}";
+        public string EndpointText => !string.IsNullOrWhiteSpace(Row.Host) && Row.Port is > 0 ? $"{Row.Host}:{Row.Port}" : "尚未记录局域网路由";
+        public string LastSeenText => $"最后活跃 {FriendlyTime(Row.LastSeenAt)}";
     }
 
-    private sealed record GroupDisplay(ClipboardGroupRow Row)
+    public sealed record HubDeviceDisplay(HubDeviceItem Device, bool IsSelf)
     {
-        public override string ToString() =>
-            $"{Row.Icon}　{Row.Name}　{(Row.IsHidden ? "已隐藏" : "显示")}";
+        public string Name => Device.DeviceName;
+        public string PlatformGlyph => PlatformToGlyph(Device.Platform);
+        public string StatusLabel => Device.Online ? "● 在线" : "○ 离线";
+        public Brush StatusBgBrush => Device.Online
+            ? FrozenBrush(Color.FromArgb(0x22, 0x16, 0xA3, 0x4A))
+            : FrozenBrush(Color.FromArgb(0x20, 0x80, 0x80, 0x80));
+        public Brush StatusFgBrush => Device.Online
+            ? FrozenBrush(Color.FromRgb(0x16, 0xA3, 0x4A))
+            : FrozenBrush(Color.FromRgb(0x6B, 0x72, 0x80));
+        public Visibility SelfBadgeVisibility => IsSelf ? Visibility.Visible : Visibility.Collapsed;
+        public string PlatformVersionText => $"{Device.Platform} · v{Device.AppVersion}";
+        public string LastSeenText => $"最后活跃 {FriendlyTime(Device.LastSeenAt)}";
+        public string DeviceIdShort => Device.DeviceId;
     }
 }

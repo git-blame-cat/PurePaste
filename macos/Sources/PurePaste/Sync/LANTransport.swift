@@ -419,6 +419,218 @@ public final class LANHTTPServer: @unchecked Sendable {
     }
 }
 
+// MARK: - Bonjour .service -> IPv4 .hostPort 解析器（dnssd 轻量直解）
+
+/// 将 NWBrowser 发现的 `.service(name, type, domain, interface)` 经 Darwin `dnssd` 解析为直连 IPv4 `.hostPort`。
+/// 优先选择非回环、非链路本地（非 169.254.x.x）的局域网 IPv4，短超时兜底。
+public enum LANServiceResolver {
+    private static let queue = DispatchQueue(label: "com.purepaste.lan.dnssd-resolver")
+
+    private final class Session: @unchecked Sendable {
+        let queue: DispatchQueue
+        var resolveRef: DNSServiceRef?
+        var addrRef: DNSServiceRef?
+        var timeoutItem: DispatchWorkItem?
+        var continuation: CheckedContinuation<NWEndpoint, Error>?
+        var resolvedPort: UInt16 = 0
+        var fallbackIPv4: String?
+        var finished = false
+        var selfRetention: Session?
+
+        init(queue: DispatchQueue, continuation: CheckedContinuation<NWEndpoint, Error>) {
+            self.queue = queue
+            self.continuation = continuation
+        }
+
+        func start(name: String, type: String, domain: String, interfaceIndex: UInt32, timeoutSeconds: TimeInterval) {
+            selfRetention = self
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            var ref: DNSServiceRef?
+            let err = DNSServiceResolve(
+                &ref,
+                0,
+                interfaceIndex,
+                name,
+                type,
+                domain,
+                { _, _, ifaceIdx, errorCode, _, hostTarget, portBigEndian, _, _, context in
+                    guard let context else { return }
+                    let session = Unmanaged<Session>.fromOpaque(context).takeUnretainedValue()
+                    session.handleResolve(errorCode: errorCode, ifaceIdx: ifaceIdx, hostTarget: hostTarget, portBigEndian: portBigEndian)
+                },
+                ctx
+            )
+            guard err == kDNSServiceErr_NoError, let resolveRef = ref else {
+                finish(with: .failure(URLError(.cannotFindHost)))
+                return
+            }
+            self.resolveRef = resolveRef
+            let qErr = DNSServiceSetDispatchQueue(resolveRef, queue)
+            guard qErr == kDNSServiceErr_NoError else {
+                finish(with: .failure(URLError(.cannotFindHost)))
+                return
+            }
+
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, !self.finished else { return }
+                if let ip = self.fallbackIPv4, let port = NWEndpoint.Port(rawValue: self.resolvedPort), self.resolvedPort > 0 {
+                    self.finish(with: .success(.hostPort(host: .init(ip), port: port)))
+                } else {
+                    self.finish(with: .failure(URLError(.timedOut)))
+                }
+            }
+            self.timeoutItem = timeout
+            queue.asyncAfter(deadline: .now() + max(0.3, timeoutSeconds), execute: timeout)
+        }
+
+        private func handleResolve(
+            errorCode: DNSServiceErrorType,
+            ifaceIdx: UInt32,
+            hostTarget: UnsafePointer<CChar>?,
+            portBigEndian: UInt16
+        ) {
+            guard !finished else { return }
+            guard errorCode == kDNSServiceErr_NoError, let hostTarget else {
+                finish(with: .failure(URLError(.cannotFindHost)))
+                return
+            }
+            let port = UInt16(bigEndian: portBigEndian)
+            guard port > 0 else {
+                finish(with: .failure(URLError(.badURL)))
+                return
+            }
+            resolvedPort = port
+
+            // 已拿到 SRV 主机名与端口，立即释放 resolve 句柄并启动 IPv4 地址查询
+            if let r = resolveRef {
+                resolveRef = nil
+                DNSServiceRefDeallocate(r)
+            }
+
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            var aRef: DNSServiceRef?
+            let err = DNSServiceGetAddrInfo(
+                &aRef,
+                0,
+                ifaceIdx,
+                DNSServiceProtocol(kDNSServiceProtocol_IPv4),
+                hostTarget,
+                { _, flags, _, errorCode, _, address, _, context in
+                    guard let context else { return }
+                    let session = Unmanaged<Session>.fromOpaque(context).takeUnretainedValue()
+                    session.handleAddrInfo(flags: flags, errorCode: errorCode, address: address)
+                },
+                ctx
+            )
+            guard err == kDNSServiceErr_NoError, let addrRef = aRef else {
+                finish(with: .failure(URLError(.cannotFindHost)))
+                return
+            }
+            self.addrRef = addrRef
+            let qErr = DNSServiceSetDispatchQueue(addrRef, queue)
+            if qErr != kDNSServiceErr_NoError {
+                finish(with: .failure(URLError(.cannotFindHost)))
+            }
+        }
+
+        private func handleAddrInfo(
+            flags: DNSServiceFlags,
+            errorCode: DNSServiceErrorType,
+            address: UnsafePointer<sockaddr>?
+        ) {
+            guard !finished else { return }
+            let moreComing = (flags & DNSServiceFlags(kDNSServiceFlagsMoreComing)) != 0
+            if errorCode == kDNSServiceErr_NoError,
+               (flags & DNSServiceFlags(kDNSServiceFlagsAdd)) != 0,
+               let address,
+               address.pointee.sa_family == UInt8(AF_INET) {
+                var sin = sockaddr_in()
+                memcpy(&sin, address, MemoryLayout<sockaddr_in>.size)
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let length = buf.firstIndex(of: 0) ?? buf.count
+                    let ip = String(decoding: buf[..<length].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                    if !ip.hasPrefix("127.") {
+                        if !ip.hasPrefix("169.254.") {
+                            if let port = NWEndpoint.Port(rawValue: resolvedPort) {
+                                finish(with: .success(.hostPort(host: .init(ip), port: port)))
+                                return
+                            }
+                        } else if fallbackIPv4 == nil {
+                            fallbackIPv4 = ip
+                        }
+                    }
+                }
+            }
+            if !moreComing, let ip = fallbackIPv4, let port = NWEndpoint.Port(rawValue: resolvedPort) {
+                finish(with: .success(.hostPort(host: .init(ip), port: port)))
+            }
+        }
+
+        func cancel() {
+            finish(with: .failure(CancellationError()))
+        }
+
+        private func finish(with result: Result<NWEndpoint, Error>) {
+            guard !finished else { return }
+            finished = true
+            timeoutItem?.cancel()
+            timeoutItem = nil
+            if let r = resolveRef {
+                resolveRef = nil
+                DNSServiceRefDeallocate(r)
+            }
+            if let a = addrRef {
+                addrRef = nil
+                DNSServiceRefDeallocate(a)
+            }
+            let cont = continuation
+            continuation = nil
+            selfRetention = nil
+            cont?.resume(with: result)
+        }
+    }
+
+    public static func resolve(_ endpoint: NWEndpoint, timeoutSeconds: TimeInterval = 2.5) async throws -> NWEndpoint {
+        switch endpoint {
+        case .hostPort:
+            return endpoint
+        case .service(let name, let type, let domain, let interface):
+            let ifaceIdx = UInt32(interface?.index ?? 0)
+            let box = LockedSessionBox()
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let session = Session(queue: queue, continuation: continuation)
+                    box.set(session)
+                    queue.async {
+                        if Task.isCancelled {
+                            session.cancel()
+                        } else {
+                            session.start(
+                                name: name, type: type, domain: domain,
+                                interfaceIndex: ifaceIdx, timeoutSeconds: timeoutSeconds
+                            )
+                        }
+                    }
+                }
+            } onCancel: {
+                if let session = box.get() {
+                    queue.async { session.cancel() }
+                }
+            }
+        default:
+            throw URLError(.badURL)
+        }
+    }
+
+    private final class LockedSessionBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var session: Session?
+        func set(_ s: Session) { lock.withLock { session = s } }
+        func get() -> Session? { lock.withLock { session } }
+    }
+}
+
 // MARK: - HTTP/1.1 Keep-Alive mTLS 客户端（SPKI Pinning + 连接池 + 单请求活跃超时）
 
 private final class LANClientHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
@@ -617,7 +829,16 @@ public final class LANHTTPClient: @unchecked Sendable {
         pinnedSPKI: String?,
         timeoutSeconds: Int64
     ) async throws -> (channel: any Channel, handler: LANClientHTTPHandler) {
-        guard case .hostPort(let nwHost, let nwPort) = endpoint else {
+        let resolvedEndpoint: NWEndpoint
+        if case .service = endpoint {
+            resolvedEndpoint = try await LANServiceResolver.resolve(
+                endpoint,
+                timeoutSeconds: min(TimeInterval(max(1, timeoutSeconds)), 2.5)
+            )
+        } else {
+            resolvedEndpoint = endpoint
+        }
+        guard case .hostPort(let nwHost, let nwPort) = resolvedEndpoint else {
             throw URLError(.badURL)
         }
         let rawHost = "\(nwHost)"
