@@ -30,3 +30,4 @@ server/purepaste-hub
 artifacts/
 *.log
 .DS_Store
+android/hidden-api-stubs/build/
