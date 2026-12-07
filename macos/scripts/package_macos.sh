@@ -136,11 +136,6 @@ rm -rf "${STAGING}"
 
 bash "${MACOS_DIR}/scripts/verify_macos_bundle.sh" "${OUT_DIR}"
 
-shasum -a 256 "${ZIP_PATH}" > "${ZIP_PATH}.sha256"
-if [[ -f "${DMG_PATH}" ]]; then
-  shasum -a 256 "${DMG_PATH}" > "${DMG_PATH}.sha256"
-fi
-
 echo "Packaged macOS App: ${APP_DIR}"
 echo "Packaged macOS ZIP: ${ZIP_PATH}"
-ls -lh "${APP_DIR}/Contents/MacOS/PurePaste" "${ZIP_PATH}" "${ZIP_PATH}.sha256"
+ls -lh "${APP_DIR}/Contents/MacOS/PurePaste" "${ZIP_PATH}"

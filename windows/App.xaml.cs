@@ -493,6 +493,58 @@ public partial class App : Application
     public Task RequestRemoteFileAsync(string syncKey, CancellationToken ct = default) =>
         RequireRuntime().RequestRemoteFileAsync(syncKey, ct);
 
+    /// <summary>统一远端文件下载入口：超自动下载阈值时弹系统原生保存/文件夹选择器直写外部，不占用内部配额。</summary>
+    public async Task<bool> RequestRemoteFileWithPromptAsync(
+        Window? owner, string syncKey, string kind, long? sizeBytes, string? summary = null, CancellationToken ct = default)
+    {
+        var rt = RequireRuntime();
+        var primary = await rt.GetPrimaryBlobAsync(syncKey, ct);
+        var effectiveBytes = primary?.PlaintextBytes ?? sizeBytes ?? 0;
+        if (kind == "files" && rt.IsOverAutoDownloadLimit(effectiveBytes))
+        {
+            var isZip = primary?.IsZip == true;
+            var downloadsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            if (!Directory.Exists(downloadsDir))
+                downloadsDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+
+            string? dest = null;
+            if (isZip)
+            {
+                var dlg = new Microsoft.Win32.OpenFolderDialog
+                {
+                    Title = "选择保存文件夹（不占用剪贴板存储配额）",
+                    InitialDirectory = downloadsDir,
+                    Multiselect = false
+                };
+                if ((owner is not null ? dlg.ShowDialog(owner) : dlg.ShowDialog()) == true)
+                    dest = dlg.FolderName;
+            }
+            else
+            {
+                var rawName = !string.IsNullOrWhiteSpace(primary?.FileName)
+                    ? primary.FileName
+                    : (!string.IsNullOrWhiteSpace(summary) ? Path.GetFileName(summary.Trim()) : $"PurePaste-{syncKey[..Math.Min(8, syncKey.Length)]}");
+                var dlg = new Microsoft.Win32.SaveFileDialog
+                {
+                    Title = "选择保存位置（不占用剪贴板存储配额）",
+                    InitialDirectory = downloadsDir,
+                    FileName = rawName,
+                    OverwritePrompt = true
+                };
+                if ((owner is not null ? dlg.ShowDialog(owner) : dlg.ShowDialog()) == true)
+                    dest = dlg.FileName;
+            }
+            if (string.IsNullOrWhiteSpace(dest)) return false;
+            await rt.RequestRemoteFileToExternalAsync(syncKey, dest, ct);
+            return true;
+        }
+        await rt.RequestRemoteFileAsync(syncKey, ct);
+        return true;
+    }
+
+    public Task MarkExternalFileMissingAsync(string syncKey, CancellationToken ct = default) =>
+        RequireRuntime().MarkExternalFileMissingAsync(syncKey, ct);
+
     public Task CancelTransferAsync(string syncKey, CancellationToken ct = default) =>
         _runtime?.CancelTransferAsync(syncKey, ct) ?? Task.CompletedTask;
 

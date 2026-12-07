@@ -156,5 +156,4 @@ jobs:
             --version "$PUREPASTE_VERSION" \
             --version-code "$PUREPASTE_VERSION_CODE" \
             --asset "$PUREPASTE_APK_PATH" \
-            --checksum "${PUREPASTE_APK_PATH}.sha256" \
             --manifest artifacts/android/android-update.json

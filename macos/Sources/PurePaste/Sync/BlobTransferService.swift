@@ -633,7 +633,8 @@ actor BlobTransferService {
         keys: DerivedKeys,
         lanPeer: (deviceId: String, endpoint: NWEndpoint, spkiPin: String, localDeviceId: String, client: LANHTTPClient)?,
         hub: HubClient?,
-        onlinePeerIds: Set<String> = []
+        onlinePeerIds: Set<String> = [],
+        externalDestination: URL? = nil
     ) async throws -> (usedPeerId: String?, newlyReadyItem: ClipboardItem?) {
         let title = blob.fileName ?? (blob.role == "image" ? "图片" : "文件")
         let channel = lanPeer != nil ? "lan" : "hub"
@@ -641,7 +642,16 @@ actor BlobTransferService {
             await publish(.init(syncKey: blob.syncKey, channel: channel, direction: "download", title: title, completedBytes: 0, totalBytes: blob.plaintextBytes, state: "running", lastError: nil))
         }
 
-        let tempFile = db.dataDir.appendingPathComponent("files/.dl-\(blob.blobId)-\(UUID().uuidString).tmp")
+        // 外置下载直接在目标同卷暂存，零占用应用内部 files/ 目录与配额，校验通过后原子落盘
+        let tempDir: URL
+        if let externalDestination {
+            tempDir = blob.isZip ? externalDestination : externalDestination.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        } else {
+            tempDir = db.dataDir.appendingPathComponent("files", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        }
+        let tempFile = tempDir.appendingPathComponent(".purepaste-dl-\(blob.blobId.prefix(12))-\(UUID().uuidString).tmp")
         defer { try? FileManager.default.removeItem(at: tempFile) }
 
         do {
@@ -665,15 +675,57 @@ actor BlobTransferService {
                 throw ProtocolV3Error.protocolFailure(code: "plaintext_sha256_mismatch", message: "下载文件完整性校验失败")
             }
 
-            // 按角色原子发布（ZIP 保留 archive.zip 为 local_path，解压至同级 extracted/）
+            // 按角色原子发布（外置模式直写用户目录且不留内部副本；托管 ZIP 保留 archive.zip 为 local_path，解压至同级 extracted/）
             let publishedPath: String
             var contentOverride: String? = nil
             var fileTypesOverride: String? = nil
             var thumbnailFile: String? = nil
             var width: Int? = nil
             var height: Int? = nil
+            var resolvedLocalState = "managed"
+            var markLocalAvailable = true
 
-            if blob.role == "source_icon" {
+            if let externalDestination, blob.role == "file" {
+                let fm = FileManager.default
+                resolvedLocalState = "external"
+                if blob.isZip {
+                    let stageDir = externalDestination.appendingPathComponent(".purepaste-extract-\(UUID().uuidString)", isDirectory: true)
+                    defer { try? fm.removeItem(at: stageDir) }
+                    _ = try StreamingZIP.extractSnapshot(
+                        archive: tempFile,
+                        destination: stageDir,
+                        quotaBytes: 20 * 1024 * 1024 * 1024
+                    )
+                    let topLevel = (try? fm.contentsOfDirectory(
+                        at: stageDir,
+                        includingPropertiesForKeys: [.isDirectoryKey],
+                        options: []
+                    ))?.sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
+                    var movedPaths: [String] = []
+                    var movedTypes: [String] = []
+                    for src in topLevel {
+                        var isDir: ObjCBool = false
+                        fm.fileExists(atPath: src.path, isDirectory: &isDir)
+                        let target = Self.uniqueDestinationURL(in: externalDestination, name: src.lastPathComponent, fm: fm)
+                        try fm.moveItem(at: src, to: target)
+                        movedPaths.append(target.path)
+                        movedTypes.append(isDir.boolValue ? "d" : "f")
+                    }
+                    publishedPath = externalDestination.path
+                    contentOverride = (try? String(data: JSONEncoder().encode(movedPaths), encoding: .utf8)) ?? "[]"
+                    fileTypesOverride = movedTypes.joined(separator: ",")
+                    // 多文件 ZIP 解包后删除归档，local_available 置 0 避免被误当可 seek 的原归档
+                    markLocalAvailable = false
+                } else {
+                    if fm.fileExists(atPath: externalDestination.path) {
+                        try fm.removeItem(at: externalDestination)
+                    }
+                    try fm.moveItem(at: tempFile, to: externalDestination)
+                    publishedPath = externalDestination.path
+                    contentOverride = (try? String(data: JSONEncoder().encode([externalDestination.path]), encoding: .utf8)) ?? "[]"
+                    fileTypesOverride = "f"
+                }
+            } else if blob.role == "source_icon" {
                 let dest = db.dataDir.appendingPathComponent("app-icons/\(actualSHA).png")
                 if !FileManager.default.fileExists(atPath: dest.path) {
                     try FileManager.default.moveItem(at: tempFile, to: dest)
@@ -745,7 +797,9 @@ actor BlobTransferService {
                 localPath: publishedPath, isOptional: blob.optional,
                 contentOverride: contentOverride, fileTypesOverride: fileTypesOverride,
                 thumbnailFile: thumbnailFile, width: width, height: height,
-                sourcePeerId: usedPeerId
+                sourcePeerId: usedPeerId,
+                localState: resolvedLocalState,
+                markBlobLocalAvailable: markLocalAvailable
             )
             if !blob.optional { await clearActive(syncKey: blob.syncKey, channel: channel) }
             return (usedPeerId, readyItem)
@@ -753,6 +807,19 @@ actor BlobTransferService {
             if !blob.optional { await clearActive(syncKey: blob.syncKey, channel: channel) }
             throw error
         }
+    }
+
+    private nonisolated static func uniqueDestinationURL(in dir: URL, name: String, fm: FileManager) -> URL {
+        let base = dir.appendingPathComponent(name)
+        guard fm.fileExists(atPath: base.path) else { return base }
+        let stem = base.deletingPathExtension().lastPathComponent
+        let ext = base.pathExtension
+        for idx in 1...999 {
+            let candidateName = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+            let candidate = dir.appendingPathComponent(candidateName)
+            if !fm.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return dir.appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(6))" + (ext.isEmpty ? "" : ".\(ext)"))
     }
 
     private struct DownloadTransferResult: Sendable {

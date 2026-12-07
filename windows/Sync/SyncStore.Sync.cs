@@ -578,6 +578,28 @@ public sealed partial class SyncStore
             "UPDATE sync_item_blobs SET local_available = 1, local_path = $p, updated_at = $now WHERE sync_key = $sk AND blob_id = $bid",
             ct, ("$p", localPath), ("$now", Rfc3339Milliseconds.Now()), ("$sk", syncKey), ("$bid", blobId)), ct);
 
+    /// <summary>外置保存大文件落盘标记（单文件保持 local_available=1，多文件 ZIP 解包后置 0 避免误当原归档 seek）。</summary>
+    public Task SetBlobExternalReadyAsync(string syncKey, string blobId, string localPath, bool localAvailable, CancellationToken ct = default) =>
+        _database.WriteAsync((c, tx) => PurePasteDatabase.ExecAsync(c, tx,
+            "UPDATE sync_item_blobs SET local_available = $la, local_path = $p, updated_at = $now WHERE sync_key = $sk AND blob_id = $bid",
+            ct, ("$la", localAvailable ? 1 : 0), ("$p", localPath), ("$now", Rfc3339Milliseconds.Now()), ("$sk", syncKey), ("$bid", blobId)), ct);
+
+    /// <summary>外置文件被用户在资源管理器删除后自动降级为 external_missing 并恢复可重新下载态。</summary>
+    public Task MarkExternalFileMissingAsync(string syncKey, CancellationToken ct = default) =>
+        _database.WriteAsync(async (c, tx) =>
+        {
+            var now = Rfc3339Milliseconds.Now();
+            await PurePasteDatabase.ExecAsync(c, tx,
+                "UPDATE sync_items SET local_state = 'external_missing', needs_blob_pull = 0, updated_at = $now WHERE sync_key = $sk",
+                ct, ("$now", now), ("$sk", syncKey));
+            await PurePasteDatabase.ExecAsync(c, tx,
+                "UPDATE sync_item_blobs SET local_available = 0, updated_at = $now WHERE sync_key = $sk AND optional = 0",
+                ct, ("$now", now), ("$sk", syncKey));
+            await PurePasteDatabase.ExecAsync(c, tx,
+                "UPDATE clipboard_items SET remote_file_state = 'available' WHERE sync_key = $sk",
+                ct, ("$sk", syncKey));
+        }, ct);
+
     /// <summary>可选共享 Blob（如 source_icon）下载完成后批量回填全部引用该 blob_id 的条目。</summary>
     public Task SetOptionalBlobLocalAvailableAsync(string blobId, string localPath, CancellationToken ct = default) =>
         _database.WriteAsync((c, tx) => PurePasteDatabase.ExecAsync(c, tx,
@@ -612,7 +634,7 @@ public sealed partial class SyncStore
             "UPDATE sync_items SET needs_blob_pull = 0, updated_at = $now WHERE sync_key = $sk",
             ct, ("$now", Rfc3339Milliseconds.Now()), ("$sk", syncKey)), ct);
 
-    public Task UpdateRemoteFileStateAsync(string syncKey, string? remoteState, string? readyContentPath = null, CancellationToken ct = default) =>
+    public Task UpdateRemoteFileStateAsync(string syncKey, string? remoteState, string? readyContentPath = null, string localState = "managed", CancellationToken ct = default) =>
         _database.WriteAsync(async (c, tx) =>
         {
             var now = Rfc3339Milliseconds.Now();
@@ -623,15 +645,24 @@ public sealed partial class SyncStore
             else
                 await PurePasteDatabase.ExecAsync(c, tx, "UPDATE clipboard_items SET remote_file_state = $st WHERE sync_key = $sk", ct, ("$st", persistedState), ("$sk", syncKey));
 
-            var syncUpdateSql = persistedState is null
-                ? "UPDATE sync_items SET needs_blob_pull = 0, local_state = 'managed', updated_at = $now WHERE sync_key = $sk"
-                : remoteState == "downloading"
-                    ? "UPDATE sync_items SET needs_blob_pull = 1, updated_at = $now WHERE sync_key = $sk"
-                    : persistedState == "failed"
-                        ? "UPDATE sync_items SET needs_blob_pull = 0, updated_at = $now WHERE sync_key = $sk"
-                        : null;
-            if (syncUpdateSql is not null)
-                await PurePasteDatabase.ExecAsync(c, tx, syncUpdateSql, ct, ("$now", now), ("$sk", syncKey));
+            if (persistedState is null)
+            {
+                await PurePasteDatabase.ExecAsync(c, tx,
+                    "UPDATE sync_items SET needs_blob_pull = 0, local_state = $ls, updated_at = $now WHERE sync_key = $sk",
+                    ct, ("$ls", localState), ("$now", now), ("$sk", syncKey));
+            }
+            else if (remoteState == "downloading")
+            {
+                await PurePasteDatabase.ExecAsync(c, tx,
+                    "UPDATE sync_items SET needs_blob_pull = 1, updated_at = $now WHERE sync_key = $sk",
+                    ct, ("$now", now), ("$sk", syncKey));
+            }
+            else if (persistedState == "failed")
+            {
+                await PurePasteDatabase.ExecAsync(c, tx,
+                    "UPDATE sync_items SET needs_blob_pull = 0, updated_at = $now WHERE sync_key = $sk",
+                    ct, ("$now", now), ("$sk", syncKey));
+            }
         }, ct);
 
     public Task<SyncTargetCursorRecord?> GetCursorAsync(string targetId, CancellationToken ct = default) =>

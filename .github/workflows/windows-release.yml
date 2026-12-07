@@ -80,7 +80,6 @@ jobs:
           name: purepaste-windows-${{ steps.manifest.outputs.version }}-win-x64
           path: |
             artifacts/windows/release/PurePaste-*.exe
-            artifacts/windows/release/PurePaste-*.exe.sha256
             artifacts/windows/release/windows-update.json
           if-no-files-found: error
 
@@ -98,5 +97,4 @@ jobs:
             --platform windows \
             --version "$PUREPASTE_VERSION" \
             --asset "$exe_path" \
-            --checksum "${exe_path}.sha256" \
             --manifest artifacts/windows/release/windows-update.json

@@ -258,8 +258,6 @@ def command_prepare_manifest(
 
     digest = sha256(asset_path)
     size = asset_path.stat().st_size
-    checksum_path = Path(f"{asset_path}.sha256")
-    checksum_path.write_text(f"{digest}  {asset_path.name}\n", encoding="utf-8")
 
     if variant == "release":
         if manifest_path is None:
@@ -339,7 +337,7 @@ def command_publish(arguments: argparse.Namespace) -> None:
     for name in ("GH_TOKEN", "GITHUB_REPOSITORY", "GITHUB_SHA"):
         if not os.environ.get(name):
             raise SystemExit(f"缺少发布环境变量：{name}")
-    for path in (arguments.asset, arguments.checksum, arguments.manifest):
+    for path in (arguments.asset, arguments.manifest):
         if not path.is_file():
             raise SystemExit(f"发布文件不存在：{path}")
 
@@ -357,7 +355,6 @@ def command_publish(arguments: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory(prefix="purepaste-release-") as temporary:
         temp = Path(temporary)
         installer_digest = ensure_immutable_release_asset(version_tag, arguments.asset, temp)
-        ensure_immutable_release_asset(version_tag, arguments.checksum, temp)
 
         # 修改更新清单前立刻回拉安装包核验，确保远端字节完整可读。
         verify_release_asset(version_tag, arguments.asset, installer_digest, temp)
@@ -398,8 +395,7 @@ def command_publish(arguments: argparse.Namespace) -> None:
                         f"{arguments.version} != {old_version}"
                     )
 
-        # 只有不可变安装包的远端摘要和单调版本复核均通过后，才更新清单。
-        run("gh", "release", "upload", version_tag, str(arguments.manifest), "--clobber")
+        # 只有不可变安装包的远端摘要和单调版本复核均通过后，才更新独立 updates 标签下的清单（不在版本 Release 重复放 update.json）。
         verification_directory = temp / "manifest-verification"
         verification_directory.mkdir()
         replace_release_asset_safely(
@@ -425,7 +421,6 @@ def main() -> None:
     parser.add_argument("--version")
     parser.add_argument("--version-code", type=int)
     parser.add_argument("--asset", type=Path)
-    parser.add_argument("--checksum", type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--variant", choices=("release", "debug"), default="release")
     arguments = parser.parse_args()
@@ -437,8 +432,8 @@ def main() -> None:
             raise SystemExit("--action prepare-manifest 必须提供 --asset")
         command_prepare_manifest(arguments.platform, arguments.asset, arguments.manifest, arguments.variant)
     else:
-        if not arguments.version or arguments.asset is None or arguments.checksum is None or arguments.manifest is None:
-            raise SystemExit("发布模式必须提供 --version、--asset、--checksum 和 --manifest")
+        if not arguments.version or arguments.asset is None or arguments.manifest is None:
+            raise SystemExit("发布模式必须提供 --version、--asset 和 --manifest")
         command_publish(arguments)
 
 

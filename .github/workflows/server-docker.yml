@@ -47,7 +47,6 @@ jobs:
           go build -trimpath \
             -ldflags="-s -w -X purepaste.local/server/internal/hub.BuildCommit=${SHORT_SHA} -X purepaste.local/server/internal/hub.BuildTime=${BUILD_TIME}" \
             -o ../artifacts/server/purepaste-hub-linux-amd64 ./cmd/hub
-          sha256sum ../artifacts/server/purepaste-hub-linux-amd64 > ../artifacts/server/purepaste-hub-linux-amd64.sha256
 
       - name: Upload Hub binary
         uses: actions/upload-artifact@v4
@@ -55,7 +54,6 @@ jobs:
           name: purepaste-hub-linux-amd64
           path: |
             artifacts/server/purepaste-hub-linux-amd64
-            artifacts/server/purepaste-hub-linux-amd64.sha256
           if-no-files-found: error
 
       - name: Resolve lowercase image name

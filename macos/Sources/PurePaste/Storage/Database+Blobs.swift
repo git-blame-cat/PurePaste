@@ -42,6 +42,17 @@ extension Database {
         }
     }
 
+    /// 查询指定条目的主必选 Blob 任务信息（供下载保存框判断单文件/多文件 ZIP 与建议文件名）。
+    func primaryRequiredBlobWork(syncKey: String) -> PendingBlobWork? {
+        readQueue.sync {
+            queryOne("""
+            \(Self.pendingBlobWorkSelect)
+            WHERE si.sync_key=? AND b.optional=0
+            LIMIT 1;
+            """, [.text(syncKey)], on: readDB, readPendingBlobWorkRow)
+        }
+    }
+
     /// 仅返回必选主内容 Blob 下载队列（与装饰性 source_icon 严格隔离）。
     func pendingBlobDownloads(limit: Int = 8) -> [PendingBlobWork] {
         readQueue.sync {
@@ -149,7 +160,9 @@ extension Database {
         thumbnailFile: String? = nil,
         width: Int? = nil,
         height: Int? = nil,
-        sourcePeerId: String? = nil
+        sourcePeerId: String? = nil,
+        localState: String = "managed",
+        markBlobLocalAvailable: Bool = true
     ) -> ClipboardItem? {
         writeQueue.sync {
             let now = Self.timestamp(Date())
@@ -163,16 +176,18 @@ extension Database {
                     return
                 }
                 try exec(
-                    "UPDATE sync_item_blobs SET local_path=?, local_available=1, updated_at=? WHERE sync_key=? AND blob_id=?;",
-                    [.text(localPath), .text(now), .text(syncKey), .text(blobId)]
+                    "UPDATE sync_item_blobs SET local_path=?, local_available=?, updated_at=? WHERE sync_key=? AND blob_id=?;",
+                    [.text(localPath), .bool(markBlobLocalAvailable), .text(now), .text(syncKey), .text(blobId)]
                 )
 
-                let allRequiredReady = loadBlobsUnlocked(syncKey: syncKey, on: writeDB)
-                    .filter { !$0.optional }
-                    .allSatisfy(\.localAvailable)
-                guard allRequiredReady else { return }
+                if localState != "external" {
+                    let allRequiredReady = loadBlobsUnlocked(syncKey: syncKey, on: writeDB)
+                        .filter { !$0.optional }
+                        .allSatisfy(\.localAvailable)
+                    guard allRequiredReady else { return }
+                }
 
-                try exec("UPDATE sync_items SET local_state='managed', needs_blob_pull=0, updated_at=? WHERE sync_key=?;", [.text(now), .text(syncKey)])
+                try exec("UPDATE sync_items SET local_state=?, needs_blob_pull=0, updated_at=? WHERE sync_key=?;", [.text(localState), .text(now), .text(syncKey)])
                 if let contentOverride {
                     try exec("""
                     UPDATE clipboard_items SET content=?, file_types=COALESCE(?,file_types),
@@ -194,6 +209,18 @@ extension Database {
                 readyItem = loadItemBySyncKeyUnlocked(syncKey: syncKey)
             }
             return readyItem
+        }
+    }
+
+    /// 外部保存文件被用户手动删除后自动降级为 external_missing 并恢复可重新下载态。
+    func markExternalFileMissing(syncKey: String) {
+        let now = Self.timestamp(Date())
+        writeQueue.sync {
+            try? transaction {
+                try exec("UPDATE sync_items SET local_state='external_missing', needs_blob_pull=0, updated_at=? WHERE sync_key=?;", [.text(now), .text(syncKey)])
+                try exec("UPDATE sync_item_blobs SET local_available=0, updated_at=? WHERE sync_key=? AND optional=0;", [.text(now), .text(syncKey)])
+                try exec("UPDATE clipboard_items SET remote_file_state='available' WHERE sync_key=?;", [.text(syncKey)])
+            }
         }
     }
 

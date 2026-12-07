@@ -863,17 +863,111 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func pasteItem(_ item: ClipboardItem, asPlainText: Bool = false, asFilePath: Bool = false) {
-        if item.syncFacts.hasRequiredBlob && (item.remoteFileState == "available" || item.remoteFileState == "failed") {
+    /// 判断远端文件是否超过自动下载阈值（含 0 = 不自动模式），超阈值时弹系统保存框直写外部，不占用内部配额。
+    func isOverAutoDownloadLimit(_ item: ClipboardItem) -> Bool {
+        guard item.kind == .files else { return false }
+        let limitBytes = Int64(settings.autoDownloadMaxMB) * 1_024 * 1_024
+        return limitBytes <= 0 || item.sizeBytes > limitBytes
+    }
+
+    /// 统一远端文件下载入口：未超阈值走托管目录，超阈值弹系统原生保存/文件夹选择器直写外部。
+    func requestRemoteFileDownload(_ item: ClipboardItem, onReady: ((ClipboardItem) -> Void)? = nil) {
+        if isOverAutoDownloadLimit(item) {
+            let work = db.primaryRequiredBlobWork(syncKey: item.syncKey)
+            let isZipTarget = work?.blob.isZip == true || item.fileEntries.count > 1
+            let defaultDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            var chosenURL: URL?
+            panelController.withAutoHideSuspended {
+                if isZipTarget {
+                    let open = NSOpenPanel()
+                    open.title = "选择保存文件夹（不占用剪贴板存储配额）"
+                    open.prompt = "保存到此文件夹"
+                    open.canChooseFiles = false
+                    open.canChooseDirectories = true
+                    open.canCreateDirectories = true
+                    open.allowsMultipleSelection = false
+                    open.directoryURL = defaultDir
+                    if open.runModal() == .OK { chosenURL = open.url }
+                } else {
+                    let save = NSSavePanel()
+                    save.title = "选择保存位置（不占用剪贴板存储配额）"
+                    save.prompt = "下载保存"
+                    save.canCreateDirectories = true
+                    save.directoryURL = defaultDir
+                    let rawName = work?.blob.fileName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let fallbackName = item.fileEntries.first.map { URL(fileURLWithPath: $0.path).lastPathComponent } ?? item.summary
+                    let suggested = (rawName?.isEmpty == false ? rawName! : fallbackName).trimmingCharacters(in: .whitespacesAndNewlines)
+                    save.nameFieldStringValue = suggested.isEmpty ? "PurePaste-\(item.id.prefix(8))" : suggested
+                    if save.runModal() == .OK { chosenURL = save.url }
+                }
+            }
+            guard let destURL = chosenURL else { return }
             Task {
-                try? await sync.downloadRemoteBlob(syncKey: item.syncKey, userInitiated: true)
+                try? await sync.downloadRemoteBlobToExternal(syncKey: item.syncKey, destinationURL: destURL)
                 await reloadItemsAndWait(refreshFilters: false)
                 if let local = items.first(where: { $0.syncKey == item.syncKey }), local.remoteFileState == nil {
-                    pasteItem(local, asPlainText: asPlainText, asFilePath: asFilePath)
+                    onReady?(local)
                 }
             }
             return
         }
+        Task {
+            try? await sync.downloadRemoteBlob(syncKey: item.syncKey, userInitiated: true)
+            await reloadItemsAndWait(refreshFilters: false)
+            if let local = items.first(where: { $0.syncKey == item.syncKey }), local.remoteFileState == nil {
+                onReady?(local)
+            }
+        }
+    }
+
+    /// 卡片底部 LAN / 云端状态图标点击：若动作为下载则走统一超阈值判别入口，否则走原单通道上传/重试。
+    func handleCardSyncClick(item: ClipboardItem, targetChannel: String) {
+        let action: CardSyncAction
+        if targetChannel == "hub" {
+            action = item.cloudPresentation(
+                hubConfigured: settings.cloudEnabled && !settings.hubUrl.isEmpty,
+                hubConnected: sync.hubConnected,
+                syncSensitive: settings.syncSensitive
+            ).action
+        } else {
+            action = item.lanPresentation(
+                onlinePeerCount: sync.onlinePeerIds.count,
+                lanEnabled: settings.lanEnabled,
+                syncSensitive: settings.syncSensitive
+            ).action
+        }
+        if action == .download {
+            requestRemoteFileDownload(item)
+        } else {
+            sync.handleCardSyncAction(item: item, channel: targetChannel, action: action == .none ? .upload : action)
+        }
+    }
+
+    /// 若外置保存的文件已被用户在访达中删掉，且远端仍有源，自动降级为可重新下载并拉起下载。
+    private func healMissingExternalIfNeeded(_ item: ClipboardItem, onReady: @escaping (ClipboardItem) -> Void) -> Bool {
+        guard item.kind == .files,
+              item.remoteFileState == nil,
+              item.syncFacts.localState == "external",
+              item.syncFacts.hasRequiredBlob,
+              item.verifiedFileEntries.allSatisfy({ !$0.exists }) else { return false }
+        let hasSource = item.syncFacts.cloudBlobAvailable || !sync.onlinePeerIds.isEmpty
+        guard hasSource else { return false }
+        db.markExternalFileMissing(syncKey: item.syncKey)
+        reloadItems(refreshFilters: false)
+        requestRemoteFileDownload(item, onReady: onReady)
+        return true
+    }
+
+    func pasteItem(_ item: ClipboardItem, asPlainText: Bool = false, asFilePath: Bool = false) {
+        if item.syncFacts.hasRequiredBlob && (item.remoteFileState == "available" || item.remoteFileState == "failed") {
+            requestRemoteFileDownload(item) { [weak self] local in
+                self?.pasteItem(local, asPlainText: asPlainText, asFilePath: asFilePath)
+            }
+            return
+        }
+        if healMissingExternalIfNeeded(item, onReady: { [weak self] local in
+            self?.pasteItem(local, asPlainText: asPlainText, asFilePath: asFilePath)
+        }) { return }
         let plain = asPlainText || settings.pastePlain
         let pathMode = asFilePath || (item.kind == .files && settings.pasteFilesAsPath)
         clipboard.writeToClipboard(item: item, asPlainText: plain, asFilePath: pathMode)
@@ -888,16 +982,14 @@ final class AppViewModel: ObservableObject {
 
     func copyItem(_ item: ClipboardItem, asPlainText: Bool = false) {
         if item.syncFacts.hasRequiredBlob && (item.remoteFileState == "available" || item.remoteFileState == "failed") {
-            Task {
-                try? await sync.downloadRemoteBlob(syncKey: item.syncKey, userInitiated: true)
-                await reloadItemsAndWait(refreshFilters: false)
-                // 仅当远端下载真正落地（remoteFileState == nil）时继续复制，避免失败时无限递归
-                if let local = items.first(where: { $0.syncKey == item.syncKey }), local.remoteFileState == nil {
-                    copyItem(local, asPlainText: asPlainText)
-                }
+            requestRemoteFileDownload(item) { [weak self] local in
+                self?.copyItem(local, asPlainText: asPlainText)
             }
             return
         }
+        if healMissingExternalIfNeeded(item, onReady: { [weak self] local in
+            self?.copyItem(local, asPlainText: asPlainText)
+        }) { return }
         let plain = asPlainText || settings.copyPlain
         clipboard.writeToClipboard(item: item, asPlainText: plain)
         copiedFeedbackItemId = item.id

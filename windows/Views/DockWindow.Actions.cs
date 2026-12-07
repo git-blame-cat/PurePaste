@@ -28,6 +28,7 @@ public partial class DockWindow
         {
             case "复制":
             case "复制纯文本":
+                if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
                 await WriteClipboardAsync(detail, action == "复制纯文本" || _settings.CopyPlain, false);
                 await _mutations.RecordReuseAsync(detail.Id, _settings.UpdateOnReuse);
                 PlayCopySound();
@@ -36,14 +37,17 @@ public partial class DockWindow
                 break;
 
             case "粘贴":
+                if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
                 await PasteAsync(detail, _settings.PastePlain, detail.Kind == "files" && _settings.PasteFilesAsPath);
                 break;
 
             case "纯文本粘贴":
+                if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
                 await PasteAsync(detail, true, false);
                 break;
 
             case "粘贴路径":
+                if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
                 await PasteAsync(detail, true, true);
                 break;
 
@@ -426,16 +430,55 @@ public partial class DockWindow
             await HandleSyncBadgeActionAsync(model, "hub", model.HubStatus.Action);
     }
 
+    /// <summary>远端文件尚未落地或外置文件被删除时，拉起统一超阈值保存/下载入口（返回 true 表示已拦截处理）。</summary>
+    private async Task<bool> EnsureLocalOrPromptDownloadAsync(ClipboardCardModel model, ClipboardDetailRow detail)
+    {
+        if (detail.RemoteFileState is "available" or "failed")
+        {
+            await TriggerRemoteDownloadWithPromptAsync(model);
+            return true;
+        }
+        if (detail.Kind == "files" && model.Row.LocalState == "external")
+        {
+            var paths = JsonSerializer.Deserialize<string[]>(detail.Content) ?? [];
+            if (paths.Length > 0 && paths.All(p => !File.Exists(p) && !Directory.Exists(p)))
+            {
+                await AppHost.MarkExternalFileMissingAsync(model.Row.SyncKey);
+                await ReloadAsync();
+                await TriggerRemoteDownloadWithPromptAsync(model);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private async Task TriggerRemoteDownloadWithPromptAsync(ClipboardCardModel model)
+    {
+        UninstallOutsideClickHook();
+        try
+        {
+            var started = await AppHost.RequestRemoteFileWithPromptAsync(
+                this, model.Row.SyncKey, model.Row.Kind, model.Row.SizeBytes, model.Row.Summary);
+            if (started) await ReloadAsync();
+        }
+        finally
+        {
+            if (IsVisible) InstallOutsideClickHook();
+        }
+    }
+
     private async Task HandleSyncBadgeActionAsync(ClipboardCardModel model, string channel, CardSyncAction action)
     {
         if (action == CardSyncAction.None) return;
         try
         {
             if (action == CardSyncAction.Download)
-                await AppHost.RequestRemoteFileAsync(model.Row.SyncKey);
+                await TriggerRemoteDownloadWithPromptAsync(model);
             else
+            {
                 await AppHost.RequestManualSyncAsync(model.Row.SyncKey, channel);
-            await ReloadAsync();
+                await ReloadAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -447,11 +490,7 @@ public partial class DockWindow
     {
         if (sender is not Button { DataContext: ClipboardCardModel model }) return;
         if (model.IsLiveDownloading) AppHost.ShowTransferCenter();
-        else
-        {
-            await AppHost.RequestRemoteFileAsync(model.Row.SyncKey);
-            await ReloadAsync();
-        }
+        else await TriggerRemoteDownloadWithPromptAsync(model);
     }
 
     private async void CancelTransfer_Click(object sender, RoutedEventArgs e)

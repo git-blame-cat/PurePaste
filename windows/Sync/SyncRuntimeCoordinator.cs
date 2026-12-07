@@ -185,6 +185,18 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
         _onDataChanged?.Invoke();
     }
 
+    public bool IsOverAutoDownloadLimit(long? sizeBytes)
+    {
+        var limit = AutoDownloadLimitBytes();
+        return limit <= 0 || (sizeBytes ?? 0) > limit;
+    }
+
+    public async Task<SyncItemBlobRecord?> GetPrimaryBlobAsync(string syncKey, CancellationToken ct = default) =>
+        (await _store.BlobsForItemAsync(syncKey, ct)).FirstOrDefault(b => !b.Optional);
+
+    public Task MarkExternalFileMissingAsync(string syncKey, CancellationToken ct = default) =>
+        _store.MarkExternalFileMissingAsync(syncKey, ct);
+
     public async Task RequestRemoteFileAsync(string syncKey, CancellationToken ct = default)
     {
         // 仅置 needs_blob_pull=1 并保持远端态为 available，下载中状态完全由 Stage 2 内存传输层提供
@@ -202,10 +214,33 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
             }
             catch
             {
-                await _store.UpdateRemoteFileStateAsync(syncKey, "failed", null, CancellationToken.None);
+                await _store.UpdateRemoteFileStateAsync(syncKey, "failed", null, ct: CancellationToken.None);
                 _onDataChanged?.Invoke();
             }
         });
+    }
+
+    /// <summary>超阈值大文件直写用户选定的外部位置（不占应用内部配额，记为 local_state='external'）。</summary>
+    public Task RequestRemoteFileToExternalAsync(string syncKey, string destinationPath, CancellationToken ct = default)
+    {
+        _onDataChanged?.Invoke();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await DownloadItemBlobsAsync(syncKey, forceManual: true, CancellationToken.None, externalDestination: destinationPath);
+            }
+            catch (OperationCanceledException)
+            {
+                _onDataChanged?.Invoke();
+            }
+            catch
+            {
+                await _store.UpdateRemoteFileStateAsync(syncKey, "failed", null, ct: CancellationToken.None);
+                _onDataChanged?.Invoke();
+            }
+        });
+        return Task.CompletedTask;
     }
 
     public async Task CancelTransferAsync(string syncKey, CancellationToken ct = default)

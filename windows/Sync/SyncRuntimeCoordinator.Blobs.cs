@@ -8,7 +8,7 @@ namespace PurePaste.Sync;
 /// <summary>Protocol Suite v3 统一 LAN 优先 + Hub 回退分块下载、404 原子自愈与 ZIP 解包视图就绪回调。</summary>
 public sealed partial class SyncRuntimeCoordinator
 {
-    private async Task DownloadItemBlobsAsync(string syncKey, bool forceManual, CancellationToken ct)
+    private async Task DownloadItemBlobsAsync(string syncKey, bool forceManual, CancellationToken ct, string? externalDestination = null)
     {
         // 并发下载合并（coalescing）：避免自动拉取与手动点击或双通道循环重复下载同一 syncKey
         while (true)
@@ -34,7 +34,7 @@ public sealed partial class SyncRuntimeCoordinator
             if (!_inFlightDownloads.TryAdd(syncKey, (tcs.Task, forceManual))) continue;
             try
             {
-                await DownloadItemBlobsCoreAsync(syncKey, forceManual, ct);
+                await DownloadItemBlobsCoreAsync(syncKey, forceManual, ct, externalDestination);
                 tcs.TrySetResult();
                 return;
             }
@@ -50,7 +50,7 @@ public sealed partial class SyncRuntimeCoordinator
         }
     }
 
-    private async Task DownloadItemBlobsCoreAsync(string syncKey, bool forceManual, CancellationToken ct)
+    private async Task DownloadItemBlobsCoreAsync(string syncKey, bool forceManual, CancellationToken ct, string? externalDestination = null)
     {
         var state = await _database.GetSyncStateAsync(ct);
         var keys = await _store.CurrentKeysAsync(ct);
@@ -61,11 +61,12 @@ public sealed partial class SyncRuntimeCoordinator
         var autoLimitBytes = AutoDownloadLimitBytes();
         var downloadedPrimary = false;
         var missingRequired = false;
+        string[]? externalPaths = null;
 
         var peers = await _store.GetPeerRoutesAsync(ct);
         foreach (var blob in blobs)
         {
-            if (blob.LocalAvailable && !string.IsNullOrWhiteSpace(blob.LocalPath) && File.Exists(blob.LocalPath))
+            if (externalDestination is null && blob.LocalAvailable && !string.IsNullOrWhiteSpace(blob.LocalPath) && File.Exists(blob.LocalPath))
                 continue;
             if (!forceManual && blob.Role != "image"
                 && (autoLimitBytes <= 0 || blob.PlaintextBytes > autoLimitBytes))
@@ -74,10 +75,11 @@ public sealed partial class SyncRuntimeCoordinator
                 continue;
             }
 
-            var (ok, downloadedFromPeer) = await TryDownloadBlobFromSourcesAsync(blob, state, keys, peers, forceManual, ct);
+            var (ok, downloadedFromPeer, result) = await TryDownloadBlobFromSourcesAsync(blob, state, keys, peers, forceManual, ct, externalDestination);
             if (ok)
             {
                 downloadedPrimary = true;
+                if (result?.ExternalPaths is not null) externalPaths = result.ExternalPaths;
                 if (downloadedFromPeer is not null)
                 {
                     var tid = "peer:" + downloadedFromPeer;
@@ -104,8 +106,17 @@ public sealed partial class SyncRuntimeCoordinator
 
         if (downloadedPrimary)
         {
-            await OnItemBlobsReadyAsync(syncKey, autoWriteEligible: !forceManual);
-            _quota.ScheduleCleanup(forceMeasure: true);
+            if (externalPaths is not null)
+            {
+                var readyContent = JsonSerializer.Serialize(externalPaths);
+                await _store.UpdateRemoteFileStateAsync(syncKey, null, readyContent, localState: "external");
+                _onDataChanged?.Invoke();
+            }
+            else
+            {
+                await OnItemBlobsReadyAsync(syncKey, autoWriteEligible: !forceManual);
+                _quota.ScheduleCleanup(forceMeasure: true);
+            }
         }
         else if (forceManual && missingRequired)
         {
@@ -113,8 +124,8 @@ public sealed partial class SyncRuntimeCoordinator
         }
     }
 
-    private async Task<(bool Ok, string? DownloadedFromPeer)> TryDownloadBlobFromSourcesAsync(
-        SyncItemBlobRecord blob, SyncState state, DerivedKeys keys, IReadOnlyList<PeerRoute> peers, bool forceManual, CancellationToken ct)
+    private async Task<(bool Ok, string? DownloadedFromPeer, BlobDownloadResult? Result)> TryDownloadBlobFromSourcesAsync(
+        SyncItemBlobRecord blob, SyncState state, DerivedKeys keys, IReadOnlyList<PeerRoute> peers, bool forceManual, CancellationToken ct, string? externalDestination = null)
     {
         var completeTargets = await _store.CompleteTargetIdsAsync(blob.SyncKey, ct);
         // 1. 优先从 PeerDirectory 已验证在线且持有完整 Blob 的 LAN 对端 4 路并发满速拉取
@@ -126,10 +137,10 @@ public sealed partial class SyncRuntimeCoordinator
             try
             {
                 var client = GetOrCreatePeerClient(peer with { Host = live.Host, Port = live.Port });
-                await _blobs.DownloadBlobAsync(blob, state.SpaceId, state.KeyEpoch, keys, "lan",
+                var res = await _blobs.DownloadBlobAsync(blob, state.SpaceId, state.KeyEpoch, keys, "lan",
                     (idx, onDelta, token) => FetchLanBlobChunkAsync(client, blob.BlobId, idx, state.SpaceId, state.KeyEpoch, keys.LanAuthKey, onDelta, token),
-                    ct);
-                return (true, peer.DeviceId);
+                    ct, externalDestination);
+                return (true, peer.DeviceId, res);
             }
             catch (OperationCanceledException) when (!blob.Optional) { throw; }
             catch (KeyNotFoundException) when (!blob.Optional)
@@ -140,15 +151,15 @@ public sealed partial class SyncRuntimeCoordinator
             catch { }
         }
 
-        // 2. 回退到 Go Hub 2 路并发拉取（遇 404 原子自愈，无其他在线完整来源时立即停止循环重试）
+        // 2. 回退到 Go Hub 4 路并发拉取（遇 404 原子自愈，无其他在线完整来源时立即停止循环重试）
         if (!_hubEpochStale && _hub is { } hub && (blob.CloudAvailable || forceManual))
         {
             try
             {
-                await _blobs.DownloadBlobAsync(blob, state.SpaceId, state.KeyEpoch, keys, "hub",
+                var res = await _blobs.DownloadBlobAsync(blob, state.SpaceId, state.KeyEpoch, keys, "hub",
                     (idx, onDelta, token) => hub.GetBlobChunkAsync(blob.BlobId, idx, onDelta, token),
-                    ct);
-                return (true, null);
+                    ct, externalDestination);
+                return (true, null, res);
             }
             catch (KeyNotFoundException)
             {
@@ -157,7 +168,7 @@ public sealed partial class SyncRuntimeCoordinator
             }
             catch when (blob.Optional) { }
         }
-        return (false, null);
+        return (false, null, null);
     }
 
     private async Task ProcessOptionalIconDownloadsAsync(CancellationToken ct)
@@ -176,7 +187,7 @@ public sealed partial class SyncRuntimeCoordinator
             if (tries >= 2) continue;
             _optionalIconAttempts[icon.BlobId] = tries + 1;
 
-            var (ok, _) = await TryDownloadBlobFromSourcesAsync(icon, state, keys, peers, forceManual: false, ct);
+            var (ok, _, _) = await TryDownloadBlobFromSourcesAsync(icon, state, keys, peers, forceManual: false, ct);
             if (ok)
             {
                 _optionalIconAttempts.TryRemove(icon.BlobId, out _);

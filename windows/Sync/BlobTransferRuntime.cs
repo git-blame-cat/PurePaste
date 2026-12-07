@@ -10,6 +10,7 @@ namespace PurePaste.Sync;
 
 public sealed record BlobChunkManifest(int Index, int Length, string Sha256);
 public sealed record DownloadedBlobChunk(byte[] Bytes, int DeclaredLength, string DeclaredSha256);
+public sealed record BlobDownloadResult(string PublishedPath, string[]? ExternalPaths = null);
 
 /// <summary>
 /// Protocol Suite v3 零拷贝 4 MiB 分块传输引擎：
@@ -624,9 +625,11 @@ public sealed class BlobTransferRuntime
         }
     }
 
-    public async Task<string> DownloadBlobAsync(
+    public async Task<BlobDownloadResult> DownloadBlobAsync(
         SyncItemBlobRecord blob, string spaceId, long keyEpoch, DerivedKeys keys, string sourceKind,
-        Func<int, Action<int>, CancellationToken, Task<DownloadedBlobChunk>> fetchChunk, CancellationToken ct)
+        Func<int, Action<int>, CancellationToken, Task<DownloadedBlobChunk>> fetchChunk,
+        CancellationToken ct,
+        string? externalDestination = null)
     {
         var transferId = $"download:{blob.BlobId}";
         var linked = LinkTransferCts(blob.SyncKey, ct);
@@ -634,9 +637,13 @@ public sealed class BlobTransferRuntime
         var tracker = new TransferProgressTracker(this, transferId, blob, "download", sourceKind, 0, emitUpdates: !blob.Optional);
         tracker.PublishStart();
 
-        var stagingDir = Path.Combine(_dataRoot, "downloads");
+        // 外置下载在目标同卷暂存，零占用应用内部 downloads/received 目录与配额
+        var isExternal = !string.IsNullOrWhiteSpace(externalDestination) && blob.Role == "file";
+        var stagingDir = isExternal
+            ? (blob.IsZip ? externalDestination! : Path.GetDirectoryName(externalDestination!)!)
+            : Path.Combine(_dataRoot, "downloads");
         Directory.CreateDirectory(stagingDir);
-        var tempFile = Path.Combine(stagingDir, $".{blob.BlobId}-{Guid.NewGuid():N}.part");
+        var tempFile = Path.Combine(stagingDir, $".purepaste-dl-{blob.BlobId[..Math.Min(12, blob.BlobId.Length)]}-{Guid.NewGuid():N}.part");
 
         try
         {
@@ -685,10 +692,47 @@ public sealed class BlobTransferRuntime
             if (actualSha != blob.PlaintextSha256.ToLowerInvariant()) throw new InvalidDataException("blob_sha256_mismatch");
             if (SyncCrypto.BlobId(keys.BlobIdKey, actualSha) != blob.BlobId) throw new InvalidDataException("blob_id_mismatch");
 
+            if (isExternal)
+            {
+                if (blob.IsZip)
+                {
+                    var stageDir = Path.Combine(externalDestination!, $".purepaste-extract-{Guid.NewGuid():N}");
+                    Directory.CreateDirectory(stageDir);
+                    var movedPaths = new List<string>();
+                    try
+                    {
+                        ExtractSafeZip(tempFile, stageDir);
+                        foreach (var entry in Directory.GetFileSystemEntries(stageDir).OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase))
+                        {
+                            var name = Path.GetFileName(entry);
+                            var target = UniqueDestinationPath(externalDestination!, name);
+                            if (Directory.Exists(entry)) Directory.Move(entry, target);
+                            else File.Move(entry, target);
+                            movedPaths.Add(target);
+                        }
+                    }
+                    finally
+                    {
+                        try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, true); } catch { }
+                        try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+                    }
+                    await _store.SetBlobExternalReadyAsync(blob.SyncKey, blob.BlobId, externalDestination!, localAvailable: false, token);
+                    tracker.PublishCompleted();
+                    return new BlobDownloadResult(externalDestination!, movedPaths.Count > 0 ? movedPaths.ToArray() : [externalDestination!]);
+                }
+                else
+                {
+                    File.Move(tempFile, externalDestination!, true);
+                    await _store.SetBlobExternalReadyAsync(blob.SyncKey, blob.BlobId, externalDestination!, localAvailable: true, token);
+                    tracker.PublishCompleted();
+                    return new BlobDownloadResult(externalDestination!, [externalDestination!]);
+                }
+            }
+
             var published = PublishVerifiedBlob(blob, tempFile, actualSha);
             await MarkBlobLocalAvailableAsync(blob, published, token);
             tracker.PublishCompleted();
-            return published;
+            return new BlobDownloadResult(published);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -725,6 +769,20 @@ public sealed class BlobTransferRuntime
         var published = PublishVerifiedBlob(blob, tempFile, actualSha);
         await MarkBlobLocalAvailableAsync(blob, published, ct);
         return published;
+    }
+
+    private static string UniqueDestinationPath(string dir, string name)
+    {
+        var candidate = Path.Combine(dir, name);
+        if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
+        var stem = Path.GetFileNameWithoutExtension(name);
+        var ext = Path.GetExtension(name);
+        for (var i = 1; i <= 999; i++)
+        {
+            var next = Path.Combine(dir, $"{stem} ({i}){ext}");
+            if (!File.Exists(next) && !Directory.Exists(next)) return next;
+        }
+        return Path.Combine(dir, $"{stem}-{Guid.NewGuid():N[..6]}{ext}");
     }
 
     /// <summary>返回多文件 ZIP 归档对应的同级解包目录（sync_item_blobs.local_path 恒指向 archive.zip 常规文件）。</summary>

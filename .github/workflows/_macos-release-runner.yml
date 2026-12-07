@@ -67,7 +67,6 @@ jobs:
           name: purepaste-macos-${{ steps.manifest.outputs.version }}-arm64-${{ inputs.runner }}
           path: |
             artifacts/macos/PurePaste-*-arm64.dmg
-            artifacts/macos/PurePaste-*-arm64.dmg.sha256
             artifacts/macos/macos-update.json
           if-no-files-found: error
 
@@ -99,7 +98,6 @@ jobs:
             --platform macos \
             --version "$PUREPASTE_VERSION" \
             --asset "$dmg_path" \
-            --checksum "${dmg_path}.sha256" \
             --manifest artifacts/macos/macos-update.json; then
             sibling_ids="$(
               gh run list \

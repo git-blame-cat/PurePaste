@@ -263,7 +263,7 @@ struct ClipboardItem: Identifiable, Sendable, Hashable {
     }
 
     var isRemoteBlobUnready: Bool {
-        syncFacts.hasRequiredBlob && !syncFacts.localAvailable
+        syncFacts.hasRequiredBlob && !syncFacts.localAvailable && syncFacts.localState != "external"
     }
 
     func lanPresentation(onlinePeerCount: Int, lanEnabled: Bool, syncSensitive: Bool = false) -> CardStatusOutput {

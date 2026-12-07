@@ -503,6 +503,48 @@ final class SyncEngine: ObservableObject {
         await runBlobPump()
     }
 
+    /// 超阈值大文件直写用户选定的外部位置（不落盘 files/received/，不占应用内部配额，记为 local_state='external'）。
+    func downloadRemoteBlobToExternal(syncKey: String, destinationURL: URL) async throws {
+        guard let work = db.primaryRequiredBlobWork(syncKey: syncKey) else {
+            throw ProtocolV3Error.invalidRecord("blob_missing")
+        }
+        let onlineIds = peerDirectory.onlinePeerIds
+        let activePeersById = Dictionary(uniqueKeysWithValues: db.listSyncPeers(includeRevoked: false).map { ($0.deviceId, $0) })
+        let lanSource = pickBestLANSource(syncKey: syncKey, activePeersById: activePeersById)
+        let hubSource = (work.blob.cloudAvailable && !hubEpochStale) ? hub : nil
+        guard lanSource != nil || hubSource != nil else {
+            throw HubClientError.disconnected
+        }
+        do {
+            let (usedPeerId, _) = try await blobService.downloadBlob(
+                blob: work.blob, keys: keys,
+                lanPeer: lanSource, hub: hubSource,
+                onlinePeerIds: onlineIds,
+                externalDestination: destinationURL
+            )
+            if let usedPeerId, let itemKey = work.itemKey {
+                await sendLANCompleteAck(peerId: usedPeerId, itemKey: itemKey)
+            }
+            onSyncStatusChanged?()
+        } catch is CancellationError {
+            onSyncStatusChanged?()
+            throw CancellationError()
+        } catch {
+            if lanSource != nil, let hubSource {
+                _ = try await blobService.downloadBlob(
+                    blob: work.blob, keys: keys,
+                    lanPeer: nil, hub: hubSource,
+                    onlinePeerIds: onlineIds,
+                    externalDestination: destinationURL
+                )
+                onSyncStatusChanged?()
+                return
+            }
+            onSyncStatusChanged?()
+            throw error
+        }
+    }
+
     func syncSingleItemNow(item: ClipboardItem, targetChannel: String) {
         let s = settingsProvider()
         let action: CardSyncAction

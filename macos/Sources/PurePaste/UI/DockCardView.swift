@@ -229,7 +229,7 @@ struct ClipboardCardView: View, Equatable {
                         HStack(spacing: 2) {
                             Button {
                                 if lanPres.action != .none {
-                                    vm.sync.syncSingleItemNow(item: item, targetChannel: "lan")
+                                    vm.handleCardSyncClick(item: item, targetChannel: "lan")
                                 }
                             } label: {
                                 LucideIcon(.wifi, size: 14, strokeWidth: 1.95)
@@ -247,7 +247,7 @@ struct ClipboardCardView: View, Equatable {
 
                             Button {
                                 if cloudPres.action != .none {
-                                    vm.sync.syncSingleItemNow(item: item, targetChannel: "hub")
+                                    vm.handleCardSyncClick(item: item, targetChannel: "hub")
                                 }
                             } label: {
                                 LucideIcon(.cloud, size: 14, strokeWidth: 1.95)
@@ -499,10 +499,7 @@ struct ClipboardCardView: View, Equatable {
             VStack(alignment: .leading, spacing: 6) {
                 if item.isRemoteBlobUnready && activeTransferDisplay == nil {
                     Button {
-                        vm.sync.syncSingleItemNow(
-                            item: item,
-                            targetChannel: item.syncFacts.cloudBlobAvailable ? "hub" : "lan"
-                        )
+                        vm.requestRemoteFileDownload(item)
                     } label: {
                         HStack(spacing: 6) {
                             if item.remoteFileState == "failed" {

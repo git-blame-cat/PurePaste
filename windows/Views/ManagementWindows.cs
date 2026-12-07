@@ -186,7 +186,7 @@ public static class ManagementWindows
             try
             {
                 if (item.Row.Direction == "download")
-                    await app.RequestRemoteFileAsync(item.Row.SyncKey);
+                    await app.RequestRemoteFileWithPromptAsync(window, item.Row.SyncKey, "files", item.Row.PlaintextBytes);
                 else
                     await app.RequestManualSyncAsync(item.Row.SyncKey, item.Row.SourceKind == "hub" ? "hub" : "lan");
                 Load();
