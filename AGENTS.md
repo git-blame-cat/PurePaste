@@ -7,8 +7,8 @@ PurePaste 是一款面向 **macOS + Windows + Android** 的三端纯原生、本
 ## 核心技术原则
 
 - **三端纯原生，零 WebView 常驻 / 零 Rust / 零 Node**：
-  - `macos/`：Swift 6 + SwiftUI + AppKit（最低 **macOS 26+**，Apple Silicon，全原生 Liquid Glass 零回退分支；`NSPanel`、GRDB SQLite FTS5、CryptoKit、本机硬件 `IOPlatformUUID` 绑定 AES-256-GCM 密文库 `vault.enc`；LAN 使用 `SecKey` + `swift-certificates` + `NIOSSL` + HTTP/1.1 Keep-Alive；`package_macos.sh` 统一走 `swift build`，使用固定自签证书 `"Mac Development: PurePaste Self-Signed"` 并经 `verify_macos_bundle.sh` 校验禁止 `adhoc`/`cdhash` 退化）
-  - `windows/`：C# + WPF（**Windows 10+ / Windows 11**，.NET 10 LTS 单文件 x64；`Microsoft.Data.Sqlite` FTS5、`AesGcm`、DPAPI、Win32 P/Invoke；LAN 使用 .NET 10 `CertificateRequest` + `Microsoft.AspNetCore.App` 内置 Kestrel HTTPS HTTP/1.1 Keep-Alive）
+  - `macos/`：Swift 6 + SwiftUI + AppKit（最低 **macOS 26+**，Apple Silicon，全原生 Liquid Glass 零回退分支；`NSPanel`、GRDB SQLite FTS5、CryptoKit、本机硬件 `IOPlatformUUID` 绑定 AES-256-GCM 密文库 `vault.enc`；LAN 使用纯原生 `CryptoKit` DER 自签证书 + `SecIdentityCreate` 纯内存身份 + `Network.framework` TLS 1.2/1.3 mTLS + HTTP/1.1 Keep-Alive，零 BoringSSL / 零 SwiftNIO；`package_macos.sh` 统一走 `swift build`，使用固定自签证书 `"Mac Development: PurePaste Self-Signed"` 并经 `verify_macos_bundle.sh` 校验禁止 `adhoc`/`cdhash` 退化）
+  - `windows/`：C# + WPF（**Windows 10+ / Windows 11**，.NET 10 LTS 单文件 x64；`Microsoft.Data.Sqlite` FTS5、`AesGcm`、DPAPI、Win32 P/Invoke；LAN 使用 .NET 10 `CertificateRequest` + 原生 `TcpListener`/`SslStream` HTTP/1.1 Keep-Alive mTLS 服务端，零 ASP.NET Core 依赖）
   - `android/`：Kotlin + Jetpack Compose（最低 **Android 15+ / `minSdk = 35`**, `targetSdk = 36`, `arm64-v8a`；Room + Google 官方预编译 `androidx.sqlite:sqlite-bundled` 驱动提供 SQLite FTS5 `trigram`、OkHttp、新版 `NsdManager`、`javax.crypto`、Android Keystore；LAN 使用 Keystore P-256 + OkHttp SPKI Pinning + `SSLServerSocket` 轻量 HTTP/1.1 Keep-Alive 服务端；**主页与悬浮窗共用同一套 Compose 卡片组件，零自研 C/NDK/JNI 代码**）
   - `server/`：Go 1.27+ 单静态二进制（`CGO_ENABLED=0`、`modernc.org/sqlite` + 分块密文磁盘存储、Docker 镜像 ~15–20 MB，零账号注册、`hub_token` 鉴权，默认自动生成 10 年期 P-256 自签 TLS 证书并支持反代 `PUREPASTE_ALLOW_INSECURE_HTTP` 模式）
 - **应用标识与数据隔离**：统一使用 `com.purepaste.app`（与旧 EcoPaste 彻底隔离、支持并存）；数据目录为 `PurePaste`（macOS / Windows）与 Docker 卷 `purepaste-sync-data`。

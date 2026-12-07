@@ -5,8 +5,6 @@ import Foundation
 import ImageIO
 import IOKit
 import Security
-import SwiftASN1
-import X509
 import libzstd
 
 public struct DerivedKeys: Sendable {
@@ -929,43 +927,26 @@ public enum SyncCrypto {
             try saveSecret(account: keyAccount, data: privateKey.derRepresentation)
         }
 
-        let expectedPublicKey = Certificate.PublicKey(privateKey.publicKey)
+        let expectedSPKI = privateKey.publicKey.derRepresentation
         if let savedCertDER = loadSecret(account: certAccount),
-           let parsedCert = try? Certificate(derEncoded: Array(savedCertDER)),
-           parsedCert.publicKey == expectedPublicKey,
-           let spki = try? certificateSPKISHA256(parsedCert) {
+           let savedSPKI = try? extractSPKI(fromCertificateDER: savedCertDER),
+           savedSPKI == expectedSPKI {
             return DeviceIdentity(
                 privateKeyDER: privateKey.derRepresentation,
                 certificateDER: savedCertDER,
-                spkiSHA256: spki
+                spkiSHA256: Data(SHA256.hash(data: savedSPKI))
             )
         }
 
-        let certificateKey = Certificate.PrivateKey(privateKey)
-        let subject = try DistinguishedName {
-            CommonName("PurePaste Device \(normalizedId)")
-            OrganizationName("PurePaste")
-        }
         let now = Date()
-        let certificate = try Certificate(
-            version: .v3,
-            serialNumber: .init(),
-            publicKey: certificateKey.publicKey,
-            notValidBefore: now.addingTimeInterval(-300),
-            notValidAfter: now.addingTimeInterval(10 * 365 * 24 * 60 * 60),
-            issuer: subject,
-            subject: subject,
-            signatureAlgorithm: .ecdsaWithSHA256,
-            extensions: Certificate.Extensions {
-                Critical(BasicConstraints.notCertificateAuthority)
-                Critical(KeyUsage(digitalSignature: true, keyAgreement: true))
-            },
-            issuerPrivateKey: certificateKey
+        let certDER = try buildSelfSignedP256CertificateDER(
+            privateKey: privateKey,
+            commonName: "PurePaste Device \(normalizedId)",
+            organization: "PurePaste",
+            notBefore: now.addingTimeInterval(-300),
+            notAfter: now.addingTimeInterval(10 * 365 * 24 * 60 * 60)
         )
-        var serializer = DER.Serializer()
-        try serializer.serialize(certificate)
-        let certDER = Data(serializer.serializedBytes)
-        let spki = try certificateSPKISHA256(certificate)
+        let spki = Data(SHA256.hash(data: expectedSPKI))
         try saveSecret(account: certAccount, data: certDER)
         return DeviceIdentity(
             privateKeyDER: privateKey.derRepresentation,
@@ -974,19 +955,193 @@ public enum SyncCrypto {
         )
     }
 
-    public static func certificateSPKISHA256(_ certificate: Certificate) throws -> Data {
-        var serializer = DER.Serializer()
-        try serializer.serialize(certificate.publicKey)
-        return Data(SHA256.hash(data: Data(serializer.serializedBytes)))
+    /// 将内存中的 DeviceIdentity 直接转为 SecIdentity（使用 macOS 26 公开 API SecIdentityCreate，零 Keychain 读写、零升级弹窗）。
+    public static func makeSecIdentity(from identity: DeviceIdentity) throws -> SecIdentity {
+        let p256Key = try P256.Signing.PrivateKey(derRepresentation: identity.privateKeyDER)
+        let keyAttrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass: kSecAttrKeyClassPrivate,
+            kSecAttrKeySizeInBits: 256
+        ]
+        var keyErr: Unmanaged<CFError>?
+        guard let secKey = SecKeyCreateWithData(p256Key.x963Representation as CFData, keyAttrs as CFDictionary, &keyErr) else {
+            throw ProtocolV3Error.invalidRecord("sec_key_create_failed: \(keyErr?.takeRetainedValue().localizedDescription ?? "unknown")")
+        }
+        guard let secCert = SecCertificateCreateWithData(nil, identity.certificateDER as CFData) else {
+            throw ProtocolV3Error.invalidRecord("sec_cert_create_failed")
+        }
+        guard let secIdentity = SecIdentityCreate(nil, secCert, secKey) else {
+            throw ProtocolV3Error.invalidRecord("sec_identity_create_failed")
+        }
+        return secIdentity
     }
 
     public static func certificateSPKISHA256(derBytes: [UInt8]) throws -> Data {
-        let certificate = try Certificate(derEncoded: derBytes)
-        return try certificateSPKISHA256(certificate)
+        let spki = try extractSPKI(fromCertificateDER: Data(derBytes))
+        return Data(SHA256.hash(data: spki))
     }
 
     public static func certificateSPKIPin(derBytes: [UInt8]) throws -> String {
         base64UrlEncode(try certificateSPKISHA256(derBytes: derBytes))
+    }
+
+    // MARK: - 纯 Swift ASN.1 DER X.509 v3 自签证书签发与 SPKI 提取（零第三方 BoringSSL/X509 依赖）
+
+    /// 从任意 X.509 DER 证书中提取原始 SubjectPublicKeyInfo TLV 字节（兼容所有端与算法）。
+    public static func extractSPKI(fromCertificateDER der: Data) throws -> Data {
+        let bytes = [UInt8](der)
+        let cert = try derReadTLV(bytes, at: 0, expectedTag: 0x30)
+        let tbs = try derReadTLV(bytes, at: cert.valueStart, expectedTag: 0x30)
+        var cursor = tbs.valueStart
+        let tbsEnd = tbs.nextOffset
+
+        // 可选 [0] EXPLICIT version
+        if cursor < tbsEnd && bytes[cursor] == 0xA0 {
+            cursor = try derReadTLV(bytes, at: cursor, expectedTag: 0xA0).nextOffset
+        }
+        // serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE), validity (SEQUENCE), subject (SEQUENCE)
+        let expectedTags: [UInt8] = [0x02, 0x30, 0x30, 0x30, 0x30]
+        for tag in expectedTags {
+            cursor = try derReadTLV(bytes, at: cursor, expectedTag: tag).nextOffset
+        }
+        let spki = try derReadTLV(bytes, at: cursor, expectedTag: 0x30)
+        guard spki.nextOffset <= tbsEnd else {
+            throw ProtocolV3Error.invalidRecord("x509_spki_bounds")
+        }
+        return Data(bytes[cursor..<spki.nextOffset])
+    }
+
+    private struct DERTLV {
+        let valueStart: Int
+        let nextOffset: Int
+    }
+
+    private static func derReadTLV(_ bytes: [UInt8], at offset: Int, expectedTag: UInt8) throws -> DERTLV {
+        guard offset + 2 <= bytes.count, bytes[offset] == expectedTag else {
+            throw ProtocolV3Error.invalidRecord("der_tag_mismatch")
+        }
+        let lenByte = bytes[offset + 1]
+        let length: Int
+        let valueStart: Int
+        if lenByte & 0x80 == 0 {
+            length = Int(lenByte)
+            valueStart = offset + 2
+        } else {
+            let count = Int(lenByte & 0x7F)
+            guard count >= 1, count <= 4, offset + 2 + count <= bytes.count else {
+                throw ProtocolV3Error.invalidRecord("der_length_invalid")
+            }
+            var acc = 0
+            for i in 0..<count {
+                acc = (acc << 8) | Int(bytes[offset + 2 + i])
+            }
+            length = acc
+            valueStart = offset + 2 + count
+        }
+        let nextOffset = valueStart + length
+        guard nextOffset <= bytes.count else {
+            throw ProtocolV3Error.invalidRecord("der_truncated")
+        }
+        return DERTLV(valueStart: valueStart, nextOffset: nextOffset)
+    }
+
+    private static func derWrap(tag: UInt8, content: [UInt8]) -> [UInt8] {
+        var out: [UInt8] = [tag]
+        let len = content.count
+        if len < 128 {
+            out.append(UInt8(len))
+        } else if len <= 0xFF {
+            out.append(0x81)
+            out.append(UInt8(len))
+        } else if len <= 0xFFFF {
+            out.append(0x82)
+            out.append(UInt8((len >> 8) & 0xFF))
+            out.append(UInt8(len & 0xFF))
+        } else {
+            out.append(0x83)
+            out.append(UInt8((len >> 16) & 0xFF))
+            out.append(UInt8((len >> 8) & 0xFF))
+            out.append(UInt8(len & 0xFF))
+        }
+        out.append(contentsOf: content)
+        return out
+    }
+
+    private static func derTime(_ date: Date) -> [UInt8] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        let y = comps.year ?? 2026
+        let mo = comps.month ?? 1
+        let d = comps.day ?? 1
+        let h = comps.hour ?? 0
+        let mi = comps.minute ?? 0
+        let s = comps.second ?? 0
+        if y >= 1950 && y <= 2049 {
+            let str = String(format: "%02d%02d%02d%02d%02d%02dZ", y % 100, mo, d, h, mi, s)
+            return derWrap(tag: 0x17, content: Array(str.utf8))
+        } else {
+            let str = String(format: "%04d%02d%02d%02d%02d%02dZ", y, mo, d, h, mi, s)
+            return derWrap(tag: 0x18, content: Array(str.utf8))
+        }
+    }
+
+    private static func buildSelfSignedP256CertificateDER(
+        privateKey: P256.Signing.PrivateKey,
+        commonName: String,
+        organization: String,
+        notBefore: Date,
+        notAfter: Date
+    ) throws -> Data {
+        // OID ecdsa-with-SHA256 (1.2.840.10045.4.3.2), RFC 5758 禁止附加 NULL 参数
+        let sigAlgOID: [UInt8] = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]
+        let sigAlg = derWrap(tag: 0x30, content: sigAlgOID)
+
+        // version: [0] EXPLICIT INTEGER 2 (v3)
+        let version = derWrap(tag: 0xA0, content: [0x02, 0x01, 0x02])
+
+        // serialNumber: 16 字节正整数
+        var serialBytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, serialBytes.count, &serialBytes)
+        serialBytes[0] = (serialBytes[0] & 0x7F) | 0x01
+        let serial = derWrap(tag: 0x02, content: serialBytes)
+
+        // DistinguishedName: CN + O
+        let cnAttr = derWrap(tag: 0x30, content: [0x06, 0x03, 0x55, 0x04, 0x03] + derWrap(tag: 0x0C, content: Array(commonName.utf8)))
+        let orgAttr = derWrap(tag: 0x30, content: [0x06, 0x03, 0x55, 0x04, 0x0A] + derWrap(tag: 0x0C, content: Array(organization.utf8)))
+        let name = derWrap(tag: 0x30, content: derWrap(tag: 0x31, content: cnAttr) + derWrap(tag: 0x31, content: orgAttr))
+
+        // Validity
+        let validity = derWrap(tag: 0x30, content: derTime(notBefore) + derTime(notAfter))
+
+        // SubjectPublicKeyInfo（CryptoKit 原生输出完整 RFC 5280 SPKI DER）
+        let spki = [UInt8](privateKey.publicKey.derRepresentation)
+
+        // Extensions: BasicConstraints(critical, CA=false) + KeyUsage(critical, digitalSignature|keyAgreement) + ExtKeyUsage(serverAuth, clientAuth)
+        let extBasicConstraints = derWrap(tag: 0x30, content:
+            [0x06, 0x03, 0x55, 0x1D, 0x13]
+            + [0x01, 0x01, 0xFF]
+            + derWrap(tag: 0x04, content: [0x30, 0x00])
+        )
+        let extKeyUsage = derWrap(tag: 0x30, content:
+            [0x06, 0x03, 0x55, 0x1D, 0x0F]
+            + [0x01, 0x01, 0xFF]
+            + derWrap(tag: 0x04, content: [0x03, 0x02, 0x03, 0x88])
+        )
+        let ekuSeq = derWrap(tag: 0x30, content:
+            [0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01] // serverAuth
+            + [0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02] // clientAuth
+        )
+        let extExtKeyUsage = derWrap(tag: 0x30, content:
+            [0x06, 0x03, 0x55, 0x1D, 0x25]
+            + derWrap(tag: 0x04, content: ekuSeq)
+        )
+        let extensions = derWrap(tag: 0xA3, content: derWrap(tag: 0x30, content: extBasicConstraints + extKeyUsage + extExtKeyUsage))
+
+        let tbs = derWrap(tag: 0x30, content: version + serial + sigAlg + name + validity + name + spki + extensions)
+        let signatureDER = try privateKey.signature(for: Data(tbs)).derRepresentation
+        let sigBitString = derWrap(tag: 0x03, content: [0x00] + [UInt8](signatureDER))
+        return Data(derWrap(tag: 0x30, content: tbs + sigAlg + sigBitString))
     }
 
     // MARK: - 通用编码与哈希辅助

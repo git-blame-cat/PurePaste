@@ -5,7 +5,12 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 MACOS_DIR="${ROOT_DIR}/macos"
 OUT_DIR="${ROOT_DIR}/artifacts/macos"
 APP_DIR="${OUT_DIR}/PurePaste.app"
-VERSION="${PUREPASTE_VERSION:-3.0.15}"
+VERSION="${PUREPASTE_VERSION:-3.0.16}"
+BUILD_CONFIG="${PUREPASTE_BUILD_CONFIG:-release}"
+FAST_LOCAL="${PUREPASTE_FAST:-0}"
+if [[ "${FAST_LOCAL}" == "1" && -z "${PUREPASTE_BUILD_CONFIG:-}" ]]; then
+  BUILD_CONFIG="debug"
+fi
 ZIP_PATH="${OUT_DIR}/PurePaste-${VERSION}-arm64.zip"
 DMG_PATH="${OUT_DIR}/PurePaste-${VERSION}-arm64.dmg"
 SIGNING_IDENTITY="${PUREPASTE_SIGNING_IDENTITY:-Mac Development: PurePaste Self-Signed}"
@@ -13,11 +18,14 @@ SIGNING_IDENTITY="${PUREPASTE_SIGNING_IDENTITY:-Mac Development: PurePaste Self-
 rm -rf "${APP_DIR}" "${OUT_DIR}"/PurePaste-*-arm64.zip "${OUT_DIR}"/PurePaste-*-arm64.dmg "${OUT_DIR}"/PurePaste-*-arm64.*.sha256
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
-# 同步权威 spec/schema.sql 到 macOS 资源目录（单一真相源）
-cp "${ROOT_DIR}/spec/schema.sql" "${MACOS_DIR}/Sources/PurePaste/Storage/schema.sql"
+# 同步权威 spec/schema.sql 到 macOS 资源目录（内容未变不刷时间戳，避免触发增量构建失效）
+SCHEMA_DST="${MACOS_DIR}/Sources/PurePaste/Storage/schema.sql"
+if ! cmp -s "${ROOT_DIR}/spec/schema.sql" "${SCHEMA_DST}" 2>/dev/null; then
+  cp "${ROOT_DIR}/spec/schema.sql" "${SCHEMA_DST}"
+fi
 
-swift build --package-path "${MACOS_DIR}" -c release --arch arm64
-SWIFT_BIN_DIR="$(swift build --package-path "${MACOS_DIR}" -c release --arch arm64 --show-bin-path)"
+swift build --package-path "${MACOS_DIR}" -c "${BUILD_CONFIG}" --arch arm64
+SWIFT_BIN_DIR="$(swift build --package-path "${MACOS_DIR}" -c "${BUILD_CONFIG}" --arch arm64 --show-bin-path)"
 cp "${SWIFT_BIN_DIR}/PurePaste" "${APP_DIR}/Contents/MacOS/PurePaste"
 
 shopt -s nullglob
@@ -91,6 +99,14 @@ if ! security find-identity -p codesigning | grep -Fq "${SIGNING_IDENTITY}"; the
 fi
 
 codesign --force --deep --sign "${SIGNING_IDENTITY}" "${APP_DIR}"
+
+if [[ "${FAST_LOCAL}" == "1" ]]; then
+  codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+  echo "Fast packaged macOS App (${BUILD_CONFIG}): ${APP_DIR}"
+  ls -lh "${APP_DIR}/Contents/MacOS/PurePaste"
+  exit 0
+fi
+
 ditto -c -k --keepParent "${APP_DIR}" "${ZIP_PATH}"
 
 STAGING="${OUT_DIR}/dmg-staging"

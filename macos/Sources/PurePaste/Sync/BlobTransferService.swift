@@ -2,7 +2,6 @@ import CryptoKit
 import Darwin
 import Foundation
 import Network
-import NIOHTTP1
 
 public struct ActiveTransferSnapshot: Sendable, Hashable {
     public let syncKey: String

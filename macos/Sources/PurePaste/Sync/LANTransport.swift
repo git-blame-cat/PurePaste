@@ -1,23 +1,105 @@
 import dnssd
 import Foundation
 import Network
-import NIOCore
-import NIOHTTP1
-import NIOPosix
-import NIOSSL
-import NIOTLS
+import Security
 
-/// 进程级共享 POSIX kqueue 事件循环组，供 LAN 服务端与客户端复用，避免热重启频繁建毁线程池。
-private let sharedLANEventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 4)
+// MARK: - 轻量纯原生 HTTP/1.1 模型（零 SwiftNIO 依赖）
 
-public struct LANHTTPRequest: @unchecked Sendable {
+public enum HTTPMethod: String, Sendable, Equatable {
+    case GET
+    case POST
+    case HEAD
+    case PUT
+    case DELETE
+}
+
+public struct HTTPResponseStatus: Sendable, Equatable {
+    public let code: UInt
+    public let reasonPhrase: String
+
+    public init(code: UInt, reasonPhrase: String) {
+        self.code = code
+        self.reasonPhrase = reasonPhrase
+    }
+
+    public static func == (lhs: HTTPResponseStatus, rhs: HTTPResponseStatus) -> Bool {
+        lhs.code == rhs.code
+    }
+
+    public static let ok = HTTPResponseStatus(code: 200, reasonPhrase: "OK")
+    public static let accepted = HTTPResponseStatus(code: 202, reasonPhrase: "Accepted")
+    public static let badRequest = HTTPResponseStatus(code: 400, reasonPhrase: "Bad Request")
+    public static let unauthorized = HTTPResponseStatus(code: 401, reasonPhrase: "Unauthorized")
+    public static let forbidden = HTTPResponseStatus(code: 403, reasonPhrase: "Forbidden")
+    public static let notFound = HTTPResponseStatus(code: 404, reasonPhrase: "Not Found")
+    public static let conflict = HTTPResponseStatus(code: 409, reasonPhrase: "Conflict")
+    public static let payloadTooLarge = HTTPResponseStatus(code: 413, reasonPhrase: "Payload Too Large")
+    public static let upgradeRequired = HTTPResponseStatus(code: 426, reasonPhrase: "Upgrade Required")
+    public static let internalServerError = HTTPResponseStatus(code: 500, reasonPhrase: "Internal Server Error")
+    public static let serviceUnavailable = HTTPResponseStatus(code: 503, reasonPhrase: "Service Unavailable")
+
+    public static func custom(code: UInt, reasonPhrase: String = "") -> HTTPResponseStatus {
+        HTTPResponseStatus(code: code, reasonPhrase: reasonPhrase)
+    }
+}
+
+public struct HTTPHeaders: Sendable {
+    public private(set) var entries: [(name: String, value: String)]
+
+    public init(_ entries: [(String, String)] = []) {
+        self.entries = entries.map { (name: $0.0, value: $0.1) }
+    }
+
+    public mutating func add(name: String, value: String) {
+        entries.append((name: name, value: value))
+    }
+
+    public mutating func replaceOrAdd(name: String, value: String) {
+        let lower = name.lowercased()
+        entries.removeAll { $0.name.lowercased() == lower }
+        entries.append((name: name, value: value))
+    }
+
+    public func first(name: String) -> String? {
+        let lower = name.lowercased()
+        return entries.first(where: { $0.name.lowercased() == lower })?.value
+    }
+
+    public func values(for name: String) -> [String] {
+        let lower = name.lowercased()
+        return entries.filter { $0.name.lowercased() == lower }.map(\.value)
+    }
+}
+
+public struct HTTPRequestHead: Sendable {
+    public let method: HTTPMethod
+    public let uri: String
+    public let headers: HTTPHeaders
+    public let isKeepAlive: Bool
+
+    public init(method: HTTPMethod, uri: String, headers: HTTPHeaders, httpVersion: String = "HTTP/1.1") {
+        self.method = method
+        self.uri = uri
+        self.headers = headers
+        let connValues = headers.values(for: "Connection").flatMap { $0.split(separator: ",") }.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        if connValues.contains("close") {
+            self.isKeepAlive = false
+        } else if httpVersion.hasSuffix("1.0") {
+            self.isKeepAlive = connValues.contains("keep-alive")
+        } else {
+            self.isKeepAlive = true
+        }
+    }
+}
+
+public struct LANHTTPRequest: Sendable {
     public let head: HTTPRequestHead
     public let body: Data
     public let remoteEndpoint: NWEndpoint?
     public let tlsPeerPin: String?
 }
 
-public struct LANHTTPResponse: @unchecked Sendable {
+public struct LANHTTPResponse: Sendable {
     public let status: HTTPResponseStatus
     public var headers: HTTPHeaders
     public let body: Data
@@ -74,34 +156,7 @@ public struct LANHTTPResponse: @unchecked Sendable {
     }
 }
 
-private enum NIOSSLIdentityFactory {
-    static func makeServerContext(identity: DeviceIdentity) throws -> NIOSSLContext {
-        let cert = try NIOSSLCertificate(bytes: Array(identity.certificateDER), format: .der)
-        let key = try NIOSSLPrivateKey(bytes: Array(identity.privateKeyDER), format: .der)
-        var config = TLSConfiguration.makeServerConfiguration(
-            certificateChain: [.certificate(cert)],
-            privateKey: .privateKey(key)
-        )
-        config.minimumTLSVersion = .tlsv12
-        config.maximumTLSVersion = .tlsv13
-        config.certificateVerification = .optionalVerification
-        return try NIOSSLContext(configuration: config)
-    }
-
-    static func makeClientContext(identity: DeviceIdentity?) throws -> NIOSSLContext {
-        var config = TLSConfiguration.makeClientConfiguration()
-        if let identity {
-            let cert = try NIOSSLCertificate(bytes: Array(identity.certificateDER), format: .der)
-            let key = try NIOSSLPrivateKey(bytes: Array(identity.privateKeyDER), format: .der)
-            config.certificateChain = [.certificate(cert)]
-            config.privateKey = .privateKey(key)
-        }
-        config.minimumTLSVersion = .tlsv12
-        config.maximumTLSVersion = .tlsv13
-        config.certificateVerification = .noHostnameVerification
-        return try NIOSSLContext(configuration: config)
-    }
-}
+// MARK: - 原生 Network.framework TLS 1.2/1.3 mTLS 参数构造（纯内存 SecIdentityCreate，零 Keychain 弹窗）
 
 private final class PeerPinBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -110,169 +165,375 @@ private final class PeerPinBox: @unchecked Sendable {
     func set(_ pin: String) { lock.withLock { stored = pin } }
 }
 
-/// 纯 HTTP/1.1 Keep-Alive mTLS LAN 服务端（无 LAN WebSocket）。
-private final class LANServerHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
-    typealias InboundIn = HTTPServerRequestPart
-    typealias OutboundOut = HTTPServerResponsePart
+private enum NativeTLSFactory {
+    private static let verifyQueue = DispatchQueue(label: "com.purepaste.lan.tls-verify", attributes: .concurrent)
 
-    private let maxBodyBytes = 12 * 1024 * 1024
-    private let pinBox: PeerPinBox
-    private let peerCertificateProvider: () -> NIOSSLCertificate?
-    private let handler: @Sendable (LANHTTPRequest) async -> LANHTTPResponse
-    private let onAuthenticatedPeer: @Sendable (String) -> Void
-    private var currentHead: HTTPRequestHead?
-    private var currentBody = Data()
-    private var bodyOverflow = false
+    static func makeServerParameters(identity: DeviceIdentity) throws -> NWParameters {
+        let secIdentity = try SyncCrypto.makeSecIdentity(from: identity)
+        guard let protocolIdentity = sec_identity_create(secIdentity) else {
+            throw ProtocolV3Error.invalidRecord("sec_protocol_identity_create_failed")
+        }
+        let tlsOptions = NWProtocolTLS.Options()
+        let secOpts = tlsOptions.securityProtocolOptions
+        sec_protocol_options_set_local_identity(secOpts, protocolIdentity)
+        sec_protocol_options_set_min_tls_protocol_version(secOpts, .TLSv12)
+        sec_protocol_options_set_max_tls_protocol_version(secOpts, .TLSv13)
+        sec_protocol_options_set_tls_tickets_enabled(secOpts, false)
+        // 强制 mTLS 请求客户端证书（macOS/Windows/Android 三端所有 LAN 端点均携带叶证书），放行自签叶证书后由每条连接独立读取 SPKI 做精确校验
+        sec_protocol_options_set_peer_authentication_required(secOpts, true)
+        sec_protocol_options_set_verify_block(secOpts, { _, _, completion in
+            completion(true)
+        }, verifyQueue)
 
-    init(
-        pinBox: PeerPinBox,
-        peerCertificateProvider: @escaping () -> NIOSSLCertificate?,
-        handler: @escaping @Sendable (LANHTTPRequest) async -> LANHTTPResponse,
-        onAuthenticatedPeer: @escaping @Sendable (String) -> Void
-    ) {
-        self.pinBox = pinBox
-        self.peerCertificateProvider = peerCertificateProvider
-        self.handler = handler
-        self.onAuthenticatedPeer = onAuthenticatedPeer
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 30
+        tcpOptions.keepaliveInterval = 10
+        tcpOptions.keepaliveCount = 3
+
+        let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+        params.allowLocalEndpointReuse = true
+        return params
     }
 
-    private static func resolveRemoteEndpoint(from addr: SocketAddress?) -> NWEndpoint? {
-        guard let addr, var ip = addr.ipAddress, let p = addr.port, let nwPort = NWEndpoint.Port(rawValue: UInt16(p)) else {
+    static func makeClientParameters(
+        identity: DeviceIdentity,
+        pinnedSPKI: String?,
+        pinBox: PeerPinBox
+    ) throws -> NWParameters {
+        let secIdentity = try SyncCrypto.makeSecIdentity(from: identity)
+        guard let protocolIdentity = sec_identity_create(secIdentity) else {
+            throw ProtocolV3Error.invalidRecord("sec_protocol_identity_create_failed")
+        }
+        let tlsOptions = NWProtocolTLS.Options()
+        let secOpts = tlsOptions.securityProtocolOptions
+        sec_protocol_options_set_local_identity(secOpts, protocolIdentity)
+        sec_protocol_options_set_min_tls_protocol_version(secOpts, .TLSv12)
+        sec_protocol_options_set_max_tls_protocol_version(secOpts, .TLSv13)
+        sec_protocol_options_set_tls_tickets_enabled(secOpts, false)
+        sec_protocol_options_set_verify_block(secOpts, { _, secTrust, completion in
+            let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
+            guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+                  let leaf = chain.first else {
+                completion(false)
+                return
+            }
+            let der = SecCertificateCopyData(leaf) as Data
+            guard let pin = try? SyncCrypto.certificateSPKIPin(derBytes: [UInt8](der)) else {
+                completion(false)
+                return
+            }
+            if let expected = pinnedSPKI, !SyncCrypto.secureCompare(Data(pin.utf8), Data(expected.utf8)) {
+                completion(false)
+                return
+            }
+            pinBox.set(pin)
+            completion(true)
+        }, verifyQueue)
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.connectionTimeout = 8
+        return NWParameters(tls: tlsOptions, tcp: tcpOptions)
+    }
+
+    static func extractPeerSPKIPin(from connection: NWConnection) -> String? {
+        guard let meta = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else {
             return nil
         }
-        if ip.hasPrefix("::ffff:") {
-            ip = String(ip.dropFirst("::ffff:".count))
+        var leafPin: String?
+        sec_protocol_metadata_access_peer_certificate_chain(meta.securityProtocolMetadata) { secCert in
+            guard leafPin == nil else { return }
+            let cert = sec_certificate_copy_ref(secCert).takeRetainedValue()
+            let der = SecCertificateCopyData(cert) as Data
+            leafPin = try? SyncCrypto.certificateSPKIPin(derBytes: [UInt8](der))
         }
-        return NWEndpoint.hostPort(host: .init(ip), port: nwPort)
-    }
-
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        let part = unwrapInboundIn(data)
-        switch part {
-        case .head(let head):
-            currentHead = head
-            currentBody = Data()
-            bodyOverflow = false
-        case .body(var buffer):
-            guard !bodyOverflow else { return }
-            if currentBody.count + buffer.readableBytes > maxBodyBytes {
-                bodyOverflow = true
-                return
-            }
-            if let bytes = buffer.readBytes(length: buffer.readableBytes) {
-                currentBody.append(contentsOf: bytes)
-            }
-        case .end:
-            guard let head = currentHead else { return }
-            let body = currentBody
-            let overflow = bodyOverflow
-            currentHead = nil
-            currentBody = Data()
-            bodyOverflow = false
-
-            let keepAlive = head.isKeepAlive
-            if overflow {
-                writeResponse(
-                    .json(status: .payloadTooLarge, body: ProtocolV3.protocolError(code: "payload_too_large", message: "请求体过大")),
-                    keepAlive: false,
-                    context: context
-                )
-                return
-            }
-
-            // TLS 1.3 会话恢复（Session Ticket）不会重跑 customVerificationCallback，兜底在 eventLoop 上从 SSLConnection 读取对端证书
-            if pinBox.value == nil,
-               let leaf = peerCertificateProvider(),
-               let der = try? leaf.toDERBytes(),
-               let pin = try? SyncCrypto.certificateSPKIPin(derBytes: der) {
-                pinBox.set(pin)
-            }
-            let req = LANHTTPRequest(
-                head: head, body: body,
-                remoteEndpoint: Self.resolveRemoteEndpoint(from: context.channel.remoteAddress),
-                tlsPeerPin: pinBox.value
-            )
-            let channel = context.channel
-            let eventLoop = context.eventLoop
-            let fn = handler
-            let authCb = onAuthenticatedPeer
-            Task {
-                let response = await fn(req)
-                if let peerId = response.authenticatedPeerId {
-                    authCb(peerId)
-                }
-                eventLoop.execute {
-                    self.writeResponseOnChannel(response, keepAlive: keepAlive, channel: channel)
-                }
-            }
-        }
-    }
-
-    private func writeResponse(_ response: LANHTTPResponse, keepAlive: Bool, context: ChannelHandlerContext) {
-        writeResponseOnChannel(response, keepAlive: keepAlive, channel: context.channel)
-    }
-
-    private func writeResponseOnChannel(_ response: LANHTTPResponse, keepAlive: Bool, channel: any Channel) {
-        var headers = response.headers
-        headers.replaceOrAdd(name: "Content-Length", value: "\(response.body.count)")
-        headers.replaceOrAdd(name: "X-PurePaste-Protocol", value: "\(ProtocolV3.protocolVersion)")
-        headers.replaceOrAdd(name: "Connection", value: keepAlive ? "keep-alive" : "close")
-
-        let head = HTTPResponseHead(version: .http1_1, status: response.status, headers: headers)
-        channel.write(HTTPServerResponsePart.head(head), promise: nil)
-        if !response.body.isEmpty {
-            // 按 64 KiB 分片喂入 NIOSSL/POSIX TCP；若挂载了进度回调则每片真实写出成功后实时推进进度（断链取消绝不误记账）
-            let total = response.body.count
-            let sliceSize = 65_536
-            let onWritten = response.onBytesWritten
-            if total <= sliceSize {
-                var buf = channel.allocator.buffer(capacity: total)
-                buf.writeBytes(response.body)
-                if let onWritten {
-                    let slicePromise = channel.eventLoop.makePromise(of: Void.self)
-                    slicePromise.futureResult.whenSuccess { onWritten(total) }
-                    channel.writeAndFlush(HTTPServerResponsePart.body(.byteBuffer(buf)), promise: slicePromise)
-                } else {
-                    channel.write(HTTPServerResponsePart.body(.byteBuffer(buf)), promise: nil)
-                }
-            } else {
-                var offset = 0
-                while offset < total {
-                    let end = min(total, offset + sliceSize)
-                    let len = end - offset
-                    var buf = channel.allocator.buffer(capacity: len)
-                    buf.writeBytes(response.body[offset..<end])
-                    if let onWritten {
-                        let slicePromise = channel.eventLoop.makePromise(of: Void.self)
-                        slicePromise.futureResult.whenSuccess { onWritten(len) }
-                        channel.writeAndFlush(HTTPServerResponsePart.body(.byteBuffer(buf)), promise: slicePromise)
-                    } else {
-                        channel.write(HTTPServerResponsePart.body(.byteBuffer(buf)), promise: nil)
-                    }
-                    offset = end
-                }
-            }
-        }
-        let promise = channel.eventLoop.makePromise(of: Void.self)
-        promise.futureResult.whenComplete { result in
-            if case .success = result {
-                response.afterSend?()
-            }
-            if !keepAlive {
-                channel.close(promise: nil)
-            }
-        }
-        channel.writeAndFlush(HTTPServerResponsePart.end(nil), promise: promise)
-    }
-
-    func errorCaught(context: ChannelHandlerContext, error: Error) {
-        context.close(promise: nil)
+        return leafPin
     }
 }
 
+// MARK: - 有背压缓冲异步 NWConnection 字节流 + HTTP/1.1 Keep-Alive 编解码
+
+private enum HTTPStreamError: Error {
+    case closed
+    case malformedHeader
+    case payloadTooLarge
+    case cancelled
+}
+
+private final class NWByteStream: @unchecked Sendable {
+    let connection: NWConnection
+    private var buffer = Data()
+    private var eof = false
+    private let stateLock = NSLock()
+    private var cancelled = false
+
+    init(connection: NWConnection) {
+        self.connection = connection
+    }
+
+    var isOpen: Bool {
+        stateLock.withLock { !cancelled && !eof } && connection.state == .ready
+    }
+
+    func close() {
+        let shouldCancel = stateLock.withLock { () -> Bool in
+            if cancelled { return false }
+            cancelled = true
+            return true
+        }
+        if shouldCancel {
+            connection.cancel()
+        }
+    }
+
+    private func receiveChunk() async throws -> Data {
+        if stateLock.withLock({ cancelled }) {
+            throw CancellationError()
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
+                if let error {
+                    cont.resume(throwing: error)
+                    return
+                }
+                if let data, !data.isEmpty {
+                    cont.resume(returning: data)
+                    return
+                }
+                if isComplete {
+                    self.eof = true
+                    cont.resume(throwing: HTTPStreamError.closed)
+                } else {
+                    cont.resume(returning: Data())
+                }
+            }
+        }
+    }
+
+    private func readUntil(_ delimiter: Data, maxBytes: Int) async throws -> Data {
+        while true {
+            if let range = buffer.range(of: delimiter) {
+                let result = Data(buffer[buffer.startIndex..<range.lowerBound])
+                buffer.removeSubrange(buffer.startIndex..<range.upperBound)
+                return result
+            }
+            if buffer.count > maxBytes {
+                throw HTTPStreamError.payloadTooLarge
+            }
+            let chunk = try await receiveChunk()
+            if !chunk.isEmpty {
+                buffer.append(chunk)
+            }
+        }
+    }
+
+    private func readExact(_ count: Int) async throws -> Data {
+        guard count > 0 else { return Data() }
+        var out = Data()
+        out.reserveCapacity(count)
+        if !buffer.isEmpty {
+            let take = min(count, buffer.count)
+            out.append(buffer.prefix(take))
+            buffer.removeFirst(take)
+        }
+        while out.count < count {
+            let chunk = try await receiveChunk()
+            guard !chunk.isEmpty else { continue }
+            let remaining = count - out.count
+            if chunk.count <= remaining {
+                out.append(chunk)
+            } else {
+                out.append(chunk.prefix(remaining))
+                buffer.append(chunk.suffix(chunk.count - remaining))
+            }
+        }
+        return out
+    }
+
+    private func readChunkedBody(maxBytes: Int) async throws -> Data {
+        let crlf = Data("\r\n".utf8)
+        var body = Data()
+        while true {
+            let sizeLineData = try await readUntil(crlf, maxBytes: 4096)
+            guard let sizeLine = String(data: sizeLineData, encoding: .utf8) else {
+                throw HTTPStreamError.malformedHeader
+            }
+            let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else {
+                throw HTTPStreamError.malformedHeader
+            }
+            if chunkSize == 0 {
+                // 消费尾随空行（以及可选 trailer 头）
+                while true {
+                    let trailer = try await readUntil(crlf, maxBytes: 4096)
+                    if trailer.isEmpty { break }
+                }
+                return body
+            }
+            if body.count + chunkSize > maxBytes {
+                throw HTTPStreamError.payloadTooLarge
+            }
+            let piece = try await readExact(chunkSize)
+            body.append(piece)
+            let sep = try await readExact(2)
+            guard sep == crlf else { throw HTTPStreamError.malformedHeader }
+        }
+    }
+
+    func readHTTPRequest(maxBodyBytes: Int) async throws -> (head: HTTPRequestHead, body: Data, overflow: Bool) {
+        let headerBytes = try await readUntil(Data("\r\n\r\n".utf8), maxBytes: 65_536)
+        guard let headerText = String(data: headerBytes, encoding: .utf8) else {
+            throw HTTPStreamError.malformedHeader
+        }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first, !requestLine.isEmpty else {
+            throw HTTPStreamError.malformedHeader
+        }
+        let parts = requestLine.split(separator: " ", maxSplits: 2)
+        guard parts.count >= 2, let method = HTTPMethod(rawValue: String(parts[0]).uppercased()) else {
+            throw HTTPStreamError.malformedHeader
+        }
+        let uri = String(parts[1])
+        let version = parts.count >= 3 ? String(parts[2]) : "HTTP/1.1"
+        var headers = HTTPHeaders()
+        for line in lines.dropFirst() where !line.isEmpty {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces)
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers.add(name: name, value: value)
+        }
+        let head = HTTPRequestHead(method: method, uri: uri, headers: headers, httpVersion: version)
+
+        let transferEncoding = headers.first(name: "Transfer-Encoding")?.lowercased() ?? ""
+        if transferEncoding.contains("chunked") {
+            do {
+                let body = try await readChunkedBody(maxBytes: maxBodyBytes)
+                return (head, body, false)
+            } catch HTTPStreamError.payloadTooLarge {
+                return (head, Data(), true)
+            }
+        }
+        let contentLength = headers.first(name: "Content-Length").flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 0
+        if contentLength > maxBodyBytes {
+            return (head, Data(), true)
+        }
+        let body = contentLength > 0 ? try await readExact(contentLength) : Data()
+        return (head, body, false)
+    }
+
+    func readHTTPResponse(forMethod method: HTTPMethod, maxBodyBytes: Int = 16 * 1024 * 1024) async throws -> (status: HTTPResponseStatus, headers: HTTPHeaders, body: Data) {
+        let headerBytes = try await readUntil(Data("\r\n\r\n".utf8), maxBytes: 65_536)
+        guard let headerText = String(data: headerBytes, encoding: .utf8) else {
+            throw HTTPStreamError.malformedHeader
+        }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first else {
+            throw HTTPStreamError.malformedHeader
+        }
+        let parts = statusLine.split(separator: " ", maxSplits: 2)
+        guard parts.count >= 2, let code = UInt(parts[1]) else {
+            throw HTTPStreamError.malformedHeader
+        }
+        let reason = parts.count >= 3 ? String(parts[2]) : ""
+        var headers = HTTPHeaders()
+        for line in lines.dropFirst() where !line.isEmpty {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces)
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers.add(name: name, value: value)
+        }
+        let status = HTTPResponseStatus(code: code, reasonPhrase: reason)
+
+        // HEAD 请求或 204/304 响应不读取响应体
+        if method == .HEAD || code == 204 || code == 304 || (code >= 100 && code < 200) {
+            return (status, headers, Data())
+        }
+        let transferEncoding = headers.first(name: "Transfer-Encoding")?.lowercased() ?? ""
+        if transferEncoding.contains("chunked") {
+            let body = try await readChunkedBody(maxBytes: maxBodyBytes)
+            return (status, headers, body)
+        }
+        if let lenStr = headers.first(name: "Content-Length"),
+           let contentLength = Int(lenStr.trimmingCharacters(in: .whitespaces)),
+           contentLength >= 0 {
+            if contentLength > maxBodyBytes { throw HTTPStreamError.payloadTooLarge }
+            let body = contentLength > 0 ? try await readExact(contentLength) : Data()
+            return (status, headers, body)
+        }
+        // 无 Content-Length 且非 chunked：读到对端关闭
+        var body = buffer
+        buffer.removeAll(keepingCapacity: false)
+        while true {
+            do {
+                let chunk = try await receiveChunk()
+                if !chunk.isEmpty {
+                    if body.count + chunk.count > maxBodyBytes { throw HTTPStreamError.payloadTooLarge }
+                    body.append(chunk)
+                }
+            } catch HTTPStreamError.closed {
+                break
+            }
+        }
+        return (status, headers, body)
+    }
+
+    func sendData(_ data: Data) async throws {
+        guard !data.isEmpty else { return }
+        if stateLock.withLock({ cancelled }) {
+            throw CancellationError()
+        }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error {
+                    cont.resume(throwing: error)
+                } else {
+                    cont.resume()
+                }
+            })
+        }
+    }
+
+    /// 逐片 64 KiB 背压写出，避免大块传输缓冲膨胀，并在每片真正写出到内核后回调 onBytesWritten。
+    func sendBodyWithBackpressure(_ body: Data, onBytesWritten: (@Sendable (Int) -> Void)?) async throws {
+        guard !body.isEmpty else { return }
+        let sliceSize = 65_536
+        if body.count <= sliceSize {
+            try await sendData(body)
+            onBytesWritten?(body.count)
+            return
+        }
+        var offset = 0
+        let total = body.count
+        while offset < total {
+            let end = min(total, offset + sliceSize)
+            let slice = body.subdata(in: offset..<end)
+            try await sendData(slice)
+            onBytesWritten?(end - offset)
+            offset = end
+        }
+    }
+}
+
+private func normalizeRemoteEndpoint(_ endpoint: NWEndpoint?) -> NWEndpoint? {
+    guard case .hostPort(let host, let port) = endpoint else { return nil }
+    var raw = "\(host)"
+    if let pct = raw.firstIndex(of: "%") {
+        raw = String(raw[..<pct])
+    }
+    if raw.hasPrefix("::ffff:") {
+        raw = String(raw.dropFirst("::ffff:".count))
+    }
+    return .hostPort(host: NWEndpoint.Host(raw), port: port)
+}
+
+// MARK: - 纯原生 Network.framework mTLS HTTP/1.1 Keep-Alive 服务端
+
 public final class LANHTTPServer: @unchecked Sendable {
-    // 统一使用进程级 NIOPosix 多线程 kqueue 内核 POSIX TCP 栈，彻底消除 NIOTS 用户态大缓冲膨胀与降速
-    private let group = sharedLANEventLoopGroup
+    private static let serverQueue = DispatchQueue(label: "com.purepaste.lan.server", qos: .userInitiated)
+    private static let maxBodyBytes = 12 * 1024 * 1024
+
     private let deviceId: String
     private let deviceName: String
     private let spaceId: String
@@ -281,10 +542,11 @@ public final class LANHTTPServer: @unchecked Sendable {
     private let ready: @Sendable (UInt16) -> Void
     private let inbound: @Sendable (String) -> Void
     private let cancelOutboundDial: @Sendable (String) -> Void
-    private var serverChannel: (any Channel)?
+    private var listener: NWListener?
     private var dnsServiceRef: DNSServiceRef?
     private let lock = NSLock()
     private var startedPort: UInt16 = 0
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
 
     public init(
         deviceId: String,
@@ -307,60 +569,168 @@ public final class LANHTTPServer: @unchecked Sendable {
     }
 
     public func start(preferredPort: UInt16) throws {
-        let sslContext = try NIOSSLIdentityFactory.makeServerContext(identity: identity)
-        let reqHandler = handler
-        let inboundCb = inbound
-        let cancelDial = cancelOutboundDial
+        let params = try NativeTLSFactory.makeServerParameters(identity: identity)
 
-        func tryBind(port: Int) throws -> any Channel {
-            let bootstrap = ServerBootstrap(group: group)
-                .serverChannelOption(ChannelOptions.backlog, value: 128)
-                .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-                .childChannelOption(ChannelOptions.socketOption(.tcp_nodelay), value: 1)
-                .childChannelOption(ChannelOptions.socketOption(.so_sndbuf), value: 1_048_576)
-                .childChannelOption(ChannelOptions.socketOption(.so_rcvbuf), value: 1_048_576)
-                .childChannelOption(ChannelOptions.maxMessagesPerRead, value: 32)
-                .childChannelInitializer { channel in
-                    let pinBox = PeerPinBox()
-                    let sslHandler = NIOSSLServerHandler(context: sslContext) { certificates, promise in
-                        if let leaf = certificates.first,
-                           let der = try? leaf.toDERBytes(),
-                           let pin = try? SyncCrypto.certificateSPKIPin(derBytes: der) {
-                            pinBox.set(pin)
-                        }
-                        promise.succeed(.certificateVerified)
+        func bindListener(port: NWEndpoint.Port?) throws -> (NWListener, UInt16) {
+            let newListener = if let port {
+                try NWListener(using: params, on: port)
+            } else {
+                try NWListener(using: params)
+            }
+            let sem = DispatchSemaphore(value: 0)
+            let stateBox = ListenerBindBox()
+            newListener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if let bound = newListener.port?.rawValue, bound > 0 {
+                        stateBox.complete(.success(bound), semaphore: sem)
+                    } else {
+                        stateBox.complete(.failure(URLError(.cannotConnectToHost)), semaphore: sem)
                     }
-                    return channel.pipeline.addHandlers([
-                        sslHandler,
-                        ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
-                        HTTPResponseEncoder(),
-                        LANServerHTTPHandler(
-                            pinBox: pinBox,
-                            peerCertificateProvider: { sslHandler.peerCertificate },
-                            handler: reqHandler,
-                            onAuthenticatedPeer: { peerId in
-                                cancelDial(peerId)
-                                inboundCb(peerId)
-                            }
-                        )
-                    ])
+                case .failed(let err):
+                    stateBox.complete(.failure(err), semaphore: sem)
+                case .cancelled:
+                    stateBox.complete(.failure(CancellationError()), semaphore: sem)
+                default:
+                    break
                 }
-            return try bootstrap.bind(host: "0.0.0.0", port: port).wait()
+            }
+            newListener.newConnectionHandler = { [weak self] conn in
+                self?.accept(connection: conn)
+            }
+            newListener.start(queue: Self.serverQueue)
+            if sem.wait(timeout: .now() + 3.0) == .timedOut {
+                newListener.cancel()
+                throw URLError(.timedOut)
+            }
+            let boundPort = try stateBox.result.get()
+            return (newListener, boundPort)
         }
 
-        let boundChannel: any Channel
-        if let ch = try? tryBind(port: Int(preferredPort)) {
-            boundChannel = ch
+        let (boundListener, actualPort): (NWListener, UInt16)
+        if preferredPort > 0, let nwPort = NWEndpoint.Port(rawValue: preferredPort),
+           let result = try? bindListener(port: nwPort) {
+            (boundListener, actualPort) = result
         } else {
-            boundChannel = try tryBind(port: 0)
+            (boundListener, actualPort) = try bindListener(port: nil)
         }
-        let actualPort = UInt16(boundChannel.localAddress?.port ?? Int(preferredPort))
+
         lock.withLock {
-            serverChannel = boundChannel
+            listener = boundListener
             startedPort = actualPort
         }
         startBonjour(port: actualPort)
         ready(actualPort)
+    }
+
+    private func accept(connection: NWConnection) {
+        let connId = ObjectIdentifier(connection)
+        lock.withLock { activeConnections[connId] = connection }
+
+        let reqHandler = handler
+        let inboundCb = inbound
+        let cancelDial = cancelOutboundDial
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            defer {
+                connection.cancel()
+                self?.lock.withLock { _ = self?.activeConnections.removeValue(forKey: connId) }
+            }
+            guard (try? await Self.waitForReady(connection: connection, timeoutSeconds: 8)) != nil else {
+                return
+            }
+            let stream = NWByteStream(connection: connection)
+            let remoteEP = normalizeRemoteEndpoint(connection.endpoint) ?? normalizeRemoteEndpoint(connection.currentPath?.remoteEndpoint)
+            let tlsPeerPin = NativeTLSFactory.extractPeerSPKIPin(from: connection)
+
+            while true {
+                let parsed: (head: HTTPRequestHead, body: Data, overflow: Bool)
+                do {
+                    parsed = try await stream.readHTTPRequest(maxBodyBytes: Self.maxBodyBytes)
+                } catch {
+                    break
+                }
+
+                let keepAlive = parsed.head.isKeepAlive && !parsed.overflow
+                let response: LANHTTPResponse
+                if parsed.overflow {
+                    response = .json(status: .payloadTooLarge, body: ProtocolV3.protocolError(code: "payload_too_large", message: "请求体过大"))
+                } else {
+                    let req = LANHTTPRequest(
+                        head: parsed.head,
+                        body: parsed.body,
+                        remoteEndpoint: remoteEP,
+                        tlsPeerPin: tlsPeerPin ?? NativeTLSFactory.extractPeerSPKIPin(from: connection)
+                    )
+                    response = await reqHandler(req)
+                    if let peerId = response.authenticatedPeerId {
+                        cancelDial(peerId)
+                        inboundCb(peerId)
+                    }
+                }
+
+                var headers = response.headers
+                if parsed.head.method != .HEAD || headers.first(name: "Content-Length") == nil {
+                    headers.replaceOrAdd(name: "Content-Length", value: "\(response.body.count)")
+                }
+                headers.replaceOrAdd(name: "X-PurePaste-Protocol", value: "\(ProtocolV3.protocolVersion)")
+                headers.replaceOrAdd(name: "Connection", value: keepAlive ? "keep-alive" : "close")
+
+                var headText = "HTTP/1.1 \(response.status.code) \(response.status.reasonPhrase)\r\n"
+                for (k, v) in headers.entries {
+                    headText += "\(k): \(v)\r\n"
+                }
+                headText += "\r\n"
+
+                do {
+                    try await stream.sendData(Data(headText.utf8))
+                    if parsed.head.method != .HEAD && !response.body.isEmpty {
+                        try await stream.sendBodyWithBackpressure(response.body, onBytesWritten: response.onBytesWritten)
+                    }
+                    response.afterSend?()
+                } catch {
+                    break
+                }
+                if !keepAlive {
+                    break
+                }
+            }
+        }
+    }
+
+    fileprivate static func waitForReady(connection: NWConnection, timeoutSeconds: TimeInterval) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let gate = OneShotResume(cont)
+            let timer = DispatchSource.makeTimerSource(queue: serverQueue)
+            timer.schedule(deadline: .now() + max(1.0, timeoutSeconds))
+            timer.setEventHandler {
+                timer.cancel()
+                if gate.resume(throwing: URLError(.timedOut)) {
+                    connection.cancel()
+                }
+            }
+            timer.resume()
+
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    timer.cancel()
+                    connection.stateUpdateHandler = nil
+                    _ = gate.resume()
+                case .failed(let err):
+                    timer.cancel()
+                    connection.stateUpdateHandler = nil
+                    _ = gate.resume(throwing: err)
+                case .cancelled:
+                    timer.cancel()
+                    connection.stateUpdateHandler = nil
+                    _ = gate.resume(throwing: CancellationError())
+                default:
+                    break
+                }
+            }
+            connection.start(queue: serverQueue)
+        }
     }
 
     private func startBonjour(port: UInt16) {
@@ -409,13 +779,55 @@ public final class LANHTTPServer: @unchecked Sendable {
     }
 
     public func stop() {
-        let (ch, sdRef) = lock.withLock { () -> ((any Channel)?, DNSServiceRef?) in
-            let c = serverChannel; serverChannel = nil
-            let r = dnsServiceRef; dnsServiceRef = nil
-            return (c, r)
+        let (l, sdRef, conns) = lock.withLock { () -> (NWListener?, DNSServiceRef?, [NWConnection]) in
+            let prevL = listener; listener = nil
+            let prevR = dnsServiceRef; dnsServiceRef = nil
+            let prevC = Array(activeConnections.values)
+            activeConnections.removeAll()
+            return (prevL, prevR, prevC)
         }
         if let sdRef { DNSServiceRefDeallocate(sdRef) }
-        try? ch?.close().wait()
+        l?.cancel()
+        for c in conns { c.cancel() }
+    }
+}
+
+private final class ListenerBindBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed = false
+    private(set) var result: Result<UInt16, Error> = .failure(URLError(.unknown))
+
+    func complete(_ value: Result<UInt16, Error>, semaphore: DispatchSemaphore) {
+        let shouldSignal = lock.withLock { () -> Bool in
+            if completed { return false }
+            completed = true
+            result = value
+            return true
+        }
+        if shouldSignal {
+            semaphore.signal()
+        }
+    }
+}
+
+private final class OneShotResume: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cont: CheckedContinuation<Void, Error>?
+
+    init(_ cont: CheckedContinuation<Void, Error>) {
+        self.cont = cont
+    }
+
+    func resume() -> Bool {
+        guard let c = lock.withLock({ let tmp = cont; cont = nil; return tmp }) else { return false }
+        c.resume()
+        return true
+    }
+
+    func resume(throwing error: Error) -> Bool {
+        guard let c = lock.withLock({ let tmp = cont; cont = nil; return tmp }) else { return false }
+        c.resume(throwing: error)
+        return true
     }
 }
 
@@ -501,7 +913,6 @@ public enum LANServiceResolver {
             }
             resolvedPort = port
 
-            // 已拿到 SRV 主机名与端口，立即释放 resolve 句柄并启动 IPv4 地址查询
             if let r = resolveRef {
                 resolveRef = nil
                 DNSServiceRefDeallocate(r)
@@ -631,73 +1042,7 @@ public enum LANServiceResolver {
     }
 }
 
-// MARK: - HTTP/1.1 Keep-Alive mTLS 客户端（SPKI Pinning + 连接池 + 单请求活跃超时）
-
-private final class LANClientHTTPHandler: ChannelInboundHandler, @unchecked Sendable {
-    typealias InboundIn = HTTPClientResponsePart
-
-    private let pinBox: PeerPinBox
-    private var activePromise: EventLoopPromise<LANHTTPResponse>?
-    private var head: HTTPResponseHead?
-    private var body = Data()
-
-    init(pinBox: PeerPinBox) {
-        self.pinBox = pinBox
-    }
-
-    /// 必须在 channel.eventLoop 上调用，安装本次请求的响应 promise。
-    func prepareRequest(promise: EventLoopPromise<LANHTTPResponse>) {
-        head = nil
-        body = Data()
-        activePromise = promise
-    }
-
-    /// 必须在 channel.eventLoop 上调用，主动中止当前在途请求。
-    func abortActiveRequest(error: Error) {
-        let p = activePromise
-        activePromise = nil
-        head = nil
-        body = Data()
-        p?.fail(error)
-    }
-
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        switch unwrapInboundIn(data) {
-        case .head(let h):
-            head = h
-            body = Data()
-        case .body(var buf):
-            if let bytes = buf.readBytes(length: buf.readableBytes) {
-                body.append(contentsOf: bytes)
-            }
-        case .end:
-            let resp = LANHTTPResponse(
-                status: head?.status ?? .internalServerError,
-                headers: head?.headers ?? HTTPHeaders(),
-                body: body,
-                tlsPeerPin: pinBox.value
-            )
-            let shouldClose = head.map { !$0.isKeepAlive } ?? true
-            head = nil
-            body = Data()
-            let p = activePromise
-            activePromise = nil
-            p?.succeed(resp)
-            if shouldClose {
-                context.close(promise: nil)
-            }
-        }
-    }
-
-    func errorCaught(context: ChannelHandlerContext, error: Error) {
-        abortActiveRequest(error: error)
-        context.close(promise: nil)
-    }
-
-    func channelInactive(context: ChannelHandlerContext) {
-        abortActiveRequest(error: URLError(.networkConnectionLost))
-    }
-}
+// MARK: - 纯原生 Network.framework HTTP/1.1 Keep-Alive mTLS 客户端（SPKI Pinning + 连接池 + 活跃超时）
 
 public final class LANHTTPClient: @unchecked Sendable {
     private struct PoolKey: Hashable {
@@ -707,20 +1052,35 @@ public final class LANHTTPClient: @unchecked Sendable {
     }
 
     private struct PooledConnection {
-        let channel: any Channel
-        let handler: LANClientHTTPHandler
+        let stream: NWByteStream
+        let peerPin: String?
         let idleSince: Date
+    }
+
+    private final class ActiveHandle: @unchecked Sendable {
+        let stream: NWByteStream
+        private let lock = NSLock()
+        private var cancelledByPeer = false
+
+        init(stream: NWByteStream) {
+            self.stream = stream
+        }
+
+        var wasCancelledByPeer: Bool { lock.withLock { cancelledByPeer } }
+
+        func cancelByPeer() {
+            lock.withLock { cancelledByPeer = true }
+            stream.close()
+        }
     }
 
     private static let maxIdlePerKey = 4
     private static let idleTTLSeconds: TimeInterval = 30
 
-    private let group = sharedLANEventLoopGroup
     private let identity: DeviceIdentity
     private let lock = NSLock()
-    private var cachedSSLContext: NIOSSLContext?
     private var idlePool: [PoolKey: [PooledConnection]] = [:]
-    private var activeRequestsByPeer: [String: [ObjectIdentifier: (channel: any Channel, promise: EventLoopPromise<LANHTTPResponse>)]] = [:]
+    private var activeRequestsByPeer: [String: [ObjectIdentifier: ActiveHandle]] = [:]
 
     public init(identity: DeviceIdentity) {
         self.identity = identity
@@ -733,26 +1093,14 @@ public final class LANHTTPClient: @unchecked Sendable {
             return conns
         }
         for conn in allIdle {
-            conn.channel.close(promise: nil)
-        }
-    }
-
-    private func sharedSSLContext() throws -> NIOSSLContext {
-        if let existing = lock.withLock({ cachedSSLContext }) {
-            return existing
-        }
-        let created = try NIOSSLIdentityFactory.makeClientContext(identity: identity)
-        return lock.withLock {
-            if let existing = cachedSSLContext { return existing }
-            cachedSSLContext = created
-            return created
+            conn.stream.close()
         }
     }
 
     public func cancelOutstandingRequests(for peerId: String) {
         let lower = peerId.lowercased()
-        let (entries, pooled) = lock.withLock { () -> ([ObjectIdentifier: (channel: any Channel, promise: EventLoopPromise<LANHTTPResponse>)], [PooledConnection]) in
-            let active = activeRequestsByPeer.removeValue(forKey: lower) ?? [:]
+        let (handles, pooled) = lock.withLock { () -> ([ActiveHandle], [PooledConnection]) in
+            let active = activeRequestsByPeer.removeValue(forKey: lower).map { Array($0.values) } ?? []
             var idle: [PooledConnection] = []
             for key in idlePool.keys where key.peerId == lower {
                 if let list = idlePool.removeValue(forKey: key) {
@@ -761,14 +1109,8 @@ public final class LANHTTPClient: @unchecked Sendable {
             }
             return (active, idle)
         }
-        for entry in entries.values {
-            // 先以 CancellationError 终止 promise，避免上层把入站接管引起的主动取消误判为对端离线
-            entry.promise.fail(CancellationError())
-            entry.channel.close(promise: nil)
-        }
-        for conn in pooled {
-            conn.channel.close(promise: nil)
-        }
+        for h in handles { h.cancelByPeer() }
+        for conn in pooled { conn.stream.close() }
     }
 
     private func checkoutIdleConnection(for key: PoolKey) -> PooledConnection? {
@@ -778,7 +1120,7 @@ public final class LANHTTPClient: @unchecked Sendable {
             guard var list = idlePool[key], !list.isEmpty else { return nil }
             var found: PooledConnection?
             while let last = list.popLast() {
-                if last.channel.isActive && now.timeIntervalSince(last.idleSince) < Self.idleTTLSeconds {
+                if last.stream.isOpen && now.timeIntervalSince(last.idleSince) < Self.idleTTLSeconds {
                     found = last
                     break
                 }
@@ -791,15 +1133,13 @@ public final class LANHTTPClient: @unchecked Sendable {
             }
             return found
         }
-        for conn in stale {
-            conn.channel.close(promise: nil)
-        }
+        for conn in stale { conn.stream.close() }
         return chosen
     }
 
     private func returnConnection(_ conn: PooledConnection, for key: PoolKey) {
-        guard conn.channel.isActive else {
-            conn.channel.close(promise: nil)
+        guard conn.stream.isOpen else {
+            conn.stream.close()
             return
         }
         var evicted: [PooledConnection] = []
@@ -807,7 +1147,7 @@ public final class LANHTTPClient: @unchecked Sendable {
         lock.withLock {
             var list = idlePool[key] ?? []
             list.removeAll { existing in
-                if !existing.channel.isActive || now.timeIntervalSince(existing.idleSince) >= Self.idleTTLSeconds {
+                if !existing.stream.isOpen || now.timeIntervalSince(existing.idleSince) >= Self.idleTTLSeconds {
                     evicted.append(existing)
                     return true
                 }
@@ -819,16 +1159,14 @@ public final class LANHTTPClient: @unchecked Sendable {
             }
             idlePool[key] = list
         }
-        for old in evicted {
-            old.channel.close(promise: nil)
-        }
+        for old in evicted { old.stream.close() }
     }
 
     private func openConnection(
         endpoint: NWEndpoint,
         pinnedSPKI: String?,
         timeoutSeconds: Int64
-    ) async throws -> (channel: any Channel, handler: LANClientHTTPHandler) {
+    ) async throws -> (stream: NWByteStream, peerPin: String?) {
         let resolvedEndpoint: NWEndpoint
         if case .service = endpoint {
             resolvedEndpoint = try await LANServiceResolver.resolve(
@@ -842,42 +1180,37 @@ public final class LANHTTPClient: @unchecked Sendable {
             throw URLError(.badURL)
         }
         let rawHost = "\(nwHost)"
-        // 剥离链路本地 IPv6 接口后缀（若存在）后交给 POSIX ClientBootstrap 直连
-        let host = rawHost.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawHost
-        let port = Int(nwPort.rawValue)
+        let cleanHost = rawHost.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawHost
+        let target = NWEndpoint.hostPort(host: NWEndpoint.Host(cleanHost), port: nwPort)
 
-        let sslContext = try sharedSSLContext()
         let pinBox = PeerPinBox()
-        let clientHandler = LANClientHTTPHandler(pinBox: pinBox)
-
-        let bootstrap = ClientBootstrap(group: group)
-            .connectTimeout(.seconds(min(timeoutSeconds, 8)))
-            .channelOption(ChannelOptions.socketOption(.tcp_nodelay), value: 1)
-            .channelInitializer { channel in
-                do {
-                    let sslHandler = try NIOSSLClientHandler(context: sslContext, serverHostname: nil) { certificates, promise in
-                        guard let leaf = certificates.first,
-                              let der = try? leaf.toDERBytes(),
-                              let pin = try? SyncCrypto.certificateSPKIPin(derBytes: der),
-                              pinnedSPKI == nil || SyncCrypto.secureCompare(Data(pin.utf8), Data(pinnedSPKI!.utf8)) else {
-                            promise.succeed(.failed)
-                            return
-                        }
-                        pinBox.set(pin)
-                        promise.succeed(.certificateVerified)
-                    }
-                    return channel.pipeline.addHandlers([
-                        sslHandler,
-                        HTTPRequestEncoder(),
-                        ByteToMessageHandler(HTTPResponseDecoder(leftOverBytesStrategy: .dropBytes)),
-                        clientHandler
-                    ])
-                } catch {
-                    return channel.eventLoop.makeFailedFuture(error)
-                }
+        let params = try NativeTLSFactory.makeClientParameters(
+            identity: identity,
+            pinnedSPKI: pinnedSPKI,
+            pinBox: pinBox
+        )
+        let connection = NWConnection(to: target, using: params)
+        do {
+            try await withTaskCancellationHandler {
+                try await LANHTTPServer.waitForReady(
+                    connection: connection,
+                    timeoutSeconds: TimeInterval(min(max(2, timeoutSeconds), 8))
+                )
+            } onCancel: {
+                connection.cancel()
             }
-        let channel = try await bootstrap.connect(host: host, port: port).get()
-        return (channel, clientHandler)
+        } catch {
+            connection.cancel()
+            throw error
+        }
+        let verifiedPin = pinBox.value ?? NativeTLSFactory.extractPeerSPKIPin(from: connection)
+        if let expected = pinnedSPKI {
+            guard let actual = verifiedPin, SyncCrypto.secureCompare(Data(actual.utf8), Data(expected.utf8)) else {
+                connection.cancel()
+                throw URLError(.serverCertificateUntrusted)
+            }
+        }
+        return (NWByteStream(connection: connection), verifiedPin)
     }
 
     public func send(
@@ -900,22 +1233,22 @@ public final class LANHTTPClient: @unchecked Sendable {
         if let poolKey, let pooled = checkoutIdleConnection(for: poolKey) {
             do {
                 return try await performRequest(
-                    channel: pooled.channel, handler: pooled.handler,
+                    stream: pooled.stream, peerPin: pooled.peerPin,
                     peerId: peerId, poolKey: poolKey,
                     method: method, pathAndQuery: pathAndQuery,
                     headers: headers, body: body, timeoutSeconds: timeoutSeconds
                 )
             } catch is CancellationError {
-                pooled.channel.close(promise: nil)
+                pooled.stream.close()
                 throw CancellationError()
             } catch {
-                pooled.channel.close(promise: nil)
+                pooled.stream.close()
             }
         }
 
-        let (channel, handler) = try await openConnection(endpoint: endpoint, pinnedSPKI: pinnedSPKI, timeoutSeconds: timeoutSeconds)
+        let (stream, peerPin) = try await openConnection(endpoint: endpoint, pinnedSPKI: pinnedSPKI, timeoutSeconds: timeoutSeconds)
         return try await performRequest(
-            channel: channel, handler: handler,
+            stream: stream, peerPin: peerPin,
             peerId: peerId, poolKey: poolKey,
             method: method, pathAndQuery: pathAndQuery,
             headers: headers, body: body, timeoutSeconds: timeoutSeconds
@@ -923,8 +1256,8 @@ public final class LANHTTPClient: @unchecked Sendable {
     }
 
     private func performRequest(
-        channel: any Channel,
-        handler: LANClientHTTPHandler,
+        stream: NWByteStream,
+        peerPin: String?,
         peerId: String?,
         poolKey: PoolKey?,
         method: HTTPMethod,
@@ -933,23 +1266,24 @@ public final class LANHTTPClient: @unchecked Sendable {
         body: Data,
         timeoutSeconds: Int64
     ) async throws -> LANHTTPResponse {
-        let responsePromise = channel.eventLoop.makePromise(of: LANHTTPResponse.self)
+        let handle = ActiveHandle(stream: stream)
+        let handleId = ObjectIdentifier(handle)
         let key = peerId?.lowercased()
-        let chId = ObjectIdentifier(channel)
         if let key {
-            lock.withLock { activeRequestsByPeer[key, default: [:]][chId] = (channel, responsePromise) }
+            lock.withLock { activeRequestsByPeer[key, default: [:]][handleId] = handle }
         }
         defer {
             if let key {
-                lock.withLock { _ = activeRequestsByPeer[key]?.removeValue(forKey: chId) }
+                lock.withLock { _ = activeRequestsByPeer[key]?.removeValue(forKey: handleId) }
             }
         }
 
-        let deadlineTask = channel.eventLoop.scheduleTask(in: .seconds(timeoutSeconds)) {
-            handler.abortActiveRequest(error: URLError(.timedOut))
-            channel.close(promise: nil)
+        let timeoutTask = Task {
+            try? await Task.sleep(for: .seconds(max(1, timeoutSeconds)))
+            guard !Task.isCancelled else { return }
+            stream.close()
         }
-        defer { deadlineTask.cancel() }
+        defer { timeoutTask.cancel() }
 
         var reqHeaders = HTTPHeaders()
         reqHeaders.add(name: "Host", value: "purepaste.lan")
@@ -958,36 +1292,42 @@ public final class LANHTTPClient: @unchecked Sendable {
         reqHeaders.add(name: "Connection", value: poolKey != nil ? "keep-alive" : "close")
         for (k, v) in headers { reqHeaders.replaceOrAdd(name: k, value: v) }
 
-        let head = HTTPRequestHead(version: .http1_1, method: method, uri: pathAndQuery, headers: reqHeaders)
+        var headText = "\(method.rawValue) \(pathAndQuery) HTTP/1.1\r\n"
+        for (k, v) in reqHeaders.entries {
+            headText += "\(k): \(v)\r\n"
+        }
+        headText += "\r\n"
+
         return try await withTaskCancellationHandler {
             do {
-                try await channel.eventLoop.flatSubmit {
-                    handler.prepareRequest(promise: responsePromise)
-                    channel.write(HTTPClientRequestPart.head(head), promise: nil)
-                    if !body.isEmpty {
-                        var buf = channel.allocator.buffer(capacity: body.count)
-                        buf.writeBytes(body)
-                        channel.write(HTTPClientRequestPart.body(.byteBuffer(buf)), promise: nil)
-                    }
-                    return channel.writeAndFlush(HTTPClientRequestPart.end(nil))
-                }.get()
-                let resp = try await responsePromise.futureResult.get()
-                let serverRequestsClose = resp.headers[canonicalForm: "connection"].contains { $0.lowercased() == "close" }
-                if let poolKey, !serverRequestsClose, channel.isActive {
-                    returnConnection(PooledConnection(channel: channel, handler: handler, idleSince: Date()), for: poolKey)
+                try await stream.sendData(Data(headText.utf8))
+                if !body.isEmpty {
+                    try await stream.sendBodyWithBackpressure(body, onBytesWritten: nil)
+                }
+                let (status, respHeaders, respBody) = try await stream.readHTTPResponse(forMethod: method)
+                let resp = LANHTTPResponse(
+                    status: status,
+                    headers: respHeaders,
+                    body: respBody,
+                    tlsPeerPin: peerPin
+                )
+                let connHeader = respHeaders.values(for: "Connection").joined(separator: ",").lowercased()
+                let serverRequestsClose = connHeader.contains("close")
+                if let poolKey, !serverRequestsClose, stream.isOpen {
+                    returnConnection(PooledConnection(stream: stream, peerPin: peerPin, idleSince: Date()), for: poolKey)
                 } else {
-                    channel.close(promise: nil)
+                    stream.close()
                 }
                 return resp
             } catch {
-                responsePromise.fail(error)
-                channel.close(promise: nil)
+                stream.close()
+                if handle.wasCancelledByPeer || Task.isCancelled {
+                    throw CancellationError()
+                }
                 throw error
             }
         } onCancel: {
-            // 上层 Task 取消时毫秒级中断底层 POSIX TCP 连接并抛 CancellationError
-            responsePromise.fail(CancellationError())
-            channel.close(promise: nil)
+            stream.close()
         }
     }
 }

@@ -1,7 +1,6 @@
 import CryptoKit
 import Foundation
 import Network
-import NIOHTTP1
 
 // MARK: - 配对协议、设备撤销恢复、Hub-First 密钥轮换与离开空间
 

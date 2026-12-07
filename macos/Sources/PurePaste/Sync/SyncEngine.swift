@@ -2,7 +2,6 @@ import AppKit
 import CryptoKit
 import Foundation
 import Network
-import NIOHTTP1
 import OSLog
 
 public struct NearbyLanDevice: Identifiable, @unchecked Sendable {
