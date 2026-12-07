@@ -676,7 +676,9 @@ public struct DockView: View {
         }
         let onlineCount = sortedPeers.filter(\.isOnline).count
         let lanEnabled = vm.settings.syncEnabled && vm.settings.lanEnabled
-        let hasUnpairedNearby = vm.sync.nearbyDevices.contains { !$0.isSameSpace }
+        let unpairedNearbyCount = vm.sync.nearbyDevices.filter { !$0.isSameSpace }.count
+        let spaceTitle = vm.sync.activeSpaceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "我的同步空间" : vm.sync.activeSpaceName
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
@@ -746,18 +748,34 @@ public struct DockView: View {
                 .frame(width: 30, height: 30)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(lanHeadline)
-                        .font(.system(size: 12.5, weight: .medium))
-                    Text("本机：\(vm.clipboard.deviceName) · 端口 \(String(vm.sync.localLanPort))")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    if !vm.sync.lanNetworkDetails.isEmpty {
-                        Text(vm.sync.lanNetworkDetails)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(2)
+                    HStack(spacing: 6) {
+                        Text(lanHeadline)
+                            .font(.system(size: 12.5, weight: .medium))
+                        if lanEnabled {
+                            Spacer(minLength: 4)
+                            Text(spaceTitle)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    if !lanEnabled {
+                    if lanEnabled {
+                        Text("本机：\(vm.clipboard.deviceName) · 端口 \(String(vm.sync.localLanPort))")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        if !vm.sync.lanNetworkDetails.isEmpty {
+                            Text(vm.sync.lanNetworkDetails)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(2)
+                        }
+                    } else {
+                        Text("开启后可在同一局域网内直连同步剪贴板与大文件。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                         Button("前往同步设置") {
                             ui.showLanPopover = false
                             vm.panelController.openSettingsWindow(vm: vm, initialSection: .sync)
@@ -839,6 +857,7 @@ public struct DockView: View {
                                         .foregroundStyle(.secondary)
                                     }
                                     .buttonStyle(.plain)
+                                    .hoverTooltip("点击复制设备地址", alignment: .bottomLeading)
                                 }
                             }
                             .padding(8)
@@ -851,7 +870,9 @@ public struct DockView: View {
                 VStack(spacing: 4) {
                     Text("暂未配对同空间设备")
                         .font(.system(size: 12, weight: .medium))
-                    Text("确保设备在同一局域网，并在同步设置中完成配对（当前附近发现 \(vm.sync.nearbyDevices.count) 台）")
+                    Text(unpairedNearbyCount > 0
+                        ? "确保设备在同一局域网，并在同步设置中完成配对（附近发现 \(unpairedNearbyCount) 台未配对设备）"
+                        : "确保设备在同一局域网，并在同步设置中完成配对")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -862,14 +883,14 @@ public struct DockView: View {
                 .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
 
-            if hasUnpairedNearby {
+            if unpairedNearbyCount > 0 {
                 Button {
                     ui.showLanPopover = false
                     vm.panelController.openSettingsWindow(vm: vm, initialSection: .sync)
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "radar").font(.system(size: 11))
-                        Text("附近发现 \(vm.sync.nearbyDevices.count) 台设备，点击前往配对")
+                        Text("附近发现 \(unpairedNearbyCount) 台未配对设备，点击前往配对")
                             .font(.system(size: 11))
                         Spacer()
                         Image(systemName: "chevron.right").font(.system(size: 10))
