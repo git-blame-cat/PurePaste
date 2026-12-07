@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -7,8 +8,10 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using Color = System.Windows.Media.Color;
+using Microsoft.Win32;
 using ContextMenu = System.Windows.Controls.ContextMenu;
+using SaveFileDialog = Microsoft.Win32.SaveFileDialog;
+using PurePaste.Crypto;
 using PurePaste.Platform;
 using PurePaste.Storage;
 using PurePaste.Sync;
@@ -51,6 +54,14 @@ public partial class DockWindow
                 await PasteAsync(detail, true, true);
                 break;
 
+            case "另存图片":
+                SaveImageToDisk(detail);
+                break;
+
+            case "预览":
+                await AppHost.ShowPreviewAsync(detail.Id, this);
+                break;
+
             case "打开链接":
                 OpenContent(detail, false);
                 break;
@@ -81,6 +92,27 @@ public partial class DockWindow
                 await DeleteAsync(model);
                 break;
         }
+    }
+
+    private void SaveImageToDisk(ClipboardDetailRow detail)
+    {
+        if (detail.Kind != "image") return;
+        var src = ResolveDataPath(detail.Content);
+        if (!File.Exists(src))
+        {
+            MessageBox.Show(this, "图片尚未下载到本地。", "无法另存图片", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var ext = Path.GetExtension(src);
+        if (string.IsNullOrEmpty(ext)) ext = ".png";
+        var dialog = new SaveFileDialog
+        {
+            FileName = $"PurePaste_{DateTime.Now:yyyyMMdd_HHmmss}{ext}",
+            DefaultExt = ext,
+            Filter = "图片文件|*.png;*.jpg;*.jpeg;*.webp;*.bmp|所有文件|*.*"
+        };
+        if (dialog.ShowDialog(this) == true)
+            File.Copy(src, dialog.FileName, overwrite: true);
     }
 
     private async Task WriteClipboardAsync(ClipboardDetailRow detail, bool plain, bool paths)
@@ -131,13 +163,16 @@ public partial class DockWindow
         await WriteClipboardAsync(detail, plain, paths);
         await _mutations.RecordReuseAsync(detail.Id, _settings.UpdateOnReuse);
         UninstallOutsideClickHook();
-        Hide();
+        CloseActivePopover();
         CloseHoverPreview();
+        Hide();
+        _glassHost?.SyncGeometryAndZOrder();
         EndEditing(false);
 
         if (!await RestoreForegroundAsync(_returnForeground))
         {
             Show();
+            _glassHost?.SyncGeometryAndZOrder();
             InstallOutsideClickHook();
             MessageBox.Show(this, "Windows 未能在限定时间内恢复目标窗口焦点，已取消按键注入。", "无法粘贴", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
@@ -227,78 +262,118 @@ public partial class DockWindow
 
     private string ResolveDataPath(string relative) => AppHost.ResolveDataPath(relative);
 
-    private void ShowHoverPreview(ClipboardCardModel model)
+    private void ShowHoverPreview(ClipboardCardModel model, FrameworkElement anchor)
     {
         CloseHoverPreview();
         _ = Dispatcher.InvokeAsync(async () =>
         {
             var detail = await _uiStore.GetDetailAsync(model.Id);
             if (detail is null || _hoverCard != model || !IsVisible) return;
-            _hoverPreviewWindow = ManagementWindows.CreateNonModalPreview(AppHost, detail, this);
-            _hoverPreviewWindow.Show();
+            var preview = DockPopovers.CreateCardHoverPreview(AppHost, detail, this);
+            _hoverPreviewPopup = preview;
+            preview.Show();
+            preview.PositionAboveAnchor(anchor, GetTargetMonitorBounds(), gap: 12);
         });
     }
 
     private void CloseHoverPreview()
     {
         _hoverTimer?.Stop();
-        if (_hoverPreviewWindow is not null)
+        if (_hoverPreviewPopup is not null)
         {
-            try { _hoverPreviewWindow.Close(); } catch { }
-            _hoverPreviewWindow = null;
+            try { _hoverPreviewPopup.Close(); } catch { }
+            _hoverPreviewPopup = null;
         }
+    }
+
+    private void ToggleAnchoredPopover(string key, FrameworkElement anchor, Func<DockGlassPopupWindow> factory)
+    {
+        if (_activePopover is { IsVisible: true } && _activePopoverKey == key)
+        {
+            CloseActivePopover();
+            return;
+        }
+        CloseActivePopover();
+        CloseHoverPreview();
+        var popup = factory();
+        _activePopover = popup;
+        _activePopoverKey = key;
+        popup.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_activePopover, popup))
+            {
+                _activePopover = null;
+                _activePopoverKey = null;
+            }
+        };
+        popup.Show();
+        popup.PositionAboveAnchor(anchor, GetTargetMonitorBounds(), gap: 10);
+    }
+
+    private void ShowCenteredShortcutPopover()
+    {
+        if (_activePopover is { IsVisible: true } && _activePopoverKey == "shortcuts")
+        {
+            CloseActivePopover();
+            return;
+        }
+        CloseActivePopover();
+        CloseHoverPreview();
+        var popup = DockPopovers.CreateShortcutPopover(this);
+        _activePopover = popup;
+        _activePopoverKey = "shortcuts";
+        popup.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_activePopover, popup))
+            {
+                _activePopover = null;
+                _activePopoverKey = null;
+            }
+        };
+        popup.Show();
+        popup.PositionCenteredAboveDock(this, GetTargetMonitorBounds(), gap: 12);
+    }
+
+    private void CloseActivePopover()
+    {
+        if (_activePopover is null) return;
+        try { _activePopover.Close(); } catch { }
+        _activePopover = null;
+        _activePopoverKey = null;
     }
 
     private void SearchToggle_Click(object sender, RoutedEventArgs e)
     {
-        if (SearchCapsule.Visibility == Visibility.Visible) ClearSearch_Click(sender, e);
+        if (_searchOpen) CloseSearch_Click(sender, e);
         else OpenSearchAndFocus();
     }
 
-    private void ClearSearch_Click(object sender, RoutedEventArgs e)
+    private void ClearSearchText_Click(object sender, RoutedEventArgs e)
     {
         SearchBox.Clear();
-        SearchCapsule.Visibility = Visibility.Collapsed;
+        SearchBox.Focus();
+    }
+
+    private void CloseSearch_Click(object sender, RoutedEventArgs e)
+    {
+        SearchBox.Clear();
+        SetSearchOpen(false);
         EndEditing(false);
     }
 
-    private void FilterMenu_Click(object sender, RoutedEventArgs e)
+    private async void ClearActiveFilters_Click(object sender, RoutedEventArgs e)
     {
-        var menu = new ContextMenu();
-        menu.Items.Add(new MenuItem { Header = "排序方式", IsEnabled = false });
-        foreach (var sortOption in new[] { "最近使用", "创建时间", "使用次数" })
-        {
-            var item = new MenuItem { Header = sortOption, IsCheckable = true, IsChecked = _sort == sortOption };
-            item.Click += async (_, _) => { _sort = sortOption; await ReloadAsync(); };
-            menu.Items.Add(item);
-        }
-
-        menu.Items.Add(new Separator());
-        menu.Items.Add(new MenuItem { Header = "按来源应用筛选", IsEnabled = false });
-        var allSrc = new MenuItem { Header = "全部来源", IsCheckable = true, IsChecked = _sourceAppId is null };
-        allSrc.Click += async (_, _) => { _sourceAppId = null; await ReloadAsync(); };
-        menu.Items.Add(allSrc);
-
-        foreach (var src in _sources.Take(15))
-        {
-            var capturedId = src.Id;
-            var item = new MenuItem
-            {
-                Header = $"{src.Name} ({src.ItemCount})",
-                IsCheckable = true,
-                IsChecked = _sourceAppId == capturedId
-            };
-            item.Click += async (_, _) => { _sourceAppId = capturedId; await ReloadAsync(); };
-            menu.Items.Add(item);
-        }
-
-        menu.PlacementTarget = FilterMenuBtn;
-        menu.Placement = PlacementMode.Bottom;
-        menu.IsOpen = true;
+        if (_scope != "收藏") _scope = "全部";
+        _sourceAppId = null;
+        _sort = _settings.DefaultSort;
+        UpdateScopePills();
+        UpdateActiveFilterChip();
+        await ReloadAsync(refreshFilters: false);
     }
 
     private void MoreMenu_Click(object sender, RoutedEventArgs e)
     {
+        CloseActivePopover();
         var menu = new ContextMenu();
         if (AppHost.AvailableUpdate is { } upd)
         {
@@ -314,15 +389,198 @@ public partial class DockWindow
             menu.Items.Add(updateItem);
             menu.Items.Add(new Separator());
         }
-        AddMenuItem(menu, "设置 (Ctrl+,)", () => AppHost.ShowSettings());
-        AddMenuItem(menu, "快捷键一览 (Ctrl+K)", () => ManagementWindows.ShowShortcutHelp(this));
-        AddMenuItem(menu, "管理分组 (Ctrl+N)", () => AppHost.ShowGroupManager());
+
+        // 按类型筛选子菜单（对齐 macOS DockView）
+        var typeMenu = new MenuItem { Header = "按类型筛选" };
+        foreach (var sc in Scopes)
+        {
+            var captured = sc;
+            var mi = new MenuItem
+            {
+                Header = sc == "全部" ? "全部" : sc,
+                IsCheckable = true,
+                IsChecked = _groupId is null && _scope == captured
+            };
+            mi.Click += async (_, _) =>
+            {
+                _scope = captured;
+                _groupId = null;
+                UpdateScopePills();
+                await ReloadAsync(refreshFilters: false);
+            };
+            typeMenu.Items.Add(mi);
+        }
+        menu.Items.Add(typeMenu);
+
+        // 按来源应用筛选子菜单
+        var sourceMenu = new MenuItem { Header = "按来源应用筛选" };
+        var allSrc = new MenuItem { Header = "所有来源", IsCheckable = true, IsChecked = _sourceAppId is null };
+        allSrc.Click += async (_, _) => { _sourceAppId = null; await ReloadAsync(refreshFilters: false); };
+        sourceMenu.Items.Add(allSrc);
+        if (_sources.Count > 0) sourceMenu.Items.Add(new Separator());
+        foreach (var src in _sources.Take(20))
+        {
+            var capturedId = src.Id;
+            var mi = new MenuItem
+            {
+                Header = $"{src.Name} ({src.ItemCount})",
+                IsCheckable = true,
+                IsChecked = _sourceAppId == capturedId
+            };
+            mi.Click += async (_, _) => { _sourceAppId = capturedId; await ReloadAsync(refreshFilters: false); };
+            sourceMenu.Items.Add(mi);
+        }
+        menu.Items.Add(sourceMenu);
+
+        // 排序方式子菜单
+        var sortMenu = new MenuItem { Header = "排序方式" };
+        foreach (var sortOption in new[] { "最近使用", "创建时间", "使用次数" })
+        {
+            var captured = sortOption;
+            var mi = new MenuItem { Header = captured, IsCheckable = true, IsChecked = _sort == captured };
+            mi.Click += async (_, _) => { _sort = captured; await ReloadAsync(refreshFilters: false); };
+            sortMenu.Items.Add(mi);
+        }
+        menu.Items.Add(sortMenu);
+
+        AddMenuItem(menu, "管理分组...", () => AppHost.ShowGroupManager());
+        AddMenuItem(menu, "快捷键速查 (Ctrl+K)", ShowCenteredShortcutPopover);
         menu.Items.Add(new Separator());
-        AddMenuItem(menu, "立即重连同步", () => AppHost.ForceReconnect());
+        menu.Items.Add(new MenuItem { Header = $"当前共 {_items.Count} 条记录", IsEnabled = false });
+        AddMenuItem(menu, "清空历史记录...", () => _ = ClearHistoryWithConfirmAsync());
+        AddMenuItem(menu, "设置... (Ctrl+,)", () => AppHost.ShowSettings());
+        AddMenuItem(menu, "退出 PurePaste", () => AppHost.ExitApplication());
 
         menu.PlacementTarget = MoreMenuBtn;
-        menu.Placement = PlacementMode.Bottom;
+        menu.Placement = PlacementMode.Top;
         menu.IsOpen = true;
+    }
+
+    private async Task ClearHistoryWithConfirmAsync()
+    {
+        if (MessageBox.Show(
+                this,
+                "确定清空当前剪贴板历史记录吗？收藏与置顶保护策略将按设置生效。",
+                "清空历史记录",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning) != MessageBoxResult.Yes)
+        {
+            return;
+        }
+        foreach (var item in _items.ToArray())
+        {
+            await _mutations.DeleteAsync(
+                item.Id,
+                _settings.DeleteFavoriteItems,
+                _settings.DeleteFavoriteItemsOnlyInFavoriteGroup,
+                _scope == "收藏");
+        }
+        await ReloadAsync();
+    }
+
+    private void ClearHistoryMenu_Click(object sender, RoutedEventArgs e) => _ = ClearHistoryWithConfirmAsync();
+    private void ManageGroupsMenu_Click(object sender, RoutedEventArgs e) => AppHost.ShowGroupManager();
+
+    private async void DeleteGroupMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem { DataContext: GroupTabModel group }) return;
+        if (MessageBox.Show(
+                this,
+                $"删除分组「{group.Name}」后，分组内记录会保留在剪贴板历史中。",
+                "确认删除分组",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning) != MessageBoxResult.Yes)
+        {
+            return;
+        }
+        await _mutations.DeleteGroupAsync(group.Id);
+        if (_groupId == group.Id) _groupId = null;
+        await ReloadAsync();
+    }
+
+    private void CreateGroupPopover_Click(object sender, RoutedEventArgs e)
+    {
+        ToggleAnchoredPopover("create-group", CreateGroupBtn, () =>
+            DockPopovers.CreateNewGroupPopover(
+                this,
+                async (name, colorHex) =>
+                {
+                    var now = Rfc3339Milliseconds.Now();
+                    await _mutations.UpsertGroupAsync(new GroupUpsertInput(Uuid7.NewString(), name, colorHex, false, _groups.Count, now, now));
+                    AppHost.SignalSync();
+                    await ReloadAsync();
+                },
+                () => AppHost.ShowGroupManager()));
+    }
+
+    private void Card_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        if (sender is not Border { DataContext: ClipboardCardModel model, ContextMenu: { } menu }) return;
+        foreach (var item in menu.Items)
+        {
+            if (item is not MenuItem mi) continue;
+            var tag = Convert.ToString(mi.Tag);
+            switch (tag)
+            {
+                case "纯文本粘贴":
+                case "复制纯文本":
+                    mi.Visibility = model.Row.Kind == "text" ? Visibility.Visible : Visibility.Collapsed;
+                    break;
+                case "粘贴路径":
+                    mi.Visibility = model.Row.Kind == "files" ? Visibility.Visible : Visibility.Collapsed;
+                    break;
+                case "另存图片":
+                    mi.Visibility = model.Row.Kind == "image" ? Visibility.Visible : Visibility.Collapsed;
+                    break;
+                case "打开链接":
+                    mi.Visibility = model.Row.SubKind == "url" ? Visibility.Visible : Visibility.Collapsed;
+                    break;
+                case "发邮件":
+                    mi.Visibility = model.Row.SubKind == "email" ? Visibility.Visible : Visibility.Collapsed;
+                    break;
+                case "资源管理器":
+                    mi.Visibility = model.Row.Kind == "files" || model.Row.SubKind == "path"
+                        ? Visibility.Visible : Visibility.Collapsed;
+                    break;
+                case "__move_group__":
+                    mi.Items.Clear();
+                    var visibleGroups = _groups.Where(g => !g.IsHidden).ToArray();
+                    mi.Visibility = visibleGroups.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                    if (visibleGroups.Length > 0)
+                    {
+                        var removeFromGrp = new MenuItem
+                        {
+                            Header = "移出分组（仅保留在剪贴板）",
+                            IsCheckable = true,
+                            IsChecked = model.Row.GroupId is null
+                        };
+                        removeFromGrp.Click += async (_, _) =>
+                        {
+                            await _mutations.UpdateMetadataAsync(model.Id, new Dictionary<string, object?> { ["group_id"] = null });
+                            await ReloadAsync(refreshFilters: false);
+                        };
+                        mi.Items.Add(removeFromGrp);
+                        mi.Items.Add(new Separator());
+                        foreach (var grp in visibleGroups)
+                        {
+                            var capturedGrpId = grp.Id;
+                            var grpItem = new MenuItem
+                            {
+                                Header = grp.Name,
+                                IsCheckable = true,
+                                IsChecked = model.Row.GroupId == capturedGrpId
+                            };
+                            grpItem.Click += async (_, _) =>
+                            {
+                                await _mutations.UpdateMetadataAsync(model.Id, new Dictionary<string, object?> { ["group_id"] = capturedGrpId });
+                                await ReloadAsync(refreshFilters: false);
+                            };
+                            mi.Items.Add(grpItem);
+                        }
+                    }
+                    break;
+            }
+        }
     }
 
     private static void AddMenuItem(ContextMenu menu, string header, Action onClick)
@@ -336,7 +594,7 @@ public partial class DockWindow
     {
         var scroller = FindDescendant<ScrollViewer>(CardList);
         if (scroller is null) return;
-        scroller.ScrollToHorizontalOffset(scroller.HorizontalOffset - e.Delta * 0.85);
+        scroller.ScrollToHorizontalOffset(scroller.HorizontalOffset - e.Delta * 0.9);
         e.Handled = true;
     }
 
@@ -345,6 +603,7 @@ public partial class DockWindow
     private async void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         _imeCompositionText = string.Empty;
+        SearchClearTextBtn.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Collapsed : Visibility.Visible;
         await ReloadAsync(refreshFilters: false);
     }
 
@@ -353,6 +612,7 @@ public partial class DockWindow
         var comp = !string.IsNullOrEmpty(e.TextComposition.CompositionText) ? e.TextComposition.CompositionText : e.Text;
         if (string.Equals(_imeCompositionText, comp, StringComparison.Ordinal)) return;
         _imeCompositionText = comp ?? string.Empty;
+        SearchClearTextBtn.Visibility = string.IsNullOrEmpty(EffectiveSearchText()) ? Visibility.Collapsed : Visibility.Visible;
         ScheduleReload(refreshFilters: false);
     }
 
@@ -367,7 +627,6 @@ public partial class DockWindow
     {
         var committed = SearchBox.Text ?? string.Empty;
         if (string.IsNullOrEmpty(_imeCompositionText)) return committed;
-        // 中文输入法组合态（未上屏拼音）期间实时拼接组合串参与检索，不回写 SearchBox.Text 以免打断选词。
         var comp = _imeCompositionText.Replace("'", string.Empty);
         if (string.IsNullOrEmpty(comp)) return committed;
         var caret = Math.Clamp(SearchBox.CaretIndex, 0, committed.Length);
@@ -379,14 +638,14 @@ public partial class DockWindow
         _scope = Convert.ToString(((Button)sender).Tag) ?? "全部";
         _groupId = null;
         UpdateScopePills();
-        await ReloadAsync();
+        await ReloadAsync(refreshFilters: false);
     }
 
     private async void GroupButton_Click(object sender, RoutedEventArgs e)
     {
         _groupId = Convert.ToString(((Button)sender).Tag);
         UpdateScopePills();
-        await ReloadAsync();
+        await ReloadAsync(refreshFilters: false);
     }
 
     private void PinButton_Click(object sender, RoutedEventArgs e)
@@ -394,14 +653,17 @@ public partial class DockWindow
         _isPinned = !_isPinned;
         if (_isPinned) UninstallOutsideClickHook();
         else if (IsVisible) InstallOutsideClickHook();
-        PinButton.Background = _isPinned ? UiHelpers.FrozenBrush(Color.FromArgb(0x30, 0x00, 0x7A, 0xFF)) : Brushes.Transparent;
-        PinButton.ToolTip = _isPinned ? "取消窗口置顶（Ctrl+P）" : "窗口置顶（Ctrl+P）";
+        UpdatePinVisual();
     }
 
-    private void TransfersButton_Click(object sender, RoutedEventArgs e) => AppHost.ShowTransferCenter();
-    private void LanStatusButton_Click(object sender, RoutedEventArgs e) => AppHost.ShowLanStatus();
-    private void CloudStatusButton_Click(object sender, RoutedEventArgs e) => AppHost.ShowCloudStatus();
-    private void ManageGroups_Click(object sender, RoutedEventArgs e) => AppHost.ShowGroupManager();
+    private void TransfersButton_Click(object sender, RoutedEventArgs e) =>
+        ToggleAnchoredPopover("transfers", TransfersBtn, () => DockPopovers.CreateTransfersPopover(AppHost, this));
+
+    private void LanStatusButton_Click(object sender, RoutedEventArgs e) =>
+        ToggleAnchoredPopover("lan", LanStatusBtn, () => DockPopovers.CreateLanPopover(AppHost, this));
+
+    private void CloudStatusButton_Click(object sender, RoutedEventArgs e) =>
+        ToggleAnchoredPopover("cloud", CloudStatusBtn, () => DockPopovers.CreateCloudPopover(AppHost, this));
 
     private async void ContextAction_Click(object sender, RoutedEventArgs e)
     {
@@ -411,6 +673,7 @@ public partial class DockWindow
 
     private async void CardAction_Click(object sender, RoutedEventArgs e)
     {
+        e.Handled = true;
         if (sender is not Button { Tag: string action } button) return;
         var card = FindAncestor<Border>(button)?.DataContext as ClipboardCardModel;
         await ExecuteActionAsync(action, card);
@@ -444,7 +707,7 @@ public partial class DockWindow
             if (paths.Length > 0 && paths.All(p => !File.Exists(p) && !Directory.Exists(p)))
             {
                 await AppHost.MarkExternalFileMissingAsync(model.Row.SyncKey);
-                await ReloadAsync();
+                await ReloadAsync(refreshFilters: false);
                 await TriggerRemoteDownloadWithPromptAsync(model);
                 return true;
             }
@@ -459,7 +722,7 @@ public partial class DockWindow
         {
             var started = await AppHost.RequestRemoteFileWithPromptAsync(
                 this, model.Row.SyncKey, model.Row.Kind, model.Row.SizeBytes, model.Row.Summary);
-            if (started) await ReloadAsync();
+            if (started) await ReloadAsync(refreshFilters: false);
         }
         finally
         {
@@ -477,7 +740,7 @@ public partial class DockWindow
             else
             {
                 await AppHost.RequestManualSyncAsync(model.Row.SyncKey, channel);
-                await ReloadAsync();
+                await ReloadAsync(refreshFilters: false);
             }
         }
         catch (Exception ex)
@@ -488,9 +751,12 @@ public partial class DockWindow
 
     private async void RemoteDownload_Click(object sender, RoutedEventArgs e)
     {
+        e.Handled = true;
         if (sender is not Button { DataContext: ClipboardCardModel model }) return;
-        if (model.IsLiveDownloading) AppHost.ShowTransferCenter();
-        else await TriggerRemoteDownloadWithPromptAsync(model);
+        if (model.IsLiveDownloading)
+            ToggleAnchoredPopover("transfers", TransfersBtn, () => DockPopovers.CreateTransfersPopover(AppHost, this));
+        else
+            await TriggerRemoteDownloadWithPromptAsync(model);
     }
 
     private async void CancelTransfer_Click(object sender, RoutedEventArgs e)
@@ -498,7 +764,7 @@ public partial class DockWindow
         e.Handled = true;
         if (sender is not Button { DataContext: ClipboardCardModel model }) return;
         await AppHost.CancelTransferAsync(model.Row.SyncKey);
-        await ReloadAsync();
+        await ReloadAsync(refreshFilters: false);
     }
 
     private void Card_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -527,16 +793,18 @@ public partial class DockWindow
 
     private void Card_MouseEnter(object sender, MouseEventArgs e)
     {
-        if (sender is not Border { DataContext: ClipboardCardModel model }) return;
+        if (sender is not Border { DataContext: ClipboardCardModel model } border) return;
         model.SetHovered(true);
         _hoverCard = model;
+        _hoverCardElement = border;
         if (!_settings.HoverPreview) return;
         _hoverTimer?.Stop();
         _hoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(_settings.HoverPreviewDelayMs) };
         _hoverTimer.Tick += (_, _) =>
         {
             _hoverTimer?.Stop();
-            if (_hoverCard == model && IsVisible) ShowHoverPreview(model);
+            if (_hoverCard == model && _hoverCardElement is not null && IsVisible && _activePopover is null)
+                ShowHoverPreview(model, _hoverCardElement);
         };
         _hoverTimer.Start();
     }
@@ -545,7 +813,20 @@ public partial class DockWindow
     {
         if (sender is Border { DataContext: ClipboardCardModel model }) model.SetHovered(false);
         _hoverCard = null;
+        _hoverCardElement = null;
         CloseHoverPreview();
+    }
+
+    private void CardFooter_MouseEnter(object sender, MouseEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ClipboardCardModel model })
+            model.SetFooterHovered(true);
+    }
+
+    private void CardFooter_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ClipboardCardModel model })
+            model.SetFooterHovered(false);
     }
 
     private void HeightThumb_DragDelta(object sender, DragDeltaEventArgs e)
@@ -553,6 +834,7 @@ public partial class DockWindow
         var bottom = Top + Height;
         Height = Math.Clamp(Height - e.VerticalChange, MinHeight, MaxHeight);
         Top = bottom - Height;
+        _glassHost?.SyncGeometryAndZOrder();
     }
 
     private void HeightThumb_DragCompleted(object sender, DragCompletedEventArgs e) =>
@@ -561,13 +843,13 @@ public partial class DockWindow
     private void Window_Deactivated(object sender, EventArgs e)
     {
         if (_isPinned) return;
-        if (!OwnedWindows.Cast<Window>().Any(w => w.IsVisible && w != _hoverPreviewWindow))
+        if (_activePopover is { IsVisible: true }) return;
+        if (!OwnedWindows.Cast<Window>().Any(w => w.IsVisible && w != _hoverPreviewPopup && w != _activePopover))
             HideDock();
     }
 
     private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        // Never hijack Chinese IME composition keys!
         if (e.Key is Key.ImeProcessed or Key.DeadCharProcessed) return;
 
         var inSearch = SearchBox.IsKeyboardFocusWithin;
@@ -575,8 +857,9 @@ public partial class DockWindow
 
         if (e.Key == Key.Escape)
         {
-            if (_hoverPreviewWindow is not null) CloseHoverPreview();
-            else if (!string.IsNullOrEmpty(SearchBox.Text)) SearchBox.Clear();
+            if (_activePopover is not null) CloseActivePopover();
+            else if (_hoverPreviewPopup is not null) CloseHoverPreview();
+            else if (_searchOpen) CloseSearch_Click(sender, e);
             else HideDock();
             e.Handled = true;
             return;
@@ -587,21 +870,20 @@ public partial class DockWindow
             switch (e.Key)
             {
                 case Key.F: OpenSearchAndFocus(); e.Handled = true; return;
-                case Key.K: ManagementWindows.ShowShortcutHelp(this); e.Handled = true; return;
+                case Key.K: ShowCenteredShortcutPopover(); e.Handled = true; return;
                 case Key.P: PinButton_Click(PinButton, new RoutedEventArgs()); e.Handled = true; return;
                 case Key.OemComma: AppHost.ShowSettings(); e.Handled = true; return;
-                case Key.N: AppHost.ShowGroupManager(); e.Handled = true; return;
+                case Key.N: CreateGroupPopover_Click(CreateGroupBtn, new RoutedEventArgs()); e.Handled = true; return;
                 case Key.Q:
                     _scope = _scope == "收藏" ? "全部" : "收藏";
                     _groupId = null;
                     UpdateScopePills();
-                    await ReloadAsync();
+                    await ReloadAsync(refreshFilters: false);
                     e.Handled = true;
                     return;
             }
         }
 
-        // While typing inside SearchBox, allow standard text editing keys (Space, Delete, Backspace, Left/Right, Ctrl+C/V/A/X).
         if (inSearch)
         {
             if (e.Key == Key.Enter)
@@ -656,7 +938,7 @@ public partial class DockWindow
             _scope = Scopes[(index + (e.Key == Key.Down ? 1 : -1) + Scopes.Length) % Scopes.Length];
             _groupId = null;
             UpdateScopePills();
-            await ReloadAsync();
+            await ReloadAsync(refreshFilters: false);
             e.Handled = true;
         }
     }

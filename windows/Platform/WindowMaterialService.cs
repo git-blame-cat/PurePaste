@@ -1,19 +1,27 @@
 using System.Windows;
 using System.Windows.Interop;
 using Microsoft.Win32;
+using WpfBrushes = System.Windows.Media.Brushes;
+using WpfControl = System.Windows.Controls.Control;
 
 namespace PurePaste.Platform;
 
 /// <summary>
 /// Windows 10/11 原生 DWM 暗色标题栏与材质服务：
-/// - DockWindow 使用 DWMSBT_TRANSIENTWINDOW (Acrylic)；
-/// - 设置页、引导页与各管理窗口使用 DWMSBT_MAINWINDOW (Mica)，在 Windows 10 或禁用透明时平滑回退到暗/浅色标题栏与实色背景。
+/// - 浮窗（DockWindow / 轻量浮层 / 悬浮预览）使用 CompositionGlassHost 提供 Win10/Win11 统一 GPU 抗锯齿大圆角毛玻璃与阴影；
+/// - 设置页与普通窗口使用 DWMSBT_MAINWINDOW (Mica)，在 Windows 10 或禁用透明时平滑回退到暗/浅色标题栏与实色背景。
 /// </summary>
 public static class WindowMaterialService
 {
     public static bool Apply(IntPtr hwnd) => ApplyBackdrop(hwnd, Win32Native.DWMSBT_TRANSIENTWINDOW);
 
     public static bool ApplyMica(IntPtr hwnd) => ApplyBackdrop(hwnd, Win32Native.DWMSBT_MAINWINDOW);
+
+    public static bool IsTransparencyAllowed() =>
+        !SystemParameters.HighContrast
+        && IsTransparencyEnabled()
+        && Win32Native.DwmIsCompositionEnabled(out var composition) == 0
+        && composition;
 
     public static void AttachMica(Window window)
     {
@@ -24,11 +32,11 @@ public static class WindowMaterialService
             var mica = ApplyMica(hwnd);
             if (mica)
             {
-                window.Background = Brushes.Transparent;
+                window.Background = WpfBrushes.Transparent;
             }
             else
             {
-                window.SetResourceReference(Control.BackgroundProperty, "ApplicationBackgroundBrush");
+                window.SetResourceReference(WpfControl.BackgroundProperty, "ApplicationBackgroundBrush");
             }
         }
 

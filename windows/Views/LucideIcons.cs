@@ -52,6 +52,15 @@ public static class LucideIcons
     public static readonly Geometry Laptop = Freeze("M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9 M20 16H4 M20 16l1.28 2.55a1 1 0 0 1-0.9 1.45H3.62a1 1 0 0 1-0.9-1.45L4 16");
     public static readonly Geometry Upload = Freeze("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5l-5 5 M12 3v12");
     public static readonly Geometry Download = Freeze("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5l5-5 M12 15V3");
+    public static readonly Geometry History = Freeze("M3 12a9 9 0 1 0 9-9a9.75 9.75 0 0 0-6.74 2.74L3 8 M3 3v5h5 M12 7v5l4 2");
+    public static readonly Geometry PinOff = Freeze("M12 17v5 M15 9.34V7a1 1 0 0 1 1-1a2 2 0 0 0 0-4H7.89 M2 2l20 20 M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78 0.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11");
+    public static readonly Geometry Clipboard = Freeze("M8 2h8a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2");
+    public static readonly Geometry FileText = Freeze("M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z M14 2v4a2 2 0 0 0 2 2h4 M10 9H8 M16 13H8 M16 17H8");
+    public static readonly Geometry Image = Freeze("M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M9 7a2 2 0 1 0 0 4a2 2 0 1 0 0-4z M21 15l-3.086-3.086a2 2 0 0 0-2.828 0L6 21");
+    public static readonly Geometry Folder = Freeze("M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-0.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z");
+    public static readonly Geometry Link = Freeze("M10 13a5 5 0 0 0 7.54 0.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-0.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71");
+    public static readonly Geometry Palette = Freeze("M12 22a1 1 0 0 1 0-20a10 9 0 0 1 10 9a5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l0.3 0.4a1.75 1.75 0 0 1-1.4 2.8z");
+    public static readonly Geometry ArrowDownCircle = Freeze("M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20z M12 8v8 M8 12l4 4l4-4");
 
     private static Geometry Freeze(string data)
     {
@@ -73,8 +82,10 @@ public static class LucideIcons
         "ArrowUpDown" => ArrowUpDown,
         "ListFilter" => ListFilter,
         "Pin" => Pin,
+        "PinOff" => PinOff,
         "MoreHorizontal" => MoreHorizontal,
         "Copy" => Copy,
+        "Clipboard" => Clipboard,
         "ClipboardPaste" => ClipboardPaste,
         "ClipboardType" => ClipboardType,
         "FileSymlink" => FileSymlink,
@@ -98,6 +109,13 @@ public static class LucideIcons
         "Laptop" => Laptop,
         "Upload" => Upload,
         "Download" => Download,
+        "History" => History,
+        "FileText" => FileText,
+        "Image" => Image,
+        "Folder" => Folder,
+        "Link" => Link,
+        "Palette" => Palette,
+        "ArrowDownCircle" => ArrowDownCircle,
         _ => Copy,
     };
 }

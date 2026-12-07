@@ -1,14 +1,19 @@
 using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Windows;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
 using ColorConverter = System.Windows.Media.ColorConverter;
-using SystemColors = System.Windows.SystemColors;
+using Point = System.Windows.Point;
+using PurePaste.Platform;
 using PurePaste.Storage;
 using PurePaste.Sync;
 
@@ -16,11 +21,51 @@ namespace PurePaste.Views;
 
 public sealed record CardActionModel(string Name, Geometry IconGeometry, Brush? IconBrush, bool IsFilled = false);
 
-public sealed record GroupTabModel(string Id, string DisplayName, bool IsActive)
+public sealed record FileEntryModel(
+    string Name,
+    string FullPath,
+    ImageSource? Icon,
+    bool IsMissingLocal,
+    string SearchQuery)
 {
-    public Brush TabBackground => IsActive ? UiHelpers.FrozenBrush(Color.FromRgb(0x00, 0x7A, 0xFF)) : Brushes.Transparent;
-    public Brush TabForeground => IsActive ? Brushes.White : (Application.Current?.TryFindResource("TextFillColorPrimaryBrush") as Brush ?? SystemColors.ControlTextBrush);
-    public FontWeight TabFontWeight => IsActive ? FontWeights.SemiBold : FontWeights.Normal;
+    public TextDecorationCollection? NameDecorations => IsMissingLocal ? TextDecorations.Strikethrough : null;
+    public double NameOpacity => IsMissingLocal ? 0.48 : 0.92;
+}
+
+public sealed record GroupTabModel(string Id, string Name, string Icon, bool IsActive, bool IsDark)
+{
+    public bool HasHexColor => !string.IsNullOrWhiteSpace(Icon) && Icon.Trim().StartsWith('#');
+
+    public Brush ColorDotBrush
+    {
+        get
+        {
+            if (HasHexColor)
+            {
+                try
+                {
+                    if (ColorConverter.ConvertFromString(Icon.Trim()) is Color c)
+                        return UiHelpers.FrozenBrush(c);
+                }
+                catch { }
+            }
+            return UiHelpers.FrozenBrush(Color.FromRgb(0x00, 0x7A, 0xFF));
+        }
+    }
+
+    public Visibility ColorDotVisibility => HasHexColor ? Visibility.Visible : Visibility.Collapsed;
+    public string TextIcon => HasHexColor ? string.Empty : Icon;
+    public Visibility TextIconVisibility => !HasHexColor && !string.IsNullOrWhiteSpace(Icon) ? Visibility.Visible : Visibility.Collapsed;
+
+    public Brush TabBackground => IsActive
+        ? UiHelpers.FrozenBrush(IsDark ? Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF) : Color.FromRgb(0xE5, 0xE7, 0xEB))
+        : Brushes.Transparent;
+
+    public Brush TabForeground => IsActive
+        ? UiHelpers.FrozenBrush(IsDark ? Color.FromRgb(0xFF, 0xFF, 0xFF) : Color.FromRgb(0x11, 0x18, 0x27))
+        : UiHelpers.FrozenBrush(IsDark ? Color.FromArgb(0xD1, 0xFF, 0xFF, 0xFF) : Color.FromRgb(0x40, 0x40, 0x40));
+
+    public FontWeight TabFontWeight => FontWeights.Medium;
 }
 
 /// <summary>有界异步 LRU 图片内存缓存：避免在 WPF UI 线程执行同步磁盘读取，后台解码并冻结 BitmapImage。</summary>
@@ -112,11 +157,275 @@ internal static class BitmapMemoryCache
     }
 }
 
+/// <summary>按扩展名/目录缓存系统原生文件图标（SHGetFileInfoW）。</summary>
+internal static class ShellFileIconCache
+{
+    private static readonly Dictionary<string, ImageSource?> Cache = new(StringComparer.OrdinalIgnoreCase);
+
+    public static ImageSource? GetIcon(string path, bool isDirectory)
+    {
+        var ext = isDirectory ? "<dir>" : Path.GetExtension(path);
+        var key = string.IsNullOrEmpty(ext) ? "<file>" : ext;
+        if (Cache.TryGetValue(key, out var cached)) return cached;
+
+        ImageSource? icon = null;
+        try
+        {
+            var attrs = isDirectory ? Win32Native.FILE_ATTRIBUTE_DIRECTORY : Win32Native.FILE_ATTRIBUTE_NORMAL;
+            var flags = Win32Native.SHGFI_ICON | Win32Native.SHGFI_SMALLICON | Win32Native.SHGFI_USEFILEATTRIBUTES;
+            var queryName = isDirectory ? "folder" : (string.IsNullOrEmpty(ext) ? "file" : $"file{ext}");
+            if (Win32Native.SHGetFileInfo(queryName, attrs, out var info, (uint)Marshal.SizeOf<Win32Native.SHFILEINFO>(), flags) != IntPtr.Zero
+                && info.hIcon != IntPtr.Zero)
+            {
+                try
+                {
+                    var bmp = Imaging.CreateBitmapSourceFromHIcon(info.hIcon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                    bmp.Freeze();
+                    icon = bmp;
+                }
+                finally
+                {
+                    _ = Win32Native.DestroyIcon(info.hIcon);
+                }
+            }
+        }
+        catch { }
+
+        Cache[key] = icon;
+        return icon;
+    }
+}
+
+/// <summary>支持纯色与 CSS 渐变的安全解析，用于卡片颜色大色块预览。</summary>
+internal static partial class CssSwatchParser
+{
+    private static readonly Regex RgbRegex = BuildRgbRegex();
+    private static readonly Regex HslRegex = BuildHslRegex();
+    private static readonly Regex LinearGradientRegex = BuildLinearGradientRegex();
+    private static readonly Regex RadialGradientRegex = BuildRadialGradientRegex();
+    private static readonly Regex ColorTokenRegex = BuildColorTokenRegex();
+
+    public static Brush? TryParseBrush(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var s = raw.Trim();
+        if (s.Length > 512) return null;
+        if (s.Contains(';') || s.Contains('<') || s.Contains('>')
+            || s.Contains("url(", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("expression(", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("javascript:", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("@import", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (!HasBalancedParens(s)) return null;
+
+        if (TryParseSingleColor(s, out var solid))
+            return UiHelpers.FrozenBrush(solid);
+
+        if (LinearGradientRegex.IsMatch(s))
+        {
+            var stops = ExtractGradientStops(s);
+            if (stops.Count >= 2)
+            {
+                var angleDeg = ParseAngleDegrees(s);
+                var rad = (angleDeg - 90) * Math.PI / 180.0;
+                var dx = Math.Cos(rad) * 0.5;
+                var dy = Math.Sin(rad) * 0.5;
+                var brush = new LinearGradientBrush
+                {
+                    StartPoint = new Point(0.5 - dx, 0.5 - dy),
+                    EndPoint = new Point(0.5 + dx, 0.5 + dy),
+                };
+                for (var i = 0; i < stops.Count; i++)
+                    brush.GradientStops.Add(new GradientStop(stops[i], (double)i / (stops.Count - 1)));
+                brush.Freeze();
+                return brush;
+            }
+        }
+
+        if (RadialGradientRegex.IsMatch(s))
+        {
+            var stops = ExtractGradientStops(s);
+            if (stops.Count >= 2)
+            {
+                var brush = new RadialGradientBrush
+                {
+                    Center = new Point(0.5, 0.5),
+                    GradientOrigin = new Point(0.5, 0.5),
+                    RadiusX = 0.6,
+                    RadiusY = 0.6,
+                };
+                for (var i = 0; i < stops.Count; i++)
+                    brush.GradientStops.Add(new GradientStop(stops[i], (double)i / (stops.Count - 1)));
+                brush.Freeze();
+                return brush;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool HasBalancedParens(string s)
+    {
+        var depth = 0;
+        foreach (var ch in s)
+        {
+            if (ch == '(') depth++;
+            else if (ch == ')') { depth--; if (depth < 0) return false; }
+        }
+        return depth == 0;
+    }
+
+    private static List<Color> ExtractGradientStops(string s)
+    {
+        var colors = new List<Color>();
+        foreach (Match m in ColorTokenRegex.Matches(s))
+        {
+            if (TryParseSingleColor(m.Value, out var c))
+                colors.Add(c);
+        }
+        return colors;
+    }
+
+    private static double ParseAngleDegrees(string s)
+    {
+        var idx = s.IndexOf("deg", StringComparison.OrdinalIgnoreCase);
+        if (idx > 0)
+        {
+            var start = idx - 1;
+            while (start >= 0 && (char.IsDigit(s[start]) || s[start] is '.' or '-' or '+')) start--;
+            if (double.TryParse(s[(start + 1)..idx], NumberStyles.Float, CultureInfo.InvariantCulture, out var deg))
+                return deg;
+        }
+        if (s.Contains("to right", StringComparison.OrdinalIgnoreCase)) return 90;
+        if (s.Contains("to left", StringComparison.OrdinalIgnoreCase)) return 270;
+        if (s.Contains("to top", StringComparison.OrdinalIgnoreCase)) return 0;
+        return 180;
+    }
+
+    private static bool TryParseSingleColor(string raw, out Color color)
+    {
+        color = default;
+        var s = raw.Trim();
+        if (s.StartsWith('#'))
+        {
+            var hex = s[1..];
+            if (hex.Length is 3 or 4)
+            {
+                var r = Convert.ToByte(new string(hex[0], 2), 16);
+                var g = Convert.ToByte(new string(hex[1], 2), 16);
+                var b = Convert.ToByte(new string(hex[2], 2), 16);
+                var a = hex.Length == 4 ? Convert.ToByte(new string(hex[3], 2), 16) : (byte)255;
+                color = Color.FromArgb(a, r, g, b);
+                return true;
+            }
+            if (hex.Length is 6 or 8)
+            {
+                var r = Convert.ToByte(hex[..2], 16);
+                var g = Convert.ToByte(hex[2..4], 16);
+                var b = Convert.ToByte(hex[4..6], 16);
+                var a = hex.Length == 8 ? Convert.ToByte(hex[6..8], 16) : (byte)255;
+                color = Color.FromArgb(a, r, g, b);
+                return true;
+            }
+            return false;
+        }
+
+        var rgb = RgbRegex.Match(s);
+        if (rgb.Success)
+        {
+            var r = ParseByteChannel(rgb.Groups[1].Value);
+            var g = ParseByteChannel(rgb.Groups[2].Value);
+            var b = ParseByteChannel(rgb.Groups[3].Value);
+            var a = rgb.Groups[4].Success ? ParseAlphaChannel(rgb.Groups[4].Value) : (byte)255;
+            color = Color.FromArgb(a, r, g, b);
+            return true;
+        }
+
+        var hsl = HslRegex.Match(s);
+        if (hsl.Success)
+        {
+            var h = double.Parse(hsl.Groups[1].Value, CultureInfo.InvariantCulture) % 360;
+            if (h < 0) h += 360;
+            var sat = Math.Clamp(double.Parse(hsl.Groups[2].Value, CultureInfo.InvariantCulture) / 100.0, 0, 1);
+            var lit = Math.Clamp(double.Parse(hsl.Groups[3].Value, CultureInfo.InvariantCulture) / 100.0, 0, 1);
+            var a = hsl.Groups[4].Success ? ParseAlphaChannel(hsl.Groups[4].Value) : (byte)255;
+            color = HslToRgb(h, sat, lit, a);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static byte ParseByteChannel(string v)
+    {
+        if (v.EndsWith('%') && double.TryParse(v[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var pct))
+            return (byte)Math.Clamp(Math.Round(pct * 2.55), 0, 255);
+        return double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var num)
+            ? (byte)Math.Clamp(Math.Round(num), 0, 255) : (byte)0;
+    }
+
+    private static byte ParseAlphaChannel(string v)
+    {
+        if (v.EndsWith('%') && double.TryParse(v[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var pct))
+            return (byte)Math.Clamp(Math.Round(pct * 2.55), 0, 255);
+        return double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var num)
+            ? (byte)Math.Clamp(Math.Round(num * 255), 0, 255) : (byte)255;
+    }
+
+    private static Color HslToRgb(double h, double s, double l, byte a)
+    {
+        var c = (1 - Math.Abs(2 * l - 1)) * s;
+        var x = c * (1 - Math.Abs((h / 60.0) % 2 - 1));
+        var m = l - c / 2;
+        var (r1, g1, b1) = h switch
+        {
+            < 60 => (c, x, 0.0),
+            < 120 => (x, c, 0.0),
+            < 180 => (0.0, c, x),
+            < 240 => (0.0, x, c),
+            < 300 => (x, 0.0, c),
+            _ => (c, 0.0, x)
+        };
+        return Color.FromArgb(a,
+            (byte)Math.Clamp(Math.Round((r1 + m) * 255), 0, 255),
+            (byte)Math.Clamp(Math.Round((g1 + m) * 255), 0, 255),
+            (byte)Math.Clamp(Math.Round((b1 + m) * 255), 0, 255));
+    }
+
+    [GeneratedRegex(@"^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$", RegexOptions.IgnoreCase)]
+    private static partial Regex BuildRgbRegex();
+
+    [GeneratedRegex(@"^hsla?\(\s*(-?[0-9.]+)(?:deg)?\s*[,\s]\s*([0-9.]+)%\s*[,\s]\s*([0-9.]+)%(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$", RegexOptions.IgnoreCase)]
+    private static partial Regex BuildHslRegex();
+
+    [GeneratedRegex(@"^(?:repeating-)?linear-gradient\(", RegexOptions.IgnoreCase)]
+    private static partial Regex BuildLinearGradientRegex();
+
+    [GeneratedRegex(@"^(?:repeating-)?(?:radial|conic)-gradient\(", RegexOptions.IgnoreCase)]
+    private static partial Regex BuildRadialGradientRegex();
+
+    [GeneratedRegex(@"#[0-9a-fA-F]{3,8}|rgba?\([^)]+\)|hsla?\([^)]+\)", RegexOptions.IgnoreCase)]
+    private static partial Regex BuildColorTokenRegex();
+}
+
 public sealed class ClipboardCardModel : INotifyPropertyChanged
 {
+    private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".tif", ".tiff"
+    };
+
     private static readonly Brush DangerBrush = UiHelpers.FrozenBrush(Color.FromRgb(0xEF, 0x44, 0x44));
     private static readonly Brush AmberBrush = UiHelpers.FrozenBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
-    private static readonly Brush AccentBlueBrush = UiHelpers.FrozenBrush(Color.FromRgb(0x00, 0x7A, 0xFF));
+    private static readonly Brush AccentBlueBrush = UiHelpers.FrozenBrush(Color.FromRgb(0x16, 0x77, 0xFF));
+    private static readonly Brush LightCardBg = UiHelpers.FrozenBrush(Color.FromRgb(0xFF, 0xFF, 0xFF));
+    private static readonly Brush DarkCardBg = UiHelpers.FrozenBrush(Color.FromRgb(0x26, 0x26, 0x26));
+    private static readonly Brush LightCheckerboard = CreateCheckerboard(Color.FromRgb(0xF4, 0xF4, 0xF5), Color.FromRgb(0xFF, 0xFF, 0xFF));
+    private static readonly Brush DarkCheckerboard = CreateCheckerboard(Color.FromRgb(0x2B, 0x2B, 0x30), Color.FromRgb(0x23, 0x23, 0x27));
+    private static readonly Brush LightBodyText = UiHelpers.FrozenBrush(Color.FromRgb(0x17, 0x17, 0x17));
+    private static readonly Brush DarkBodyText = UiHelpers.FrozenBrush(Color.FromRgb(0xF5, 0xF5, 0xF5));
+
     private static readonly string[] TransferChangedProps =
     [
         nameof(IsLiveDownloading), nameof(IsLiveTransferring), nameof(CanCancelTransfer),
@@ -128,10 +437,15 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
 
     private bool _isSelected;
     private bool _isHovered;
+    private bool _isFooterHovered;
+    private int _index;
     private BitmapImage? _sourceAppIcon;
     private BitmapImage? _thumbnailImage;
     private readonly RuntimeSettings _settings;
     private readonly bool _hasOnlineLanPeer;
+    private readonly string _localDeviceId;
+    private readonly bool _isDark;
+    private readonly bool _isSingleImageFile;
 
     public ClipboardCardRow Row { get; }
     public string Id => Row.Id;
@@ -145,18 +459,45 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         _ => Row.Kind switch { "text" => "文本", "image" => "图片", _ => "文件" }
     };
 
+    public string FallbackHeaderGlyph => Row.SubKind switch
+    {
+        "url" => "Link",
+        "email" => "Mail",
+        "color" => "Palette",
+        _ => Row.Kind switch
+        {
+            "image" => "Image",
+            "files" => "Folder",
+            _ => "FileText"
+        }
+    };
+
     public string Subtitle { get; }
+    public string SourceTooltip { get; }
     public string DisplaySummary { get; }
-    public string NoteText => string.IsNullOrWhiteSpace(Row.Note) ? string.Empty : "✎ " + Row.Note;
-    public Visibility NoteVisibility => string.IsNullOrWhiteSpace(Row.Note) ? Visibility.Collapsed : Visibility.Visible;
+    public string NoteText => Row.Note ?? string.Empty;
+    public bool HasNote => !string.IsNullOrWhiteSpace(Row.Note);
+    public Visibility NoteViewVisibility => HasNote && !(_isHovered && _settings.ShowOriginalPreview)
+        ? Visibility.Visible
+        : Visibility.Collapsed;
+    public Visibility ContentBodyVisibility => NoteViewVisibility == Visibility.Visible
+        ? Visibility.Collapsed
+        : Visibility.Visible;
+
     public Visibility PinnedVisibility => Row.IsPinned ? Visibility.Visible : Visibility.Collapsed;
     public Visibility FavoriteVisibility => Row.IsFavorite ? Visibility.Visible : Visibility.Collapsed;
-    public string FooterLeft { get; }
+    public string? CompactMetaText { get; }
+    public Visibility CompactMetaVisibility => string.IsNullOrWhiteSpace(CompactMetaText) ? Visibility.Collapsed : Visibility.Visible;
+    public string FullMetaTooltip { get; }
+    public string UseCountLabel => $"{Row.UseCount} ·";
+    public string UseCountTooltip => $"已使用 {Row.UseCount} 次";
     public string AccentStart => Row.AccentStart ?? "#2563EB";
     public string AccentEnd => Row.AccentEnd ?? "#1D4ED8";
-    public string SourceInitial => string.IsNullOrWhiteSpace(Row.SourceAppName)
-        ? "?"
-        : Row.SourceAppName[..1].ToUpper(CultureInfo.CurrentCulture);
+    public Brush AccentStartBrush { get; }
+    public Brush CardBodyBackground => (Row.Kind == "image" || _isSingleImageFile)
+        ? (_isDark ? DarkCheckerboard : LightCheckerboard)
+        : (_isDark ? DarkCardBg : LightCardBg);
+    public Brush BodyTextBrush => _isDark ? DarkBodyText : LightBodyText;
 
     public BitmapImage? SourceAppIcon
     {
@@ -182,13 +523,28 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
             _thumbnailImage = value;
             Changed();
             Changed(nameof(ImageVisibility));
+            Changed(nameof(FilesListVisibility));
             Changed(nameof(TextVisibility));
         }
     }
-    public Visibility ImageVisibility => Row.Kind == "image" && ThumbnailImage is not null ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility ImageVisibility => (Row.Kind == "image" || _isSingleImageFile) && ThumbnailImage is not null
+        ? Visibility.Visible
+        : Visibility.Collapsed;
+
     public Brush? ColorSwatchBrush { get; }
     public Visibility ColorVisibility => ColorSwatchBrush is not null ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility TextVisibility => ImageVisibility == Visibility.Collapsed && ColorVisibility == Visibility.Collapsed
+
+    public IReadOnlyList<FileEntryModel> FileEntries { get; }
+    public int OverflowFileCount { get; }
+    public string OverflowFileLabel => OverflowFileCount > 0 ? $"+{OverflowFileCount} 项更多文件" : string.Empty;
+    public Visibility OverflowFileVisibility => OverflowFileCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility FilesListVisibility => Row.Kind == "files" && ImageVisibility == Visibility.Collapsed && FileEntries.Count > 0
+        ? Visibility.Visible
+        : Visibility.Collapsed;
+
+    public Visibility TextVisibility => ImageVisibility == Visibility.Collapsed
+        && ColorVisibility == Visibility.Collapsed
+        && FilesListVisibility == Visibility.Collapsed
         ? Visibility.Visible
         : Visibility.Collapsed;
 
@@ -215,15 +571,39 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     public string ActiveTransferRightText { get; private set; } = string.Empty;
     public Visibility ActiveTransferVisibility => IsLiveTransferring ? Visibility.Visible : Visibility.Collapsed;
     public Visibility CanCancelTransferVisibility => CanCancelTransfer ? Visibility.Visible : Visibility.Collapsed;
-    public string RemoteActionText => Row.RemoteFileState == "failed" ? "下载失败，点击重试" : "远端文件，点击下载";
+    public string RemoteActionText => Row.RemoteFileState == "failed"
+        ? "下载失败 · 点击重试"
+        : Row.SizeBytes > 0
+            ? $"远端文件 · 点击下载 ({UiHelpers.FormatBytes(Row.SizeBytes.Value)})"
+            : "远端文件 · 点击下载";
+    public Brush RemoteActionForeground => Row.RemoteFileState == "failed" ? DangerBrush : AccentBlueBrush;
+    public Brush RemoteActionBackground => Row.RemoteFileState == "failed"
+        ? UiHelpers.FrozenBrush(Color.FromArgb(0x1A, 0xEF, 0x44, 0x44))
+        : UiHelpers.FrozenBrush(Color.FromArgb(0x1A, 0x00, 0x7A, 0xFF));
     public Visibility RemoteActionVisibility => Row.RemoteFileState is null || IsLiveTransferring
         ? Visibility.Collapsed
         : Visibility.Visible;
 
     public IReadOnlyList<CardActionModel> Actions { get; }
     public bool AlwaysShowActions { get; }
-    public Visibility ActionsVisibility => _isHovered || AlwaysShowActions ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility MetaRowVisibility => ActionsVisibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility ActionsVisibility => _isFooterHovered || AlwaysShowActions ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility ShortcutHintVisibility => _index < 10 && (!_isFooterHovered || AlwaysShowActions)
+        ? Visibility.Visible
+        : Visibility.Collapsed;
+    public string ShortcutHintNumber => _index == 9 ? "0" : (_index + 1).ToString(CultureInfo.InvariantCulture);
+
+    public int Index
+    {
+        get => _index;
+        set
+        {
+            if (_index == value) return;
+            _index = value;
+            Changed();
+            Changed(nameof(ShortcutHintVisibility));
+            Changed(nameof(ShortcutHintNumber));
+        }
+    }
 
     public bool IsSelected
     {
@@ -242,27 +622,98 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         string dataRoot,
         string searchQuery,
         bool hasOnlineLanPeer,
-        LiveTransferState? liveTransfer)
+        LiveTransferState? liveTransfer,
+        string localDeviceId,
+        bool isDark,
+        int index)
     {
         Row = row;
         _settings = settings;
         _hasOnlineLanPeer = hasOnlineLanPeer;
+        _localDeviceId = localDeviceId;
+        _isDark = isDark;
+        _index = index;
         SearchQuery = searchQuery;
         ApplyLiveTransfer(liveTransfer, notify: false);
+
+        AccentStartBrush = ParseAccentBrush(AccentStart);
         var rootPrefix = Path.GetFullPath(dataRoot) + Path.DirectorySeparatorChar;
+        var isLocalDevice = string.Equals(row.ContentDeviceId, localDeviceId, StringComparison.OrdinalIgnoreCase);
+        var deviceLabel = isLocalDevice ? "本机" : row.ContentDeviceName;
+        Subtitle = $"{UiHelpers.FriendlyCardTime(row.UpdatedAt)} · {deviceLabel}";
+        SourceTooltip = $"{row.SourceAppName} · {deviceLabel}";
 
         DisplaySummary = row.IsSensitive && settings.RedactSecrets
-            ? "••••••  敏感内容已脱敏"
+            ? "••••••••••••••••（敏感内容已脱敏）"
             : row.Kind == "files"
                 ? string.Join(Environment.NewLine, row.Summary.Split('\n').Take(Math.Max(1, settings.FileCardItemLimit)))
                 : row.Summary;
 
-        Subtitle = $"{UiHelpers.FriendlyCardTime(row.UpdatedAt)} · {row.ContentDeviceName}";
-        FooterLeft = row.Kind == "text"
-            ? $"{row.Summary.Length} 字符 · {row.UseCount} 次"
-            : row.Width is not null
-                ? $"{row.Width}×{row.Height} · {UiHelpers.FormatBytes(row.SizeBytes ?? 0)}"
-                : UiHelpers.FormatBytes(row.SizeBytes ?? 0);
+        // 文件条目解析（真实系统图标 + 失效删除线 + 单图片文件直出）
+        var parsedFiles = new List<FileEntryModel>();
+        if (row.Kind == "files")
+        {
+            var paths = ParseFilePaths(row.FilesJson);
+            var limit = Math.Max(1, settings.FileCardItemLimit);
+            var remoteUnready = row.RemoteFileState is not null;
+
+            if (paths.Count == 1 && !remoteUnready && File.Exists(paths[0])
+                && ImageExtensions.Contains(Path.GetExtension(paths[0])))
+            {
+                _isSingleImageFile = true;
+                if (BitmapMemoryCache.TryGetCached(paths[0], out var cachedSingle, decodePixelWidth: 480))
+                    _thumbnailImage = cachedSingle;
+                else
+                    LoadImageAsync(paths[0], 480, img => ThumbnailImage = img);
+            }
+
+            foreach (var path in paths.Take(limit))
+            {
+                var isDir = Directory.Exists(path);
+                var exists = isDir || File.Exists(path);
+                var name = Path.GetFileName(path.TrimEnd('\\', '/'));
+                if (string.IsNullOrEmpty(name)) name = path;
+                var missingLocal = !exists && !remoteUnready;
+                parsedFiles.Add(new FileEntryModel(
+                    name, path, ShellFileIconCache.GetIcon(path, isDir), missingLocal, searchQuery));
+            }
+            OverflowFileCount = Math.Max(0, paths.Count - limit);
+        }
+        FileEntries = parsedFiles;
+
+        // 紧凑底栏元信息（1:1 对齐 macOS / EcoPaste）
+        var sizeText = row.SizeBytes > 0 ? UiHelpers.FormatBytes(row.SizeBytes.Value) : null;
+        if (row.SubKind == "color")
+        {
+            CompactMetaText = null;
+            FullMetaTooltip = "颜色";
+        }
+        else if (row.Kind == "image")
+        {
+            CompactMetaText = row.Width > 0 && row.Height > 0 ? $"{row.Width} × {row.Height} ·" : "图片 ·";
+            FullMetaTooltip = sizeText is not null ? $"{CompactMetaText.TrimEnd(' ', '·')} · {sizeText}" : CompactMetaText.TrimEnd(' ', '·');
+        }
+        else if (row.Kind == "files")
+        {
+            var totalFiles = FileEntries.Count + OverflowFileCount;
+            var label = totalFiles == 1 && sizeText is not null
+                ? sizeText
+                : sizeText is not null ? $"{Math.Max(1, totalFiles)} 项 · {sizeText}" : $"{Math.Max(1, totalFiles)} 项";
+            CompactMetaText = $"{label} ·";
+            FullMetaTooltip = label;
+        }
+        else if (row.SubKind == "url")
+        {
+            var host = ExtractHost(row.Summary);
+            CompactMetaText = $"{host ?? "网页"} ·";
+            FullMetaTooltip = host ?? "网页";
+        }
+        else
+        {
+            var chars = row.TextCharCount > 0 ? row.TextCharCount : row.Summary.Length;
+            CompactMetaText = $"{chars} 字 ·";
+            FullMetaTooltip = $"{chars} 个字符";
+        }
 
         if (!string.IsNullOrWhiteSpace(row.SourceAppIconHash))
         {
@@ -286,7 +737,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         }
 
         if (row.SubKind == "color" && !(row.IsSensitive && settings.RedactSecrets))
-            ColorSwatchBrush = TryParseColorBrush(row.Summary);
+            ColorSwatchBrush = CssSwatchParser.TryParseBrush(row.Summary);
 
         AlwaysShowActions = settings.AlwaysShowCardActions;
         Actions =
@@ -302,15 +753,81 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     {
         if (_isHovered == value) return;
         _isHovered = value;
-        Changed(nameof(ActionsVisibility));
-        Changed(nameof(MetaRowVisibility));
+        if (HasNote && _settings.ShowOriginalPreview)
+        {
+            Changed(nameof(NoteViewVisibility));
+            Changed(nameof(ContentBodyVisibility));
+        }
     }
 
-    public bool MatchesSnapshot(ClipboardCardRow row, RuntimeSettings settings, string searchQuery, bool hasOnlineLanPeer) =>
+    public void SetFooterHovered(bool value)
+    {
+        if (_isFooterHovered == value) return;
+        _isFooterHovered = value;
+        Changed(nameof(ActionsVisibility));
+        Changed(nameof(ShortcutHintVisibility));
+    }
+
+    public bool MatchesSnapshot(ClipboardCardRow row, RuntimeSettings settings, string searchQuery, bool hasOnlineLanPeer, bool isDark) =>
         Row.Equals(row)
         && _hasOnlineLanPeer == hasOnlineLanPeer
+        && _isDark == isDark
         && string.Equals(SearchQuery, searchQuery, StringComparison.Ordinal)
         && ReferenceEquals(_settings, settings);
+
+    private static List<string> ParseFilePaths(string? filesJson)
+    {
+        if (string.IsNullOrWhiteSpace(filesJson)) return [];
+        try
+        {
+            return JsonSerializer.Deserialize<List<string>>(filesJson) ?? [];
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private static string? ExtractHost(string summary)
+    {
+        var raw = summary.Trim();
+        var normalized = raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            ? raw
+            : "https://" + raw;
+        if (Uri.TryCreate(normalized, UriKind.Absolute, out var uri) && !string.IsNullOrEmpty(uri.Host))
+            return uri.Host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? uri.Host[4..] : uri.Host;
+        return null;
+    }
+
+    private static Brush ParseAccentBrush(string hex)
+    {
+        try
+        {
+            if (ColorConverter.ConvertFromString(hex) is Color c)
+                return UiHelpers.FrozenBrush(c);
+        }
+        catch { }
+        return UiHelpers.FrozenBrush(Color.FromRgb(0x25, 0x63, 0xEB));
+    }
+
+    private static Brush CreateCheckerboard(Color c1, Color c2)
+    {
+        var group = new DrawingGroup();
+        group.Children.Add(new GeometryDrawing(UiHelpers.FrozenBrush(c2), null, new RectangleGeometry(new Rect(0, 0, 16, 16))));
+        var darkSquares = new GeometryGroup();
+        darkSquares.Children.Add(new RectangleGeometry(new Rect(0, 0, 8, 8)));
+        darkSquares.Children.Add(new RectangleGeometry(new Rect(8, 8, 8, 8)));
+        group.Children.Add(new GeometryDrawing(UiHelpers.FrozenBrush(c1), null, darkSquares));
+        var brush = new DrawingBrush(group)
+        {
+            Viewport = new Rect(0, 0, 16, 16),
+            ViewportUnits = BrushMappingMode.Absolute,
+            TileMode = TileMode.Tile
+        };
+        brush.Freeze();
+        return brush;
+    }
 
     private static void LoadImageAsync(string fullPath, int decodePixelWidth, Action<BitmapImage?> assign)
     {
@@ -330,25 +847,13 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     private void Changed([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 
-    private static Brush? TryParseColorBrush(string text)
-    {
-        try
-        {
-            var trimmed = text.Trim();
-            if (trimmed.StartsWith('#') && ColorConverter.ConvertFromString(trimmed) is Color c)
-                return UiHelpers.FrozenBrush(c);
-        }
-        catch { }
-        return null;
-    }
-
     private static Brush BadgeBrush(CardSyncStatus status) => UiHelpers.FrozenBrush(status switch
     {
-        CardSyncStatus.Complete => Color.FromRgb(0x16, 0xA3, 0x4A),
-        CardSyncStatus.Partial or CardSyncStatus.Metadata or CardSyncStatus.Syncing => Color.FromRgb(0x02, 0x84, 0xC7),
-        CardSyncStatus.Queued => Color.FromRgb(0xD9, 0x77, 0x06),
-        CardSyncStatus.Error => Color.FromRgb(0xDC, 0x26, 0x26),
-        _ => Color.FromArgb(0x99, 0x80, 0x80, 0x80)
+        CardSyncStatus.Complete => Color.FromRgb(0x52, 0xC4, 0x1A),
+        CardSyncStatus.Partial or CardSyncStatus.Metadata or CardSyncStatus.Syncing => Color.FromRgb(0x16, 0x77, 0xFF),
+        CardSyncStatus.Queued => Color.FromRgb(0x8C, 0x8C, 0x8C),
+        CardSyncStatus.Error => Color.FromRgb(0xFF, 0x4D, 0x4F),
+        _ => Color.FromArgb(0x73, 0x80, 0x80, 0x80)
     });
 
     public void ApplyLiveTransfer(LiveTransferState? liveTransfer, bool notify)

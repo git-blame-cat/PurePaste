@@ -46,7 +46,7 @@ PurePaste 是一款面向 **macOS + Windows + Android** 的三端纯原生、本
 10. **中文搜索与列表性能**：FTS5 统一采用内置 `trigram` 分词器；查询按实际进入 `MATCH` 的 Unicode token 判断，任一 token 少于 3 字符则整次查询回退转义后的 `LIKE`；主列表查询禁止拉取完整 `content`。缩略图统一长边 ≤ 480px、先应用 EXIF/容器方向、按内容版本异步回填并原子提交缓存；macOS/Windows 默认 JPEG/透明 PNG，Android 用 WebP；来源应用图标按统一 Blob 延迟异步补齐。
 11. **三端原生平台约束**：
     - macOS：`NSPanel` 必须 `nonactivatingPanel` + `canJoinAllSpaces` + `fullScreenAuxiliary`；Liquid Glass 仅用于顶栏/导航/浮层，禁止直接套在滚动内容卡片本体；休眠唤醒自动恢复；固定自签证书签名与 `verify_macos_bundle.sh` 门禁确保升级不掉辅助功能权限，搭配硬件绑定 `vault.enc` 确保升级零密码弹窗；
-    - Windows：默认 `WS_EX_NOACTIVATE` 不抢焦点，进入搜索态时记录 `foregroundHWND` 临时激活以完整支持中文 IME 输入法，粘贴前切回原窗口再 `SendInput`；`Alt` 全局快捷键抑制菜单栏激活；截图锁剪贴板短重试必须异步且不得阻塞窗口消息线程；WPF 浮窗禁止 `AllowsTransparency=True`，仅 Windows 11 Build 22621+ 且系统允许材质时启用原生 DWM Acrylic；
+    - Windows：默认 `WS_EX_NOACTIVATE` 不抢焦点，进入搜索态时记录 `foregroundHWND` 临时激活以完整支持中文 IME 输入法，粘贴前切回原窗口再 `SendInput`；`Alt` 全局快捷键抑制菜单栏激活；截图锁剪贴板短重试必须异步且不得阻塞窗口消息线程；WPF 浮窗禁止 `AllowsTransparency=True`，在 Windows 10 (19041+) 与 Windows 11 统一采用 `Windows.UI.Composition` 底层玻璃宿主（`HostBackdropBrush` + D2D 高斯模糊 + 矢量抗锯齿大圆角 + 柔和阴影）配合 `DwmExtendFrameIntoClientArea(-1)` 硬件加速透明合成，并在禁用透明时优雅回退；
     - Android：遵循 Android 15+ 前台服务类型与 `dataSync` 后台 24 小时累计 6 小时时限（`onTimeout()` 平滑暂停续传），`external` SAF URI 校验 `S_ISREG` 决定随机/顺序流式读取，保留悬浮窗/手势/分享菜单采集入口、分享冷启动导入租约与 `FileProvider` APK 直装；不得加入 Quick Settings 快捷磁贴或常驻通知快捷入口；
     - 更新：三端各自独立更新清单 JSON，自动下载安装包后直接唤起系统打开。
 

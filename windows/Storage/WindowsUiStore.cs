@@ -52,7 +52,11 @@ public sealed record ClipboardCardRow(
     string? LanLastError,
     string HubConfirmedContent,
     bool HubPushedUpToDate,
-    string? HubLastError);
+    string? HubLastError,
+    int TextCharCount = 0,
+    string ContentDeviceId = "",
+    string? GroupId = null,
+    string? FilesJson = null);
 
 public sealed record ClipboardDetailRow(
     string Id,
@@ -178,7 +182,11 @@ public sealed class WindowsUiStore
                        COALESCE((SELECT MIN(sb.cloud_available) FROM sync_item_blobs b JOIN sync_blobs sb ON sb.blob_id = b.blob_id WHERE b.sync_key = i.sync_key AND b.optional = 0), 0),
                        COALESCE(ht.confirmed_content, 'none'),
                        CASE WHEN ht.pushed_local_seq IS NOT NULL AND ht.pushed_local_seq >= COALESCE(si.local_seq, 0) THEN 1 ELSE 0 END,
-                       ht.last_error
+                       ht.last_error,
+                       COALESCE(i.text_char_count, 0),
+                       i.content_device_id,
+                       i.group_id,
+                       CASE WHEN i.kind = 'files' THEN i.content ELSE NULL END
                   FROM clipboard_items i
                   LEFT JOIN clipboard_apps a ON a.id = i.source_app_id
                   LEFT JOIN sync_items si ON si.sync_key = i.sync_key
@@ -200,7 +208,8 @@ public sealed class WindowsUiStore
                     r.GetString(23), r.GetString(24), PurePasteDatabase.NullableStr(r, 25), r.GetString(26),
                     r.GetString(27), r.GetBoolean(28), r.GetBoolean(30), r.GetBoolean(31), r.GetBoolean(32),
                     "none", false, false, null,
-                    r.GetString(33), r.GetBoolean(34), PurePasteDatabase.NullableStr(r, 35)),
+                    r.GetString(33), r.GetBoolean(34), PurePasteDatabase.NullableStr(r, 35),
+                    r.GetInt32(36), r.GetString(37), PurePasteDatabase.NullableStr(r, 38), PurePasteDatabase.NullableStr(r, 39)),
                 LocalSeq: r.GetInt64(29)), ct, parameters.ToArray());
 
             if (rawRows.Count == 0) return [];
