@@ -114,19 +114,22 @@ public struct InboundSyncApplyOutcome: Sendable {
     public let changedAny: Bool
     public let needRepushAny: Bool
     public let decryptionFailedAny: Bool
+    public let updatedSpaceName: String?
 
     public init(
         committedItems: [ClipboardItem],
         acks: [LANAckEntry],
         changedAny: Bool,
         needRepushAny: Bool = false,
-        decryptionFailedAny: Bool = false
+        decryptionFailedAny: Bool = false,
+        updatedSpaceName: String? = nil
     ) {
         self.committedItems = committedItems
         self.acks = acks
         self.changedAny = changedAny
         self.needRepushAny = needRepushAny
         self.decryptionFailedAny = decryptionFailedAny
+        self.updatedSpaceName = updatedSpaceName
     }
 }
 
@@ -229,6 +232,7 @@ public final class Database: @unchecked Sendable {
         } else {
             // 已有 v3 库平滑升级至 7 表范式化 + 4 态强约束 + 清理 6 个冗余/死列
             try migrateV3ToNormalized7TablesIfNeeded(schemaBody: bodySchema)
+            try migrateSyncItemsEntityKindSpaceIfNeeded(schemaBody: bodySchema)
             try execute(bodySchema, on: writeDB)
         }
 
@@ -266,6 +270,54 @@ public final class Database: @unchecked Sendable {
         """, on: writeDB)
         if !columnExists("applicant_proof_sha256", in: "macos_pairing_commits_v3", on: writeDB) {
             try execute("ALTER TABLE macos_pairing_commits_v3 ADD COLUMN applicant_proof_sha256 TEXT NOT NULL DEFAULT '';", on: writeDB)
+        }
+    }
+
+    private func migrateSyncItemsEntityKindSpaceIfNeeded(schemaBody: String) throws {
+        guard tableExists("sync_items", on: writeDB) else { return }
+        var tableSQL: String?
+        withStatement("SELECT sql FROM sqlite_master WHERE type='table' AND name='sync_items';", on: writeDB) { st in
+            if sqlite3_step(st) == SQLITE_ROW {
+                tableSQL = colOptionalText(st, 0)
+            }
+        }
+        guard let tableSQL, !tableSQL.contains("'space'") else { return }
+
+        // 关闭外键约束再重建 sync_items，避免 ON DELETE CASCADE 误清 sync_item_payloads / sync_item_blobs / sync_item_targets
+        try execute("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON; BEGIN IMMEDIATE;", on: writeDB)
+        do {
+            try execute("""
+            DROP INDEX IF EXISTS idx_sync_items_local_seq;
+            DROP INDEX IF EXISTS idx_sync_items_item_id;
+            DROP INDEX IF EXISTS idx_sync_items_needs_blob_pull;
+            ALTER TABLE sync_items RENAME TO sync_items_old_space_v3;
+            """, on: writeDB)
+            try execute(schemaBody, on: writeDB)
+            try execute("""
+            INSERT INTO sync_items(
+                sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
+                content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
+                favorite_ver_seq,favorite_ver_device,pinned_ver_seq,pinned_ver_device,
+                note_ver_seq,note_ver_device,group_ref_ver_seq,group_ref_ver_device,
+                sensitive_ver_seq,sensitive_ver_device,
+                local_seq,hub_rev,payload_updated_at_ms,prep_state,prep_error,
+                history_backfill,sync_eligible,cloud_blob_policy,local_state,needs_blob_pull,updated_at
+            )
+            SELECT
+                sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
+                content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
+                favorite_ver_seq,favorite_ver_device,pinned_ver_seq,pinned_ver_device,
+                note_ver_seq,note_ver_device,group_ref_ver_seq,group_ref_ver_device,
+                sensitive_ver_seq,sensitive_ver_device,
+                local_seq,hub_rev,payload_updated_at_ms,prep_state,prep_error,
+                history_backfill,sync_eligible,cloud_blob_policy,local_state,needs_blob_pull,updated_at
+            FROM sync_items_old_space_v3;
+            DROP TABLE sync_items_old_space_v3;
+            """, on: writeDB)
+            try execute("COMMIT; PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;", on: writeDB)
+        } catch {
+            try? execute("ROLLBACK; PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;", on: writeDB)
+            throw error
         }
     }
 
@@ -1002,6 +1054,26 @@ public final class Database: @unchecked Sendable {
                         presence: .init(seq: sqlite3_column_int64(st, 3), deviceId: colText(st, 4))
                     ),
                     sqlite3_column_int64(st, 5)
+                )
+            }
+        }
+        return out
+    }
+
+    func loadSpaceVersionsUnlocked(syncKey: String) -> (versions: CRDTGroupVersions, localSeq: Int64)? {
+        var out: (CRDTGroupVersions, Int64)?
+        withStatement("""
+        SELECT content_ver_seq, content_ver_device, presence_ver_seq, presence_ver_device, local_seq
+        FROM sync_items WHERE sync_key=? AND entity_kind='space' LIMIT 1;
+        """, on: writeDB) { st in
+            bindText(st, 1, syncKey)
+            if sqlite3_step(st) == SQLITE_ROW {
+                out = (
+                    CRDTGroupVersions(
+                        content: .init(seq: sqlite3_column_int64(st, 0), deviceId: colText(st, 1)),
+                        presence: .init(seq: sqlite3_column_int64(st, 2), deviceId: colText(st, 3))
+                    ),
+                    sqlite3_column_int64(st, 4)
                 )
             }
         }

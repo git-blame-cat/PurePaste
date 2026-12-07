@@ -318,6 +318,36 @@ public struct GroupSnapshotPayload: Codable, Sendable, Equatable {
     }
 }
 
+public struct SnapshotSpaceBody: Codable, Sendable, Equatable {
+    public var spaceId: String
+    public var name: String
+    public var updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case spaceId = "space_id"
+        case name
+        case updatedAt = "updated_at"
+    }
+}
+
+public struct SpaceSnapshotPayload: Codable, Sendable, Equatable {
+    public var payloadVersion: Int = 3
+    public var entityKind: String = "space"
+    public var syncKey: String
+    public var isPresent: Bool = true
+    public var versions: CRDTGroupVersions
+    public var space: SnapshotSpaceBody
+    public var blobs: [SnapshotBlobDescriptor] = []
+
+    enum CodingKeys: String, CodingKey {
+        case payloadVersion = "payload_version"
+        case entityKind = "entity_kind"
+        case syncKey = "sync_key"
+        case isPresent = "is_present"
+        case versions, space, blobs
+    }
+}
+
 // MARK: - 7 字段 CRDT 纯函数合并
 
 public enum CRDTMerge {
@@ -1022,6 +1052,7 @@ public struct LANSyncResponse: Codable, Sendable {
     public var spaceId: String
     public var keyEpoch: Int
     public var peerDeviceId: String
+    public var peerDeviceName: String?
     public var preWriteLatestSeq: Int64
     public var latestSeq: Int64
     public var acks: [LANAckEntry]
@@ -1037,6 +1068,7 @@ public struct LANSyncResponse: Codable, Sendable {
         case spaceId = "space_id"
         case keyEpoch = "key_epoch"
         case peerDeviceId = "peer_device_id"
+        case peerDeviceName = "peer_device_name"
         case preWriteLatestSeq = "pre_write_latest_seq"
         case latestSeq = "latest_seq"
         case acks

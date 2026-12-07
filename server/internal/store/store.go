@@ -222,7 +222,7 @@ CREATE TABLE IF NOT EXISTS hub_items_v3 (
     space_id               TEXT NOT NULL,
     item_key               TEXT NOT NULL,
     seq                    INTEGER NOT NULL CHECK(seq >= 1),
-    entity_kind            TEXT NOT NULL CHECK(entity_kind IN ('item', 'group')),
+    entity_kind            TEXT NOT NULL CHECK(entity_kind IN ('item', 'group', 'space')),
     key_epoch              INTEGER NOT NULL CHECK(key_epoch >= 1),
     hub_rev                INTEGER NOT NULL CHECK(hub_rev >= 1),
     deleted                INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0, 1)),
@@ -300,6 +300,75 @@ CREATE TABLE IF NOT EXISTS hub_blob_chunks_v3 (
 	if _, err := s.db.Exec(`ALTER TABLE hub_space_meta_v3 ADD COLUMN last_rotation_id TEXT NOT NULL DEFAULT ''`); err != nil &&
 		!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 		return fmt.Errorf("migrate hub_space_meta_v3.last_rotation_id: %w", err)
+	}
+	// 既有库若 hub_items_v3 仍只允许 ('item', 'group')，在关闭外键级联状态下原子重建放行 'space'
+	if err := s.migrateHubItemsEntityKindSpace(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) migrateHubItemsEntityKindSpace() error {
+	var tableSQL string
+	if err := s.db.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='hub_items_v3'`).Scan(&tableSQL); err != nil {
+		return fmt.Errorf("inspect hub_items_v3 schema: %w", err)
+	}
+	if strings.Contains(tableSQL, "'space'") {
+		return nil
+	}
+	conn, err := s.db.Conn(context.Background())
+	if err != nil {
+		return fmt.Errorf("acquire migration conn: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(context.Background(), `PRAGMA foreign_keys = OFF`); err != nil {
+		return fmt.Errorf("disable foreign_keys for hub_items_v3 migration: %w", err)
+	}
+	defer conn.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`)
+
+	tx, err := conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		return fmt.Errorf("begin hub_items_v3 migration: %w", err)
+	}
+	defer tx.Rollback()
+
+	stmts := []string{
+		`CREATE TABLE hub_items_v3_new (
+			space_id               TEXT NOT NULL,
+			item_key               TEXT NOT NULL,
+			seq                    INTEGER NOT NULL CHECK(seq >= 1),
+			entity_kind            TEXT NOT NULL CHECK(entity_kind IN ('item', 'group', 'space')),
+			key_epoch              INTEGER NOT NULL CHECK(key_epoch >= 1),
+			hub_rev                INTEGER NOT NULL CHECK(hub_rev >= 1),
+			deleted                INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0, 1)),
+			protected              INTEGER NOT NULL DEFAULT 0 CHECK(protected IN (0, 1)),
+			blob_ids_json          TEXT NOT NULL DEFAULT '[]',
+			required_blob_ids_json TEXT NOT NULL DEFAULT '[]',
+			envelope               TEXT NOT NULL,
+			envelope_sha256        TEXT NOT NULL,
+			updated_at             TEXT NOT NULL,
+			PRIMARY KEY(space_id, item_key)
+		)`,
+		`INSERT INTO hub_items_v3_new(
+			space_id,item_key,seq,entity_kind,key_epoch,hub_rev,deleted,protected,
+			blob_ids_json,required_blob_ids_json,envelope,envelope_sha256,updated_at
+		 ) SELECT
+			space_id,item_key,seq,entity_kind,key_epoch,hub_rev,deleted,protected,
+			blob_ids_json,required_blob_ids_json,envelope,envelope_sha256,updated_at
+		 FROM hub_items_v3`,
+		`DROP TABLE hub_items_v3`,
+		`ALTER TABLE hub_items_v3_new RENAME TO hub_items_v3`,
+		`CREATE INDEX IF NOT EXISTS idx_hub_items_v3_space_seq ON hub_items_v3(space_id, key_epoch, seq DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_hub_items_v3_records ON hub_items_v3(space_id, key_epoch, entity_kind, deleted, seq DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_hub_items_v3_evict ON hub_items_v3(space_id, protected, deleted DESC, updated_at ASC)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(context.Background(), stmt); err != nil {
+			return fmt.Errorf("migrate hub_items_v3 to support space entity: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit hub_items_v3 migration: %w", err)
 	}
 	return nil
 }

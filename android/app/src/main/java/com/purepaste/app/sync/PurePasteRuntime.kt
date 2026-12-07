@@ -202,7 +202,16 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             },
         )
         scope.launch { hub.connected.collect { hubConnectedMutable.value = it } }
-        hubManagement = HubManagementClient(hub)
+        hubManagement = HubManagementClient(hub) { devices ->
+            devices.forEach { d ->
+                if (!d.deviceId.equals(deviceId, ignoreCase = true)) {
+                    val clean = d.deviceName.trim().take(80)
+                    if (clean.isNotEmpty()) {
+                        runCatching { database.syncDao().updatePeerDeviceName(d.deviceId.lowercase(), clean) }
+                    }
+                }
+            }
+        }
 
         hubRunner = HubSyncRunner(
             database = database,
@@ -290,6 +299,10 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                 peerDirectory.onDiscoveredPeer(peer)
                 scope.launch(Dispatchers.IO) {
                     if (peer.spaceId == stateSnapshot.get().spaceId && database.syncDao().activePeer(peer.deviceId) != null) {
+                        val cleanName = peer.name.trim().take(80)
+                        if (cleanName.isNotEmpty()) {
+                            database.syncDao().updatePeerDeviceName(peer.deviceId, cleanName)
+                        }
                         refreshPeerRoute(peer.deviceId, peer.host, peer.port, fromMdns = true)
                     }
                 }
@@ -474,13 +487,13 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     }
 
     suspend fun updateSpaceName(raw: String): String {
-        val trimmed = raw.trim().take(80)
-        val effective = trimmed.ifEmpty { "我的同步空间" }
-        withContext(Dispatchers.IO) {
-            database.syncDao().updateSpaceName(effective, ProtocolTime.now())
+        val effective = withContext(Dispatchers.IO) {
+            val updated = syncRepository.updateSpaceName(raw)
             val refreshed = syncRepository.activeState()
             stateSnapshot.set(refreshed)
+            updated
         }
+        wakeAll()
         return effective
     }
 
@@ -495,6 +508,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                     discovery.start(lanServer.boundPort)
                 }
             }
+            wakeLan()
         }
         if (syncEnabled && hubConnected.value) {
             scope.launch(Dispatchers.IO) { runCatching { hubManagement.refreshCurrentDevice(effective, BuildConfig.VERSION_NAME) } }
@@ -1672,6 +1686,10 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             }.getOrDefault(false)
 
     private suspend fun onRemoteItemMerged(outcome: RemoteMergeOutcome) {
+        if (outcome.entityKind == "space" && outcome.changed) {
+            runCatching { stateSnapshot.set(syncRepository.activeState()) }
+            return
+        }
         if (!outcome.contentChanged || !outcome.isPresent) return
         val item = outcome.item ?: return
         val canAutoWrite = isFreshRemoteItem(item) && policyStore.load().autoWriteClipboard

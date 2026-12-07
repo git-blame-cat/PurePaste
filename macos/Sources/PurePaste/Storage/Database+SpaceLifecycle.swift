@@ -47,19 +47,66 @@ extension Database {
         try writeQueue.sync { try readSyncStateUnlocked() }
     }
 
-    /// 更新当前同步空间的显示名称（上限 80 字符），供设置页展示与后续新设备配对 bootstrap 使用。
-    public func updateSpaceName(_ spaceName: String) throws -> ActiveSyncState {
+    /// 更新当前同步空间的显示名称（上限 80 字符），并写入 `entity_kind = 'space'` 快照元数据触发全链端到端加密同步。
+    public func updateSpaceName(_ spaceName: String, deviceId: String, keys: DerivedKeys) throws -> ActiveSyncState {
         try writeQueue.sync {
-            let clean = String(spaceName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
-            let effective = clean.isEmpty ? "我的同步空间" : clean
-            let now = Self.timestamp(Date())
-            try withThrowingStatement(
-                "UPDATE sync_state SET space_name=?, updated_at=? WHERE singleton_id=1;",
-                on: writeDB
-            ) { st in
-                bindText(st, 1, effective)
-                bindText(st, 2, now)
-                try requireDone(st)
+            try transaction {
+                let clean = String(spaceName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+                let effective = clean.isEmpty ? "我的同步空间" : clean
+                let now = Self.timestamp(Date())
+                let state = try readSyncStateUnlocked()
+                try withThrowingStatement(
+                    "UPDATE sync_state SET space_name=?, updated_at=? WHERE singleton_id=1;",
+                    on: writeDB
+                ) { st in
+                    bindText(st, 1, effective)
+                    bindText(st, 2, now)
+                    try requireDone(st)
+                }
+                let sid = state.spaceId.lowercased()
+                if !sid.isEmpty {
+                    let syncKey = SyncCrypto.spaceSyncKey(spaceId: sid)
+                    let itemKey = SyncCrypto.itemKey(syncKey: syncKey, itemKeySecret: keys.itemKeySecret)
+                    let lamport = try nextLamportUnlocked()
+                    let localSeq = try nextLocalSeqUnlocked()
+                    let devId = deviceId.lowercased()
+                    try withThrowingStatement("""
+                    INSERT INTO sync_items(
+                        sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
+                        content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
+                        local_seq,hub_rev,payload_updated_at_ms,prep_state,prep_error,history_backfill,sync_eligible,updated_at
+                    ) VALUES(?,'space',?,?,'local',1,0,1,?,?,?,?,?,0,?,'pending_state',NULL,0,1,?)
+                    ON CONFLICT(sync_key) DO UPDATE SET
+                        item_id=excluded.item_id,
+                        item_key=excluded.item_key,
+                        is_present=1,
+                        is_sensitive=0,
+                        is_protected=1,
+                        content_ver_seq=excluded.content_ver_seq,
+                        content_ver_device=excluded.content_ver_device,
+                        presence_ver_seq=excluded.presence_ver_seq,
+                        presence_ver_device=excluded.presence_ver_device,
+                        local_seq=excluded.local_seq,
+                        payload_updated_at_ms=excluded.payload_updated_at_ms,
+                        prep_state='pending_state',
+                        prep_error=NULL,
+                        history_backfill=0,
+                        sync_eligible=1,
+                        updated_at=excluded.updated_at;
+                    """, on: writeDB) { st in
+                        bindText(st, 1, syncKey)
+                        bindText(st, 2, sid)
+                        bindText(st, 3, itemKey)
+                        sqlite3_bind_int64(st, 4, lamport)
+                        bindText(st, 5, devId)
+                        sqlite3_bind_int64(st, 6, lamport)
+                        bindText(st, 7, devId)
+                        sqlite3_bind_int64(st, 8, localSeq)
+                        sqlite3_bind_int64(st, 9, Self.nowMs())
+                        bindText(st, 10, now)
+                        try requireDone(st)
+                    }
+                }
             }
             return try readSyncStateUnlocked()
         }
@@ -157,6 +204,26 @@ extension Database {
         }
     }
 
+    /// 收到对端最新设备名（mDNS / LAN 同步 / Hub 设备列表）时更新本地已配对设备显示名。
+    @discardableResult
+    public func updatePeerDeviceName(deviceId: String, deviceName: String) -> Bool {
+        let trimmed = String(deviceName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        guard !trimmed.isEmpty else { return false }
+        let lowerId = deviceId.lowercased()
+        return writeQueue.sync {
+            var changed = false
+            withStatement("UPDATE sync_peers SET device_name=? WHERE device_id=? AND device_name<>?;", on: writeDB) { st in
+                bindText(st, 1, trimmed)
+                bindText(st, 2, lowerId)
+                bindText(st, 3, trimmed)
+                if sqlite3_step(st) == SQLITE_DONE {
+                    changed = sqlite3_changes(writeDB) > 0
+                }
+            }
+            return changed
+        }
+    }
+
     public func listRemovedPeers() -> [RemovedDeviceRecord] {
         readQueue.sync {
             var out: [RemovedDeviceRecord] = []
@@ -245,6 +312,7 @@ extension Database {
         """, on: writeDB)
         if clearPeers {
             try execute("""
+            DELETE FROM sync_items WHERE entity_kind='space';
             DELETE FROM sync_peers;
             DELETE FROM sync_removed_peers;
             """, on: writeDB)

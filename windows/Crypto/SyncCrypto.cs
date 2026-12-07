@@ -50,7 +50,15 @@ public static class SyncCrypto
         if (normalizedKind is not ("text" or "image" or "files"))
             throw new ArgumentException("invalid kind", nameof(kind));
         ValidateLowerHex(contentHashHex, 64, nameof(contentHashHex));
-        var nameBytes = Encoding.UTF8.GetBytes($"{normalizedKind}:{contentHashHex}");
+        return UuidV5($"{normalizedKind}:{contentHashHex}");
+    }
+
+    public static string SpaceSyncKey(string spaceId) =>
+        UuidV5($"space:{NormalizeUuid(spaceId)}");
+
+    private static string UuidV5(string name)
+    {
+        var nameBytes = Encoding.UTF8.GetBytes(name);
         var input = new byte[SyncKeyNamespaceBytes.Length + nameBytes.Length];
         SyncKeyNamespaceBytes.CopyTo(input, 0);
         nameBytes.CopyTo(input, SyncKeyNamespaceBytes.Length);

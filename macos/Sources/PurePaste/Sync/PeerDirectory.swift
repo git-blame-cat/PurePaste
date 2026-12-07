@@ -249,6 +249,45 @@ public final class PeerDirectory {
         return true
     }
 
+    /// 同步刷新内存在线列表与已发现设备列表中的对端显示名。
+    @discardableResult
+    public func updatePeerDeviceName(deviceId: String, name: String) -> Bool {
+        let lower = deviceId.lowercased()
+        let trimmed = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        guard !trimmed.isEmpty else { return false }
+        var changed = false
+        if var entry = entries[lower], entry.device.deviceName != trimmed {
+            let old = entry.device
+            entry.device = NearbyLanDevice(
+                deviceId: old.deviceId, deviceName: trimmed, platform: old.platform,
+                spaceId: old.spaceId, port: old.port, isSameSpace: old.isSameSpace,
+                endpoint: old.endpoint, tlsSPKIPin: old.tlsSPKIPin
+            )
+            entries[lower] = entry
+            changed = true
+        }
+        if let idx = lanPeers.firstIndex(where: { $0.deviceId == lower }), lanPeers[idx].deviceName != trimmed {
+            let old = lanPeers[idx]
+            lanPeers[idx] = SyncPeer(
+                deviceId: old.deviceId, deviceName: trimmed, platform: old.platform,
+                lanHost: old.lanHost, lanPort: old.lanPort, isOnline: old.isOnline, lastSeenAt: old.lastSeenAt
+            )
+            lanPeers.sort { $0.deviceName < $1.deviceName }
+            changed = true
+        }
+        if let idx = nearbyDevices.firstIndex(where: { $0.deviceId == lower }), nearbyDevices[idx].deviceName != trimmed {
+            let old = nearbyDevices[idx]
+            nearbyDevices[idx] = NearbyLanDevice(
+                deviceId: old.deviceId, deviceName: trimmed, platform: old.platform,
+                spaceId: old.spaceId, port: old.port, isSameSpace: old.isSameSpace,
+                endpoint: old.endpoint, tlsSPKIPin: old.tlsSPKIPin
+            )
+            nearbyDevices.sort { $0.deviceName < $1.deviceName }
+            changed = true
+        }
+        return changed
+    }
+
     /// LAN 拨号/请求失败或设备撤销时立即置离线，消除卡片图标虚绿。
     public func markPeerOffline(_ peerId: String) {
         let lower = peerId.lowercased()

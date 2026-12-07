@@ -32,6 +32,97 @@ public sealed partial class SyncStore
         var now = Rfc3339Milliseconds.Now();
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
+        if (entityKind == "space")
+        {
+            if (isDeleted || !isProtected)
+                throw new InvalidDataException("invalid_space_flags");
+            var remote = JsonSerializer.Deserialize<SpaceSnapshotPayload>(plain, ProtocolV3Constants.JsonOptions)
+                ?? throw new InvalidDataException("invalid_space_snapshot");
+            if (!remote.IsPresent || remote.Space is null)
+                throw new InvalidDataException("space_tombstone_forbidden");
+            var normalizedSpaceId = state.SpaceId.ToLowerInvariant();
+            if (!string.Equals(remote.Space.SpaceId, normalizedSpaceId, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("space_id_mismatch");
+            if (!string.Equals(remote.SyncKey, SyncCrypto.SpaceSyncKey(normalizedSpaceId), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("space_sync_key_mismatch");
+            if (SyncCrypto.ItemKey(remote.SyncKey, keys.ItemKeySecret) != itemKey)
+                throw new InvalidDataException("item_key_mismatch");
+            var cleanName = (remote.Space.Name ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(cleanName) || cleanName.Length > 80)
+                throw new InvalidDataException("invalid_space_name");
+
+            var spaceOutcome = await _database.WriteAsync(async (c, tx) =>
+            {
+                await PurePasteDatabase.ObserveLamportAsync(c, tx, remote.Versions.MaxSeq, now, ct);
+                var old = await GetSyncItemTxAsync(c, tx, remote.SyncKey, ct);
+                string currentName = string.Empty;
+                await using (var q = c.CreateCommand())
+                {
+                    q.Transaction = tx;
+                    q.CommandText = "SELECT space_name FROM sync_state WHERE singleton_id = 1";
+                    currentName = await q.ExecuteScalarAsync(ct) as string ?? string.Empty;
+                }
+                var localContentVer = new CrdtVersion(old?.ContentVerSeq ?? 0, old?.ContentVerDevice ?? "");
+                var localPresenceVer = new CrdtVersion(old?.PresenceVerSeq ?? 0, old?.PresenceVerDevice ?? "");
+                var cmp = remote.Versions.Content.CompareTo(localContentVer);
+                var remoteWins = old is null
+                    || cmp > 0
+                    || (cmp == 0 && SyncCrypto.CompareUnsignedUtf8(currentName, cleanName) <= 0);
+                var finalContentVer = remote.Versions.Content >= localContentVer ? remote.Versions.Content : localContentVer;
+                var finalPresenceVer = remote.Versions.Presence >= localPresenceVer ? remote.Versions.Presence : localPresenceVer;
+
+                var nameChanged = remoteWins && !string.Equals(currentName, cleanName, StringComparison.Ordinal);
+                if (nameChanged)
+                {
+                    await using var upd = c.CreateCommand();
+                    upd.Transaction = tx;
+                    upd.CommandText = "UPDATE sync_state SET space_name = $sname, updated_at = $now WHERE singleton_id = 1";
+                    PurePasteDatabase.Add(upd, "$sname", cleanName);
+                    PurePasteDatabase.Add(upd, "$now", now);
+                    await upd.ExecuteNonQueryAsync(ct);
+                }
+
+                var needsReseal = old is not null && (
+                    !remoteWins
+                    || finalContentVer > remote.Versions.Content
+                    || finalPresenceVer > remote.Versions.Presence);
+                var nextSeq = needsReseal || old is null ? await PurePasteDatabase.NextLocalSeqAsync(c, tx, now, ct) : old.LocalSeq;
+                var resolvedHubRev = sourceTargetId == "hub" ? (hubRev ?? 0) : (old?.HubRev ?? 0);
+                await UpsertSyncItemTxAsync(c, tx, (old ?? new SyncItemRecord(
+                    remote.SyncKey, "space", normalizedSpaceId, itemKey, "remote", true, false, true,
+                    finalContentVer.Seq, finalContentVer.DeviceId, finalPresenceVer.Seq, finalPresenceVer.DeviceId,
+                    0, "", 0, "", 0, "", 0, "", 0, "", nextSeq, 0, nowMs, "ready", null, false, true, "defer", "managed", false, now)) with
+                {
+                    EntityKind = "space",
+                    ItemId = normalizedSpaceId,
+                    ItemKey = itemKey,
+                    IsPresent = true,
+                    IsSensitive = false,
+                    IsProtected = true,
+                    SyncEligible = true,
+                    ContentVerSeq = finalContentVer.Seq, ContentVerDevice = finalContentVer.DeviceId,
+                    PresenceVerSeq = finalPresenceVer.Seq, PresenceVerDevice = finalPresenceVer.DeviceId,
+                    LocalSeq = nextSeq,
+                    HubRev = resolvedHubRev,
+                    PayloadUpdatedAtMs = nowMs,
+                    PrepState = needsReseal ? "pending_state" : "ready",
+                    PrepError = null,
+                    HistoryBackfill = false,
+                    UpdatedAt = now,
+                }, ct);
+                if (!needsReseal)
+                    await UpsertPayloadTxAsync(c, tx, new SyncItemPayloadRecord(remote.SyncKey, state.KeyEpoch, false, true, envelope, SyncCrypto.Sha256Hex(envelope), now), ct);
+                var oldTarget = await GetTargetTxAsync(c, tx, remote.SyncKey, sourceTargetId, ct);
+                await UpsertTargetTxAsync(c, tx, new SyncItemTargetRecord(
+                    remote.SyncKey, sourceTargetId, "complete",
+                    needsReseal ? (oldTarget?.PushedLocalSeq ?? 0) : nextSeq,
+                    Math.Max(oldTarget?.RemoteSeq ?? 0, remoteSeq), false, null, 0, null, now), ct);
+                return new RemoteMergeOutcome(remote.SyncKey, "space", nameChanged, nameChanged, true, null, false, NeedRepush: needsReseal);
+            }, ct);
+            if (spaceOutcome.NeedRepush) await SealPendingItemsAsync(4, ct);
+            return spaceOutcome;
+        }
+
         if (entityKind == "group")
         {
             var remote = JsonSerializer.Deserialize<GroupSnapshotPayload>(plain, ProtocolV3Constants.JsonOptions)

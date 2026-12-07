@@ -88,8 +88,8 @@ func validatePushItem(item store.WirePushItem, expectedEpoch int) *apiError {
 	if !isBase64URL32(item.ItemKey) {
 		return fail(http.StatusBadRequest, "invalid_item_key", "item_key 必须是 32 字节无填充 Base64URL")
 	}
-	if item.EntityKind != "item" && item.EntityKind != "group" {
-		return fail(http.StatusBadRequest, "invalid_entity_kind", "entity_kind 必须是 item 或 group")
+	if item.EntityKind != "item" && item.EntityKind != "group" && item.EntityKind != "space" {
+		return fail(http.StatusBadRequest, "invalid_entity_kind", "entity_kind 必须是 item、group 或 space")
 	}
 	if item.KeyEpoch != expectedEpoch {
 		return fail(http.StatusConflict, "key_epoch_mismatch", "条目 key_epoch 与当前认证代次不一致")
@@ -97,8 +97,11 @@ func validatePushItem(item store.WirePushItem, expectedEpoch int) *apiError {
 	if item.ExpectedHubRev < 0 {
 		return fail(http.StatusBadRequest, "invalid_hub_rev", "expected_hub_rev 不能为负")
 	}
-	if item.EntityKind == "group" && !item.Protected {
-		return fail(http.StatusBadRequest, "invalid_group_protection", "分组必须设置 protected=true")
+	if (item.EntityKind == "group" || item.EntityKind == "space") && !item.Protected {
+		return fail(http.StatusBadRequest, "invalid_group_protection", "分组与空间元数据必须设置 protected=true")
+	}
+	if item.EntityKind == "space" && (item.Deleted || len(item.BlobIDs) > 0) {
+		return fail(http.StatusBadRequest, "invalid_space_entity", "空间元数据不可删除且不能携带附件")
 	}
 	if len(item.BlobIDs) > 4 || len(item.RequiredBlobIDs) > len(item.BlobIDs) {
 		return fail(http.StatusBadRequest, "invalid_blob_list", "附件清单数量超出限制")

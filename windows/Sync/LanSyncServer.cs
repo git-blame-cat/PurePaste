@@ -354,6 +354,8 @@ public sealed class LanSyncServer : IAsyncDisposable
         }
 
         if (req.ProtocolVersion != 3) throw new InvalidDataException("unsupported_protocol_version");
+        var peerNameChanged = !string.IsNullOrWhiteSpace(req.SenderDeviceName)
+            && await _store.UpdatePeerDeviceNameAsync(peerId, req.SenderDeviceName, ct);
         var preWriteLocalSeq = (await _database.GetSyncStateAsync(ct)).LocalSeqHighWater;
         var targetId = "peer:" + peerId;
         var mergedOutcomes = new List<RemoteMergeOutcome>();
@@ -455,13 +457,15 @@ public sealed class LanSyncServer : IAsyncDisposable
 
         var respObj = new LanSyncResponse(
             3, 1, state.SpaceId, (int)state.KeyEpoch, _identity.DeviceId,
-            preWriteLocalSeq, state.LocalSeqHighWater, acks, pullWires, outMeta, hasMore, nextBefore, removedWires);
+            preWriteLocalSeq, state.LocalSeqHighWater, acks, pullWires, outMeta, hasMore, nextBefore, removedWires,
+            PeerDeviceName: _identity.DeviceName);
         var respJson = JsonSerializer.SerializeToUtf8Bytes(respObj, ProtocolV3Constants.JsonOptions);
 
         var anyInboundChanges = mergedOutcomes.Any(o => o.Changed) || sidecarReadyKeys.Count > 0;
         context.Response.OnCompleted(async () =>
         {
             foreach (var o in mergedOutcomes) await _onRemoteMerged(o);
+            if (peerNameChanged && !anyInboundChanges) _onDataChanged?.Invoke();
             if (anyInboundChanges) _onWakeSync();
         });
 

@@ -657,6 +657,70 @@ public sealed partial class SyncStore
         return deleted;
     }
 
+    /// <summary>更新当前同步空间显示名并写入 `entity_kind = 'space'` 端到端加密快照元数据。</summary>
+    public async Task<string> UpdateSpaceNameAsync(string rawName, CancellationToken ct = default)
+    {
+        var trimmed = (rawName ?? string.Empty).Trim();
+        if (trimmed.Length > 80) trimmed = trimmed[..80];
+        var effective = string.IsNullOrWhiteSpace(trimmed) ? "我的同步空间" : trimmed;
+        var keys = await CurrentKeysAsync(ct);
+
+        await _database.WriteAsync(async (c, tx) =>
+        {
+            var now = Rfc3339Milliseconds.Now();
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            string spaceId = string.Empty;
+            await using (var q = c.CreateCommand())
+            {
+                q.Transaction = tx;
+                q.CommandText = "SELECT space_id FROM sync_state WHERE singleton_id = 1";
+                spaceId = (await q.ExecuteScalarAsync(ct) as string ?? string.Empty).Trim().ToLowerInvariant();
+            }
+            await using (var upd = c.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE sync_state SET space_name = $sname, updated_at = $now WHERE singleton_id = 1";
+                PurePasteDatabase.Add(upd, "$sname", effective);
+                PurePasteDatabase.Add(upd, "$now", now);
+                await upd.ExecuteNonQueryAsync(ct);
+            }
+            if (!string.IsNullOrEmpty(spaceId))
+            {
+                var syncKey = SyncCrypto.SpaceSyncKey(spaceId);
+                var lamport = await PurePasteDatabase.NextLamportAsync(c, tx, now, ct);
+                var localSeq = await PurePasteDatabase.NextLocalSeqAsync(c, tx, now, ct);
+                var old = await GetSyncItemTxAsync(c, tx, syncKey, ct);
+                var itemKey = keys is not null ? SyncCrypto.ItemKey(syncKey, keys.ItemKeySecret) : old?.ItemKey;
+                await UpsertSyncItemTxAsync(c, tx, (old ?? new SyncItemRecord(
+                    syncKey, "space", spaceId, itemKey, "local", true, false, true,
+                    lamport, _deviceId, lamport, _deviceId, 0, "", 0, "", 0, "", 0, "", 0, "",
+                    localSeq, 0, nowMs, "pending_state", null, false, true, "auto", "managed", false, now)) with
+                {
+                    EntityKind = "space",
+                    ItemId = spaceId,
+                    ItemKey = itemKey,
+                    IsPresent = true,
+                    IsSensitive = false,
+                    IsProtected = true,
+                    SyncEligible = true,
+                    ContentVerSeq = lamport,
+                    ContentVerDevice = _deviceId,
+                    PresenceVerSeq = lamport,
+                    PresenceVerDevice = _deviceId,
+                    LocalSeq = localSeq,
+                    PayloadUpdatedAtMs = nowMs,
+                    PrepState = "pending_state",
+                    PrepError = null,
+                    HistoryBackfill = false,
+                    UpdatedAt = now,
+                }, ct);
+            }
+        }, ct);
+
+        await SealPendingItemsAsync(4, ct);
+        return effective;
+    }
+
     public async Task<int> SealPendingItemsAsync(int limit = 64, CancellationToken ct = default)
     {
         var state = await _database.GetSyncStateAsync(ct);
@@ -679,7 +743,24 @@ public sealed partial class SyncStore
                 bool sealedDeleted;
                 bool sealedProtected;
 
-                if (si.EntityKind == "group")
+                if (si.EntityKind == "space")
+                {
+                    var sid = state.SpaceId.ToLowerInvariant();
+                    if (string.IsNullOrEmpty(sid) || !string.Equals(si.SyncKey, SyncCrypto.SpaceSyncKey(sid), StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("space_sync_key_mismatch");
+                    var effectiveName = (state.SpaceName ?? string.Empty).Trim();
+                    if (effectiveName.Length > 80) effectiveName = effectiveName[..80];
+                    if (string.IsNullOrWhiteSpace(effectiveName)) effectiveName = "我的同步空间";
+                    var payload = new SpaceSnapshotPayload(
+                        3, "space", si.SyncKey, true,
+                        new CrdtGroupVersions(new(si.ContentVerSeq, si.ContentVerDevice), new(si.PresenceVerSeq, si.PresenceVerDevice)),
+                        new SnapshotSpaceBody(sid, effectiveName, now),
+                        Array.Empty<SnapshotBlobDescriptor>());
+                    plainBytes = JsonSerializer.SerializeToUtf8Bytes(payload, ProtocolV3Constants.JsonOptions);
+                    sealedDeleted = false;
+                    sealedProtected = true;
+                }
+                else if (si.EntityKind == "group")
                 {
                     var grp = si.IsPresent ? await GetGroupAsync(si.SyncKey, ct) : null;
                     var present = si.IsPresent && grp is not null;

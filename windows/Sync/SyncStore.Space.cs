@@ -63,6 +63,23 @@ public sealed partial class SyncStore
             await cmd.ExecuteNonQueryAsync(ct);
         }, ct);
 
+    /// <summary>收到对端最新设备名（mDNS / LAN 同步 / Hub 设备列表）时刷新本地已配对设备显示名。</summary>
+    public Task<bool> UpdatePeerDeviceNameAsync(string deviceId, string deviceName, CancellationToken ct = default)
+    {
+        var trimmed = (deviceName ?? string.Empty).Trim();
+        if (trimmed.Length > 80) trimmed = trimmed[..80];
+        if (string.IsNullOrWhiteSpace(trimmed)) return Task.FromResult(false);
+        return _database.WriteAsync(async (c, tx) =>
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "UPDATE sync_peers SET device_name = $name WHERE lower(device_id) = lower($id) AND device_name <> $name";
+            PurePasteDatabase.Add(cmd, "$name", trimmed);
+            PurePasteDatabase.Add(cmd, "$id", deviceId);
+            return await cmd.ExecuteNonQueryAsync(ct) > 0;
+        }, ct);
+    }
+
     public Task<IReadOnlyList<SyncRemovedPeerRecord>> ListRemovedPeersAsync(CancellationToken ct = default) =>
         _database.ReadAsync<IReadOnlyList<SyncRemovedPeerRecord>>(async c =>
         {

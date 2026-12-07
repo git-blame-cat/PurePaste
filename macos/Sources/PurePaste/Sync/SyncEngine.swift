@@ -257,8 +257,27 @@ public final class SyncEngine: ObservableObject {
     public func updateSpaceName(_ rawName: String) {
         let trimmed = String(rawName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
         let effective = trimmed.isEmpty ? "我的同步空间" : trimmed
-        if let updated = try? db.updateSpaceName(effective) {
+        if let updated = try? db.updateSpaceName(effective, deviceId: deviceId, keys: keys) {
             activeSpaceName = updated.spaceName
+            notifyLocalMutation()
+            onSyncStatusChanged?()
+        }
+    }
+
+    /// 对端设备名在 mDNS / LAN / Hub 侧更新时同步刷库与内存列表，驱动 UI 实时更新。
+    func applyPeerDeviceNameIfChanged(deviceId targetId: String, name: String) {
+        let lower = targetId.lowercased()
+        guard lower != self.deviceId else { return }
+        let trimmed = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        guard !trimmed.isEmpty else { return }
+        let dbChanged = db.updatePeerDeviceName(deviceId: lower, deviceName: trimmed)
+        let dirChanged = peerDirectory.updatePeerDeviceName(deviceId: lower, name: trimmed)
+        if dirChanged {
+            publishPeerDirectoryState(notifyIfOnlineChanged: false)
+        }
+        if dbChanged || dirChanged {
+            objectWillChange.send()
+            onSyncStatusChanged?()
         }
     }
 

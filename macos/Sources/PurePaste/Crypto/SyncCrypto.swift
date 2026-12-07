@@ -109,6 +109,10 @@ public enum SyncCrypto {
         uuidV5(namespace: syncKeyNamespace, name: "image:\(contentHash.lowercased())")
     }
 
+    public static func spaceSyncKey(spaceId: String) -> String {
+        uuidV5(namespace: syncKeyNamespace, name: "space:\(spaceId.lowercased())")
+    }
+
     public static func filesTreeContentHash(entries: [(isDir: Bool, relPath: String, fileSHA256: String)]) -> String {
         let sorted = entries.sorted { lhs, rhs in
             lhs.relPath.utf8.lexicographicallyPrecedes(rhs.relPath.utf8)

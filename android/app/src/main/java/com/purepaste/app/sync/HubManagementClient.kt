@@ -5,7 +5,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import org.json.JSONObject
 
-class HubManagementClient(private val hub: HubClient) {
+class HubManagementClient(
+    private val hub: HubClient,
+    private val onDevicesFetched: (suspend (List<HubDeviceItem>) -> Unit)? = null,
+) {
     suspend fun refreshCurrentDevice(name: String, appVersion: String) = withContext(Dispatchers.IO) {
         val cleanName = name.trim().take(80).ifEmpty { "Android" }
         val body = JSONObject()
@@ -31,10 +34,12 @@ class HubManagementClient(private val hub: HubClient) {
     }
 
     suspend fun devices(overrideConfig: HubConfig? = null): HubDevicesResponse = withContext(Dispatchers.IO) {
-        hub.management("/v3/devices", "GET", overrideConfig = overrideConfig).use { resp ->
+        val parsed = hub.management("/v3/devices", "GET", overrideConfig = overrideConfig).use { resp ->
             if (!resp.isSuccessful) throw ProtocolFailure("devices_${resp.code}")
             ProtocolJson.codec.decodeFromString<HubDevicesResponse>(resp.body?.string().orEmpty())
         }
+        onDevicesFetched?.invoke(parsed.devices)
+        parsed
     }
 
     suspend fun revoke(deviceId: String) = withContext(Dispatchers.IO) {

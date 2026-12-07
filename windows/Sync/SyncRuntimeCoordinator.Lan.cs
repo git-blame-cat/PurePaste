@@ -178,6 +178,11 @@ public sealed partial class SyncRuntimeCoordinator
             if (parsed.ProtocolVersion != 3) throw new InvalidDataException("unsupported_protocol_version");
             var now = Rfc3339Milliseconds.Now();
             var anyChanged = false;
+            if (!string.IsNullOrWhiteSpace(parsed.PeerDeviceName)
+                && await _store.UpdatePeerDeviceNameAsync(peer.DeviceId, parsed.PeerDeviceName, ct))
+            {
+                anyChanged = true;
+            }
 
             if (pageIdx == 0 && completedKeys.Count > 0)
             {
@@ -365,6 +370,11 @@ public sealed partial class SyncRuntimeCoordinator
             {
                 var known = await _store.FindPeerAsync(peer.DeviceId, CancellationToken.None);
                 if (known is null || Generation != generation) return;
+                if (!string.IsNullOrWhiteSpace(peer.Name)
+                    && await _store.UpdatePeerDeviceNameAsync(peer.DeviceId, peer.Name, CancellationToken.None))
+                {
+                    _onDataChanged?.Invoke();
+                }
                 // 严格边沿触发：仅首次上线或 IP/端口变化时写库并唤醒 LAN，避免每 20s mDNS 广播电平写库/唤醒 Hub
                 if (_peerDirectory.RecordMdns(peer.DeviceId, peer.Host, peer.Port))
                 {

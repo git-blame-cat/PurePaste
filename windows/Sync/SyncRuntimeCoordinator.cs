@@ -132,7 +132,24 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
 
     public void ClearHubTokenHandoff() => _rotation.ClearHubTokenHandoff();
     public Task<HubHealthResponse> ValidateHubHealthAsync(CancellationToken ct) => RequireHub().ValidateHealthAsync(ct);
-    public Task<HubDevicesResponse> ListHubDevicesAsync(CancellationToken ct) => RequireHub().ListDevicesAsync(ct);
+
+    public async Task<HubDevicesResponse> ListHubDevicesAsync(CancellationToken ct)
+    {
+        var resp = await RequireHub().ListDevicesAsync(ct);
+        var anyRenamed = false;
+        foreach (var d in resp.Devices ?? [])
+        {
+            if (!string.Equals(d.DeviceId, _identity.DeviceId, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(d.DeviceName))
+            {
+                if (await _store.UpdatePeerDeviceNameAsync(d.DeviceId, d.DeviceName, ct))
+                    anyRenamed = true;
+            }
+        }
+        if (anyRenamed) _onDataChanged?.Invoke();
+        return resp;
+    }
+
     public Task RegisterHubDeviceAsync(string appVersion, CancellationToken ct) => RequireHub().RegisterCurrentDeviceAsync(appVersion, ct);
 
     public async Task RevokeHubDeviceAsync(string deviceId, CancellationToken ct)

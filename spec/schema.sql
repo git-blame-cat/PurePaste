@@ -175,11 +175,11 @@ CREATE TABLE IF NOT EXISTS sync_peers (
 -- Protocol Suite v3 · 7 张权威同步事实表（三端同名同列，与 Hub 1:1 对称，零 Outbox）
 -- ============================================================================
 
--- 7. Per-Item 同步状态热表（每条剪贴板或分组仅 1 行，含 7 组独立 CRDT 向量）
+-- 7. Per-Item 同步状态热表（每条剪贴板、分组或空间元数据仅 1 行，含 7 组独立 CRDT 向量）
 CREATE TABLE IF NOT EXISTS sync_items (
     sync_key               TEXT PRIMARY KEY,
-    entity_kind            TEXT NOT NULL CHECK (entity_kind IN ('item', 'group')),
-    item_id                TEXT,            -- 关联 clipboard_items.id 或 clipboard_groups.id；墓碑为 NULL
+    entity_kind            TEXT NOT NULL CHECK (entity_kind IN ('item', 'group', 'space')),
+    item_id                TEXT,            -- 关联 clipboard_items.id、clipboard_groups.id 或 sync_state.space_id；墓碑为 NULL
     item_key               TEXT UNIQUE,     -- Base64URL(HMAC-SHA256(item_key_secret, sync_key))；草稿或未建空间前为 NULL
     origin                 TEXT NOT NULL CHECK (origin IN ('local', 'remote')),
     is_present             INTEGER NOT NULL DEFAULT 1 CHECK (is_present IN (0, 1)),
@@ -221,7 +221,7 @@ CREATE TABLE IF NOT EXISTS sync_items (
         OR
         (prep_state <> 'failed' AND prep_error IS NULL)
     ),
-    CHECK (entity_kind <> 'group' OR (is_protected = 1 AND history_backfill = 0)),
+    CHECK (entity_kind = 'item' OR (is_protected = 1 AND history_backfill = 0)),
     CHECK (length(updated_at) = 24 AND strftime('%Y-%m-%dT%H:%M:%fZ', updated_at) IS NOT NULL AND updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', updated_at))
 );
 

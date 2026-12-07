@@ -140,6 +140,20 @@ public sealed record GroupSnapshotPayload(
     [property: JsonPropertyName("versions")] CrdtGroupVersions Versions,
     [property: JsonPropertyName("group")] SnapshotGroupBody? Group);
 
+public sealed record SnapshotSpaceBody(
+    [property: JsonPropertyName("space_id")] string SpaceId,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("updated_at")] string UpdatedAt);
+
+public sealed record SpaceSnapshotPayload(
+    [property: JsonPropertyName("payload_version")] int PayloadVersion,
+    [property: JsonPropertyName("entity_kind")] string EntityKind,
+    [property: JsonPropertyName("sync_key")] string SyncKey,
+    [property: JsonPropertyName("is_present")] bool IsPresent,
+    [property: JsonPropertyName("versions")] CrdtGroupVersions Versions,
+    [property: JsonPropertyName("space")] SnapshotSpaceBody Space,
+    [property: JsonPropertyName("blobs")] IReadOnlyList<SnapshotBlobDescriptor> Blobs);
+
 public static class CrdtMerge
 {
     public static (bool Value, CrdtVersion Ver) MergeBool(bool lVal, CrdtVersion lVer, bool rVal, CrdtVersion rVer)
@@ -665,7 +679,8 @@ public sealed record LanSyncResponse(
     [property: JsonPropertyName("inline_blobs")] IReadOnlyList<LanSidecarBlobMeta> InlineBlobs,
     [property: JsonPropertyName("has_more")] bool HasMore,
     [property: JsonPropertyName("next_before_seq")] long? NextBeforeSeq,
-    [property: JsonPropertyName("removed_devices")] IReadOnlyList<HubRemovedPeerWire> RemovedDevices);
+    [property: JsonPropertyName("removed_devices")] IReadOnlyList<HubRemovedPeerWire> RemovedDevices,
+    [property: JsonPropertyName("peer_device_name")] string? PeerDeviceName = null);
 
 public sealed record LanAcksRequest(
     [property: JsonPropertyName("protocol_version")] int ProtocolVersion,

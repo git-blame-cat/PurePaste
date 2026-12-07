@@ -22,7 +22,7 @@ extension SyncEngine {
             Task {
                 do {
                     _ = try await client.fetchHealth()
-                    try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.0", spkiPin: identityPin)
+                    try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.2", spkiPin: identityPin)
                     try await client.connectWebSocket { [weak self] msg in
                         await MainActor.run {
                             guard let self, self.hubGeneration == gen else { return }
@@ -113,6 +113,9 @@ extension SyncEngine {
                     frame.items, sourceTargetId: "hub", keys: keys,
                     autoDownloadMaxBytes: Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
                 ) {
+                    if let newSpaceName = outcome.updatedSpaceName {
+                        activeSpaceName = newSpaceName
+                    }
                     needRepushFromInline = outcome.needRepushAny
                     if let newest = outcome.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt }) {
                         onCommittedRemoteItem?(newest)
@@ -172,7 +175,7 @@ extension SyncEngine {
             let pullWin = SyncPullWindow(afterSeq: readCursor.syncedSeq, beforeSeq: readCursor.catchupBefore, limit: 50)
             let req = HubSyncRequest(
                 spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, deviceId: deviceId,
-                deviceName: deviceName, platform: "macos", appVersion: "3.0.0",
+                deviceName: deviceName, platform: "macos", appVersion: "3.0.2",
                 tlsSpkiSha256: identityPin, spaceResetGeneration: localGen,
                 pushItems: pushItems, pull: pullWin, removedDevices: db.listRemovedPeers()
             )
@@ -211,6 +214,9 @@ extension SyncEngine {
                         allInbound, sourceTargetId: "hub", keys: keys,
                         autoDownloadMaxBytes: Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
                     ) {
+                        if let newSpaceName = outcome.updatedSpaceName {
+                            activeSpaceName = newSpaceName
+                        }
                         needRepushFromInbound = outcome.needRepushAny
                         decryptionFailed = outcome.decryptionFailedAny
                         if let newest = outcome.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt }) {
@@ -281,13 +287,20 @@ extension SyncEngine {
         )
         defer { Task { await client.disconnect() } }
         let health = try await client.fetchHealth()
-        try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.0", spkiPin: identityPin)
+        try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.2", spkiPin: identityPin)
         let devices = try await client.fetchDevices()
+        for dev in devices.devices {
+            applyPeerDeviceNameIfChanged(deviceId: dev.deviceId, name: dev.deviceName)
+        }
         return HubCredentialCheckResult(health: health, devices: devices)
     }
 
     public func hubDeviceSnapshot() async throws -> HubDevicesResponse {
-        try await withHubClient { try await $0.fetchDevices() }
+        let resp = try await withHubClient { try await $0.fetchDevices() }
+        for dev in resp.devices {
+            applyPeerDeviceNameIfChanged(deviceId: dev.deviceId, name: dev.deviceName)
+        }
+        return resp
     }
 
     public func fetchDecryptedCloudRecords(before: Int64? = nil, limit: Int = 30) async throws -> DecryptedCloudRecordsPage {

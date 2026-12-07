@@ -127,11 +127,31 @@ extension SyncEngine {
     }
 
     func handleBrowseResults(_ results: Set<NWBrowser.Result>) {
-        let activePeersById = Dictionary(uniqueKeysWithValues: db.listSyncPeers(includeRevoked: false).map { ($0.deviceId, $0) })
+        var activePeersById = Dictionary(uniqueKeysWithValues: db.listSyncPeers(includeRevoked: false).map { ($0.deviceId, $0) })
+        // mDNS TXT 广播的设备名即最新权威名，发现同空间已配对设备改名后立即刷库
+        var anyNameChanged = false
+        for r in results {
+            guard case .bonjour(let txt) = r.metadata,
+                  txt["v"] == "\(ProtocolV3.protocolVersion)",
+                  let did = txt["did"]?.lowercased(), did != deviceId,
+                  txt["sid"]?.lowercased() == activeSpaceId,
+                  let name = txt["name"],
+                  let peer = activePeersById[did],
+                  peer.deviceName != name else { continue }
+            if db.updatePeerDeviceName(deviceId: did, deviceName: name) {
+                anyNameChanged = true
+            }
+        }
+        if anyNameChanged {
+            activePeersById = Dictionary(uniqueKeysWithValues: db.listSyncPeers(includeRevoked: false).map { ($0.deviceId, $0) })
+        }
         let (newlyOnline, _) = peerDirectory.applyBrowseResults(
             results, localDeviceId: deviceId, activeSpaceId: activeSpaceId, activePeersById: activePeersById
         )
         publishPeerDirectoryState()
+        if anyNameChanged {
+            onSyncStatusChanged?()
+        }
 
         // 后台将仍为 `.service(...)` 的同空间已配对设备直解为 IPv4 `.hostPort`，持久化实测路由并唤醒同步泵
         let gen = lanGeneration
@@ -360,6 +380,7 @@ extension SyncEngine {
 
         let preWriteLocalSeq = (try? db.activeSyncState().localSeqHighWater) ?? 0
         let expectedSpaceId = activeSpaceId
+        applyPeerDeviceNameIfChanged(deviceId: peer.deviceId, name: syncReq.senderDeviceName)
         if !syncReq.removedDevices.isEmpty {
             if (try? db.mergeRemovedDevices(syncReq.removedDevices, localDeviceId: deviceId)) == true {
                 Task { @MainActor in await self.leaveAfterRemoval(expectedSpaceId: expectedSpaceId) }
@@ -395,6 +416,7 @@ extension SyncEngine {
 
         let respObj = LANSyncResponse(
             spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, peerDeviceId: deviceId,
+            peerDeviceName: deviceName,
             preWriteLatestSeq: preWriteLocalSeq, latestSeq: latestLocalSeq,
             acks: outcome.acks, pullItems: pullItems, inlineBlobs: inlineDescs,
             nextBeforeSeq: nextBefore, hasMore: hasMore, removedDevices: db.listRemovedPeers()
@@ -404,6 +426,9 @@ extension SyncEngine {
         let afterSend: @Sendable () -> Void = { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
+                if let newSpaceName = outcome.updatedSpaceName {
+                    self.activeSpaceName = newSpaceName
+                }
                 if let newest = outcome.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt }) {
                     self.onCommittedRemoteItem?(newest)
                 }
@@ -619,11 +644,17 @@ extension SyncEngine {
                         return
                     }
                 }
+                if let peerName = syncResp.peerDeviceName {
+                    applyPeerDeviceNameIfChanged(deviceId: lowerId, name: peerName)
+                }
                 if !syncResp.pullItems.isEmpty {
                     if let outcome = try? db.applyInboundWireItems(
                         syncResp.pullItems, sourceTargetId: targetId, keys: keys,
                         inlineBlobPayloads: respInline, autoDownloadMaxBytes: Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
                     ) {
+                        if let newSpaceName = outcome.updatedSpaceName {
+                            activeSpaceName = newSpaceName
+                        }
                         if outcome.needRepushAny {
                             _ = try? db.preparePendingSnapshots(keys: keys, limit: 32)
                         }

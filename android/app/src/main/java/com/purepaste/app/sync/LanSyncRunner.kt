@@ -144,6 +144,10 @@ internal class LanSyncRunner(
 
         val req = ProtocolJson.codec.decodeFromString<LanSyncRequest>(reqJsonBytes.decodeToString())
         require(req.protocolVersion == 3) { "unsupported_protocol_version" }
+        val inboundPeerName = req.senderDeviceName.trim().take(80)
+        if (inboundPeerName.isNotEmpty()) {
+            database.syncDao().updatePeerDeviceName(peer.deviceId, inboundPeerName)
+        }
         val preWriteLocalSeq = syncRepository.activeState().localSeqHighWater
         val targetId = "peer:${peer.deviceId}"
         val acks = mutableListOf<LanSyncAckItem>()
@@ -241,6 +245,7 @@ internal class LanSyncRunner(
             spaceId = state.spaceId,
             keyEpoch = state.keyEpoch.toInt(),
             peerDeviceId = deviceId,
+            peerDeviceName = deviceNameProvider(),
             preWriteLatestSeq = preWriteLocalSeq,
             latestSeq = state.localSeqHighWater,
             acks = acks,
@@ -410,6 +415,10 @@ internal class LanSyncRunner(
                 }
 
                 val (resp, respSidecars) = respPair
+                val respPeerName = resp.peerDeviceName.trim().take(80)
+                if (respPeerName.isNotEmpty()) {
+                    database.syncDao().updatePeerDeviceName(peer.deviceId, respPeerName)
+                }
                 val pushByItemKey = toPush.associateBy { it.itemKey ?: ProtocolCrypto.itemKey(it.syncKey, keys.itemKeySecret) }
                 database.inImmediateTransaction {
                     val dao = database.syncDao()

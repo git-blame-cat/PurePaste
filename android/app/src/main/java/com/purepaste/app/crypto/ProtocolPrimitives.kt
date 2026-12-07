@@ -54,6 +54,8 @@ object ProtocolCrypto {
 
     fun imageSyncKey(contentHash: String): String = uuidV5(SYNC_KEY_UUIDV5_NAMESPACE, "image:${contentHash.lowercase()}")
 
+    fun spaceSyncKey(spaceId: String): String = uuidV5(SYNC_KEY_UUIDV5_NAMESPACE, "space:${spaceId.lowercase()}")
+
     fun filesTreeContentHash(entries: List<FilesTreeManifestEntry>): String {
         val sorted = entries.sortedWith { a, b -> compareUnsignedUtf8(a.relPath, b.relPath) }
         val sb = StringBuilder("files-tree-v3\n")

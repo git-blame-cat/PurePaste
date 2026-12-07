@@ -423,11 +423,9 @@ public partial class App : Application
 
     public async Task<string> UpdateSpaceNameAsync(string newName, CancellationToken ct = default)
     {
-        if (_database is null) throw new InvalidOperationException("数据库尚未初始化");
-        var trimmed = (newName ?? string.Empty).Trim();
-        if (trimmed.Length > 80) trimmed = trimmed[..80];
-        var effective = string.IsNullOrWhiteSpace(trimmed) ? "我的同步空间" : trimmed;
-        await _database.UpdateSpaceNameAsync(effective, ct);
+        if (_store is null) throw new InvalidOperationException("同步存储尚未初始化");
+        var effective = await _store.UpdateSpaceNameAsync(newName, ct);
+        _runtime?.Signal();
         SyncStatusUpdated?.Invoke();
         return effective;
     }

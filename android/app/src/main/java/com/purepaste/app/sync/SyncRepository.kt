@@ -492,6 +492,48 @@ class SyncRepository(
         sealPendingItems(limit = 8)
     }
 
+    /** 更新当前同步空间显示名并写入 `entity_kind = 'space'` 端到端加密快照元数据。 */
+    suspend fun updateSpaceName(rawName: String): String {
+        val effective = rawName.trim().take(80).ifEmpty { "我的同步空间" }
+        val keys = currentKeys()
+        db.inImmediateTransaction {
+            val now = ProtocolTime.now()
+            val nowMs = System.currentTimeMillis()
+            val state = syncDao.state() ?: return@inImmediateTransaction
+            syncDao.updateSpaceName(effective, now)
+            val sid = state.spaceId.lowercase()
+            if (sid.isNotBlank()) {
+                val syncKey = ProtocolCrypto.spaceSyncKey(sid)
+                val lamport = nextLamport(now)
+                val localSeq = nextLocalSeq(now)
+                val old = syncDao.syncItem(syncKey)
+                syncDao.upsertSyncItem(
+                    (old ?: SyncItemEntity(syncKey = syncKey, entityKind = "space", origin = "local", updatedAt = now)).copy(
+                        entityKind = "space",
+                        itemId = sid,
+                        itemKey = keys?.let { ProtocolCrypto.itemKey(syncKey, it.itemKeySecret) } ?: old?.itemKey,
+                        isPresent = true,
+                        isSensitive = false,
+                        syncEligible = true,
+                        isProtected = true,
+                        contentVerSeq = lamport,
+                        contentVerDevice = deviceId,
+                        presenceVerSeq = lamport,
+                        presenceVerDevice = deviceId,
+                        localSeq = localSeq,
+                        payloadUpdatedAtMs = nowMs,
+                        prepState = "pending_state",
+                        prepError = null,
+                        historyBackfill = false,
+                        updatedAt = now,
+                    ),
+                )
+            }
+        }
+        sealPendingItems(limit = 4)
+        return effective
+    }
+
     /** 将所有 pending_state 的 sync_items 加密封包到 sync_item_payloads（单条超限仅标记该条失败，不堵死队列）。 */
     suspend fun sealPendingItems(limit: Int = 64): Int {
         val keys = currentKeys() ?: return 0
@@ -507,7 +549,29 @@ class SyncRepository(
                 val sealedDeleted: Boolean
                 val sealedProtected: Boolean
 
-                if (si.entityKind == "group") {
+                if (si.entityKind == "space") {
+                    val state = syncDao.state() ?: throw ProtocolFailure("space_not_initialized")
+                    val sid = state.spaceId.lowercase()
+                    require(sid.isNotBlank() && si.syncKey.equals(ProtocolCrypto.spaceSyncKey(sid), ignoreCase = true)) {
+                        "space_sync_key_mismatch"
+                    }
+                    val effectiveName = state.spaceName.trim().take(80).ifEmpty { "我的同步空间" }
+                    val payload = SpaceSnapshotPayload(
+                        payloadVersion = 3,
+                        entityKind = "space",
+                        syncKey = si.syncKey,
+                        isPresent = true,
+                        versions = CrdtGroupVersions(
+                            content = CrdtVersion(si.contentVerSeq, si.contentVerDevice),
+                            presence = CrdtVersion(si.presenceVerSeq, si.presenceVerDevice),
+                        ),
+                        space = SnapshotSpaceBody(spaceId = sid, name = effectiveName, updatedAt = now),
+                        blobs = emptyList(),
+                    )
+                    plainBytes = ProtocolJson.codec.encodeToString(payload).toByteArray(Charsets.UTF_8)
+                    sealedDeleted = false
+                    sealedProtected = true
+                } else if (si.entityKind == "group") {
                     val grp = if (si.isPresent) clipboardDao.group(si.syncKey) else null
                     val present = si.isPresent && grp != null
                     val payload = GroupSnapshotPayload(
@@ -645,6 +709,81 @@ class SyncRepository(
         val plain = ProtocolCrypto.restorePayload(raw, flags, MAX_SNAPSHOT_PLAINTEXT_BYTES)
         val now = ProtocolTime.now()
         val nowMs = System.currentTimeMillis()
+
+        if (entityKind == "space") {
+            require(!isDeleted && isProtected) { "invalid_space_flags" }
+            val remote = ProtocolJson.codec.decodeFromString<SpaceSnapshotPayload>(plain.decodeToString())
+            require(remote.isPresent) { "space_tombstone_forbidden" }
+            require(remote.space.spaceId.equals(keys.spaceId, ignoreCase = true)) { "space_id_mismatch" }
+            require(remote.syncKey.equals(ProtocolCrypto.spaceSyncKey(keys.spaceId), ignoreCase = true)) { "space_sync_key_mismatch" }
+            require(ProtocolCrypto.itemKey(remote.syncKey, keys.itemKeySecret) == itemKey) { "item_key_mismatch" }
+            val cleanName = remote.space.name.trim()
+            require(cleanName.isNotEmpty() && cleanName.length <= 80) { "invalid_space_name" }
+            val spaceOutcome = db.inImmediateTransaction {
+                syncDao.observeLamport(remote.versions.maxSeq, now)
+                val old = syncDao.syncItem(remote.syncKey)
+                val curState = syncDao.state()
+                val localContentVer = CrdtVersion(old?.contentVerSeq ?: 0L, old?.contentVerDevice ?: "")
+                val localPresenceVer = CrdtVersion(old?.presenceVerSeq ?: 0L, old?.presenceVerDevice ?: "")
+                val cmp = remote.versions.content.compareTo(localContentVer)
+                val remoteWins = when {
+                    old == null -> true
+                    cmp > 0 -> true
+                    cmp < 0 -> false
+                    else -> ProtocolCrypto.compareUnsignedUtf8(curState?.spaceName.orEmpty(), cleanName) <= 0
+                }
+                val finalContentVer = if (remote.versions.content >= localContentVer) remote.versions.content else localContentVer
+                val finalPresenceVer = if (remote.versions.presence >= localPresenceVer) remote.versions.presence else localPresenceVer
+                val nameChanged = remoteWins && curState != null && curState.spaceName != cleanName
+                if (nameChanged) {
+                    syncDao.updateSpaceName(cleanName, now)
+                }
+                val needsReseal = old != null && (
+                    !remoteWins ||
+                        finalContentVer > remote.versions.content ||
+                        finalPresenceVer > remote.versions.presence
+                    )
+                val nextSeq = if (needsReseal) nextLocalSeq(now) else (old?.localSeq ?: nextLocalSeq(now))
+                val resolvedHubRev = if (sourceTargetId == "hub") (hubRev ?: 0L) else (old?.hubRev ?: 0L)
+                syncDao.upsertSyncItem(
+                    (old ?: SyncItemEntity(syncKey = remote.syncKey, entityKind = "space", origin = "remote", updatedAt = now)).copy(
+                        entityKind = "space",
+                        itemId = keys.spaceId.lowercase(),
+                        itemKey = itemKey,
+                        isPresent = true,
+                        isSensitive = false,
+                        syncEligible = true,
+                        isProtected = true,
+                        contentVerSeq = finalContentVer.seq, contentVerDevice = finalContentVer.deviceId,
+                        presenceVerSeq = finalPresenceVer.seq, presenceVerDevice = finalPresenceVer.deviceId,
+                        localSeq = nextSeq,
+                        hubRev = resolvedHubRev,
+                        payloadUpdatedAtMs = nowMs,
+                        prepState = if (needsReseal) "pending_state" else "ready",
+                        prepError = null,
+                        historyBackfill = false,
+                        updatedAt = now,
+                    ),
+                )
+                if (!needsReseal) {
+                    syncDao.upsertPayload(SyncItemPayloadEntity(remote.syncKey, keys.keyEpoch, false, true, envelope, ProtocolCrypto.sha256Hex(envelope), now))
+                }
+                val existingTarget = syncDao.target(remote.syncKey, sourceTargetId)
+                syncDao.upsertTarget(
+                    SyncItemTargetEntity(
+                        syncKey = remote.syncKey,
+                        targetId = sourceTargetId,
+                        confirmedContent = "complete",
+                        pushedLocalSeq = if (needsReseal) (existingTarget?.pushedLocalSeq ?: 0L) else nextSeq,
+                        remoteSeq = maxOf(existingTarget?.remoteSeq ?: 0L, remoteSeq),
+                        updatedAt = now,
+                    ),
+                )
+                RemoteMergeOutcome(remote.syncKey, "space", nameChanged, nameChanged, true, null, false, needRepush = needsReseal)
+            }
+            if (spaceOutcome.needRepush) sealPendingItems(limit = 4)
+            return spaceOutcome
+        }
 
         if (entityKind == "group") {
             val remote = ProtocolJson.codec.decodeFromString<GroupSnapshotPayload>(plain.decodeToString())
@@ -997,6 +1136,7 @@ class SyncRepository(
     /** 统一空间/代次单事务索引重建：清空旧空间目标/游标/密文/旧墓碑，并用新密钥重算全部 item_key 与 blob_id。 */
     suspend fun rebuildSpaceIndexInTx(newKeys: DerivedKeys, clearPeers: Boolean, now: String) {
         if (clearPeers) {
+            syncDao.deleteSpaceSyncItems()
             syncDao.clearPeers()
             syncDao.clearRemovedPeers()
         }
@@ -1014,7 +1154,7 @@ class SyncRepository(
                     hubRev = 0L,
                     prepState = "pending_state",
                     prepError = null,
-                    historyBackfill = si.entityKind != "group",
+                    historyBackfill = si.entityKind == "item",
                     updatedAt = now,
                 ),
             )

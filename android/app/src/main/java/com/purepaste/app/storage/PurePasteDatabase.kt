@@ -228,6 +228,9 @@ interface SyncDao {
     @Query("UPDATE sync_peers SET lan_host = :host, lan_port = :port, last_seen_at = :now WHERE device_id = :deviceId")
     suspend fun refreshPeerRoute(deviceId: String, host: String, port: Int, now: String): Int
 
+    @Query("UPDATE sync_peers SET device_name = :deviceName WHERE device_id = :deviceId AND device_name <> :deviceName")
+    suspend fun updatePeerDeviceName(deviceId: String, deviceName: String): Int
+
     @Query("DELETE FROM sync_peers")
     suspend fun clearPeers()
 
@@ -314,6 +317,9 @@ interface SyncDao {
 
     @Query("DELETE FROM sync_items WHERE is_present = 0")
     suspend fun deleteNonPresentSyncItems()
+
+    @Query("DELETE FROM sync_items WHERE entity_kind = 'space'")
+    suspend fun deleteSpaceSyncItems()
 
     @Query("SELECT * FROM sync_items WHERE prep_state = 'pending_state' ORDER BY local_seq ASC LIMIT :limit")
     suspend fun pendingStateItems(limit: Int = 64): List<SyncItemEntity>

@@ -68,6 +68,7 @@ public sealed class PurePasteDatabase : IAsyncDisposable
 
             await MigrateLegacyV2IfNeededAsync(connection, ct);
             await MigrateV3ToNormalized7TablesIfNeededAsync(connection, schema, ct);
+            await MigrateSyncItemsEntityKindSpaceIfNeededAsync(connection, schema, ct);
             await ExecuteAsync(connection, null, schema, ct);
             await SanitizeLegacyWindowsAppIdsAsync(connection, ct);
 
@@ -279,6 +280,68 @@ public sealed class PurePasteDatabase : IAsyncDisposable
             Add(insState, "$now", now);
             await insState.ExecuteNonQueryAsync(ct);
 
+            await tx.CommitAsync(ct);
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
+        finally
+        {
+            await ExecuteAsync(connection, null, "PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;", ct);
+        }
+    }
+
+    /// <summary>无损升级 sync_items 的 entity_kind CHECK 以支持统一空间元数据（entity_kind='space'）。</summary>
+    private async Task MigrateSyncItemsEntityKindSpaceIfNeededAsync(SqliteConnection connection, string schema, CancellationToken ct)
+    {
+        if (!await TableExistsAsync(connection, "sync_items", ct)) return;
+
+        string? tableSql = null;
+        await using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sync_items'";
+            tableSql = await cmd.ExecuteScalarAsync(ct) as string;
+        }
+        if (string.IsNullOrEmpty(tableSql) || tableSql.Contains("'space'", StringComparison.Ordinal)) return;
+
+        var bodySchema = schema
+            .Replace("PRAGMA foreign_keys = ON;", string.Empty, StringComparison.OrdinalIgnoreCase)
+            .Replace("PRAGMA journal_mode = WAL;", string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // 先关闭外键约束再重建 sync_items，防止 ON DELETE CASCADE 误清子表
+        await ExecuteAsync(connection, null, "PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;", ct);
+        await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+        try
+        {
+            await ExecuteAsync(connection, tx, """
+                DROP INDEX IF EXISTS idx_sync_items_local_seq;
+                DROP INDEX IF EXISTS idx_sync_items_item_id;
+                DROP INDEX IF EXISTS idx_sync_items_needs_blob_pull;
+                ALTER TABLE sync_items RENAME TO sync_items_old_space_v3;
+                """, ct);
+            await ExecuteAsync(connection, tx, bodySchema, ct);
+            await ExecuteAsync(connection, tx, """
+                INSERT INTO sync_items(
+                  sync_key, entity_kind, item_id, item_key, origin, is_present, is_sensitive, is_protected,
+                  content_ver_seq, content_ver_device, presence_ver_seq, presence_ver_device,
+                  favorite_ver_seq, favorite_ver_device, pinned_ver_seq, pinned_ver_device,
+                  note_ver_seq, note_ver_device, group_ref_ver_seq, group_ref_ver_device,
+                  sensitive_ver_seq, sensitive_ver_device,
+                  local_seq, hub_rev, payload_updated_at_ms, prep_state, prep_error,
+                  history_backfill, sync_eligible, cloud_blob_policy, local_state, needs_blob_pull, updated_at)
+                SELECT
+                  sync_key, entity_kind, item_id, item_key, origin, is_present, is_sensitive, is_protected,
+                  content_ver_seq, content_ver_device, presence_ver_seq, presence_ver_device,
+                  favorite_ver_seq, favorite_ver_device, pinned_ver_seq, pinned_ver_device,
+                  note_ver_seq, note_ver_device, group_ref_ver_seq, group_ref_ver_device,
+                  sensitive_ver_seq, sensitive_ver_device,
+                  local_seq, hub_rev, payload_updated_at_ms, prep_state, prep_error,
+                  history_backfill, sync_eligible, cloud_blob_policy, local_state, needs_blob_pull, updated_at
+                FROM sync_items_old_space_v3;
+                DROP TABLE sync_items_old_space_v3;
+                """, ct);
             await tx.CommitAsync(ct);
         }
         catch
@@ -671,6 +734,7 @@ public sealed class PurePasteDatabase : IAsyncDisposable
         {
             var now = Rfc3339Milliseconds.Now();
             await ExecuteAsync(c, tx, """
+                DELETE FROM sync_items WHERE entity_kind = 'space';
                 DELETE FROM sync_peers;
                 DELETE FROM sync_removed_peers;
                 """, ct);
@@ -774,7 +838,7 @@ public sealed class PurePasteDatabase : IAsyncDisposable
                 WHERE sync_key = $sk
                 """;
             Add(upd, "$ik", SyncCrypto.ItemKey(syncKey, newKeys.ItemKeySecret));
-            Add(upd, "$hb", entityKind == "group" ? 0 : 1);
+            Add(upd, "$hb", entityKind == "item" ? 1 : 0);
             Add(upd, "$now", now);
             Add(upd, "$sk", syncKey);
             await upd.ExecuteNonQueryAsync(ct);

@@ -47,6 +47,8 @@ PUREPASTE_SYNC_KEY_NAMESPACE = 6f8c2a1d-9b4e-4c7a-8d3f-2e5b1a9c0d4e
    - **两阶段异步定型**：大文件/目录采集瞬间允许以临时 UUIDv7 快速落本地草稿（`sync_items.prep_state = 'pending_content', item_key = NULL`，< 1ms 秒出卡且不入待发队列）；后台准备线程流式算完 `tree_sha256` 后在单事务内原子升级或与同 `sync_key` 存活行合并。
 4. **自定义分组（`entity_kind = "group"`）**：
    - `sync_key = group.id`（创建时生成的规范小写 UUIDv7）。
+5. **同步空间元数据（`entity_kind = "space"`）**：
+   - `sync_key = UUIDv5(PUREPASTE_SYNC_KEY_NAMESPACE, "space:" + space_id)`（每空间唯一确定性单例键，`space_id` 规范小写）。
 
 ### 1.3 空间密钥与用途隔离派生（HKDF-SHA256）
 
@@ -99,7 +101,7 @@ v3 所有密文（条目/分组快照、Blob 分块、来源应用图标 Blob、
        space_id + "\n" +
        decimal(key_epoch) + "\n" +
        item_key + "\n" +
-       entity_kind + "\n" +       -- "item" | "group"
+       entity_kind + "\n" +       -- "item" | "group" | "space"
        deleted_0_or_1 + "\n" +    -- "0" | "1"
        protected_0_or_1 + "\n" +  -- "0" | "1"
        decimal(envelope_version) + "\n" +
@@ -171,7 +173,7 @@ v3 所有密文（条目/分组快照、Blob 分块、来源应用图标 Blob、
    - 若双方均 `hasRich` 或均无富文本，按 `content_version` LWW 决出；
    - 其它时间与归属字段：`created_at = min(local, remote)`、`updated_at = max(local, remote)`、`use_count = max(local, remote)`、`content_device_id / content_device_name / platform / source_app` 取 `created_at` 更早方（`created_at` 相等时取字典序更小的 `content_device_id`）。
 3. **保护标记 `is_protected` 推导**：
-   - `entity_kind = "group"`：恒为 `1`（且 `history_backfill = 0`）；
+   - `entity_kind = "group"` 或 `"space"`：恒为 `1`（且 `history_backfill = 0`）；
    - `entity_kind = "item"`：当 `is_present = 1 && (is_pinned = 1 || is_favorite = 1)` 时为 `1`，否则为 `0`。
 
 ### 2.3 AEAD 明文快照 JSON（`payload_version = 3`）
@@ -251,6 +253,8 @@ v3 所有密文（条目/分组快照、Blob 分块、来源应用图标 Blob、
 - `blobs` 最多含 1 个内容 Blob（`role: "image" | "file", optional: false`）与最多 1 个可选来源图标 Blob（`role: "source_icon", optional: true`）；图片字节不再以 Base64 塞入 `envelope`，LAN 走 `sync-bundle-v3` 零 Base64 旁路、Hub 走 1-chunk Blob 秒传去重。
 - **条目墓碑快照（`is_present = false`）**：保留完整 7 组 `versions`，`item = null`，`blobs = []`，外层 `deleted = true`。
 - **分组快照（`entity_kind = "group"`）**：`versions` 仅含 `content` 与 `presence`；存活时携带 `group: { id, name, icon, is_hidden, sort_order, created_at, updated_at }`，墓碑时 `group = null`；外层 `protected = true`。
+- **空间元数据快照（`entity_kind = "space"`）**：`versions` 仅含 `content` 与 `presence`；恒存活（`is_present = true`，外层 `deleted = false`、`protected = true`、`blobs = []`），携带 `space: { space_id, name, updated_at }`（`name` 裁空 `1..80` 字符）；按 `content` Lamport 向量 LWW 合并并更新 `sync_state.space_name`，天然复用 LAN + Hub + WSS + Epoch Cutover 链路且不计入云端条数配额或 `/v3/records`。
+- **已配对设备名实时刷新**：三端收到 mDNS 发现、入站 `/lan/v3/sync`（`sender_device_name`）、出站 `/lan/v3/sync` 响应（可选 `peer_device_name`）及 Hub `/v3/devices` 中的最新非空 `device_name` 时，自动刷新本地 `sync_peers.device_name`。
 
 ---
 

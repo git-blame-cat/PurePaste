@@ -165,6 +165,24 @@ data class GroupSnapshotPayload(
     val group: SnapshotGroupBody? = null,
 )
 
+@Serializable
+data class SnapshotSpaceBody(
+    @SerialName("space_id") val spaceId: String,
+    val name: String,
+    @SerialName("updated_at") val updatedAt: String,
+)
+
+@Serializable
+data class SpaceSnapshotPayload(
+    @SerialName("payload_version") val payloadVersion: Int = 3,
+    @SerialName("entity_kind") val entityKind: String = "space",
+    @SerialName("sync_key") val syncKey: String,
+    @SerialName("is_present") val isPresent: Boolean = true,
+    val versions: CrdtGroupVersions,
+    val space: SnapshotSpaceBody,
+    val blobs: List<SnapshotBlobDescriptor> = emptyList(),
+)
+
 object CrdtMerge {
     fun mergeBool(lVal: Boolean, lVer: CrdtVersion, rVal: Boolean, rVer: CrdtVersion): Pair<Boolean, CrdtVersion> {
         val cmp = rVer.compareTo(lVer)
@@ -739,6 +757,7 @@ data class LanSyncResponse(
     @SerialName("space_id") val spaceId: String,
     @SerialName("key_epoch") val keyEpoch: Int,
     @SerialName("peer_device_id") val peerDeviceId: String,
+    @SerialName("peer_device_name") val peerDeviceName: String = "",
     @SerialName("pre_write_latest_seq") val preWriteLatestSeq: Long = 0,
     @SerialName("latest_seq") val latestSeq: Long = 0,
     val acks: List<LanSyncAckItem> = emptyList(),
