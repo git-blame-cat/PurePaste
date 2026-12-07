@@ -337,6 +337,8 @@ data class ClipboardListItem(
     val height: Int?,
     @ColumnInfo(name = "file_types") val fileTypes: String?,
     @ColumnInfo(name = "files_json") val filesJson: String? = null,
+    @ColumnInfo(name = "image_rel_path") val imageRelPath: String? = null,
+    @ColumnInfo(name = "primary_blob_local_path") val primaryBlobLocalPath: String? = null,
     @ColumnInfo(name = "remote_file_state") val remoteFileState: String?,
     @ColumnInfo(name = "use_count") val useCount: Int,
     @ColumnInfo(name = "created_at") val createdAt: String,

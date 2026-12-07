@@ -80,6 +80,7 @@ public final class SyncEngine: ObservableObject {
     nonisolated static let logger = Logger(subsystem: "com.purepaste.app", category: "sync-v3")
 
     @Published public var lanPeers: [SyncPeer] = []
+    @Published public private(set) var pairedPeers: [StoredSyncPeer] = []
     @Published public var nearbyDevices: [NearbyLanDevice] = []
     @Published public var lanScanning = false
     @Published public var lanStatusText = "局域网同步未启用"
@@ -89,6 +90,7 @@ public final class SyncEngine: ObservableObject {
     @Published public var activeTransfers: [ActiveTransferSnapshot] = []
     @Published public var hubConnected = false
     @Published public var hubLatestSeq: Int64 = 0
+    @Published public private(set) var hubAppliedSeq: Int64 = 0
     @Published public var hubServerVersion: String? = nil
     @Published public var localLanPort: UInt16 = 0
     @Published public var lanNetworkDetails = "正在读取网络接口…"
@@ -183,6 +185,8 @@ public final class SyncEngine: ObservableObject {
         pairing = PairingCoordinator(database: db, deviceId: self.deviceId, deviceName: initialName, identityPin: identityPin)
         localLanPort = SyncCrypto.stableLanPort(deviceId: self.deviceId)
         lastObservedRemovedAtMs = db.listRemovedPeers().map(\.removedAtMs).max() ?? 0
+        hubAppliedSeq = db.hubCursor().applied
+        pairedPeers = db.listSyncPeers(includeRevoked: false)
         configurePolicy()
 
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -238,12 +242,30 @@ public final class SyncEngine: ObservableObject {
     func publishPeerDirectoryState(notifyIfOnlineChanged: Bool = true) {
         lanPeers = peerDirectory.lanPeers
         nearbyDevices = peerDirectory.nearbyDevices
+        refreshCachedPairedPeers()
         let nextOnline = peerDirectory.onlinePeerIds
         if nextOnline != lastPublishedOnlinePeerIds {
             lastPublishedOnlinePeerIds = nextOnline
             if notifyIfOnlineChanged {
                 onSyncStatusChanged?()
             }
+        }
+    }
+
+    func refreshCachedPairedPeers() {
+        let db = self.db
+        Task.detached(priority: .utility) { [weak self] in
+            let peers = db.listSyncPeers(includeRevoked: false)
+            await MainActor.run { [weak self] in
+                guard let self, self.pairedPeers != peers else { return }
+                self.pairedPeers = peers
+            }
+        }
+    }
+
+    func updateCachedHubAppliedSeq(_ seq: Int64) {
+        if hubAppliedSeq != seq {
+            hubAppliedSeq = seq
         }
     }
 
@@ -514,39 +536,57 @@ public final class SyncEngine: ObservableObject {
 
     func runSyncPass() async {
         guard settingsProvider().syncEnabled else { return }
-        // 1. 先两阶段定型大文件草稿（升级至确定性 UUIDv5 sync_key），再补齐图片与来源应用图标 Blob
-        for draft in db.pendingDraftFileItems() {
+        let db = self.db
+        let keys = self.keys
+        // 1. 先在后台线程读取待定型草稿、图片与来源图标清单，避免阻塞主线程
+        let (drafts, imgItems, iconItems) = await Task.detached(priority: .utility) {
+            (
+                db.pendingDraftFileItems(),
+                db.itemsNeedingImageBlobRegistration(),
+                db.itemsNeedingSourceIconRegistration()
+            )
+        }.value
+
+        for draft in drafts {
             do {
                 _ = try await blobService.finalizeFilesItem(item: draft, keys: keys)
             } catch {
-                db.markDraftPrepError(syncKey: draft.syncKey, error: error.localizedDescription)
+                await Task.detached(priority: .utility) {
+                    db.markDraftPrepError(syncKey: draft.syncKey, error: error.localizedDescription)
+                }.value
                 Self.logger.error("文件草稿定型失败 sync_key=\(draft.syncKey, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
         // 2. 为未注册 Blob 的本机图片补登记单 Blob
-        for imgItem in db.itemsNeedingImageBlobRegistration() {
+        for imgItem in imgItems {
             let url = db.dataDir.appendingPathComponent(imgItem.content)
             if FileManager.default.fileExists(atPath: url.path),
                let blob = try? await blobService.prepareLocalFileBlob(
                 syncKey: imgItem.syncKey, fileURL: url, role: "image",
                 optional: false, isZip: false, fileName: url.lastPathComponent, keys: keys
                ) {
-                try? db.registerLocalBlob(syncKey: imgItem.syncKey, blob: blob)
+                await Task.detached(priority: .utility) {
+                    try? db.registerLocalBlob(syncKey: imgItem.syncKey, blob: blob)
+                }.value
             }
         }
         // 3. 为已定型的本机条目补登记可选 source_icon Blob
-        for entry in db.itemsNeedingSourceIconRegistration() {
+        for entry in iconItems {
             let iconURL = db.dataDir.appendingPathComponent("app-icons/\(entry.iconHash).png")
             if FileManager.default.fileExists(atPath: iconURL.path),
                let blob = try? await blobService.prepareLocalFileBlob(
                 syncKey: entry.syncKey, fileURL: iconURL, role: "source_icon",
                 optional: true, isZip: false, fileName: "\(entry.iconHash).png", keys: keys
                ) {
-                try? db.registerLocalBlob(syncKey: entry.syncKey, blob: blob)
+                await Task.detached(priority: .utility) {
+                    try? db.registerLocalBlob(syncKey: entry.syncKey, blob: blob)
+                }.value
             }
         }
-        // 4. 批量密封 pending_state 快照
-        _ = try? db.preparePendingSnapshots(keys: keys, limit: 64)
+        // 4. 在后台线程批量密封 pending_state 快照（Zstd 压缩 + AES-GCM 加密 + SQLite 写入）
+        await Task.detached(priority: .userInitiated) {
+            _ = try? db.preparePendingSnapshots(keys: keys, limit: 64)
+        }.value
 
         // 4.5 续传待提交的配对 confirm（避免申请方切入新空间后因网络抖动留单边 401）
         await resumePendingPairConfirmIfNeeded()

@@ -51,6 +51,7 @@ extension SyncEngine {
                 let req = try JSONDecoder.protocolV3.decode(PairConfirmBody.self, from: body)
                 try await pairing.handleConfirm(req, currentEpoch: activeKeyEpoch)
                 incomingPairRequest = nil
+                refreshCachedPairedPeers()
                 onSyncStatusChanged?()
                 if req.accepted {
                     scheduleSyncPump()
@@ -133,7 +134,7 @@ extension SyncEngine {
             guard let selfSPKI = SyncCrypto.strictBase64UrlDecode(identityPin) else { throw ProtocolV3Error.invalidRecord("self_spki") }
             let eph = try SyncCrypto.makePairingEphemeral(role: .applicant, requestId: requestId, deviceId: deviceId, tlsSpkiSHA256: selfSPKI)
             let reqBody = PairRequestBody(
-                requestId: requestId, deviceId: deviceId, deviceName: deviceName, platform: "macos", appVersion: "3.0.0",
+                requestId: requestId, deviceId: deviceId, deviceName: deviceName, platform: "macos", appVersion: UpdateClient.currentAppVersion,
                 ephemeralPublicKey: SyncCrypto.base64UrlEncode(eph.reveal.publicKey),
                 nonceCommitment: SyncCrypto.base64UrlEncode(eph.commitment),
                 tlsSPKISHA256: identityPin, replaceExistingSpace: true
@@ -288,6 +289,8 @@ extension SyncEngine {
                 activeSpaceName = newState.spaceName
                 activeKeyEpoch = newState.keyEpoch
                 keys = newKeys
+                refreshCachedPairedPeers()
+                updateCachedHubAppliedSeq(db.hubCursor().applied)
 
                 let confirmProof = SyncCrypto.pairingConfirmationProof(requestId: requestId, accepted: true, session: sessionKeys)
                 let confirmBody = PairConfirmBody(requestId: requestId, accepted: true, confirmProof: SyncCrypto.base64UrlEncode(confirmProof))
@@ -376,6 +379,7 @@ extension SyncEngine {
         try db.setPeerRevoked(deviceId: lower, spki: spki, revoked: true)
         peerDirectory.markPeerOffline(lower)
         publishPeerDirectoryState()
+        refreshCachedPairedPeers()
         if let hub {
             Task { try? await hub.deleteDevice(deviceId: lower) }
         }
@@ -385,6 +389,7 @@ extension SyncEngine {
 
     public func restorePeer(_ peerId: String) throws {
         try db.setPeerRevoked(deviceId: peerId.lowercased(), spki: nil, revoked: false)
+        refreshCachedPairedPeers()
         onSyncStatusChanged?()
         scheduleSyncPump()
     }
@@ -611,6 +616,8 @@ extension SyncEngine {
         activeKeyEpoch = fresh.keyEpoch
         hubEpochStale = false
         hubLatestSeq = 0
+        updateCachedHubAppliedSeq(0)
+        refreshCachedPairedPeers()
         lastObservedRemovedAtMs = 0
         optionalIconAttemptCounts.removeAll()
         manualDownloadSyncKeys.removeAll()

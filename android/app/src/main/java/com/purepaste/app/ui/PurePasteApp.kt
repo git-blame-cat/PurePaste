@@ -56,6 +56,7 @@ import com.purepaste.app.sync.HubSpaceStatus
 import com.purepaste.app.sync.LiveTransferState
 import com.purepaste.app.sync.PendingPairing
 import com.purepaste.app.sync.PurePasteRuntime
+import com.purepaste.app.sync.TransferBadgeSummary
 import com.purepaste.app.update.AndroidRelease
 import com.purepaste.app.update.AndroidUpdateClient
 import com.purepaste.app.update.UpdateCheckResult
@@ -414,7 +415,7 @@ fun PurePasteApp(
     val apps by runtime.clipboardRepository.observeApps().collectAsState(initial = emptyList())
     val onlinePeerIds by runtime.onlinePeerIds.collectAsState()
     val discoveredPeers by runtime.discoveredPeers.collectAsState()
-    val transfers by runtime.transfers.collectAsState()
+    val transferBadge by runtime.transferBadge.collectAsState(initial = TransferBadgeSummary())
     val syncState by runtime.database.syncDao().observeState().collectAsState(initial = null)
     val hubConnected by runtime.hubConnected.collectAsState()
     val syncOn = remember(prefGen) { preferences.boolean("sync_enabled", true) }
@@ -768,9 +769,9 @@ fun PurePasteApp(
                     }
                 }
             }
-            // 传输中心图标（失败显红点，进行中显蓝点）
-            val activeTransfers = transfers.count { it.state in setOf("pending", "running") }
-            val failedTransfers = transfers.count { it.state == "failed" }
+            // 传输中心图标（仅订阅去重后的徽标计数，避免大文件传输期间触发整屏 30fps 重组）
+            val activeTransfers = transferBadge.activeCount
+            val failedTransfers = transferBadge.failedCount
             IconButton(onClick = { showTransferSheet = true }, modifier = Modifier.size(38.dp)) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
@@ -1415,43 +1416,10 @@ fun PurePasteApp(
             val onlineCount = remember(peers, onlinePeerIds) {
                 peers.count { it.deviceId.lowercase() in onlinePeerIds }
             }
-            var hubDevices by remember { mutableStateOf<List<HubDeviceItem>>(emptyList()) }
-            var hubStatus by remember { mutableStateOf<HubSpaceStatus?>(null) }
-            var cloudRecords by remember { mutableStateOf<List<DecryptedCloudRecord>>(emptyList()) }
-            var cloudTotal by remember { mutableIntStateOf(0) }
-            var cloudHasMore by remember { mutableStateOf(false) }
-            var cloudNextBefore by remember { mutableStateOf<Long?>(null) }
-            var cloudLoading by remember { mutableStateOf(false) }
-            var hubErrorMsg by remember { mutableStateOf<String?>(null) }
-
-            suspend fun loadHubManagement(append: Boolean = false) {
-                if (!hubConfigured) return
-                cloudLoading = true
-                hubErrorMsg = null
-                runCatching {
-                    if (!append) {
-                        runtime.refreshHubServerVersion()
-                        val dResp = runtime.hubManagement.devices()
-                        hubDevices = dResp.devices
-                        hubStatus = dResp.hubStatus
-                    }
-                    val page = runtime.fetchDecryptedCloudRecords(
-                        before = if (append) cloudNextBefore else null,
-                        limit = 20,
-                    ).getOrThrow()
-                    hubStatus = page.hubStatus
-                    cloudTotal = page.total
-                    cloudHasMore = page.hasMore
-                    cloudNextBefore = page.nextBeforeSeq
-                    cloudRecords = if (append) cloudRecords + page.records else page.records
-                }.onFailure { err ->
-                    hubErrorMsg = "快照读取失败：${err.message ?: err.javaClass.simpleName}"
-                }
-                cloudLoading = false
-            }
+            val cloudState = rememberCloudSnapshotState(runtime, hubConfigured)
 
             LaunchedEffect(activeTab, hubConfigured) {
-                if (activeTab == "hub" && hubConfigured) loadHubManagement(append = false)
+                if (activeTab == "hub" && hubConfigured) cloudState.load(append = false)
             }
 
             LazyColumn(
@@ -1484,7 +1452,7 @@ fun PurePasteApp(
                                     Toast.makeText(context, "正在重新扫描局域网设备…", Toast.LENGTH_SHORT).show()
                                 }) { Text("扫描", fontSize = 12.sp) }
                             } else if (hubConfigured) {
-                                TextButton(onClick = { scope.launch { loadHubManagement() } }) { Text("刷新", fontSize = 12.sp) }
+                                TextButton(onClick = { scope.launch { cloudState.load(append = false) } }) { Text("刷新", fontSize = 12.sp) }
                             }
                         },
                         onClose = { syncSheetTab = null },
@@ -1639,98 +1607,25 @@ fun PurePasteApp(
                         }
                     }
                 } else {
-                    if (!hubConfigured) {
-                        item(key = "hub_unconfigured") {
-                            CloudHubUnconfiguredCard(
-                                colors = colors,
-                                onConfigure = { syncSheetTab = null; openSettings(SettingsDetail.SYNC) },
-                            )
-                        }
-                    } else {
-                        item(key = "hub_status") {
-                            CloudStatusSummaryCard(
-                                hubConnected = hubConnected,
-                                spaceName = spaceTitle,
-                                serverVersion = hubServerVersion,
-                                hubUrl = runtime.configuredHubUrl(),
-                                colors = colors,
-                                onCopyUrl = { copyUiTextIgnoringCapture(context, "云端地址", runtime.configuredHubUrl()) },
-                                onReconnect = {
-                                    scope.launch {
-                                        runtime.reconnectHubOnly()
-                                        Toast.makeText(context, "已触发云端重连", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
-                            )
-                        }
-                        hubErrorMsg?.let { msg ->
-                            item(key = "hub_error") { Text(msg, fontSize = 12.sp, color = colors.danger) }
-                        }
-                        hubStatus?.let { st ->
-                            item(key = "hub_quota") {
-                                CloudQuotaSummaryCard(st = st, colors = colors)
+                    cloudSyncItems(
+                        state = cloudState,
+                        runtime = runtime,
+                        hubConfigured = hubConfigured,
+                        hubConnected = hubConnected,
+                        spaceName = spaceTitle,
+                        serverVersion = hubServerVersion,
+                        redactSecrets = redactSecrets,
+                        colors = colors,
+                        onCopyUrl = { copyUiTextIgnoringCapture(context, "云端地址", runtime.configuredHubUrl()) },
+                        onReconnect = {
+                            scope.launch {
+                                runtime.reconnectHubOnly()
+                                Toast.makeText(context, "已触发云端重连", Toast.LENGTH_SHORT).show()
                             }
-                        }
-                        if (hubDevices.isNotEmpty()) {
-                            item(key = "hub_devices_title") {
-                                Text("云端设备 (${hubDevices.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            item(key = "hub_devices_list") {
-                                CloudDevicesCard(devices = hubDevices, localDeviceId = runtime.deviceId, colors = colors)
-                            }
-                        }
-                        item(key = "hub_records_title") {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("云端剪贴板记录（只读 · $cloudTotal 条）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-                                if (cloudLoading) {
-                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp)
-                                }
-                            }
-                        }
-                        if (cloudRecords.isEmpty() && !cloudLoading) {
-                            item(key = "hub_records_empty") {
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = surfaceBg,
-                                    modifier = Modifier.fillMaxWidth().border(0.6.dp, hairline, RoundedCornerShape(14.dp)),
-                                ) {
-                                    Text(
-                                        "云端暂无存活记录（端到端加密存储，本机自动解密预览）",
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(12.dp),
-                                    )
-                                }
-                            }
-                        } else {
-                            items(cloudRecords, key = { it.itemKey }) { rec ->
-                                CloudRecordPreviewCard(
-                                    record = rec,
-                                    runtime = runtime,
-                                    redactSecrets = redactSecrets,
-                                    surfaceBg = surfaceBg,
-                                    hairline = hairline,
-                                )
-                            }
-                            if (cloudHasMore && !cloudLoading) {
-                                item(key = "hub_load_more") {
-                                    OutlinedButton(
-                                        onClick = { scope.launch { loadHubManagement(append = true) } },
-                                        shape = CircleShape,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) { Text("加载更多云端记录", fontSize = 12.sp) }
-                                }
-                            }
-                        }
-                        item(key = "hub_manage_btn") {
-                            Button(
-                                onClick = { syncSheetTab = null; openSettings(SettingsDetail.SYNC) },
-                                shape = CircleShape,
-                                colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { Text("管理云端同步设置") }
-                        }
-                    }
+                        },
+                        onLoadMore = { scope.launch { cloudState.load(append = true) } },
+                        onManageHub = { syncSheetTab = null; openSettings(SettingsDetail.SYNC) },
+                    )
                 }
             }
         }
@@ -1748,9 +1643,10 @@ fun PurePasteApp(
         }
     }
 
-    // Safari 风格传输中心弹窗（自然分组：进行中 / 传输失败 / 最近完成）
+    // Safari 风格传输中心弹窗（自然分组：进行中 / 传输失败 / 最近完成；仅弹窗打开时订阅完整 transfers 流）
     if (showTransferSheet) {
         ModalBottomSheet(onDismissRequest = { showTransferSheet = false }) {
+            val transfers by runtime.transfers.collectAsState()
             val activeList = remember(transfers) { transfers.filter { it.state in setOf("running", "pending") } }
             val failedList = remember(transfers) { transfers.filter { it.state in setOf("failed", "paused") } }
             val completedList = remember(transfers) { transfers.filter { it.state == "completed" } }

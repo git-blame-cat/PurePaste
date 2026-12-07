@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -591,6 +592,7 @@ internal fun ClipboardCardListPage(
             }
         }
     } else {
+        val syncEnv = rememberSyncCardEnv(runtime)
         val listState = rememberLazyListState()
         val topKey = items.firstOrNull()?.let { "${it.id}:${it.updatedAt}" }
         var previousTopKey by remember(query) { mutableStateOf<String?>(null) }
@@ -619,6 +621,7 @@ internal fun ClipboardCardListPage(
                     callbacks = callbacks,
                     compact = false,
                     canDelete = deletePolicy.canDelete(item, isFavoriteTab),
+                    syncEnv = syncEnv,
                 )
             }
         }
@@ -947,31 +950,20 @@ internal fun GroupManagerSheet(
     }
 }
 
-/** 可复用的只读端到端解密「云端剪贴板记录与设备」底部抽屉（LazyColumn 虚拟化列表，供主页与设置页共用）。 */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun CloudRecordsBottomSheet(
-    runtime: PurePasteRuntime,
-    redactSecrets: Boolean,
-    hubConfigured: Boolean,
-    hubConnected: Boolean,
-    onManageHub: (() -> Unit)? = null,
-    onDismiss: () -> Unit,
+/** 主页同步抽屉与设置页云端记录抽屉共用的云端快照状态控制器。 */
+@Stable
+internal class CloudSnapshotState(
+    private val runtime: PurePasteRuntime,
+    private val hubConfigured: Boolean,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val colors = PurePasteColors.current()
-    val syncState by runtime.syncState.collectAsState(initial = null)
-    val hubServerVersion by runtime.hubServerVersion.collectAsState()
-    val spaceTitle = syncState?.spaceName?.trim()?.ifEmpty { "我的同步空间" } ?: "我的同步空间"
-    var hubDevices by remember { mutableStateOf<List<HubDeviceItem>>(emptyList()) }
-    var hubStatus by remember { mutableStateOf<HubSpaceStatus?>(null) }
-    var cloudRecords by remember { mutableStateOf<List<DecryptedCloudRecord>>(emptyList()) }
-    var cloudTotal by remember { mutableIntStateOf(0) }
-    var cloudHasMore by remember { mutableStateOf(false) }
-    var cloudNextBefore by remember { mutableStateOf<Long?>(null) }
-    var cloudLoading by remember { mutableStateOf(false) }
-    var hubErrorMsg by remember { mutableStateOf<String?>(null) }
+    var hubDevices by mutableStateOf<List<HubDeviceItem>>(emptyList())
+    var hubStatus by mutableStateOf<HubSpaceStatus?>(null)
+    var cloudRecords by mutableStateOf<List<DecryptedCloudRecord>>(emptyList())
+    var cloudTotal by mutableIntStateOf(0)
+    var cloudHasMore by mutableStateOf(false)
+    var cloudNextBefore by mutableStateOf<Long?>(null)
+    var cloudLoading by mutableStateOf(false)
+    var hubErrorMsg by mutableStateOf<String?>(null)
 
     suspend fun load(append: Boolean = false) {
         if (!hubConfigured) return
@@ -998,9 +990,151 @@ internal fun CloudRecordsBottomSheet(
         }
         cloudLoading = false
     }
+}
+
+@Composable
+internal fun rememberCloudSnapshotState(
+    runtime: PurePasteRuntime,
+    hubConfigured: Boolean,
+): CloudSnapshotState = remember(runtime, hubConfigured) {
+    CloudSnapshotState(runtime, hubConfigured)
+}
+
+/** 主页与设置页共用的云端状态、配额、设备列表与只读解密记录区段。 */
+internal fun LazyListScope.cloudSyncItems(
+    state: CloudSnapshotState,
+    runtime: PurePasteRuntime,
+    hubConfigured: Boolean,
+    hubConnected: Boolean,
+    spaceName: String,
+    serverVersion: String?,
+    redactSecrets: Boolean,
+    colors: PurePastePalette,
+    onCopyUrl: () -> Unit,
+    onReconnect: () -> Unit,
+    onLoadMore: () -> Unit,
+    onManageHub: (() -> Unit)? = null,
+) {
+    if (!hubConfigured) {
+        item(key = "hub_unconfigured") {
+            CloudHubUnconfiguredCard(colors = colors, onConfigure = onManageHub)
+        }
+        return
+    }
+    item(key = "hub_status") {
+        CloudStatusSummaryCard(
+            hubConnected = hubConnected,
+            spaceName = spaceName,
+            serverVersion = serverVersion,
+            hubUrl = runtime.configuredHubUrl(),
+            colors = colors,
+            onCopyUrl = onCopyUrl,
+            onReconnect = onReconnect,
+        )
+    }
+    state.hubErrorMsg?.let { msg ->
+        item(key = "hub_error") { Text(msg, fontSize = 12.sp, color = colors.danger) }
+    }
+    state.hubStatus?.let { st ->
+        item(key = "hub_quota") {
+            CloudQuotaSummaryCard(st = st, colors = colors)
+        }
+    }
+    if (state.hubDevices.isNotEmpty()) {
+        item(key = "hub_devices_title") {
+            Text(
+                "云端设备 (${state.hubDevices.size})",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        item(key = "hub_devices_list") {
+            CloudDevicesCard(devices = state.hubDevices, localDeviceId = runtime.deviceId, colors = colors)
+        }
+    }
+    item(key = "hub_records_title") {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "云端剪贴板记录（只读 · ${state.cloudTotal} 条）",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            if (state.cloudLoading) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp)
+            }
+        }
+    }
+    if (state.cloudRecords.isEmpty() && !state.cloudLoading) {
+        item(key = "hub_records_empty") {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = colors.surfaceBg,
+                modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
+            ) {
+                Text(
+                    text = "云端暂无存活记录（端到端加密存储，本机自动解密预览）",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        }
+    } else {
+        items(state.cloudRecords, key = { it.itemKey }) { rec ->
+            CloudRecordPreviewCard(
+                record = rec,
+                runtime = runtime,
+                redactSecrets = redactSecrets,
+                surfaceBg = colors.surfaceBg,
+                hairline = colors.hairline,
+            )
+        }
+        if (state.cloudHasMore && !state.cloudLoading) {
+            item(key = "hub_load_more") {
+                OutlinedButton(
+                    onClick = onLoadMore,
+                    shape = CircleShape,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("加载更多云端记录", fontSize = 12.sp) }
+            }
+        }
+    }
+    if (onManageHub != null) {
+        item(key = "hub_manage_btn") {
+            Button(
+                onClick = onManageHub,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("管理云端同步设置") }
+        }
+    }
+}
+
+/** 可复用的只读端到端解密「云端剪贴板记录与设备」底部抽屉（LazyColumn 虚拟化列表，供主页与设置页共用）。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun CloudRecordsBottomSheet(
+    runtime: PurePasteRuntime,
+    redactSecrets: Boolean,
+    hubConfigured: Boolean,
+    hubConnected: Boolean,
+    onManageHub: (() -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val colors = PurePasteColors.current()
+    val syncState by runtime.syncState.collectAsState(initial = null)
+    val hubServerVersion by runtime.hubServerVersion.collectAsState()
+    val spaceTitle = syncState?.spaceName?.trim()?.ifEmpty { "我的同步空间" } ?: "我的同步空间"
+    val cloudState = rememberCloudSnapshotState(runtime, hubConfigured)
 
     LaunchedEffect(hubConfigured) {
-        if (hubConfigured) load(append = false)
+        if (hubConfigured) cloudState.load(append = false)
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -1023,7 +1157,7 @@ internal fun CloudRecordsBottomSheet(
                     subtitle = if (hubConfigured) "$spaceTitle · ${if (hubConnected) "已连接" else "重连中"}" else "纯局域网模式（未启用云端）",
                     extraActions = {
                         if (hubConfigured) {
-                            TextButton(onClick = { scope.launch { load(append = false) } }) {
+                            TextButton(onClick = { scope.launch { cloudState.load(append = false) } }) {
                                 Text("刷新", fontSize = 12.sp)
                             }
                         }
@@ -1032,108 +1166,25 @@ internal fun CloudRecordsBottomSheet(
                 )
             }
 
-            if (!hubConfigured) {
-                item(key = "unconfigured") {
-                    CloudHubUnconfiguredCard(
-                        colors = colors,
-                        onConfigure = onManageHub?.let { fn -> { onDismiss(); fn() } },
-                    )
-                }
-            } else {
-                item(key = "status_card") {
-                    CloudStatusSummaryCard(
-                        hubConnected = hubConnected,
-                        spaceName = spaceTitle,
-                        serverVersion = hubServerVersion,
-                        hubUrl = runtime.configuredHubUrl(),
-                        colors = colors,
-                        onCopyUrl = { copyUiTextIgnoringCapture(context, "云端地址", runtime.configuredHubUrl()) },
-                        onReconnect = {
-                            scope.launch {
-                                runtime.reconnectHubOnly()
-                                Toast.makeText(context, "已触发云端重连", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                    )
-                }
-                hubErrorMsg?.let { msg ->
-                    item(key = "error") {
-                        Text(msg, fontSize = 12.sp, color = colors.danger)
+            cloudSyncItems(
+                state = cloudState,
+                runtime = runtime,
+                hubConfigured = hubConfigured,
+                hubConnected = hubConnected,
+                spaceName = spaceTitle,
+                serverVersion = hubServerVersion,
+                redactSecrets = redactSecrets,
+                colors = colors,
+                onCopyUrl = { copyUiTextIgnoringCapture(context, "云端地址", runtime.configuredHubUrl()) },
+                onReconnect = {
+                    scope.launch {
+                        runtime.reconnectHubOnly()
+                        Toast.makeText(context, "已触发云端重连", Toast.LENGTH_SHORT).show()
                     }
-                }
-                hubStatus?.let { st ->
-                    item(key = "quota") {
-                        CloudQuotaSummaryCard(st = st, colors = colors)
-                    }
-                }
-                if (hubDevices.isNotEmpty()) {
-                    item(key = "devices_header") {
-                        Text("云端设备 (${hubDevices.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    item(key = "devices_card") {
-                        CloudDevicesCard(devices = hubDevices, localDeviceId = runtime.deviceId, colors = colors)
-                    }
-                }
-                item(key = "records_header") {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "云端剪贴板记录（只读 · $cloudTotal 条）",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (cloudLoading) {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp)
-                        }
-                    }
-                }
-                if (cloudRecords.isEmpty() && !cloudLoading) {
-                    item(key = "records_empty") {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = colors.surfaceBg,
-                            modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
-                        ) {
-                            Text(
-                                text = "云端暂无存活记录（端到端加密存储，本机自动解密预览）",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(12.dp),
-                            )
-                        }
-                    }
-                } else {
-                    items(cloudRecords, key = { it.itemKey }) { rec ->
-                        CloudRecordPreviewCard(
-                            record = rec,
-                            runtime = runtime,
-                            redactSecrets = redactSecrets,
-                            surfaceBg = colors.surfaceBg,
-                            hairline = colors.hairline,
-                        )
-                    }
-                    if (cloudHasMore && !cloudLoading) {
-                        item(key = "load_more") {
-                            OutlinedButton(
-                                onClick = { scope.launch { load(append = true) } },
-                                shape = CircleShape,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { Text("加载更多云端记录", fontSize = 12.sp) }
-                        }
-                    }
-                }
-                if (onManageHub != null) {
-                    item(key = "manage_cta") {
-                        Button(
-                            onClick = { onDismiss(); onManageHub() },
-                            shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) { Text("管理云端同步设置") }
-                    }
-                }
-            }
+                },
+                onLoadMore = { scope.launch { cloudState.load(append = true) } },
+                onManageHub = onManageHub?.let { fn -> { onDismiss(); fn() } },
+            )
         }
     }
 }

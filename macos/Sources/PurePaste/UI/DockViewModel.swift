@@ -46,6 +46,8 @@ public final class AppViewModel: ObservableObject {
     private var cleanupScheduleTask: Task<Void, Never>?
     private var searchDebounceTask: Task<Void, Never>?
     private var copiedFeedbackTask: Task<Void, Never>?
+    private var reloadTask: Task<Void, Never>?
+    private var reloadGeneration: Int = 0
 
     public init() throws {
         let db = try Database()
@@ -85,36 +87,42 @@ public final class AppViewModel: ObservableObject {
 
         engine.onItemCaptured = { [weak self] item in
             guard let self else { return }
-            self.reloadItems()
-            if self.sort == .updatedAtDesc, self.items.contains(where: { $0.id == item.id }) {
-                self.selectedItemId = self.items.first?.id ?? item.id
-                self.scrollResetToken &+= 1
-            }
+            self.reloadItems(onComplete: { [weak self] in
+                guard let self else { return }
+                if self.sort == .updatedAtDesc, self.items.contains(where: { $0.id == item.id }) {
+                    self.selectedItemId = self.items.first?.id ?? item.id
+                    self.scrollResetToken &+= 1
+                }
+            })
             self.sync.notifyLocalMutation()
         }
         engine.onItemReused = { [weak self] item in
             guard let self else { return }
-            self.reloadItems()
-            if self.settings.updateOnReuse, self.sort == .updatedAtDesc,
-               self.items.contains(where: { $0.id == item.id }) {
-                self.selectedItemId = self.items.first?.id ?? item.id
-                self.scrollResetToken &+= 1
-            }
+            self.reloadItems(refreshFilters: false, onComplete: { [weak self] in
+                guard let self else { return }
+                if self.settings.updateOnReuse, self.sort == .updatedAtDesc,
+                   self.items.contains(where: { $0.id == item.id }) {
+                    self.selectedItemId = self.items.first?.id ?? item.id
+                    self.scrollResetToken &+= 1
+                }
+            })
             self.sync.notifyLocalMutation()
         }
         engine.onSourceIconCaptured = { [weak self] _, _ in
             self?.sync.notifyLocalMutation()
         }
         engine.onSourceIconUpdated = { [weak self] _ in
-            self?.reloadItems()
+            self?.reloadItems(refreshFilters: false)
         }
         syncEngine.onCommittedRemoteItem = { [weak self] item in
             guard let self else { return }
-            self.reloadItems()
-            if self.sort == .updatedAtDesc {
-                self.selectedItemId = self.items.first?.id ?? item.id
-                self.scrollResetToken &+= 1
-            }
+            self.reloadItems(onComplete: { [weak self] in
+                guard let self else { return }
+                if self.sort == .updatedAtDesc {
+                    self.selectedItemId = self.items.first?.id ?? item.id
+                    self.scrollResetToken &+= 1
+                }
+            })
             guard self.settings.autoWriteClipboard else { return }
             guard item.remoteFileState == nil else { return }
             guard item.contentDeviceId.lowercased() != self.deviceId.lowercased() else { return }
@@ -177,11 +185,13 @@ public final class AppViewModel: ObservableObject {
             guard let self else { return }
             self.applyWindowOpenDefaults()
             self.displayLimit = 100
-            self.reloadItems()
-            if self.settings.scrollToTopOnOpen {
-                self.selectedItemId = self.items.first?.id
-                self.scrollResetToken &+= 1
-            }
+            self.reloadItems(onComplete: { [weak self] in
+                guard let self else { return }
+                if self.settings.scrollToTopOnOpen {
+                    self.selectedItemId = self.items.first?.id
+                    self.scrollResetToken &+= 1
+                }
+            })
             if self.settings.searchDefaultFocus {
                 self.openSearch(initialText: nil)
             } else {
@@ -256,43 +266,80 @@ public final class AppViewModel: ObservableObject {
         configureCleanupSchedule()
     }
 
-    public func reloadItems() {
-        var fetched = db.queryItems(
-            tab: selectedTab,
-            groupId: selectedGroupId,
-            sourceAppId: selectedSourceAppId,
-            keyword: keyword,
-            sort: sort,
-            limit: displayLimit,
-            onlinePeerIds: sync.onlinePeerIds
-        )
-        let activeByKey = Dictionary(grouping: sync.activeTransfers.filter { $0.state == "running" }, by: \.syncKey)
-        if !activeByKey.isEmpty {
-            for idx in fetched.indices {
-                if let list = activeByKey[fetched[idx].syncKey] {
-                    for tx in list {
-                        if tx.channel == "lan" {
-                            fetched[idx].syncFacts.activeLanDirection = tx.direction
-                            fetched[idx].syncFacts.activeLanProgress = tx.progress
-                            fetched[idx].syncFacts.activeLanBytesPerSecond = tx.bytesPerSecond
-                        } else if tx.channel == "hub" {
-                            fetched[idx].syncFacts.activeHubDirection = tx.direction
-                            fetched[idx].syncFacts.activeHubProgress = tx.progress
-                            fetched[idx].syncFacts.activeHubBytesPerSecond = tx.bytesPerSecond
+    /// 异步卸载 SQLite 查询（避免大库搜索/同步刷新阻塞主线程），通过递增代次自动丢弃过期结果。
+    public func reloadItems(refreshFilters: Bool = true, onComplete: (() -> Void)? = nil) {
+        reloadGeneration &+= 1
+        let gen = reloadGeneration
+        let database = db
+        let tab = selectedTab
+        let groupId = selectedGroupId
+        let sourceAppId = selectedSourceAppId
+        let kw = keyword
+        let currentSort = sort
+        let limit = displayLimit
+        let onlinePeers = sync.onlinePeerIds
+        reloadTask?.cancel()
+        reloadTask = Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> (
+                items: [ClipboardItem],
+                totalCount: Int,
+                groups: [ClipboardGroup]?,
+                apps: [ClipboardAppRecord]?
+            ) in
+                let fetched = database.queryItems(
+                    tab: tab,
+                    groupId: groupId,
+                    sourceAppId: sourceAppId,
+                    keyword: kw,
+                    sort: currentSort,
+                    limit: limit,
+                    onlinePeerIds: onlinePeers
+                )
+                let count = database.countItems(
+                    tab: tab, groupId: groupId,
+                    sourceAppId: sourceAppId, keyword: kw
+                )
+                let groups = refreshFilters ? database.listGroups() : nil
+                let apps = refreshFilters ? database.listApps() : nil
+                return (fetched, count, groups, apps)
+            }.value
+            guard let self, self.reloadGeneration == gen else { return }
+            var fetched = result.items
+            let activeByKey = Dictionary(grouping: self.sync.activeTransfers.filter { $0.state == "running" }, by: \.syncKey)
+            if !activeByKey.isEmpty {
+                for idx in fetched.indices {
+                    if let list = activeByKey[fetched[idx].syncKey] {
+                        for tx in list {
+                            if tx.channel == "lan" {
+                                fetched[idx].syncFacts.activeLanDirection = tx.direction
+                                fetched[idx].syncFacts.activeLanProgress = tx.progress
+                                fetched[idx].syncFacts.activeLanBytesPerSecond = tx.bytesPerSecond
+                            } else if tx.channel == "hub" {
+                                fetched[idx].syncFacts.activeHubDirection = tx.direction
+                                fetched[idx].syncFacts.activeHubProgress = tx.progress
+                                fetched[idx].syncFacts.activeHubBytesPerSecond = tx.bytesPerSecond
+                            }
                         }
                     }
                 }
             }
+            self.items = fetched
+            if let groups = result.groups { self.groups = groups }
+            if let apps = result.apps { self.sourceApps = apps }
+            self.totalCount = result.totalCount
+            if self.selectedItemId == nil || !fetched.contains(where: { $0.id == self.selectedItemId }) {
+                self.selectedItemId = fetched.first?.id
+            }
+            onComplete?()
         }
-        self.items = fetched
-        self.groups = db.listGroups()
-        self.sourceApps = db.listApps()
-        self.totalCount = db.countItems(
-            tab: selectedTab, groupId: selectedGroupId,
-            sourceAppId: selectedSourceAppId, keyword: keyword
-        )
-        if selectedItemId == nil || !fetched.contains(where: { $0.id == selectedItemId }) {
-            selectedItemId = fetched.first?.id
+    }
+
+    /// 供下载完成后顺序执行粘贴/复制等待最新列表刷新的异步入口。
+    private func reloadItemsAndWait(refreshFilters: Bool = false) async {
+        await withCheckedContinuation { continuation in
+            reloadItems(refreshFilters: refreshFilters) {
+                continuation.resume()
+            }
         }
     }
 
@@ -335,7 +382,7 @@ public final class AppViewModel: ObservableObject {
     public func loadMoreIfNeeded(currentIndex: Int) {
         guard currentIndex >= max(0, items.count - 12), items.count < totalCount else { return }
         displayLimit += 80
-        reloadItems()
+        reloadItems(refreshFilters: false)
     }
 
     public func toggleClipboardPaused() {
@@ -579,7 +626,7 @@ public final class AppViewModel: ObservableObject {
         searchOpen = true
         if let initialText, !initialText.isEmpty {
             keyword += initialText
-            reloadItems()
+            reloadItems(refreshFilters: false)
         }
         panelController.focusSearchField()
         searchFocusToken += 1
@@ -591,7 +638,7 @@ public final class AppViewModel: ObservableObject {
             try? await Task.sleep(for: .milliseconds(200))
             guard let self, !Task.isCancelled else { return }
             self.displayLimit = 100
-            self.reloadItems()
+            self.reloadItems(refreshFilters: false)
         }
     }
 
@@ -601,7 +648,7 @@ public final class AppViewModel: ObservableObject {
         searchOpen = false
         if !keyword.isEmpty {
             keyword = ""
-            reloadItems()
+            reloadItems(refreshFilters: false)
         }
     }
 
@@ -630,12 +677,12 @@ public final class AppViewModel: ObservableObject {
             }
             if selectedGroupId != nil {
                 selectedGroupId = nil
-                reloadItems()
+                reloadItems(refreshFilters: false)
                 return true
             }
             if selectedTab != .all {
                 selectedTab = .all
-                reloadItems()
+                reloadItems(refreshFilters: false)
                 return true
             }
             panelController.forceHidePanel()
@@ -651,7 +698,7 @@ public final class AppViewModel: ObservableObject {
             switch chars.lowercased() {
             case "q":
                 selectedTab = selectedTab == .favorite ? .all : .favorite
-                selectedGroupId = nil; reloadItems(); return true
+                selectedGroupId = nil; reloadItems(refreshFilters: false); return true
             case "n": groupCreationRequested.toggle(); return true
             case "k": shortcutGuidePresented.toggle(); return true
             case ",": panelController.openSettingsWindow(vm: self); return true
@@ -664,7 +711,7 @@ public final class AppViewModel: ObservableObject {
             let current = visible.firstIndex(where: { $0 == selectedGroupId }) ?? 0
             let step = mods.contains(.shift) ? -1 : 1
             selectedGroupId = visible[(current + step + visible.count) % visible.count]
-            reloadItems(); return true
+            reloadItems(refreshFilters: false); return true
         }
 
         if isEditingSearch {
@@ -789,7 +836,7 @@ public final class AppViewModel: ObservableObject {
         if item.syncFacts.hasRequiredBlob && (item.remoteFileState == "available" || item.remoteFileState == "failed") {
             Task {
                 try? await sync.downloadRemoteBlob(syncKey: item.syncKey, userInitiated: true)
-                reloadItems()
+                await reloadItemsAndWait(refreshFilters: false)
                 if let local = items.first(where: { $0.syncKey == item.syncKey }), local.remoteFileState == nil {
                     pasteItem(local, asPlainText: asPlainText, asFilePath: asFilePath)
                 }
@@ -812,7 +859,7 @@ public final class AppViewModel: ObservableObject {
         if item.syncFacts.hasRequiredBlob && (item.remoteFileState == "available" || item.remoteFileState == "failed") {
             Task {
                 try? await sync.downloadRemoteBlob(syncKey: item.syncKey, userInitiated: true)
-                reloadItems()
+                await reloadItemsAndWait(refreshFilters: false)
                 // 仅当远端下载真正落地（remoteFileState == nil）时继续复制，避免失败时无限递归
                 if let local = items.first(where: { $0.syncKey == item.syncKey }), local.remoteFileState == nil {
                     copyItem(local, asPlainText: asPlainText)

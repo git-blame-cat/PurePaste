@@ -19,7 +19,7 @@ public final class SettingsWindowRouter: ObservableObject {
 /// - 动态注册/注销「唤起剪贴板」与「打开偏好设置」双全局快捷键 + LatencyCritical 防休眠保活；
 /// - SMAppService 真开机自启 + 辅助功能权限实时检测。
 @MainActor
-public final class FloatingPanelController: NSObject, NSWindowDelegate {
+public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelegate {
     private static let rememberedFrameKey = "purepaste_remembered_dock_frame_v1"
 
     private var panel: NSPanel?
@@ -37,7 +37,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var localScrollMonitor: Any?
     private var localMouseMonitor: Any?
     private var globalMouseMonitor: Any?
-    private let activePopovers = NSHashTable<NSPopover>.weakObjects()
+    private var hostedPopover: NSPopover?
+    private var hostedPopoverId: String?
+    private var hostedPopoverOnDismiss: (() -> Void)?
     private var isDismissingPopovers: Bool = false
     public let settingsRouter = SettingsWindowRouter()
     private var pasteTargetPID: pid_t?
@@ -134,18 +136,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             }
         }
 
-        // 同步关闭主浮窗下所有 SwiftUI NSPopover 的开闭淡入淡出动画，避免外部点击时被 250ms 渐隐拖慢；
-        // 若 NSPopover 先行捕获了外部点击触发 willClose，且鼠标在主浮窗外（非键盘 Esc），0ms 联动收起主面板。
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(handlePopoverWillShow(_:)),
-            name: NSPopover.willShowNotification, object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(handlePopoverWillClose(_:)),
-            name: NSPopover.willCloseNotification, object: nil
-        )
-
-        // 全局外部点击 0ms 立即收起：点击落在主面板、预览浮窗与所有子悬浮框之外时，一次性关闭悬浮框并缩回主面板。
+        // 全局外部点击 0ms 立即收起：点击落在主面板、预览浮窗与托管原生 NSPopover 之外时，一次性关闭悬浮框并缩回主面板。
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let panel = self.panel, panel.isVisible,
@@ -224,21 +215,72 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         return nil
     }
 
-    @objc private func handlePopoverWillShow(_ note: Notification) {
-        guard let panel, panel.isVisible, let popover = note.object as? NSPopover else { return }
-        if let settingsWin = settingsWindow, settingsWin.isKeyWindow { return }
+    /// 显式托管原生 NSPopover（保留原生指向箭头、Liquid Glass 与自动贴边翻转，同时 0ms 无动画关闭且零全局通知拦截）。
+    public func showNativePopover<Content: View>(
+        id: String,
+        from anchorView: NSView,
+        preferredEdge: NSRectEdge = .minY,
+        onDismiss: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) {
+        guard anchorView.window != nil else { return }
+        if hostedPopoverId == id, let existing = hostedPopover, existing.isShown {
+            hostedPopoverOnDismiss = onDismiss
+            return
+        }
+        dismissNativePopover(notifyDismiss: true)
+
+        let popover = NSPopover()
         popover.animates = false
-        activePopovers.add(popover)
+        popover.behavior = .transient
+        popover.delegate = self
+
+        let hostingController = NSHostingController(rootView: content())
+        hostingController.sizingOptions = .preferredContentSize
+        popover.contentViewController = hostingController
+
+        hostedPopover = popover
+        hostedPopoverId = id
+        hostedPopoverOnDismiss = onDismiss
+
+        popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: preferredEdge)
+        popover.contentViewController?.view.window?.animationBehavior = .none
     }
 
-    @objc private func handlePopoverWillClose(_ note: Notification) {
-        guard let popover = note.object as? NSPopover, activePopovers.contains(popover) else { return }
+    public func dismissNativePopover(id: String? = nil, notifyDismiss: Bool = false) {
+        if let id, hostedPopoverId != id { return }
+        guard let popover = hostedPopover else { return }
+        let dismissCallback = hostedPopoverOnDismiss
+        hostedPopover = nil
+        hostedPopoverId = nil
+        hostedPopoverOnDismiss = nil
+
+        let prevDismissing = isDismissingPopovers
+        isDismissingPopovers = true
         popover.animates = false
-        if let popWin = popover.contentViewController?.view.window {
-            popWin.animationBehavior = .none
+        popover.contentViewController?.view.window?.animationBehavior = .none
+        if popover.isShown {
+            popover.close()
         }
+        isDismissingPopovers = prevDismissing
+        if notifyDismiss {
+            dismissCallback?()
+        }
+    }
+
+    public func popoverWillClose(_ notification: Notification) {
+        guard let popover = notification.object as? NSPopover, popover === hostedPopover else { return }
+        popover.animates = false
+        popover.contentViewController?.view.window?.animationBehavior = .none
+        let dismissCallback = hostedPopoverOnDismiss
+        hostedPopover = nil
+        hostedPopoverId = nil
+        hostedPopoverOnDismiss = nil
+        dismissCallback?()
+
         guard !isDismissingPopovers, let panel, panel.isVisible,
               !isPinned, autoHideSuspendCount == 0, !hasActiveModal else { return }
+        // 若 NSPopover 先行捕获主面板外的鼠标点击并触发关闭（非 Esc 键），0ms 联动收起主面板。
         if NSApp.currentEvent?.type != .keyDown && !panel.frame.contains(NSEvent.mouseLocation) {
             hidePanelIfUnpinned()
         }
@@ -249,7 +291,6 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         if let localScrollMonitor { NSEvent.removeMonitor(localScrollMonitor) }
         if let localMouseMonitor { NSEvent.removeMonitor(localMouseMonitor) }
         if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
-        NotificationCenter.default.removeObserver(self)
     }
 
     private func isPointInsidePanelOrPopovers(_ loc: NSPoint, panel: NSPanel) -> Bool {
@@ -266,10 +307,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         for child in panel.childWindows ?? [] where child.isVisible {
             if child.frame.contains(loc) { return true }
         }
-        for popover in activePopovers.allObjects where popover.isShown {
-            if let popWin = popover.contentViewController?.view.window, popWin.isVisible, popWin.frame.contains(loc) {
-                return true
-            }
+        if let popover = hostedPopover, popover.isShown,
+           let popWin = popover.contentViewController?.view.window,
+           popWin.isVisible, popWin.frame.contains(loc) {
+            return true
         }
         return false
     }
@@ -281,10 +322,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         if panel.childWindows?.contains(where: { $0 === win }) == true {
             return true
         }
-        for popover in activePopovers.allObjects where popover.isShown {
-            if popover.contentViewController?.view.window === win {
-                return true
-            }
+        if let popover = hostedPopover, popover.isShown,
+           popover.contentViewController?.view.window === win {
+            return true
         }
         return false
     }
@@ -390,16 +430,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         defer { isDismissingPopovers = false }
 
         FloatingTooltipPresenter.shared.hide()
-        for popover in activePopovers.allObjects {
-            popover.animates = false
-            if let popWin = popover.contentViewController?.view.window {
-                popWin.animationBehavior = .none
-            }
-            if popover.isShown {
-                popover.close()
-            }
-        }
-        activePopovers.removeAllObjects()
+        dismissNativePopover(notifyDismiss: true)
         for child in panel.childWindows ?? [] where child.isVisible {
             child.animationBehavior = .none
             child.orderOut(nil)

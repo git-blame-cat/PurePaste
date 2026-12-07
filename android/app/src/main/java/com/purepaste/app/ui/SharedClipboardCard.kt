@@ -97,6 +97,37 @@ fun rememberCachedBitmap(filePath: String?, refreshKey: Any = 0): ImageBitmap? {
     return state
 }
 
+/** 由父列表层统一采集并透传给所有卡片的稳定同步环境快照，避免每张卡片重复订阅 4 个全局 Flow。 */
+@Immutable
+data class SyncCardEnv(
+    val onlinePeerCount: Int,
+    val lanEnabled: Boolean,
+    val hubConfigured: Boolean,
+    val hubConnected: Boolean,
+    val syncSensitive: Boolean,
+)
+
+@Composable
+fun rememberSyncCardEnv(runtime: PurePasteRuntime): SyncCardEnv {
+    val context = LocalContext.current
+    val onlinePeerIds by runtime.onlinePeerIds.collectAsState()
+    val hubConnected by runtime.hubConnected.collectAsState()
+    val prefs = remember { PurePastePreferences.get(context) }
+    val prefGen by prefs.generation.collectAsState()
+    val lanEnabled = remember(prefGen) { prefs.boolean("sync_enabled", true) && prefs.boolean(PurePastePreferences.LAN_ENABLED, true) }
+    val syncSensitive = remember(prefGen) { prefs.boolean(PurePastePreferences.SYNC_SENSITIVE, false) }
+    val hubConfigured = remember(prefGen) { prefs.boolean("sync_enabled", true) && runtime.configuredHubUrl().isNotBlank() }
+    return remember(onlinePeerIds.size, lanEnabled, hubConfigured, hubConnected, syncSensitive) {
+        SyncCardEnv(
+            onlinePeerCount = onlinePeerIds.size,
+            lanEnabled = lanEnabled,
+            hubConfigured = hubConfigured,
+            hubConnected = hubConnected,
+            syncSensitive = syncSensitive,
+        )
+    }
+}
+
 data class CardActionCallbacks(
     val onTap: (ClipboardListItem) -> Unit,
     val onLongPress: (ClipboardListItem) -> Unit,
@@ -140,6 +171,7 @@ fun SharedClipboardCard(
     modifier: Modifier = Modifier,
     compact: Boolean = false,
     canDelete: Boolean = true,
+    syncEnv: SyncCardEnv? = null,
 ) {
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
@@ -160,40 +192,41 @@ fun SharedClipboardCard(
     val thumbPath = remember(item.thumbnailFile, item.id) {
         item.thumbnailFile?.takeIf(String::isNotBlank)?.let { File(context.cacheDir, "thumbnails/$it").absolutePath }
     }
-    var localResourcePath by remember(item.id, item.sourceRevision, item.remoteFileState, item.blobLocalAvailable, item.localState) { mutableStateOf<String?>(null) }
-    var localResourceAvailable by remember(item.id, item.sourceRevision, item.remoteFileState, item.blobLocalAvailable, item.localState) { mutableStateOf(false) }
-    var resourceLoaded by remember(item.id, item.sourceRevision, item.remoteFileState, item.blobLocalAvailable, item.localState) { mutableStateOf(false) }
-    LaunchedEffect(item.id, item.sourceRevision, item.kind, item.remoteFileState, item.blobLocalAvailable, item.localState) {
-        resourceLoaded = false
-        val resolved: Pair<String?, Boolean> = withContext(Dispatchers.IO) {
-            when (item.kind) {
-                "image" -> {
-                    val direct = runtime.item(item.id)?.content?.let { File(context.filesDir, it) }
-                    val path = direct?.takeIf(File::isFile)?.absolutePath ?: runtime.localContentInfo(item.syncKey)?.file?.absolutePath
-                    path to (path != null)
-                }
-                "files" -> {
-                    val info = runtime.localContentInfo(item.syncKey)
-                    val path = info?.file?.takeIf(File::isFile)?.absolutePath
-                    path to (info?.isAvailable == true)
-                }
-                else -> null to false
-            }
+    // 直接消费 Room 列表查询已投影的 imageRelPath / primaryBlobLocalPath，零 N+1 数据库查询。
+    val directLocalPath = remember(item.kind, item.imageRelPath, item.primaryBlobLocalPath) {
+        when (item.kind) {
+            "image" -> item.imageRelPath?.takeIf(String::isNotBlank)?.let { File(context.filesDir, it).absolutePath }
+                ?: item.primaryBlobLocalPath?.takeIf { !it.startsWith("content://") }
+            "files" -> item.primaryBlobLocalPath?.takeIf { !it.startsWith("content://") }
+            else -> null
         }
-        localResourcePath = resolved.first
-        localResourceAvailable = resolved.second
-        resourceLoaded = true
     }
+    val isExternalUri = item.localState == "external" && item.primaryBlobLocalPath?.startsWith("content://") == true
+    val localResourceAvailable by produceState(
+        initialValue = item.blobLocalAvailable || isExternalUri,
+        key1 = item.kind,
+        key2 = directLocalPath,
+        key3 = isExternalUri,
+    ) {
+        if (item.kind != "files" || isExternalUri) {
+            value = item.blobLocalAvailable || isExternalUri
+        } else if (directLocalPath.isNullOrBlank()) {
+            value = false
+        } else {
+            value = withContext(Dispatchers.IO) { File(directLocalPath).exists() }
+        }
+    }
+    val resourceLoaded = true
     val thumbBitmap = rememberCachedBitmap(thumbPath, refreshKey = item.sourceRevision)
-        ?: rememberCachedBitmap(localResourcePath?.takeIf { item.kind == "image" && item.remoteFileState == null }, refreshKey = item.sourceRevision)
+        ?: rememberCachedBitmap(directLocalPath?.takeIf { item.kind == "image" && item.remoteFileState == null }, refreshKey = item.sourceRevision)
 
     val fileNames = remember(item.filesJson, item.summary, item.kind) {
         if (item.kind == "files") parseFileSummaryNames(item.filesJson ?: item.summary) else emptyList()
     }
-    val singleImagePath = remember(fileNames, localResourcePath, item.isRemoteBlobUnready) {
+    val singleImagePath = remember(fileNames, directLocalPath, item.isRemoteBlobUnready) {
         val single = fileNames.singleOrNull()?.lowercase().orEmpty()
         val isImg = single.endsWith(".png") || single.endsWith(".jpg") || single.endsWith(".jpeg") || single.endsWith(".webp") || single.endsWith(".gif")
-        if (isImg && !item.isRemoteBlobUnready) localResourcePath else null
+        if (isImg && !item.isRemoteBlobUnready) directLocalPath else null
     }
     val singleFileBmp = rememberCachedBitmap(singleImagePath, refreshKey = item.sourceRevision)
 
@@ -203,23 +236,15 @@ fun SharedClipboardCard(
 
     val isLocal = item.isLocalOrigin(runtime.deviceId)
     val originLabel = if (isLocal) "本机" else item.contentDeviceName.ifBlank { "对端设备" }
-    val onlinePeerIds by runtime.onlinePeerIds.collectAsState()
-    val hubConnected by runtime.hubConnected.collectAsState()
-    val allTransfers by runtime.transfers.collectAsState()
-    val liveTransfer = remember(allTransfers, item.syncKey) {
-        allTransfers.firstOrNull { it.syncKey == item.syncKey && it.state in setOf("running", "pending", "failed") }
-    }
-    val prefs = remember { PurePastePreferences.get(context) }
-    val prefGen by prefs.generation.collectAsState()
-    val lanEnabled = remember(prefGen) { prefs.boolean("sync_enabled", true) && prefs.boolean(PurePastePreferences.LAN_ENABLED, true) }
-    val syncSensitive = remember(prefGen) { prefs.boolean(PurePastePreferences.SYNC_SENSITIVE, false) }
-    val hubConfigured = remember(prefGen) { prefs.boolean("sync_enabled", true) && runtime.configuredHubUrl().isNotBlank() }
+    val resolvedSyncEnv = syncEnv ?: rememberSyncCardEnv(runtime)
+    val liveTransferState = remember(item.syncKey) { runtime.observeTransfer(item.syncKey) }.collectAsState(initial = null)
+    val liveTransfer = liveTransferState.value
 
-    val lanPres = remember(item, onlinePeerIds.size, lanEnabled, syncSensitive, liveTransfer) {
-        item.lanPresentation(onlinePeerIds.size, lanEnabled, syncSensitive, liveTransfer)
+    val lanPres = remember(item, resolvedSyncEnv, liveTransfer) {
+        item.lanPresentation(resolvedSyncEnv.onlinePeerCount, resolvedSyncEnv.lanEnabled, resolvedSyncEnv.syncSensitive, liveTransfer)
     }
-    val cloudPres = remember(item, hubConfigured, hubConnected, syncSensitive, liveTransfer) {
-        item.cloudPresentation(hubConfigured, hubConnected, syncSensitive, liveTransfer)
+    val cloudPres = remember(item, resolvedSyncEnv, liveTransfer) {
+        item.cloudPresentation(resolvedSyncEnv.hubConfigured, resolvedSyncEnv.hubConnected, resolvedSyncEnv.syncSensitive, liveTransfer)
     }
     var copiedFeedback by remember(item.id) { mutableStateOf(false) }
     LaunchedEffect(copiedFeedback) {

@@ -361,67 +361,94 @@ extension SyncEngine {
 
     func handleLANSync(req: LANHTTPRequest, peer: StoredSyncPeer) async -> LANHTTPResponse {
         let ct = req.head.headers.first(name: "Content-Type")?.lowercased() ?? ""
-        let syncReq: LANSyncRequest
-        let inlineBlobs: [String: Data]
+        let reqBody = req.body
+        let parsedReq: (LANSyncRequest, [String: Data])
         do {
-            if ct.contains(ProtocolV3.syncBundleContentType) {
-                let (jsonBytes, blobMap) = try SyncBundleCodec.decode(body: req.body) { jb in
-                    try JSONDecoder.protocolV3.decode(LANSyncRequest.self, from: jb).inlineBlobs
+            parsedReq = try await Task.detached(priority: .userInitiated) {
+                if ct.contains(ProtocolV3.syncBundleContentType) {
+                    let (jsonBytes, blobMap) = try SyncBundleCodec.decode(body: reqBody) { jb in
+                        try JSONDecoder.protocolV3.decode(LANSyncRequest.self, from: jb).inlineBlobs
+                    }
+                    let decoded = try JSONDecoder.protocolV3.decode(LANSyncRequest.self, from: jsonBytes)
+                    return (decoded, blobMap)
+                } else {
+                    let decoded = try JSONDecoder.protocolV3.decode(LANSyncRequest.self, from: reqBody)
+                    return (decoded, [:])
                 }
-                syncReq = try JSONDecoder.protocolV3.decode(LANSyncRequest.self, from: jsonBytes)
-                inlineBlobs = blobMap
-            } else {
-                syncReq = try JSONDecoder.protocolV3.decode(LANSyncRequest.self, from: req.body)
-                inlineBlobs = [:]
-            }
+            }.value
         } catch {
             return .json(status: .badRequest, body: ProtocolV3.protocolError(code: "invalid_sync_payload", message: "同步载荷解析失败"))
         }
+        let (syncReq, inlineBlobs) = parsedReq
 
-        let preWriteLocalSeq = (try? db.activeSyncState().localSeqHighWater) ?? 0
         let expectedSpaceId = activeSpaceId
         applyPeerDeviceNameIfChanged(deviceId: peer.deviceId, name: syncReq.senderDeviceName)
-        if !syncReq.removedDevices.isEmpty {
-            if (try? db.mergeRemovedDevices(syncReq.removedDevices, localDeviceId: deviceId)) == true {
-                Task { @MainActor in await self.leaveAfterRemoval(expectedSpaceId: expectedSpaceId) }
-                return .json(status: .forbidden, body: ProtocolV3.protocolError(code: "device_revoked", message: "本机已被移除"))
-            }
-        }
-        if !syncReq.acks.isEmpty {
-            try? db.recordTargetAcks(targetId: "peer:\(peer.deviceId)", acks: syncReq.acks)
-        }
-
-        let wireIn = syncReq.items.map { item in
-            WireSyncItem(
-                seq: 0, itemKey: item.itemKey, entityKind: item.entityKind,
-                keyEpoch: item.keyEpoch, hubRev: 0, deleted: item.deleted, protected: item.protected,
-                blobIds: item.blobIds, requiredBlobIds: item.requiredBlobIds,
-                availableBlobIds: item.availableBlobIds ?? [], envelope: item.envelope,
-                envelopeSHA256: item.envelopeSHA256, updatedAt: Database.timestamp(Date())
-            )
-        }
+        let db = self.db
+        let keys = self.keys
+        let devId = self.deviceId
         let s = settingsProvider()
-        let outcome = (try? db.applyInboundWireItems(
-            wireIn, sourceTargetId: "peer:\(peer.deviceId)", keys: keys,
-            inlineBlobPayloads: inlineBlobs, autoDownloadMaxBytes: Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
-        )) ?? InboundSyncApplyOutcome(committedItems: [], acks: [], changedAny: false)
+        let autoDownBytes = Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
+        let peerId = peer.deviceId
+        let syncSensitive = s.syncSensitive
 
-        _ = try? db.preparePendingSnapshots(keys: keys, limit: 32)
-        let (pullItems, nextBefore, hasMore, pullInlineCandidates) = db.localPullItems(
-            afterSeq: syncReq.pull.afterSeq, beforeSeq: syncReq.pull.beforeSeq,
-            maxSeq: preWriteLocalSeq, syncSensitive: s.syncSensitive, limit: syncReq.pull.limit
-        )
-        let latestLocalSeq = (try? db.activeSyncState().localSeqHighWater) ?? preWriteLocalSeq
-        let (inlineDescs, inlineRaw) = await buildInlineBundleBlobs(pullInlineCandidates)
+        let dbResult = await Task.detached(priority: .userInitiated) { () -> (
+            revokedSelf: Bool,
+            preWriteLocalSeq: Int64,
+            latestLocalSeq: Int64,
+            outcome: InboundSyncApplyOutcome,
+            pullItems: [WireSyncItem],
+            nextBefore: Int64?,
+            hasMore: Bool,
+            pullInlineCandidates: [StoredSyncBlob],
+            removedDevices: [RemovedDeviceRecord]
+        ) in
+            let preSeq = (try? db.activeSyncState().localSeqHighWater) ?? 0
+            if !syncReq.removedDevices.isEmpty {
+                if (try? db.mergeRemovedDevices(syncReq.removedDevices, localDeviceId: devId)) == true {
+                    return (true, preSeq, preSeq, InboundSyncApplyOutcome(committedItems: [], acks: [], changedAny: false), [], nil, false, [], [])
+                }
+            }
+            if !syncReq.acks.isEmpty {
+                try? db.recordTargetAcks(targetId: "peer:\(peerId)", acks: syncReq.acks)
+            }
+            let wireIn = syncReq.items.map { item in
+                WireSyncItem(
+                    seq: 0, itemKey: item.itemKey, entityKind: item.entityKind,
+                    keyEpoch: item.keyEpoch, hubRev: 0, deleted: item.deleted, protected: item.protected,
+                    blobIds: item.blobIds, requiredBlobIds: item.requiredBlobIds,
+                    availableBlobIds: item.availableBlobIds ?? [], envelope: item.envelope,
+                    envelopeSHA256: item.envelopeSHA256, updatedAt: Database.timestamp(Date())
+                )
+            }
+            let applied = (try? db.applyInboundWireItems(
+                wireIn, sourceTargetId: "peer:\(peerId)", keys: keys,
+                inlineBlobPayloads: inlineBlobs, autoDownloadMaxBytes: autoDownBytes
+            )) ?? InboundSyncApplyOutcome(committedItems: [], acks: [], changedAny: false)
+            _ = try? db.preparePendingSnapshots(keys: keys, limit: 32)
+            let (pullItems, nextBefore, hasMore, pullInline) = db.localPullItems(
+                afterSeq: syncReq.pull.afterSeq, beforeSeq: syncReq.pull.beforeSeq,
+                maxSeq: preSeq, syncSensitive: syncSensitive, limit: syncReq.pull.limit
+            )
+            let latestSeq = (try? db.activeSyncState().localSeqHighWater) ?? preSeq
+            return (false, preSeq, latestSeq, applied, pullItems, nextBefore, hasMore, pullInline, db.listRemovedPeers())
+        }.value
 
+        if dbResult.revokedSelf {
+            Task { @MainActor in await self.leaveAfterRemoval(expectedSpaceId: expectedSpaceId) }
+            return .json(status: .forbidden, body: ProtocolV3.protocolError(code: "device_revoked", message: "本机已被移除"))
+        }
+        let outcome = dbResult.outcome
+        let (inlineDescs, inlineRaw) = await buildInlineBundleBlobs(dbResult.pullInlineCandidates)
         let respObj = LANSyncResponse(
             spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, peerDeviceId: deviceId,
             peerDeviceName: deviceName,
-            preWriteLatestSeq: preWriteLocalSeq, latestSeq: latestLocalSeq,
-            acks: outcome.acks, pullItems: pullItems, inlineBlobs: inlineDescs,
-            nextBeforeSeq: nextBefore, hasMore: hasMore, removedDevices: db.listRemovedPeers()
+            preWriteLatestSeq: dbResult.preWriteLocalSeq, latestSeq: dbResult.latestLocalSeq,
+            acks: outcome.acks, pullItems: dbResult.pullItems, inlineBlobs: inlineDescs,
+            nextBeforeSeq: dbResult.nextBefore, hasMore: dbResult.hasMore, removedDevices: dbResult.removedDevices
         )
-        let jsonBytes = (try? JSONEncoder.protocolV3.encode(respObj)) ?? Data()
+        let jsonBytes = await Task.detached(priority: .userInitiated) {
+            (try? JSONEncoder.protocolV3.encode(respObj)) ?? Data()
+        }.value
 
         let afterSend: @Sendable () -> Void = { [weak self] in
             Task { @MainActor in
@@ -620,47 +647,56 @@ extension SyncEngine {
                     return
                 }
                 let respCT = resp.headers.first(name: "Content-Type")?.lowercased() ?? ""
-                let syncResp: LANSyncResponse
-                let respInline: [String: Data]
-                if respCT.contains(ProtocolV3.syncBundleContentType) {
-                    let (jb, map) = try SyncBundleCodec.decode(body: resp.body) { bytes in
-                        try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: bytes).inlineBlobs
+                let respBody = resp.body
+                let (syncResp, respInline) = try await Task.detached(priority: .userInitiated) { () throws -> (LANSyncResponse, [String: Data]) in
+                    if respCT.contains(ProtocolV3.syncBundleContentType) {
+                        let (jb, map) = try SyncBundleCodec.decode(body: respBody) { bytes in
+                            try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: bytes).inlineBlobs
+                        }
+                        return (try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: jb), map)
+                    } else {
+                        return (try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: respBody), [:])
                     }
-                    syncResp = try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: jb)
-                    respInline = map
-                } else {
-                    syncResp = try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: resp.body)
-                    respInline = [:]
-                }
+                }.value
 
-                if !pendingAcks.isEmpty {
-                    db.clearPendingCompleteAcks(targetId: targetId, itemKeys: pendingAcks.map(\.itemKey))
-                }
-                let seqMap = Dictionary(uniqueKeysWithValues: candidates.map { ($0.itemKey, $0.localSeq) })
-                try? db.recordTargetAcks(targetId: targetId, acks: syncResp.acks, pushedSeqByItemKey: seqMap)
-                if !syncResp.removedDevices.isEmpty {
-                    if (try? db.mergeRemovedDevices(syncResp.removedDevices, localDeviceId: deviceId)) == true {
-                        await leaveAfterRemoval(expectedSpaceId: activeSpaceId)
-                        return
+                let db = self.db
+                let keys = self.keys
+                let devId = self.deviceId
+                let autoDownBytes = Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
+                let post = await Task.detached(priority: .userInitiated) { () -> (revokedSelf: Bool, outcome: InboundSyncApplyOutcome?) in
+                    if !pendingAcks.isEmpty {
+                        db.clearPendingCompleteAcks(targetId: targetId, itemKeys: pendingAcks.map(\.itemKey))
                     }
+                    let seqMap = Dictionary(uniqueKeysWithValues: candidates.map { ($0.itemKey, $0.localSeq) })
+                    try? db.recordTargetAcks(targetId: targetId, acks: syncResp.acks, pushedSeqByItemKey: seqMap)
+                    if !syncResp.removedDevices.isEmpty {
+                        if (try? db.mergeRemovedDevices(syncResp.removedDevices, localDeviceId: devId)) == true {
+                            return (true, nil)
+                        }
+                    }
+                    guard !syncResp.pullItems.isEmpty else { return (false, nil) }
+                    let applied = try? db.applyInboundWireItems(
+                        syncResp.pullItems, sourceTargetId: targetId, keys: keys,
+                        inlineBlobPayloads: respInline, autoDownloadMaxBytes: autoDownBytes
+                    )
+                    return (false, applied)
+                }.value
+                if post.revokedSelf {
+                    await leaveAfterRemoval(expectedSpaceId: activeSpaceId)
+                    return
                 }
                 if let peerName = syncResp.peerDeviceName {
                     applyPeerDeviceNameIfChanged(deviceId: lowerId, name: peerName)
                 }
-                if !syncResp.pullItems.isEmpty {
-                    if let outcome = try? db.applyInboundWireItems(
-                        syncResp.pullItems, sourceTargetId: targetId, keys: keys,
-                        inlineBlobPayloads: respInline, autoDownloadMaxBytes: Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
-                    ) {
-                        if let newSpaceName = outcome.updatedSpaceName {
-                            activeSpaceName = newSpaceName
-                        }
-                        if outcome.needRepushAny {
-                            _ = try? db.preparePendingSnapshots(keys: keys, limit: 32)
-                        }
-                        if let newest = outcome.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt }) {
-                            onCommittedRemoteItem?(newest)
-                        }
+                if let outcome = post.outcome {
+                    if let newSpaceName = outcome.updatedSpaceName {
+                        activeSpaceName = newSpaceName
+                    }
+                    if outcome.needRepushAny {
+                        _ = try? db.preparePendingSnapshots(keys: keys, limit: 32)
+                    }
+                    if let newest = outcome.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt }) {
+                        onCommittedRemoteItem?(newest)
                     }
                 }
                 cursor.applyPullResponse(

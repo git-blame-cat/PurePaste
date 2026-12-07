@@ -33,9 +33,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -65,6 +68,11 @@ data class LocalContentInfo(
     val isAvailable: Boolean
         get() = (file?.exists() == true) || externalUri != null
 }
+data class TransferBadgeSummary(
+    val activeCount: Int = 0,
+    val failedCount: Int = 0,
+)
+
 data class CloudRecordsPage(
     val records: List<DecryptedCloudRecord>,
     val total: Int,
@@ -167,6 +175,26 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     val hubServerVersion: StateFlow<String?> = hubServerVersionMutable.asStateFlow()
 
     val transfers: StateFlow<List<LiveTransferState>> = blobEngine.transfers
+    val transferBadge: Flow<TransferBadgeSummary> = transfers
+        .map { list ->
+            var active = 0
+            var failed = 0
+            for (t in list) {
+                when (t.state) {
+                    "running", "pending" -> active++
+                    "failed" -> failed++
+                }
+            }
+            TransferBadgeSummary(activeCount = active, failedCount = failed)
+        }
+        .distinctUntilChanged()
+
+    /** 按单条卡片 syncKey 派生传输流并去重，确保大文件进度刷新仅重组当前传输中的卡片。 */
+    fun observeTransfer(syncKey: String): Flow<LiveTransferState?> = transfers
+        .map { list ->
+            list.firstOrNull { it.syncKey == syncKey && (it.state == "running" || it.state == "pending" || it.state == "failed") }
+        }
+        .distinctUntilChanged()
     val syncState = database.syncDao().observeState()
     val pairedPeers = database.syncDao().observeActivePeers()
     val allPeers = database.syncDao().observeAllPeersWithStatus()

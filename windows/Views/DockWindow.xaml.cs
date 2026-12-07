@@ -44,13 +44,17 @@ internal static class BitmapMemoryCache
     private static readonly Dictionary<string, LinkedListNode<(string Key, BitmapImage? Value)>> Map = new(StringComparer.OrdinalIgnoreCase);
     private static readonly LinkedList<(string Key, BitmapImage? Value)> Lru = new();
 
-    public static bool TryGetCached(string? fullPath, out BitmapImage? value)
+    private static string CacheKey(string fullPath, int decodePixelWidth) =>
+        decodePixelWidth > 0 ? $"{fullPath}|{decodePixelWidth}" : fullPath;
+
+    public static bool TryGetCached(string? fullPath, out BitmapImage? value, int decodePixelWidth = 0)
     {
         value = null;
         if (string.IsNullOrWhiteSpace(fullPath)) return false;
+        var key = CacheKey(fullPath, decodePixelWidth);
         lock (Gate)
         {
-            if (!Map.TryGetValue(fullPath, out var node)) return false;
+            if (!Map.TryGetValue(key, out var node)) return false;
             Lru.Remove(node);
             Lru.AddFirst(node);
             value = node.Value.Value;
@@ -58,10 +62,11 @@ internal static class BitmapMemoryCache
         }
     }
 
-    public static Task<BitmapImage?> LoadAsync(string? fullPath, CancellationToken ct = default)
+    public static Task<BitmapImage?> LoadAsync(string? fullPath, int decodePixelWidth = 0, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(fullPath)) return Task.FromResult<BitmapImage?>(null);
-        if (TryGetCached(fullPath, out var cached)) return Task.FromResult(cached);
+        if (TryGetCached(fullPath, out var cached, decodePixelWidth)) return Task.FromResult(cached);
+        var key = CacheKey(fullPath, decodePixelWidth);
         return Task.Run(() =>
         {
             ct.ThrowIfCancellationRequested();
@@ -75,6 +80,8 @@ internal static class BitmapMemoryCache
                     var img = new BitmapImage();
                     img.BeginInit();
                     img.CacheOption = BitmapCacheOption.OnLoad;
+                    if (decodePixelWidth > 0)
+                        img.DecodePixelWidth = decodePixelWidth;
                     img.StreamSource = ms;
                     img.EndInit();
                     img.Freeze();
@@ -82,7 +89,7 @@ internal static class BitmapMemoryCache
                 }
                 catch { }
             }
-            Put(fullPath, decoded);
+            Put(key, decoded);
             return decoded;
         }, ct);
     }
@@ -272,10 +279,10 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         if (!string.IsNullOrWhiteSpace(row.SourceAppIconHash))
         {
             var iconPath = Path.Combine(dataRoot, "app-icons", row.SourceAppIconHash + ".png");
-            if (BitmapMemoryCache.TryGetCached(iconPath, out var cachedIcon))
+            if (BitmapMemoryCache.TryGetCached(iconPath, out var cachedIcon, decodePixelWidth: 120))
                 _sourceAppIcon = cachedIcon;
             else
-                LoadImageAsync(iconPath, img => SourceAppIcon = img);
+                LoadImageAsync(iconPath, 120, img => SourceAppIcon = img);
         }
 
         if (row.Kind == "image" && !string.IsNullOrWhiteSpace(row.ThumbnailFile))
@@ -283,10 +290,10 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
             var full = Path.GetFullPath(Path.Combine(dataRoot, row.ThumbnailFile));
             if (full.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
             {
-                if (BitmapMemoryCache.TryGetCached(full, out var cachedThumb))
+                if (BitmapMemoryCache.TryGetCached(full, out var cachedThumb, decodePixelWidth: 480))
                     _thumbnailImage = cachedThumb;
                 else
-                    LoadImageAsync(full, img => ThumbnailImage = img);
+                    LoadImageAsync(full, 480, img => ThumbnailImage = img);
             }
         }
 
@@ -305,10 +312,16 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         Changed(nameof(MetaRowVisibility));
     }
 
-    private static void LoadImageAsync(string fullPath, Action<BitmapImage?> assign)
+    public bool MatchesSnapshot(ClipboardCardRow row, RuntimeSettings settings, string searchQuery, bool hasOnlineLanPeer) =>
+        Row.Equals(row)
+        && _hasOnlineLanPeer == hasOnlineLanPeer
+        && string.Equals(SearchQuery, searchQuery, StringComparison.Ordinal)
+        && ReferenceEquals(_settings, settings);
+
+    private static void LoadImageAsync(string fullPath, int decodePixelWidth, Action<BitmapImage?> assign)
     {
         var dispatcher = Application.Current?.Dispatcher;
-        _ = BitmapMemoryCache.LoadAsync(fullPath).ContinueWith(t =>
+        _ = BitmapMemoryCache.LoadAsync(fullPath, decodePixelWidth).ContinueWith(t =>
         {
             if (t.Status != TaskStatus.RanToCompletion || t.Result is null) return;
             var bmp = t.Result;
@@ -593,7 +606,7 @@ public partial class DockWindow : Window
         ScheduleReload();
     }
 
-    public void ScheduleReload() => _ = ReloadAsync();
+    public void ScheduleReload(bool refreshFilters = true) => _ = ReloadAsync(refreshFilters);
 
     /// <summary>高频进度回调原地刷新命中卡片的进度条与速率，零 SQLite 重查且不重建 WPF 视觉树。</summary>
     public void UpdateCardTransferProgress(string syncKey)
@@ -636,7 +649,7 @@ public partial class DockWindow : Window
         ScheduleReload();
     }
 
-    public async Task ReloadAsync()
+    public async Task ReloadAsync(bool refreshFilters = true)
     {
         _reloadCancellation?.Cancel();
         _reloadCancellation?.Dispose();
@@ -653,17 +666,69 @@ public partial class DockWindow : Window
                 cancellation);
             var selectedId = Selected?.Id;
             var hasOnlineLan = onlinePeers.Count > 0;
-            _items.Clear();
-            foreach (var row in rows)
-            {
-                var transfer = AppHost.ActiveTransferFor(row.SyncKey);
-                _items.Add(new ClipboardCardModel(row, _settings, _dataRoot, queryText, hasOnlineLan, transfer));
-            }
+            ReconcileItems(rows, queryText, hasOnlineLan);
             SelectById(selectedId ?? _items.FirstOrDefault()?.Id);
             ResultCount.Text = $"{_items.Count} 条";
-            await ReloadFiltersAsync();
+            if (refreshFilters)
+                await ReloadFiltersAsync();
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+    }
+
+    /// 增量同步 ObservableCollection：复用未变化卡片实例与 WPF 容器，消除全量 Clear 带来的闪动与重复解码。
+    private void ReconcileItems(IReadOnlyList<ClipboardCardRow> rows, string queryText, bool hasOnlineLan)
+    {
+        if (rows.Count == 0)
+        {
+            if (_items.Count > 0) _items.Clear();
+            return;
+        }
+        var targetIds = new HashSet<string>(rows.Count, StringComparer.Ordinal);
+        foreach (var r in rows) targetIds.Add(r.Id);
+
+        for (var i = _items.Count - 1; i >= 0; i--)
+        {
+            if (!targetIds.Contains(_items[i].Id))
+                _items.RemoveAt(i);
+        }
+
+        for (var targetIdx = 0; targetIdx < rows.Count; targetIdx++)
+        {
+            var row = rows[targetIdx];
+            var transfer = AppHost.ActiveTransferFor(row.SyncKey);
+            var existingIdx = -1;
+            for (var j = targetIdx; j < _items.Count; j++)
+            {
+                if (string.Equals(_items[j].Id, row.Id, StringComparison.Ordinal))
+                {
+                    existingIdx = j;
+                    break;
+                }
+            }
+            if (existingIdx >= 0)
+            {
+                if (existingIdx != targetIdx)
+                    _items.Move(existingIdx, targetIdx);
+                var existing = _items[targetIdx];
+                if (existing.MatchesSnapshot(row, _settings, queryText, hasOnlineLan))
+                {
+                    existing.ApplyLiveTransfer(transfer, notify: true);
+                }
+                else
+                {
+                    var wasSelected = existing.IsSelected;
+                    var replacement = new ClipboardCardModel(row, _settings, _dataRoot, queryText, hasOnlineLan, transfer)
+                    {
+                        IsSelected = wasSelected
+                    };
+                    _items[targetIdx] = replacement;
+                }
+            }
+            else
+            {
+                _items.Insert(targetIdx, new ClipboardCardModel(row, _settings, _dataRoot, queryText, hasOnlineLan, transfer));
+            }
+        }
     }
 
     private async Task ReloadFiltersAsync()
@@ -1275,7 +1340,7 @@ public partial class DockWindow : Window
     private async void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         _imeCompositionText = string.Empty;
-        await ReloadAsync();
+        await ReloadAsync(refreshFilters: false);
     }
 
     private void SearchBox_PreviewTextInputUpdate(object sender, TextCompositionEventArgs e)
@@ -1283,7 +1348,7 @@ public partial class DockWindow : Window
         var comp = !string.IsNullOrEmpty(e.TextComposition.CompositionText) ? e.TextComposition.CompositionText : e.Text;
         if (string.Equals(_imeCompositionText, comp, StringComparison.Ordinal)) return;
         _imeCompositionText = comp ?? string.Empty;
-        ScheduleReload();
+        ScheduleReload(refreshFilters: false);
     }
 
     private void SearchBox_PreviewTextInputCommit(object sender, TextCompositionEventArgs e)
@@ -1291,7 +1356,7 @@ public partial class DockWindow : Window
         if (!string.IsNullOrEmpty(_imeCompositionText))
         {
             _imeCompositionText = string.Empty;
-            ScheduleReload();
+            ScheduleReload(refreshFilters: false);
         }
     }
 

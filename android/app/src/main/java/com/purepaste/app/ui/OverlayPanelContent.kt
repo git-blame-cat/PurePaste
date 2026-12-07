@@ -958,6 +958,7 @@ private fun OverlayCardList(
             Text("暂无匹配的剪贴板记录", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     } else {
+        val syncEnv = rememberSyncCardEnv(runtime)
         val listState = rememberLazyListState()
         val topKey = items.firstOrNull()?.let { "${it.id}:${it.updatedAt}" }
         var previousTopKey by remember(query) { mutableStateOf<String?>(null) }
@@ -984,6 +985,7 @@ private fun OverlayCardList(
                     callbacks = callbacks,
                     compact = true,
                     canDelete = deletePolicy.canDelete(item, isFavoriteTab),
+                    syncEnv = syncEnv,
                 )
             }
         }

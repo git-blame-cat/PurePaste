@@ -27,6 +27,8 @@ internal const val LIST_COLUMNS = """
     i.content_device_id, i.content_device_name, i.source_app_id, a.name AS source_app_name,
     i.summary, i.note, i.text_char_count, i.size_bytes, i.width, i.height,
     i.file_types, CASE WHEN i.kind = 'files' THEN i.content ELSE NULL END AS files_json,
+    CASE WHEN i.kind = 'image' THEN i.content ELSE NULL END AS image_rel_path,
+    (SELECT b.local_path FROM sync_item_blobs b WHERE b.sync_key = i.sync_key AND b.optional = 0 AND b.local_available = 1 LIMIT 1) AS primary_blob_local_path,
     i.remote_file_state, i.use_count, i.created_at, i.updated_at,
     i.is_favorite, i.is_pinned, i.is_sensitive, i.thumbnail_file,
     a.icon_hash, a.accent_start, a.accent_end,
