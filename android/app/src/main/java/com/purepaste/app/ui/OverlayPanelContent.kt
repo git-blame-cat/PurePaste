@@ -89,7 +89,9 @@ fun OverlayClipboardPanel(
     val onlinePeerIds by runtime.onlinePeerIds.collectAsState()
     val discoveredPeers by runtime.discoveredPeers.collectAsState()
     val groups by runtime.groups.collectAsState(initial = emptyList())
+    val syncState by runtime.syncState.collectAsState(initial = null)
     val hubConnected by runtime.hubConnected.collectAsState()
+    val hubServerVersion by runtime.hubServerVersion.collectAsState()
     val syncOn = remember(prefGen) { preferences.boolean("sync_enabled", true) }
     val hubConfigured = remember(prefGen) { syncOn && runtime.configuredHubUrl().isNotBlank() }
     val lanEnabled = remember(prefGen) { syncOn && preferences.boolean(PurePastePreferences.LAN_ENABLED, true) }
@@ -456,7 +458,7 @@ fun OverlayClipboardPanel(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = if (hubConfigured) LucideIcons.Cloud else LucideIcons.CloudOff,
-                            contentDescription = "Go Hub 云端状态",
+                            contentDescription = "云端同步状态",
                             tint = when {
                                 !hubConfigured -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
                                 hubConnected -> colors.success
@@ -707,26 +709,43 @@ fun OverlayClipboardPanel(
                             }
                         }
                         if (activeTab == "lan") {
+                            val pairedIds = pairedPeers.map { it.deviceId }.toSet()
+                            val unpairedCount = discoveredPeers.count { it.deviceId !in pairedIds }
+                            val spaceTitle = syncState?.spaceName?.trim()?.ifEmpty { "我的同步空间" } ?: "我的同步空间"
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("已配对设备 (${pairedPeers.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("已配对设备 (${pairedPeers.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(spaceTitle, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                                 TextButton(onClick = {
                                     runtime.refreshLanDiscovery()
                                     Toast.makeText(context, "正在重新扫描局域网设备…", Toast.LENGTH_SHORT).show()
                                 }) { Text("刷新扫描", fontSize = 12.sp) }
                             }
                             if (pairedPeers.isEmpty()) {
-                                Text("暂未配对设备（附近发现 ${discoveredPeers.size} 台），请在主界面完成配对", fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                val hint = if (unpairedCount > 0) {
+                                    "暂未配对设备（附近发现 $unpairedCount 台未配对设备），请在主界面完成配对"
+                                } else {
+                                    "暂未配对设备，请确认两端连在同一 Wi-Fi 并在主界面完成配对"
+                                }
+                                Text(hint, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             } else {
                                 pairedPeers.forEach { peer ->
                                     val isOnline = peer.deviceId.lowercase() in onlinePeerIds
+                                    val peerAddr = if (isOnline && !peer.lanHost.isNullOrBlank()) "${peer.lanHost}:${peer.lanPort ?: 0}" else null
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Box(Modifier.size(8.dp).clip(CircleShape).background(if (isOnline) colors.success else colors.muted))
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(peer.deviceName, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                                             Text(
-                                                "${platformDisplayName(peer.platform)} · ${if (isOnline) peer.lanHost?.let { "$it:${peer.lanPort ?: 0}" } ?: "在线" else "离线"}",
+                                                "${platformDisplayName(peer.platform)} · ${peerAddr ?: if (isOnline) "在线" else "离线"}",
                                                 fontSize = 11.sp,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = if (peerAddr != null) {
+                                                    Modifier.clickable { copyUiTextIgnoringCapture(context, "设备地址", peerAddr) }
+                                                } else {
+                                                    Modifier
+                                                },
                                             )
                                         }
                                         TextButton(onClick = { scope.launch { runtime.reconnectPeer(peer.deviceId) } }) { Text("重连", fontSize = 12.sp) }
@@ -734,15 +753,29 @@ fun OverlayClipboardPanel(
                                 }
                             }
                         } else {
-                            Text(
-                                text = when {
-                                    !hubConfigured -> "当前为纯局域网模式，未配置 Go Hub"
-                                    hubConnected -> "已连接到 Go Hub（${runtime.configuredHubUrl()}）"
-                                    else -> "Go Hub 正在重连中（${runtime.configuredHubUrl()}）"
-                                },
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            val spaceTitle = syncState?.spaceName?.trim()?.ifEmpty { "我的同步空间" } ?: "我的同步空间"
+                            if (!hubConfigured) {
+                                Text(
+                                    text = "当前为纯局域网模式，未启用云端同步",
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                CloudStatusSummaryCard(
+                                    hubConnected = hubConnected,
+                                    spaceName = spaceTitle,
+                                    serverVersion = hubServerVersion,
+                                    hubUrl = runtime.configuredHubUrl(),
+                                    colors = colors,
+                                    onCopyUrl = { copyUiTextIgnoringCapture(context, "云端地址", runtime.configuredHubUrl()) },
+                                    onReconnect = {
+                                        scope.launch {
+                                            runtime.reconnectHubOnly()
+                                            Toast.makeText(context, "已触发云端重连", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                )
+                            }
                         }
                         FilledTonalButton(
                             onClick = {
@@ -973,7 +1006,7 @@ internal fun SegmentedSyncTabs(
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        listOf("lan" to "局域网直连", "hub" to "Go Hub 云端").forEach { (key, label) ->
+        listOf("lan" to "局域网", "hub" to "云端同步").forEach { (key, label) ->
             val selected = active == key
             Box(
                 modifier = Modifier

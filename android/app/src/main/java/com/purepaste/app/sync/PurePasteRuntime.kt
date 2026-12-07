@@ -163,6 +163,9 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private val hubConnectedMutable = MutableStateFlow(false)
     val hubConnected: StateFlow<Boolean> = hubConnectedMutable.asStateFlow()
 
+    private val hubServerVersionMutable = MutableStateFlow<String?>(null)
+    val hubServerVersion: StateFlow<String?> = hubServerVersionMutable.asStateFlow()
+
     val transfers: StateFlow<List<LiveTransferState>> = blobEngine.transfers
     val syncState = database.syncDao().observeState()
     val pairedPeers = database.syncDao().observeActivePeers()
@@ -522,7 +525,11 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             val cleanPin = spkiPin.trim().takeIf(String::isNotEmpty)
             val health = hub.health(normalized, cleanPin)
             require(health.protocolVersion == 3) { "Hub 协议版本不兼容 (v${health.protocolVersion})" }
-            val verLabel = health.serverVersion.trim().takeIf(String::isNotEmpty)?.let { "服务端 v$it" } ?: "协议 v${health.protocolVersion}"
+            val cleanVer = health.serverVersion.trim().takeIf(String::isNotEmpty)
+            if (normalized.equals(configuredHubUrl().trimEnd('/'), ignoreCase = true)) {
+                hubServerVersionMutable.value = cleanVer
+            }
+            val verLabel = cleanVer?.let { "服务端 v$it" } ?: "协议 v${health.protocolVersion}"
             val cleanToken = token.trim()
             val state = syncRepository.activeState()
             if (cleanToken.isNotBlank() && state.spaceId.isNotBlank() && state.keyEpoch >= 1L) {
@@ -539,6 +546,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     suspend fun leaveCurrentSpace() = withContext(Dispatchers.IO) {
         val previous = syncRepository.activeState()
         hubEpochStale = false
+        hubServerVersionMutable.value = null
         optionalIconAttempts.clear()
         hub.stop()
         preferences.edit().remove("hub_url").remove("hub_tls_spki_pin").remove("hub_token_handoff_epoch").apply()
@@ -766,6 +774,28 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             discovery.refreshLease()
             wakeLan()
         }
+    }
+
+    suspend fun refreshHubServerVersion(): String? = withContext(Dispatchers.IO) {
+        val url = preferences.getString("hub_url", null)?.trim()?.trimEnd('/')?.takeIf(String::isNotEmpty)
+            ?: run {
+                hubServerVersionMutable.value = null
+                return@withContext null
+            }
+        val pin = preferences.getString("hub_tls_spki_pin", null)?.trim()?.takeIf(String::isNotEmpty)
+        runCatching {
+            val health = hub.health(url, pin)
+            health.serverVersion.trim().takeIf(String::isNotEmpty)
+        }.onSuccess { ver ->
+            hubServerVersionMutable.value = ver
+        }.getOrNull()
+    }
+
+    suspend fun reconnectHubOnly() = withContext(Dispatchers.IO) {
+        if (!started || !syncEnabled) return@withContext
+        hub.stop()
+        connectHubIfConfigured()
+        wakeHub()
     }
 
     suspend fun reconnectAll() = withContext(Dispatchers.IO) {
@@ -1735,10 +1765,15 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private suspend fun connectHubIfConfigured() {
         val state = syncRepository.activeState()
         if (hubEpochStale) { hub.stop(); return }
-        val config = hubConfiguration(state) ?: run { hub.stop(); return }
+        val config = hubConfiguration(state) ?: run {
+            hub.stop()
+            hubServerVersionMutable.value = null
+            return
+        }
         val expectedSpaceId = state.spaceId
         hub.connect(config)
         scope.launch(Dispatchers.IO) {
+            refreshHubServerVersion()
             runCatching { hubManagement.refreshCurrentDevice(resolvedDeviceName(), BuildConfig.VERSION_NAME) }
                 .onFailure { err ->
                     when ((err as? ProtocolFailure)?.code) {

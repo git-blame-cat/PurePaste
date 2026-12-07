@@ -34,8 +34,8 @@ android {
         applicationId = "com.purepaste.app"
         minSdk = 35
         targetSdk = 36
-        versionCode = 30004
-        versionName = "3.0.4"
+        versionCode = 30005
+        versionName = "3.0.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -748,7 +748,7 @@ fun PurePasteApp(
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = if (hubConfigured) LucideIcons.Cloud else LucideIcons.CloudOff,
-                        contentDescription = "Go Hub 云端状态",
+                        contentDescription = "云端同步状态",
                         tint = when {
                             !hubConfigured -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
                             hubConnected -> colors.success
@@ -1400,10 +1400,18 @@ fun PurePasteApp(
         GroupManagerSheet(groups = groups, runtime = runtime, onDismiss = { showGroupManagerSheet = false })
     }
 
-    // 合并局域网 / 云端同步状态弹窗（LazyColumn 虚拟化列表 + 未配置 Hub 空态引导）
+    // 合并局域网 / 云端同步状态弹窗（LazyColumn 虚拟化列表 + 未配置云端空态引导）
     syncSheetTab?.let { activeTab ->
         ModalBottomSheet(onDismissRequest = { syncSheetTab = null }) {
+            val hubServerVersion by runtime.hubServerVersion.collectAsState()
+            val spaceTitle = syncState?.spaceName?.trim()?.ifEmpty { "我的同步空间" } ?: "我的同步空间"
             val pairedIds = remember(peers) { peers.map { it.deviceId }.toSet() }
+            val sortedPeers = remember(peers, onlinePeerIds) {
+                peers.sortedWith(
+                    compareByDescending<com.purepaste.app.storage.SyncPeerEntity> { it.deviceId.lowercase() in onlinePeerIds }
+                        .thenBy { it.deviceName.lowercase() },
+                )
+            }
             val onlineCount = remember(peers, onlinePeerIds) {
                 peers.count { it.deviceId.lowercase() in onlinePeerIds }
             }
@@ -1422,6 +1430,7 @@ fun PurePasteApp(
                 hubErrorMsg = null
                 runCatching {
                     if (!append) {
+                        runtime.refreshHubServerVersion()
                         val dResp = runtime.hubManagement.devices()
                         hubDevices = dResp.devices
                         hubStatus = dResp.hubStatus
@@ -1452,13 +1461,21 @@ fun PurePasteApp(
             ) {
                 item(key = "sync_header") {
                     MobileSheetHeader(
-                        icon = if (activeTab == "lan") LucideIcons.Wifi else LucideIcons.Cloud,
-                        iconBg = if (activeTab == "lan") colors.primary else colors.success,
-                        title = if (activeTab == "lan") "局域网直连" else "Go Hub 云端中转",
-                        subtitle = if (activeTab == "lan") {
-                            "在线 $onlineCount / 已配对 ${peers.size} · #${syncState?.spaceId?.take(8)?.ifBlank { "未加入" } ?: "未加入"}"
+                        icon = if (activeTab == "lan") LucideIcons.Wifi else if (hubConfigured) LucideIcons.Cloud else LucideIcons.CloudOff,
+                        iconBg = if (activeTab == "lan") {
+                            if (onlineCount > 0) colors.success else colors.muted
                         } else {
-                            if (hubConfigured) runtime.configuredHubUrl() else "纯局域网模式（未配置 Hub）"
+                            when {
+                                !hubConfigured -> colors.muted
+                                hubConnected -> colors.success
+                                else -> colors.primary
+                            }
+                        },
+                        title = if (activeTab == "lan") "局域网同步" else "云端同步",
+                        subtitle = if (activeTab == "lan") {
+                            "在线 $onlineCount / 已配对 ${peers.size} · $spaceTitle"
+                        } else {
+                            if (hubConfigured) "$spaceTitle · ${if (hubConnected) "已连接" else "重连中"}" else "纯局域网模式（未启用云端）"
                         },
                         extraActions = {
                             if (activeTab == "lan") {
@@ -1526,12 +1543,13 @@ fun PurePasteApp(
                         }
                     }
 
-                    if (peers.isNotEmpty()) {
+                    if (sortedPeers.isNotEmpty()) {
                         item(key = "lan_peers_title") {
-                            Text("配对设备（在线 $onlineCount / 已配对 ${peers.size}）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("配对设备（在线 $onlineCount / 已配对 ${sortedPeers.size}）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        items(peers, key = { "peer_${it.deviceId}" }) { peer ->
+                        items(sortedPeers, key = { "peer_${it.deviceId}" }) { peer ->
                             val isOnline = peer.deviceId.lowercase() in onlinePeerIds
+                            val peerAddr = if (isOnline && !peer.lanHost.isNullOrBlank()) "${peer.lanHost}:${peer.lanPort ?: 0}" else null
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = surfaceBg,
@@ -1546,13 +1564,41 @@ fun PurePasteApp(
                                         modifier = Modifier.size(8.dp).clip(CircleShape)
                                             .background(if (isOnline) colors.success else colors.muted),
                                     )
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Text(peer.deviceName, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                        Text(
-                                            "${platformDisplayName(peer.platform)} · ${if (isOnline) peer.lanHost?.let { "$it:${peer.lanPort ?: ""}" } ?: "在线" else "离线"}",
-                                            fontSize = 11.5.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                                        if (peerAddr != null) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Text(
+                                                    platformDisplayName(peer.platform),
+                                                    fontSize = 11.5.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                                                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable {
+                                                        copyUiTextIgnoringCapture(context, "设备地址", peerAddr)
+                                                    },
+                                                ) {
+                                                    Text(
+                                                        text = peerAddr,
+                                                        fontSize = 10.5.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            Text(
+                                                "${platformDisplayName(peer.platform)} · ${if (isOnline) "在线" else "离线"}",
+                                                fontSize = 11.5.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                     TextButton(onClick = { scope.launch { runtime.reconnectPeer(peer.deviceId) } }) { Text("重连") }
                                 }
@@ -1560,7 +1606,7 @@ fun PurePasteApp(
                         }
                     }
 
-                    if (discoveredPeers.isEmpty() && peers.isEmpty()) {
+                    if (discoveredPeers.isEmpty() && sortedPeers.isEmpty()) {
                         item(key = "lan_empty") {
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
@@ -1601,12 +1647,28 @@ fun PurePasteApp(
                             )
                         }
                     } else {
+                        item(key = "hub_status") {
+                            CloudStatusSummaryCard(
+                                hubConnected = hubConnected,
+                                spaceName = spaceTitle,
+                                serverVersion = hubServerVersion,
+                                hubUrl = runtime.configuredHubUrl(),
+                                colors = colors,
+                                onCopyUrl = { copyUiTextIgnoringCapture(context, "云端地址", runtime.configuredHubUrl()) },
+                                onReconnect = {
+                                    scope.launch {
+                                        runtime.reconnectHubOnly()
+                                        Toast.makeText(context, "已触发云端重连", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                            )
+                        }
                         hubErrorMsg?.let { msg ->
                             item(key = "hub_error") { Text(msg, fontSize = 12.sp, color = colors.danger) }
                         }
                         hubStatus?.let { st ->
                             item(key = "hub_quota") {
-                                CloudQuotaSummaryCard(st = st, hubConnected = hubConnected, colors = colors)
+                                CloudQuotaSummaryCard(st = st, colors = colors)
                             }
                         }
                         if (hubDevices.isNotEmpty()) {
@@ -1614,7 +1676,7 @@ fun PurePasteApp(
                                 Text("云端设备 (${hubDevices.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             item(key = "hub_devices_list") {
-                                CloudDevicesCard(devices = hubDevices, colors = colors)
+                                CloudDevicesCard(devices = hubDevices, localDeviceId = runtime.deviceId, colors = colors)
                             }
                         }
                         item(key = "hub_records_title") {
@@ -1666,7 +1728,7 @@ fun PurePasteApp(
                                 shape = CircleShape,
                                 colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
                                 modifier = Modifier.fillMaxWidth(),
-                            ) { Text("管理 Go Hub 配置") }
+                            ) { Text("管理云端同步设置") }
                         }
                     }
                 }

@@ -1,7 +1,11 @@
 package com.purepaste.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
@@ -39,6 +43,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.purepaste.app.platform.AndroidModeManager
+import com.purepaste.app.clipboard.ClipboardCaptureController
 import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.platform.ResolvedFileEntry
 import com.purepaste.app.platform.SafFileHelper
@@ -953,8 +958,12 @@ internal fun CloudRecordsBottomSheet(
     onManageHub: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val colors = PurePasteColors.current()
+    val syncState by runtime.syncState.collectAsState(initial = null)
+    val hubServerVersion by runtime.hubServerVersion.collectAsState()
+    val spaceTitle = syncState?.spaceName?.trim()?.ifEmpty { "我的同步空间" } ?: "我的同步空间"
     var hubDevices by remember { mutableStateOf<List<HubDeviceItem>>(emptyList()) }
     var hubStatus by remember { mutableStateOf<HubSpaceStatus?>(null) }
     var cloudRecords by remember { mutableStateOf<List<DecryptedCloudRecord>>(emptyList()) }
@@ -970,6 +979,7 @@ internal fun CloudRecordsBottomSheet(
         hubErrorMsg = null
         runCatching {
             if (!append) {
+                runtime.refreshHubServerVersion()
                 val dResp = runtime.hubManagement.devices()
                 hubDevices = dResp.devices
                 hubStatus = dResp.hubStatus
@@ -1003,10 +1013,14 @@ internal fun CloudRecordsBottomSheet(
         ) {
             item(key = "header") {
                 MobileSheetHeader(
-                    icon = LucideIcons.Cloud,
-                    iconBg = colors.success,
-                    title = "云端剪贴板记录与设备",
-                    subtitle = if (hubConfigured) runtime.configuredHubUrl() else "纯局域网模式（未配置 Go Hub）",
+                    icon = if (hubConfigured) LucideIcons.Cloud else LucideIcons.CloudOff,
+                    iconBg = when {
+                        !hubConfigured -> colors.muted
+                        hubConnected -> colors.success
+                        else -> colors.primary
+                    },
+                    title = "云端同步",
+                    subtitle = if (hubConfigured) "$spaceTitle · ${if (hubConnected) "已连接" else "重连中"}" else "纯局域网模式（未启用云端）",
                     extraActions = {
                         if (hubConfigured) {
                             TextButton(onClick = { scope.launch { load(append = false) } }) {
@@ -1026,6 +1040,22 @@ internal fun CloudRecordsBottomSheet(
                     )
                 }
             } else {
+                item(key = "status_card") {
+                    CloudStatusSummaryCard(
+                        hubConnected = hubConnected,
+                        spaceName = spaceTitle,
+                        serverVersion = hubServerVersion,
+                        hubUrl = runtime.configuredHubUrl(),
+                        colors = colors,
+                        onCopyUrl = { copyUiTextIgnoringCapture(context, "云端地址", runtime.configuredHubUrl()) },
+                        onReconnect = {
+                            scope.launch {
+                                runtime.reconnectHubOnly()
+                                Toast.makeText(context, "已触发云端重连", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                    )
+                }
                 hubErrorMsg?.let { msg ->
                     item(key = "error") {
                         Text(msg, fontSize = 12.sp, color = colors.danger)
@@ -1033,7 +1063,7 @@ internal fun CloudRecordsBottomSheet(
                 }
                 hubStatus?.let { st ->
                     item(key = "quota") {
-                        CloudQuotaSummaryCard(st = st, hubConnected = hubConnected, colors = colors)
+                        CloudQuotaSummaryCard(st = st, colors = colors)
                     }
                 }
                 if (hubDevices.isNotEmpty()) {
@@ -1041,7 +1071,7 @@ internal fun CloudRecordsBottomSheet(
                         Text("云端设备 (${hubDevices.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     item(key = "devices_card") {
-                        CloudDevicesCard(devices = hubDevices, colors = colors)
+                        CloudDevicesCard(devices = hubDevices, localDeviceId = runtime.deviceId, colors = colors)
                     }
                 }
                 item(key = "records_header") {
@@ -1100,7 +1130,129 @@ internal fun CloudRecordsBottomSheet(
                             shape = CircleShape,
                             colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
                             modifier = Modifier.fillMaxWidth(),
-                        ) { Text("管理 Go Hub 配置") }
+                        ) { Text("管理云端同步设置") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun copyUiTextIgnoringCapture(context: Context, label: String, text: String) {
+    if (text.isBlank()) return
+    val cm = context.getSystemService(ClipboardManager::class.java)
+    val clip = ClipData.newPlainText(label, text).apply {
+        description.extras = PersistableBundle().apply {
+            putString(ClipboardCaptureController.ORIGIN_EXTRA, "purepaste-ui-copy")
+        }
+    }
+    cm?.setPrimaryClip(clip)
+    Toast.makeText(context, "已复制$label", Toast.LENGTH_SHORT).show()
+}
+
+@Composable
+internal fun CloudStatusSummaryCard(
+    hubConnected: Boolean,
+    spaceName: String,
+    serverVersion: String?,
+    hubUrl: String,
+    colors: PurePastePalette,
+    onCopyUrl: () -> Unit,
+    onReconnect: (() -> Unit)? = null,
+) {
+    val versionLabel = serverVersion?.trim()?.takeIf(String::isNotEmpty)?.let {
+        if (it.startsWith("v", ignoreCase = true)) "服务端 $it" else "服务端 v$it"
+    } ?: if (hubConnected) "服务端版本未知 · 建议更新镜像" else "连接后读取服务端版本"
+    val badgeColor = if (hubConnected) colors.success else colors.primary
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = colors.surfaceBg,
+        modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)).background(badgeColor.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(LucideIcons.Cloud, contentDescription = null, tint = badgeColor, modifier = Modifier.size(16.dp))
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = if (hubConnected) "云端已同步" else "正在等待重连…",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                        ) {
+                            Text(
+                                text = spaceName,
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = versionLabel,
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (onReconnect != null) {
+                    TextButton(
+                        onClick = onReconnect,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp),
+                    ) {
+                        Text("重连", fontSize = 12.sp)
+                    }
+                }
+            }
+            if (hubUrl.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.055f),
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(onClick = onCopyUrl),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            LucideIcons.Link,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = hubUrl,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "复制",
+                            fontSize = 10.5.sp,
+                            color = colors.primary,
+                            fontWeight = FontWeight.Medium,
+                        )
                     }
                 }
             }
@@ -1131,7 +1283,7 @@ internal fun CloudHubUnconfiguredCard(
             }
             Text("当前处于纯局域网模式", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             Text(
-                text = "未配置 Go Hub 时，同一 Wi-Fi / 热点下仍可满速端到端加密直连同步；配置自建 Go Hub 后可补充跨公网与离线中转能力，并在此解密查看云端记录与设备。",
+                text = "未开启云端同步时，同一 Wi-Fi / 热点下仍可满速端到端加密直连；配置自建云端服务后可补充跨公网与离线中转，并在此解密查看云端记录与设备。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -1143,7 +1295,7 @@ internal fun CloudHubUnconfiguredCard(
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
                     modifier = Modifier.padding(top = 4.dp).fillMaxWidth(),
-                ) { Text("前往配置 Go Hub", fontSize = 13.sp) }
+                ) { Text("前往同步设置", fontSize = 13.sp) }
             }
         }
     }
@@ -1152,10 +1304,11 @@ internal fun CloudHubUnconfiguredCard(
 @Composable
 internal fun CloudQuotaSummaryCard(
     st: HubSpaceStatus,
-    hubConnected: Boolean,
     colors: PurePastePalette,
 ) {
     val ratio = if (st.maxBytes > 0L) (st.usedBytes.toFloat() / st.maxBytes.toFloat()).coerceIn(0f, 1f) else 0f
+    val percent = (ratio * 100f).toInt()
+    val itemsPart = if (st.maxItems > 0) "记录 ${st.itemCount}/${st.maxItems}" else "记录 ${st.itemCount}"
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = colors.surfaceBg,
@@ -1163,12 +1316,12 @@ internal fun CloudQuotaSummaryCard(
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("云端空间配额", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text("云端存储", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                 Text(
-                    text = "${formatBytesCompact(st.usedBytes)} / ${formatBytesCompact(st.maxBytes)}",
+                    text = "$percent%",
                     fontSize = 11.5.sp,
                     fontFamily = FontFamily.Monospace,
-                    color = colors.primary,
+                    color = if (ratio > 0.85f) colors.warning else colors.primary,
                 )
             }
             LinearProgressIndicator(
@@ -1177,7 +1330,7 @@ internal fun CloudQuotaSummaryCard(
                 color = if (ratio > 0.85f) colors.warning else colors.primary,
             )
             Text(
-                text = "记录 ${st.itemCount} 条 · 大文件 ${st.blobCount} 个 · 保留 ${st.retentionDays} 天 · ${if (hubConnected) "在线" else "重连中"}",
+                text = "已用 ${formatBytesCompact(st.usedBytes)} / ${formatBytesCompact(st.maxBytes)} · $itemsPart · 附件 ${st.blobCount} · 保留 ${st.retentionDays} 天",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1188,6 +1341,7 @@ internal fun CloudQuotaSummaryCard(
 @Composable
 internal fun CloudDevicesCard(
     devices: List<HubDeviceItem>,
+    localDeviceId: String,
     colors: PurePastePalette,
 ) {
     Surface(
@@ -1195,12 +1349,42 @@ internal fun CloudDevicesCard(
         color = colors.surfaceBg,
         modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             devices.forEach { dev ->
+                val isSelf = dev.deviceId.equals(localDeviceId, ignoreCase = true)
+                val verSuffix = dev.appVersion.trim().takeIf(String::isNotEmpty)?.let {
+                    if (it.startsWith("v", ignoreCase = true)) " · $it" else " · v$it"
+                } ?: ""
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(Modifier.size(7.dp).clip(CircleShape).background(if (dev.online) colors.success else colors.muted))
-                    Text(dev.deviceName.ifBlank { dev.deviceId.take(8) }, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(platformDisplayName(dev.platform), fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        text = dev.deviceName.ifBlank { dev.deviceId.take(8) },
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (isSelf) {
+                        Surface(
+                            shape = CircleShape,
+                            color = colors.primary.copy(alpha = 0.12f),
+                        ) {
+                            Text(
+                                text = "本机",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.primary,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    Text(
+                        text = "${platformDisplayName(dev.platform)}$verSuffix",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
