@@ -728,7 +728,8 @@ public struct DockView: View {
 
             // 通道概览卡片
             HStack(alignment: .top, spacing: 10) {
-                let stateColor: Color = !lanEnabled ? .secondary : (onlineCount > 0 ? Color(hex: "#22C55E") : Color(hex: "#007AFF"))
+                let hasLanError = lanEnabled && onlineCount == 0 && (vm.sync.lanStatusText.contains("失败") || vm.sync.lanStatusText.contains("异常"))
+                let stateColor: Color = !lanEnabled ? .secondary : (onlineCount > 0 ? Color(hex: "#22C55E") : (hasLanError ? Color(hex: "#FF4D4F") : .secondary))
                 let lanHeadline: String = {
                     if !lanEnabled { return "局域网同步已关闭" }
                     if vm.sync.lanStatusText.contains("失败") || vm.sync.lanStatusText.contains("异常") {
@@ -1585,13 +1586,11 @@ private struct DesktopSyncToolbarCluster<LanPopover: View, CloudPopover: View, T
     var body: some View {
         let lanDisabled = !vm.settings.syncEnabled || !vm.settings.lanEnabled
         let hasLanOnline = !lanDisabled && !sync.lanPeers.isEmpty
-        let hasLanConnecting = !lanDisabled && !hasLanOnline && sync.lanScanning
         let hasLanError = !lanDisabled && !hasLanOnline && (sync.lanStatusText.contains("失败") || sync.lanStatusText.contains("异常"))
         let lanTint: Color = lanDisabled
             ? Color.primary.opacity(0.45)
             : (hasLanOnline ? Color(hex: colorScheme == .dark ? "#49AA19" : "#52C41A")
-                : (hasLanConnecting ? Color(hex: "#1677FF")
-                    : (hasLanError ? Color(hex: "#FF4D4F") : Color.primary.opacity(0.45))))
+                : (hasLanError ? Color(hex: "#FF4D4F") : Color.primary.opacity(0.45)))
 
         Button { ui.showLanPopover.toggle() } label: {
             ZStack(alignment: .topTrailing) {
