@@ -157,12 +157,14 @@ public struct DockView: View {
         }
         .onAppear {
             vm.panelController.hasActiveModal = anyModalOpen
-            vm.panelController.onDismissPopovers = { [weak ui, weak vm] in
-                ui?.showLanPopover = false
-                ui?.showCloudPopover = false
-                ui?.showTransferPopover = false
-                ui?.showCreateGroupPopover = false
-                vm?.shortcutGuidePresented = false
+            let uiRef = ui
+            let vmRef = vm
+            vm.panelController.onDismissPopovers = { [weak uiRef, weak vmRef] in
+                uiRef?.showLanPopover = false
+                uiRef?.showCloudPopover = false
+                uiRef?.showTransferPopover = false
+                uiRef?.showCreateGroupPopover = false
+                vmRef?.shortcutGuidePresented = false
             }
         }
     }
@@ -258,7 +260,6 @@ public struct DockView: View {
                     .buttonStyle(.plain)
                     .padding(.trailing, 4)
                     .hoverTooltip("搜索 (⌘F 或直接输入文字)", alignment: .bottom)
-                    .help("搜索 (⌘F 或直接输入文字)")
 
                     let isAllActive = vm.selectedTab != .favorite && vm.selectedGroupId == nil
                     Button {
@@ -374,7 +375,6 @@ public struct DockView: View {
                     .buttonStyle(.plain)
                     .padding(.leading, 4)
                     .hoverTooltip("新建画板 (⌘N)", alignment: .bottom)
-                    .help("新建画板 (⌘N)")
                     .popover(isPresented: $ui.showCreateGroupPopover) {
                         let palette = ["#007AFF", "#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#0D9488"]
                         VStack(alignment: .leading, spacing: 10) {
@@ -443,7 +443,6 @@ public struct DockView: View {
                 }
                 .buttonStyle(.plain)
                 .hoverTooltip(vm.isPinned ? "取消固定窗口 (⌘P)" : "固定窗口 (⌘P)", alignment: .bottomTrailing)
-                .help(vm.isPinned ? "取消固定窗口 (⌘P)" : "固定窗口 (⌘P)")
 
                 Menu {
                     Menu("按类型筛选") {
@@ -701,7 +700,6 @@ public struct DockView: View {
                 .buttonStyle(.plain)
                 .disabled(!lanEnabled || sortedPeers.isEmpty)
                 .hoverTooltip("重连全部局域网设备", alignment: .bottomTrailing)
-                .help("重连全部局域网设备")
 
                 Button { vm.sync.refreshNearbyDevices() } label: {
                     Image(systemName: "dot.radiowaves.left.and.right")
@@ -713,7 +711,6 @@ public struct DockView: View {
                 .buttonStyle(.plain)
                 .disabled(!lanEnabled)
                 .hoverTooltip("重新扫描附近设备", alignment: .bottomTrailing)
-                .help("重新扫描附近设备")
 
                 Button {
                     ui.showLanPopover = false
@@ -727,9 +724,7 @@ public struct DockView: View {
                 }
                 .buttonStyle(.plain)
                 .hoverTooltip("打开同步设置", alignment: .bottomTrailing)
-                .help("打开同步设置")
             }
-            .zIndex(50)
 
             // 通道概览卡片
             HStack(alignment: .top, spacing: 10) {
@@ -826,7 +821,6 @@ public struct DockView: View {
                                     .buttonStyle(.plain)
                                     .disabled(!lanEnabled)
                                     .hoverTooltip("重连 \(peer.deviceName)", alignment: .bottomTrailing)
-                                    .help("重连 \(peer.deviceName)")
                                 }
 
                                 if peer.isOnline, let host = peer.lanHost, !host.isEmpty {
@@ -924,7 +918,6 @@ public struct DockView: View {
                     }
                     .buttonStyle(.plain)
                     .hoverTooltip("重新连接云端", alignment: .bottomTrailing)
-                    .help("重新连接云端")
 
                     if ui.cloudRefreshing {
                         ProgressView()
@@ -941,7 +934,6 @@ public struct DockView: View {
                         }
                         .buttonStyle(.plain)
                         .hoverTooltip("刷新云端状态与记录", alignment: .bottomTrailing)
-                        .help("刷新云端状态与记录")
                     }
                 }
 
@@ -957,9 +949,7 @@ public struct DockView: View {
                 }
                 .buttonStyle(.plain)
                 .hoverTooltip("打开同步设置", alignment: .bottomTrailing)
-                .help("打开同步设置")
             }
-            .zIndex(50)
 
             if cloudConfigured {
                 Picker("视图", selection: $ui.cloudTab) {
@@ -1026,7 +1016,6 @@ public struct DockView: View {
                             }
                             .buttonStyle(.plain)
                             .hoverTooltip("点击复制云端地址", alignment: .bottomLeading)
-                            .help("点击复制云端地址")
                         } else {
                             Text("纯局域网模式下无需配置；开启后支持跨公网加密同步与离线中转。")
                                 .font(.system(size: 11))
@@ -1622,7 +1611,6 @@ private struct DesktopSyncToolbarCluster<LanPopover: View, CloudPopover: View, T
         }
         .buttonStyle(.plain)
         .hoverTooltip("局域网同步状态", alignment: .bottom)
-        .help("局域网同步状态")
         .popover(isPresented: $ui.showLanPopover) {
             lanPopover()
         }
@@ -1642,7 +1630,6 @@ private struct DesktopSyncToolbarCluster<LanPopover: View, CloudPopover: View, T
         }
         .buttonStyle(.plain)
         .hoverTooltip("云端同步状态", alignment: .bottom)
-        .help("云端同步状态")
         .popover(isPresented: $ui.showCloudPopover) {
             cloudPopover()
         }
@@ -1670,7 +1657,6 @@ private struct DesktopSyncToolbarCluster<LanPopover: View, CloudPopover: View, T
         }
         .buttonStyle(.plain)
         .hoverTooltip("传输中心", alignment: .bottom)
-        .help("传输中心")
         .popover(isPresented: $ui.showTransferPopover) {
             transferPopover()
         }
@@ -1734,30 +1720,39 @@ private struct HoverHighlightModifier<S: Shape>: ViewModifier {
 }
 
 @MainActor
-private final class HoverTooltipState: ObservableObject {
-    @Published var visible = false
-    var showTask: Task<Void, Never>?
+private final class HoverTooltipAnchorBox {
+    weak var view: NSView?
+}
 
-    func setHovering(_ hovering: Bool) {
-        showTask?.cancel()
-        showTask = nil
-        if hovering {
-            showTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(220))
-                guard !Task.isCancelled else { return }
-                self?.visible = true
-            }
-        } else {
-            visible = false
-        }
+private final class HoverTooltipAnchorNSView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct HoverTooltipAnchorRepresentable: NSViewRepresentable {
+    let anchorBox: HoverTooltipAnchorBox
+
+    func makeNSView(context: Context) -> HoverTooltipAnchorNSView {
+        let view = HoverTooltipAnchorNSView()
+        anchorBox.view = view
+        return view
     }
 
-    deinit {
-        showTask?.cancel()
+    func updateNSView(_ nsView: HoverTooltipAnchorNSView, context: Context) {
+        anchorBox.view = nsView
     }
 }
 
-/// 非激活 NSPanel / NSPopover 中稳定显示的轻量鼠标悬浮提示（绕开 macOS 在非活跃 App 下吞掉原生 .help() 的限制）。
+@MainActor
+private final class HoverTooltipState: ObservableObject {
+    let id = UUID()
+    let anchorBox = HoverTooltipAnchorBox()
+
+    isolated deinit {
+        FloatingTooltipPresenter.shared.hide(ownerID: id)
+    }
+}
+
+/// 非激活 NSPanel / NSPopover 中稳定显示的轻量鼠标悬浮提示（借由独立顶层 FloatingTooltipPresenter 渲染，避免被卡片遮挡）。
 private struct HoverTooltipModifier: ViewModifier {
     let text: String
     let alignment: Alignment
@@ -1765,33 +1760,25 @@ private struct HoverTooltipModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
-        let yOffset: CGFloat = (alignment == .top || alignment == .topLeading || alignment == .topTrailing) ? -28 : 28
         content
-            .onHover { state.setHovering($0) }
-            .zIndex(state.visible ? 200 : 0)
-            .overlay(alignment: alignment) {
-                if state.visible && !text.isEmpty {
-                    Text(text)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(colorScheme == .dark ? Color.white : Color.primary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(colorScheme == .dark ? Color(hex: "#2B2D30") : Color(hex: "#FFFFFF"))
-                                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.16), radius: 6, y: 2)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.1), lineWidth: 0.5)
-                        )
-                        .fixedSize()
-                        .offset(y: yOffset)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
+            .background(HoverTooltipAnchorRepresentable(anchorBox: state.anchorBox))
+            .accessibilityLabel(text)
+            .onHover { hovering in
+                if hovering {
+                    FloatingTooltipPresenter.shared.scheduleShow(
+                        ownerID: state.id,
+                        text: text,
+                        alignment: alignment,
+                        anchorView: state.anchorBox.view,
+                        colorScheme: colorScheme
+                    )
+                } else {
+                    FloatingTooltipPresenter.shared.hide(ownerID: state.id)
                 }
             }
-            .animation(.easeOut(duration: 0.12), value: state.visible)
+            .onDisappear {
+                FloatingTooltipPresenter.shared.hide(ownerID: state.id)
+            }
     }
 }
 

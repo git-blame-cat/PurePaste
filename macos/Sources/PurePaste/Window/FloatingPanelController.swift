@@ -325,6 +325,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     @objc private func handleQuit() { onQuit?() }
 
     private func dismissPopoversAndOrderOut(_ panel: NSPanel) {
+        FloatingTooltipPresenter.shared.hide()
         onDismissPopovers?()
         for child in panel.childWindows ?? [] where child.isVisible {
             child.orderOut(nil)
@@ -758,6 +759,208 @@ private final class NonActivatingPreviewPanel: NSPanel {
 
 private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// 独立顶层悬浮提示面板（免激活、穿透点击、位于主面板与 NSPopover 之上）：
+/// 避免 SwiftUI `.overlay` 被下方 NSScrollView 卡片遮挡或被 Popover 边界裁切，
+/// 并以 650ms 悬停延迟对齐原生 macOS 提示手感。
+@MainActor
+public final class FloatingTooltipPresenter {
+    public static let shared = FloatingTooltipPresenter()
+
+    private static let hoverDelayMs: Int64 = 650
+    private static let shadowInsetHorizontal: CGFloat = 10
+    private static let shadowInsetTop: CGFloat = 8
+    private static let shadowInsetBottom: CGFloat = 12
+    private static let anchorGap: CGFloat = 6
+
+    private var panel: NSPanel?
+    private var showTask: Task<Void, Never>?
+    private var activeOwnerID: UUID?
+    private var eventMonitor: Any?
+
+    private init() {}
+
+    public func scheduleShow(
+        ownerID: UUID,
+        text: String,
+        alignment: Alignment,
+        anchorView: NSView?,
+        colorScheme: ColorScheme
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let anchorView else {
+            hide(ownerID: ownerID)
+            return
+        }
+
+        showTask?.cancel()
+        showTask = nil
+        if activeOwnerID != ownerID {
+            hidePanelOnly()
+        }
+        activeOwnerID = ownerID
+        installDismissMonitorIfNeeded()
+
+        showTask = Task { [weak self, weak anchorView] in
+            try? await Task.sleep(for: .milliseconds(Self.hoverDelayMs))
+            guard !Task.isCancelled, let self, self.activeOwnerID == ownerID else { return }
+            guard let anchorView, let window = anchorView.window, window.isVisible else {
+                self.hide(ownerID: ownerID)
+                return
+            }
+            let rectInWindow = anchorView.convert(anchorView.bounds, to: nil)
+            let anchorScreenRect = window.convertToScreen(rectInWindow)
+            // 延迟结束后再次确认鼠标仍停留在按钮上，避免快速划过或窗口收起后误弹。
+            guard anchorScreenRect.insetBy(dx: -4, dy: -4).contains(NSEvent.mouseLocation) else {
+                self.hide(ownerID: ownerID)
+                return
+            }
+            self.present(
+                text: trimmed,
+                alignment: alignment,
+                anchorScreenRect: anchorScreenRect,
+                hostWindow: window,
+                colorScheme: colorScheme
+            )
+        }
+    }
+
+    public func hide(ownerID: UUID? = nil) {
+        if let ownerID, activeOwnerID != ownerID {
+            return
+        }
+        showTask?.cancel()
+        showTask = nil
+        activeOwnerID = nil
+        hidePanelOnly()
+        removeDismissMonitor()
+    }
+
+    private func hidePanelOnly() {
+        panel?.orderOut(nil)
+    }
+
+    private func installDismissMonitorIfNeeded() {
+        guard eventMonitor == nil else { return }
+        eventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown]
+        ) { [weak self] event in
+            self?.hide()
+            return event
+        }
+    }
+
+    private func removeDismissMonitor() {
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+            self.eventMonitor = nil
+        }
+    }
+
+    private func ensurePanel() -> NSPanel {
+        if let panel { return panel }
+        let p = NonActivatingPreviewPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 120, height: 40),
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.animationBehavior = .none
+        p.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 20)
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.ignoresMouseEvents = true
+        p.hidesOnDeactivate = false
+        let preventsSel = NSSelectorFromString("_setPreventsActivation:")
+        if p.responds(to: preventsSel) {
+            p.perform(preventsSel, with: NSNumber(value: true))
+        }
+        self.panel = p
+        return p
+    }
+
+    private func present(
+        text: String,
+        alignment: Alignment,
+        anchorScreenRect: NSRect,
+        hostWindow: NSWindow,
+        colorScheme: ColorScheme
+    ) {
+        let p = ensurePanel()
+        p.appearance = hostWindow.effectiveAppearance
+
+        let isDark = colorScheme == .dark
+        let bubble = Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(isDark ? Color.white : Color.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isDark ? Color(hex: "#2B2D30") : Color(hex: "#FFFFFF"))
+                    .shadow(color: Color.black.opacity(isDark ? 0.45 : 0.16), radius: 6, y: 2)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(isDark ? 0.16 : 0.10), lineWidth: 0.5)
+            )
+            .fixedSize()
+            .padding(.horizontal, Self.shadowInsetHorizontal)
+            .padding(.top, Self.shadowInsetTop)
+            .padding(.bottom, Self.shadowInsetBottom)
+
+        let hosting = NSHostingView(rootView: bubble)
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        let totalSize = hosting.fittingSize
+        hosting.frame = NSRect(origin: .zero, size: totalSize)
+        p.contentView = hosting
+
+        let pillWidth = max(1, totalSize.width - Self.shadowInsetHorizontal * 2)
+        let pillHeight = max(1, totalSize.height - Self.shadowInsetTop - Self.shadowInsetBottom)
+        let visibleFrame = (hostWindow.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let preferTop = alignment == .top || alignment == .topLeading || alignment == .topTrailing
+        let belowY = anchorScreenRect.minY - Self.anchorGap - pillHeight
+        let aboveY = anchorScreenRect.maxY + Self.anchorGap
+        let pillY: CGFloat
+        if preferTop {
+            pillY = (aboveY + pillHeight <= visibleFrame.maxY - 4) ? aboveY : belowY
+        } else {
+            pillY = (belowY >= visibleFrame.minY + 4) ? belowY : aboveY
+        }
+
+        let rawPillX: CGFloat
+        if alignment == .bottomLeading || alignment == .topLeading {
+            rawPillX = anchorScreenRect.minX
+        } else if alignment == .bottomTrailing || alignment == .topTrailing {
+            rawPillX = anchorScreenRect.maxX - pillWidth
+        } else {
+            rawPillX = anchorScreenRect.midX - pillWidth / 2
+        }
+        let minPillX = visibleFrame.minX + 6
+        let maxPillX = max(minPillX, visibleFrame.maxX - 6 - pillWidth)
+        let pillX = min(maxPillX, max(minPillX, rawPillX))
+
+        let panelFrame = NSRect(
+            x: round(pillX - Self.shadowInsetHorizontal),
+            y: round(pillY - Self.shadowInsetBottom),
+            width: ceil(totalSize.width),
+            height: ceil(totalSize.height)
+        )
+        p.setFrame(panelFrame, display: true)
+        p.alphaValue = 0
+        p.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            p.animator().alphaValue = 1
+        }
+    }
 }
 
 /// 全局快捷键编解码器：统一转换 NSEvent ↔ 规范串（如 "Alt+C" / "Cmd+Shift+V"）↔ 展示符号（"⌥C" / "⌘⇧V"）↔ Carbon 键码。
