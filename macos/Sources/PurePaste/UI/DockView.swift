@@ -1053,12 +1053,12 @@ public struct DockView: View {
                         HStack(alignment: .firstTextBaseline) {
                             Text("云端存储").font(.system(size: 12, weight: .medium))
                             Spacer()
-                            Text("\(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · \(percent)%")
+                            Text("\(percent)%")
                                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
                         ProgressView(value: ratio)
-                        Text("记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · 保留 \(status.retentionDays) 天")
+                        Text("已用 \(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · 记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · 保留 \(status.retentionDays) 天")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                     }

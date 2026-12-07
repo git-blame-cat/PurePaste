@@ -2316,12 +2316,12 @@ private struct CloudInspectorSheetView: View {
                         Text("云端存储")
                             .font(.system(size: 12, weight: .semibold))
                         Spacer()
-                        Text("\(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · \(Int((ratio * 100).rounded()))%")
+                        Text("\(Int((ratio * 100).rounded()))%")
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
                     ProgressView(value: ratio)
-                    Text("记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · 自动保留 \(status.retentionDays) 天")
+                    Text("已用 \(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · 记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · 保留 \(status.retentionDays) 天")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
