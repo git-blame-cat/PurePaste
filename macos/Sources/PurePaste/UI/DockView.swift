@@ -1049,7 +1049,7 @@ public struct DockView: View {
                     let formatter = ByteCountFormatter()
                     let ratio = status.maxBytes > 0 ? min(1.0, Double(status.usedBytes) / Double(status.maxBytes)) : 0
                     let percent = Int((ratio * 100).rounded())
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack(alignment: .firstTextBaseline) {
                             Text("云端存储").font(.system(size: 12, weight: .medium))
                             Spacer()
@@ -1058,14 +1058,9 @@ public struct DockView: View {
                                 .foregroundStyle(.secondary)
                         }
                         ProgressView(value: ratio)
-                        HStack(spacing: 8) {
-                            cloudStatPill(
-                                title: "剪贴板记录",
-                                value: status.maxItems > 0 ? "\(status.itemCount) / \(status.maxItems)" : "\(status.itemCount) 条"
-                            )
-                            cloudStatPill(title: "云端附件", value: "\(status.blobCount) 个")
-                            cloudStatPill(title: "自动保留", value: "\(status.retentionDays) 天")
-                        }
+                        Text("记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · 保留 \(status.retentionDays) 天")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
                     }
                     .padding(10)
                     .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1167,23 +1162,8 @@ public struct DockView: View {
             }
         }
         .padding(12)
-        .frame(width: 396)
+        .frame(width: 390)
         .onAppear { Task { await refreshHubSnapshot(resetRecords: true) } }
-    }
-
-    private func cloudStatPill(title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 
     @ViewBuilder
