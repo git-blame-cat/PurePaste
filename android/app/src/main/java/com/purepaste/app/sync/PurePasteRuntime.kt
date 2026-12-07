@@ -1,6 +1,8 @@
 package com.purepaste.app.sync
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.PowerManager
 import android.util.Log
@@ -175,8 +177,50 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private val optionalIconAttempts = ConcurrentHashMap<String, Int>()
     private val lastPeerRoutePersistMs = ConcurrentHashMap<String, Long>()
 
+    private val hubConnectionStateMutable = MutableStateFlow(HubConnectionState.CONNECTING)
+    val hubConnectionState: StateFlow<HubConnectionState> = hubConnectionStateMutable.asStateFlow()
     private val hubConnectedMutable = MutableStateFlow(false)
     val hubConnected: StateFlow<Boolean> = hubConnectedMutable.asStateFlow()
+
+    private val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
+    @Volatile private var activeDefaultNetwork: Network? = null
+    @Volatile private var hubNetworkRegistered = false
+    private val hubNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val prev = activeDefaultNetwork
+            activeDefaultNetwork = network
+            val switched = prev != null && prev != network
+            scope.launch(Dispatchers.IO) {
+                hub.onDefaultNetworkChanged(isSwitch = switched)
+                if (switched || prev == null) wakeHub()
+            }
+        }
+
+        override fun onLost(network: Network) {
+            if (activeDefaultNetwork == network) {
+                activeDefaultNetwork = null
+                scope.launch(Dispatchers.IO) { hub.onDefaultNetworkLost() }
+            }
+        }
+    }
+
+    private fun registerHubNetworkCallback() {
+        if (hubNetworkRegistered) return
+        val cm = connectivityManager ?: return
+        runCatching {
+            activeDefaultNetwork = cm.activeNetwork
+            cm.registerDefaultNetworkCallback(hubNetworkCallback)
+            hubNetworkRegistered = true
+        }.onFailure { Log.w("PurePasteSync", "register default network callback failed: ${it.message}") }
+    }
+
+    private fun unregisterHubNetworkCallback() {
+        if (!hubNetworkRegistered) return
+        val cm = connectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(hubNetworkCallback) }
+        hubNetworkRegistered = false
+        activeDefaultNetwork = null
+    }
 
     private val hubServerVersionMutable = MutableStateFlow<String?>(null)
     val hubServerVersion: StateFlow<String?> = hubServerVersionMutable.asStateFlow()
@@ -239,7 +283,12 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                 scope.launch(Dispatchers.IO) { runCatching { leaveAfterRemoval(revokedSpaceId) } }
             },
         )
-        scope.launch { hub.connected.collect { hubConnectedMutable.value = it } }
+        scope.launch {
+            hub.connectionState.collect { state ->
+                hubConnectionStateMutable.value = state
+                hubConnectedMutable.value = state == HubConnectionState.CONNECTED
+            }
+        }
         hubManagement = HubManagementClient(hub) { devices ->
             devices.forEach { d ->
                 if (!d.deviceId.equals(deviceId, ignoreCase = true)) {
@@ -354,8 +403,8 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         networkMonitor = LanNetworkMonitor(context) {
             scope.launch(Dispatchers.IO) {
                 runCatching { discovery.refreshForNetworkChange() }
-                hub.networkChanged()
-                wakeAll()
+                wakeLan()
+                wakeBlobs()
                 runCatching { probeOfflinePairedPeers() }
                 if (pairingOrchestrator.resumePending()) refreshAfterStateChange()
             }
@@ -376,30 +425,38 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         if (started) return
         syncRepository.initialize()
         com.purepaste.app.platform.AndroidModeManager.setModeChangedListener { mode -> clipboard.applyMode(mode) }
-        quotaLeases.reconcile(
-            emptySet(),
-            listOf(File(context.cacheDir, "share-import"), File(context.cacheDir, "clipboard-staging")),
-        )
         refreshActiveSnapshot()
-        pairCommitStore.cleanup()
-        pairRequestGuards.cleanup()
         clipboard.start()
-        cleanupAccordingToPreferences(100, forceMeasure = true)
         configureRetentionSweep()
         syncEnabled = uiPreferences.getBoolean("sync_enabled", true)
         if (syncEnabled) {
             startSyncLoops()
-            setLanEnabled(uiPreferences.getBoolean("lan_enabled_ui", preferences.getBoolean("lan_enabled", true)))
+            registerHubNetworkCallback()
+            // 尽早发起云端 WebSocket 握手，不再等待全量磁盘扫描和 LAN 启动
             connectHubIfConfigured()
+            setLanEnabled(uiPreferences.getBoolean("lan_enabled_ui", preferences.getBoolean("lan_enabled", true)))
             if (pairingOrchestrator.resumePending()) refreshAfterStateChange()
             runCatching { resumePendingRotation() }
             wakeAll()
+        }
+        // 全量磁盘统计与暂存清理移到后台异步执行，避免阻塞冷启动首帧与云端建连
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                quotaLeases.reconcile(
+                    emptySet(),
+                    listOf(File(context.cacheDir, "share-import"), File(context.cacheDir, "clipboard-staging")),
+                )
+                pairCommitStore.cleanup()
+                pairRequestGuards.cleanup()
+                cleanupAccordingToPreferences(100, forceMeasure = true)
+            }
         }
         started = true
     }
 
     fun stop() {
         clipboard.stop()
+        unregisterHubNetworkCallback()
         setLanEnabled(false)
         stopSyncLoops()
         hub.stop()
@@ -799,9 +856,11 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         if (!started) return
         if (enabled) {
             startSyncLoops()
-            setLanEnabled(uiPreferences.getBoolean("lan_enabled_ui", true))
+            registerHubNetworkCallback()
             scope.launch(Dispatchers.IO) { connectHubIfConfigured(); wakeAll() }
+            setLanEnabled(uiPreferences.getBoolean("lan_enabled_ui", true))
         } else {
+            unregisterHubNetworkCallback()
             setLanEnabled(false)
             stopSyncLoops()
             hub.stop()
@@ -880,6 +939,10 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         if (lanEnabled) {
             discovery.refreshLease()
             wakeLan()
+        }
+        if (!hubEpochStale && configuredHubUrl().isNotBlank()) {
+            hub.ensureConnectedOnForeground()
+            wakeHub()
         }
     }
 

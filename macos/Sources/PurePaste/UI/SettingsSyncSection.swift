@@ -61,8 +61,20 @@ extension SettingsView {
                             : (sync.lanPeers.isEmpty ? .blue : .green)
                     )
                     StatusPill(
-                        text: !hubConfigured ? "Go Hub 未配置" : (sync.hubConnected ? "Go Hub 已连接" : "Go Hub 重连中"),
-                        color: !hubConfigured ? .secondary : (sync.hubConnected ? .green : .orange)
+                        text: !hubConfigured ? "Go Hub 未配置" : {
+                            switch sync.hubConnectionState {
+                            case .connected: return "Go Hub 已连接"
+                            case .connecting: return "Go Hub 连接中"
+                            case .disconnected: return "Go Hub 重连中"
+                            }
+                        }(),
+                        color: !hubConfigured ? .secondary : {
+                            switch sync.hubConnectionState {
+                            case .connected: return .green
+                            case .connecting: return .blue
+                            case .disconnected: return .orange
+                            }
+                        }()
                     )
                     Spacer()
                 }

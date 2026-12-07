@@ -51,6 +51,7 @@ import com.purepaste.app.storage.DeletePolicy
 import com.purepaste.app.sync.ClipboardPasteMode
 import com.purepaste.app.sync.DecryptedCloudRecord
 import com.purepaste.app.sync.DiscoveredPeer
+import com.purepaste.app.sync.HubConnectionState
 import com.purepaste.app.sync.HubDeviceItem
 import com.purepaste.app.sync.HubSpaceStatus
 import com.purepaste.app.sync.LiveTransferState
@@ -415,7 +416,8 @@ fun PurePasteApp(
     val discoveredPeers by runtime.discoveredPeers.collectAsState()
     val transferBadge by runtime.transferBadge.collectAsState(initial = TransferBadgeSummary())
     val syncState by runtime.database.syncDao().observeState().collectAsState(initial = null)
-    val hubConnected by runtime.hubConnected.collectAsState()
+    val hubConnectionState by runtime.hubConnectionState.collectAsState()
+    val hubConnected = hubConnectionState == HubConnectionState.CONNECTED
     val syncOn = remember(prefGen) { preferences.boolean("sync_enabled", true) }
     val lanEnabledPref = remember(prefGen) { syncOn && preferences.boolean(PurePastePreferences.LAN_ENABLED, true) }
     val hubConfigured = remember(prefGen) { syncOn && runtime.configuredHubUrl().isNotBlank() }
@@ -742,7 +744,7 @@ fun PurePasteApp(
                     }
                 }
             }
-            // Cloud 状态图标（已配置在线显绿，离线/异常显橙色与提示点）
+            // Cloud 状态图标（已配置：连接中显蓝，在线显绿，断连失败显橙色与提示点）
             IconButton(onClick = { syncSheetTab = "hub" }, modifier = Modifier.size(38.dp)) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
@@ -750,12 +752,13 @@ fun PurePasteApp(
                         contentDescription = "云端同步状态",
                         tint = when {
                             !hubConfigured -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
-                            hubConnected -> colors.success
+                            hubConnectionState == HubConnectionState.CONNECTED -> colors.success
+                            hubConnectionState == HubConnectionState.CONNECTING -> colors.primary
                             else -> colors.warning
                         },
                         modifier = Modifier.size(16.dp),
                     )
-                    if (hubConfigured && !hubConnected) {
+                    if (hubConfigured && hubConnectionState == HubConnectionState.DISCONNECTED) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
@@ -1500,15 +1503,25 @@ fun PurePasteApp(
                         } else {
                             when {
                                 !hubConfigured -> colors.muted
-                                hubConnected -> colors.success
-                                else -> colors.primary
+                                hubConnectionState == HubConnectionState.CONNECTED -> colors.success
+                                hubConnectionState == HubConnectionState.CONNECTING -> colors.primary
+                                else -> colors.warning
                             }
                         },
                         title = if (activeTab == "lan") "局域网同步" else "云端同步",
                         subtitle = if (activeTab == "lan") {
                             "在线 $onlineCount / 已配对 ${peers.size} · $spaceTitle"
                         } else {
-                            if (hubConfigured) "$spaceTitle · ${if (hubConnected) "已连接" else "重连中"}" else "纯局域网模式（未启用云端）"
+                            if (hubConfigured) {
+                                val hubLabel = when (hubConnectionState) {
+                                    HubConnectionState.CONNECTED -> "已连接"
+                                    HubConnectionState.CONNECTING -> "连接中"
+                                    HubConnectionState.DISCONNECTED -> "重连中"
+                                }
+                                "$spaceTitle · $hubLabel"
+                            } else {
+                                "纯局域网模式（未启用云端）"
+                            }
                         },
                         extraActions = {
                             if (activeTab == "lan") {

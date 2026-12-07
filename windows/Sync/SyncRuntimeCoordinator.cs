@@ -94,6 +94,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     public long HubGeneration => Interlocked.Read(ref _hubGeneration);
     public int LocalPort => _lanServer?.Port ?? 0;
     public bool HubConfigured => _hub is not null;
+    public HubConnectionState HubConnectionState => _hub?.ConnectionState ?? HubConnectionState.Disconnected;
     public bool IsHubConnected => _hub?.IsConnected == true;
     public string? HubServerVersion => _hub?.LastServerVersion;
     public int OnlinePeerCount => _peerDirectory.OnlineCount;
@@ -557,7 +558,8 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
             change => _ = Task.Run(() => OnHubWsChangedAsync(change, hubGen)),
             reset => _ = Task.Run(() => OnHubSpaceResetAsync(reset, hubGen)),
             _ => EnterHubEpochStaleState(hubGen),
-            () => TriggerLeaveAfterRemoval(expectedSpaceId));
+            () => TriggerLeaveAfterRemoval(expectedSpaceId),
+            () => _onDataChanged?.Invoke());
         _hub.Start();
         _hubLoop = Task.Run(() => HubLoopAsync(hubGen, hubCt), hubCt);
     }

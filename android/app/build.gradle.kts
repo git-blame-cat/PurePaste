@@ -26,6 +26,11 @@ val hasLocalSigning = !hasInjectedSigning &&
     !localSigningProps.getProperty("keyAlias").isNullOrBlank() &&
     !localSigningProps.getProperty("keyPassword").isNullOrBlank()
 
+val unifiedVersion = rootProject.file("../VERSION").readText(Charsets.UTF_8).trim()
+val unifiedVersionParts = unifiedVersion.split(".").map { it.toInt() }
+require(unifiedVersionParts.size == 3) { "根 VERSION 文件必须为 x.y.z 语义化版本：$unifiedVersion" }
+val unifiedVersionCode = unifiedVersionParts[0] * 10000 + unifiedVersionParts[1] * 100 + unifiedVersionParts[2]
+
 android {
     namespace = "com.purepaste.app"
     compileSdk = 36
@@ -34,8 +39,8 @@ android {
         applicationId = "com.purepaste.app"
         minSdk = 35
         targetSdk = 36
-        versionCode = 30008
-        versionName = "3.0.8"
+        versionCode = unifiedVersionCode
+        versionName = unifiedVersion
 
         ndk {
             abiFilters += listOf("arm64-v8a")

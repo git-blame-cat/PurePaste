@@ -591,6 +591,10 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         if (now - lastSummonAt < SUMMON_DEBOUNCE_MS) return
         lastSummonAt = now
         if (!Settings.canDrawOverlays(this)) return
+        (application as? PurePasteApplication)?.let { app ->
+            app.ensureRuntimeStarted()
+            app.runtime.onAppForegrounded()
+        }
         if (panelView != null) {
             panelVisibleState.value = true
             return

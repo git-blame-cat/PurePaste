@@ -30,8 +30,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version="$(sed -nE 's/^VERSION="\$\{PUREPASTE_VERSION:-([^}]+)\}"/\1/p' macos/scripts/package_macos.sh)"
-          [[ -n "$version" ]] || { echo "::error::无法从 macos/scripts/package_macos.sh 解析版本号"; exit 1; }
+          version="$(tr -d '[:space:]' < VERSION)"
+          [[ -n "$version" ]] || { echo "::error::无法从根目录 VERSION 文件解析版本号"; exit 1; }
           dmg_name="PurePaste-${version}-arm64.dmg"
           if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v${version}" --jq '.assets[].name' 2>/dev/null | grep -Fxq "$dmg_name"; then
             echo "v${version} 的 ${dmg_name} 已由其他任务发布，跳过重复构建。"
@@ -96,15 +96,16 @@ jobs:
                   rev_range = f"{prev_tag}..HEAD"
               except Exception:
                   rev_range = "-n 5"
-              cmd = ["git", "log"] + (rev_range.split() if rev_range.startswith("-") else [rev_range]) + [
-                  "--no-merges", "--pretty=format:- %s", "--", scope_path, "spec"
-              ]
-              try:
-                  lines = [l.strip() for l in subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).splitlines() if l.strip()]
-                  if lines:
-                      return "\n".join(lines[:10])
-              except Exception:
-                  pass
+              for paths in ([scope_path, "spec"], ["macos", "windows", "android", "spec"]):
+                  cmd = ["git", "log"] + (rev_range.split() if rev_range.startswith("-") else [rev_range]) + [
+                      "--no-merges", "--pretty=format:- %s", "--", *paths
+                  ]
+                  try:
+                      lines = [l.strip() for l in subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).splitlines() if l.strip()]
+                      if lines:
+                          return "\n".join(lines[:10])
+                  except Exception:
+                      pass
               return f"PurePaste {version} macOS 更新"
 
           version = os.environ["PUREPASTE_VERSION"]

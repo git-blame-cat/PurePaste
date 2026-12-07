@@ -13,6 +13,7 @@ extension SyncEngine {
         hubGeneration &+= 1
         let gen = hubGeneration
         let expectedSpaceId = activeSpaceId
+        setHubConnectionState(.connecting)
         do {
             let client = try HubClient(
                 baseURL: url, deviceId: deviceId, spaceId: activeSpaceId,
@@ -43,17 +44,17 @@ extension SyncEngine {
                 } catch HubClientError.http(401, let code) {
                     if self.hubGeneration == gen {
                         Self.logger.warning("Hub 凭证校验未通过（\(code, privacy: .public)），不自动退群，等待用户修正配置")
-                        self.hubConnected = false
+                        self.setHubConnectionState(.disconnected)
                     }
                 } catch {
                     if self.hubGeneration == gen {
-                        self.hubConnected = false
+                        self.setHubConnectionState(.disconnected)
                         self.scheduleHubReconnect()
                     }
                 }
             }
         } catch {
-            hubConnected = false
+            setHubConnectionState(.disconnected)
         }
     }
 
@@ -71,7 +72,7 @@ extension SyncEngine {
         hubGeneration &+= 1
         hubReconnectTask?.cancel(); hubReconnectTask = nil
         let old = hub; hub = nil
-        hubConnected = false
+        setHubConnectionState(.disconnected)
         hubServerVersion = nil
         if let old { Task { await old.disconnect() } }
         if scheduleReconnect { scheduleHubReconnect() }
@@ -91,7 +92,7 @@ extension SyncEngine {
     func handleHubWSMessage(_ msg: HubWSMessage) {
         switch msg {
         case .hello(let frame):
-            hubConnected = true
+            setHubConnectionState(.connected)
             reconnectDelayIndex = 0
             hubLatestSeq = frame.latestSeq
             let database = db
@@ -187,7 +188,7 @@ extension SyncEngine {
             enterHubEpochStaleState()
 
         case .disconnected:
-            hubConnected = false
+            setHubConnectionState(.disconnected)
             onSyncStatusChanged?()
             if !hubEpochStale {
                 scheduleHubReconnect()

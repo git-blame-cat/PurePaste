@@ -88,7 +88,19 @@ public final class SyncEngine: ObservableObject {
     @Published public var incomingPairRequest: IncomingPairRequest?
     @Published public var transfers: [TransferTask] = []
     @Published public var activeTransfers: [ActiveTransferSnapshot] = []
+    public enum HubConnectionState: Sendable, Equatable {
+        case connecting
+        case connected
+        case disconnected
+    }
+
+    @Published public var hubConnectionState: HubConnectionState = .connecting
     @Published public var hubConnected = false
+
+    func setHubConnectionState(_ next: HubConnectionState) {
+        hubConnectionState = next
+        hubConnected = (next == .connected)
+    }
     @Published public var hubLatestSeq: Int64 = 0
     @Published public private(set) var hubAppliedSeq: Int64 = 0
     @Published public var hubServerVersion: String? = nil

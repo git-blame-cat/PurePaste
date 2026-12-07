@@ -66,6 +66,12 @@ data class HubSpaceResetResult(
     val prunedThroughSeq: Long,
 )
 
+enum class HubConnectionState {
+    CONNECTING,
+    CONNECTED,
+    DISCONNECTED,
+}
+
 class HubClient(
     private val scope: CoroutineScope,
     private val onHello: (HubHelloInfo) -> Unit,
@@ -123,12 +129,20 @@ class HubClient(
     private var reconnect: Job? = null
     private var attempt = 0
     @Volatile private var stopped = true
+    private val connectionStateMutable = MutableStateFlow(HubConnectionState.CONNECTING)
+    val connectionState: StateFlow<HubConnectionState> = connectionStateMutable.asStateFlow()
     private val connectedMutable = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = connectedMutable.asStateFlow()
+
+    private fun setConnectionState(next: HubConnectionState) {
+        connectionStateMutable.value = next
+        connectedMutable.value = next == HubConnectionState.CONNECTED
+    }
 
     fun currentHttpClient(): OkHttpClient = httpClient
     fun currentConfig(): HubConfig? = config
 
+    @Synchronized
     fun connect(newConfig: HubConfig) {
         require(newConfig.baseUrl.startsWith("https://")) { "hub_requires_https" }
         require(ProtocolValidation.canonicalUuid(newConfig.deviceId) && ProtocolValidation.canonicalUuid(newConfig.spaceId) && newConfig.keyEpoch >= 1)
@@ -142,23 +156,64 @@ class HubClient(
         val changed = config != normalizedCfg
         config = normalizedCfg
         stopped = false
-        if (changed) socket?.cancel()
+        if (!changed && socket != null && connectionStateMutable.value != HubConnectionState.DISCONNECTED) {
+            return
+        }
+        if (changed) {
+            val old = socket
+            socket = null
+            old?.cancel()
+        }
+        attempt = 0
+        setConnectionState(HubConnectionState.CONNECTING)
         openWs()
     }
 
-    fun networkChanged() {
+    /** 前台恢复时检查：已连接或正在握手保持不动，已断开或处于长退避休眠时立即清零退避重连。 */
+    @Synchronized
+    fun ensureConnectedOnForeground() {
+        if (stopped || config == null) return
+        if (socket != null && connectionStateMutable.value != HubConnectionState.DISCONNECTED) return
         attempt = 0
-        if (!stopped) {
-            socket?.cancel()
-            scheduleReconnect(immediate = true)
-        }
+        setConnectionState(HubConnectionState.CONNECTING)
+        scheduleReconnect(immediate = true)
     }
 
+    /** 仅在系统默认网络真正切换或断网恢复时重连，避免初始回调或 Wi-Fi 续租误杀健康连接。 */
+    @Synchronized
+    fun onDefaultNetworkChanged(isSwitch: Boolean) {
+        if (stopped || config == null) return
+        if (!isSwitch && socket != null && connectionStateMutable.value != HubConnectionState.DISCONNECTED) {
+            return
+        }
+        attempt = 0
+        if (isSwitch) {
+            val old = socket
+            socket = null
+            old?.cancel()
+        }
+        setConnectionState(HubConnectionState.CONNECTING)
+        scheduleReconnect(immediate = true)
+    }
+
+    @Synchronized
+    fun onDefaultNetworkLost() {
+        if (stopped) return
+        reconnect?.cancel(); reconnect = null
+        val old = socket
+        socket = null
+        old?.cancel()
+        setConnectionState(HubConnectionState.DISCONNECTED)
+    }
+
+    @Synchronized
     fun stop() {
         stopped = true
-        connectedMutable.value = false
+        setConnectionState(HubConnectionState.DISCONNECTED)
         reconnect?.cancel(); reconnect = null
-        socket?.close(1000, "stop"); socket = null
+        val old = socket
+        socket = null
+        old?.close(1000, "stop")
     }
 
     suspend fun health(overrideBaseUrl: String? = null, overridePin: String? = null): HubHealthResponse = withContext(Dispatchers.IO) {
@@ -359,10 +414,14 @@ class HubClient(
             cli.newCall(authorizedRequest(cfg, cfg.baseUrl.trimEnd('/') + path).method(method, reqBody).build()).execute()
         }
 
+    @Synchronized
     private fun openWs() {
         if (stopped) return
         val cfg = config ?: return
-        reconnect?.cancel()
+        reconnect?.cancel(); reconnect = null
+        val previous = socket
+        socket = null
+        previous?.cancel()
         val wsUrl = cfg.baseUrl.trimEnd('/').replaceFirst("https://", "wss://") + "/v3/ws"
         val req = authorizedRequest(cfg, wsUrl).get().build()
         var receivedHello = false
@@ -389,7 +448,7 @@ class HubClient(
                     }
                     receivedHello = true
                     attempt = 0
-                    connectedMutable.value = true
+                    setConnectionState(HubConnectionState.CONNECTED)
                     onHello(
                         HubHelloInfo(
                             latestSeq = root["latest_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
@@ -425,8 +484,11 @@ class HubClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (webSocket !== socket) return
-                connectedMutable.value = false
+                synchronized(this@HubClient) {
+                    if (webSocket !== socket) return
+                    socket = null
+                    setConnectionState(HubConnectionState.DISCONNECTED)
+                }
                 val headerCode = response?.header("X-PurePaste-Error").orEmpty()
                 val body = runCatching { response?.body?.string().orEmpty() }.getOrDefault("")
                 if (response?.code == 403 && (headerCode == "device_revoked" || body.contains("\"device_revoked\""))) {
@@ -448,8 +510,11 @@ class HubClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (webSocket !== socket) return
-                connectedMutable.value = false
+                synchronized(this@HubClient) {
+                    if (webSocket !== socket) return
+                    socket = null
+                    setConnectionState(HubConnectionState.DISCONNECTED)
+                }
                 if (reason == "epoch_cutover") {
                     stopped = true
                     return
@@ -461,8 +526,15 @@ class HubClient(
 
     @Synchronized
     private fun scheduleReconnect(immediate: Boolean = false) {
-        if (stopped || reconnect?.isActive == true) return
-        val seconds = if (immediate) 0L else backoff[minOf(attempt++, backoff.lastIndex)]
+        if (stopped) return
+        if (immediate) {
+            // 立即重连必须取消正在休眠的旧退避任务，避免卡死在长倒计时里
+            reconnect?.cancel()
+            reconnect = scope.launch { openWs() }
+            return
+        }
+        if (reconnect?.isActive == true) return
+        val seconds = backoff[minOf(attempt++, backoff.lastIndex)]
         reconnect = scope.launch { delay(seconds * 1000L); openWs() }
     }
 

@@ -9,6 +9,13 @@ using PurePaste.Storage;
 
 namespace PurePaste.Sync;
 
+public enum HubConnectionState
+{
+    Connecting,
+    Connected,
+    Disconnected,
+}
+
 public sealed class DeviceRevokedException(string message = "device_revoked") : Exception(message);
 public sealed class KeyEpochStaleException(string message = "key_epoch_mismatch") : Exception(message);
 public sealed class HubUnauthorizedException(string message = "invalid_hub_token") : Exception(message);
@@ -34,15 +41,25 @@ public sealed class HubClient : IAsyncDisposable
     private readonly Action<HubSpaceResetInfo> _onSpaceReset;
     private readonly Action<long> _onEpochCutover;
     private readonly Action? _onDeviceRevoked;
+    private readonly Action? _onConnectionStateChanged;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly SemaphoreSlim _reconnect = new(0, 1);
     private Task? _connection;
     private ClientWebSocket? _activeSocket;
-    private volatile bool _connected;
+    private int _connectionState = (int)HubConnectionState.Connecting;
     private string? _lastServerVersion;
 
-    public bool IsConnected => _connected;
+    public HubConnectionState ConnectionState => (HubConnectionState)Volatile.Read(ref _connectionState);
+    public bool IsConnected => ConnectionState == HubConnectionState.Connected;
     public string? LastServerVersion => Volatile.Read(ref _lastServerVersion);
+
+    private void SetConnectionState(HubConnectionState next)
+    {
+        if (Interlocked.Exchange(ref _connectionState, (int)next) != (int)next)
+        {
+            _onConnectionStateChanged?.Invoke();
+        }
+    }
 
     public HubClient(
         HubConfiguration configuration,
@@ -52,7 +69,8 @@ public sealed class HubClient : IAsyncDisposable
         Action<HubWsChange> onHubChanged,
         Action<HubSpaceResetInfo> onSpaceReset,
         Action<long> onEpochCutover,
-        Action? onDeviceRevoked = null)
+        Action? onDeviceRevoked = null,
+        Action? onConnectionStateChanged = null)
     {
         _configuration = configuration;
         _identity = identity;
@@ -62,6 +80,7 @@ public sealed class HubClient : IAsyncDisposable
         _onSpaceReset = onSpaceReset;
         _onEpochCutover = onEpochCutover;
         _onDeviceRevoked = onDeviceRevoked;
+        _onConnectionStateChanged = onConnectionStateChanged;
         _http = new HttpClient(SecureEndpoint.CreateHubHandler(configuration.TlsSpkiPin))
         {
             BaseAddress = configuration.BaseUri,
@@ -73,6 +92,7 @@ public sealed class HubClient : IAsyncDisposable
 
     public void ForceReconnect()
     {
+        SetConnectionState(HubConnectionState.Connecting);
         _activeSocket?.Abort();
         try { _reconnect.Release(); } catch (SemaphoreFullException) { }
     }
@@ -321,6 +341,7 @@ public sealed class HubClient : IAsyncDisposable
         {
             try
             {
+                if (attempt == 0) SetConnectionState(HubConnectionState.Connecting);
                 await ValidateHealthAsync(ct);
                 await SubscribeWsAsync(ct);
                 attempt = 0;
@@ -328,31 +349,36 @@ public sealed class HubClient : IAsyncDisposable
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (DeviceRevokedException)
             {
-                _connected = false;
+                SetConnectionState(HubConnectionState.Disconnected);
                 break;
             }
             catch (KeyEpochStaleException)
             {
                 // 本机处于旧密钥代次：暂停 WS 重连，避免无限 409 轰炸，等待局域网新密钥推送后重建
-                _connected = false;
+                SetConnectionState(HubConnectionState.Disconnected);
                 break;
             }
             catch (HubUnauthorizedException)
             {
                 // Hub Token 凭证错误：绝不自动退群，也不做无意义高频重连
-                _connected = false;
+                SetConnectionState(HubConnectionState.Disconnected);
                 break;
             }
             catch
             {
-                _connected = false;
+                SetConnectionState(HubConnectionState.Disconnected);
                 if (await WaitRetryAsync(TimeSpan.FromSeconds(schedule[Math.Min(attempt, schedule.Length - 1)]), ct))
+                {
                     attempt = 0;
+                    SetConnectionState(HubConnectionState.Connecting);
+                }
                 else
+                {
                     attempt++;
+                }
             }
         }
-        _connected = false;
+        SetConnectionState(HubConnectionState.Disconnected);
     }
 
     private async Task SubscribeWsAsync(CancellationToken ct)
@@ -407,7 +433,7 @@ public sealed class HubClient : IAsyncDisposable
         if (root.GetProperty("protocol_version").GetInt32() != 3 || root.GetProperty("type").GetString() != "hello")
             throw new InvalidDataException("invalid_ws_hello");
 
-        _connected = true;
+        SetConnectionState(HubConnectionState.Connected);
         _onHello(new HubHelloInfo(
             root.TryGetProperty("latest_seq", out var ls) ? ls.GetInt64() : 0,
             root.TryGetProperty("pruned_through_seq", out var pts) ? pts.GetInt64() : 0,

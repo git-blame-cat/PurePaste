@@ -4,10 +4,12 @@ on:
   push:
     branches: [master]
     paths:
+      - "VERSION"
       - "macos/**"
+      - "windows/**"
+      - "android/**"
       - "spec/**"
-      - ".github/workflows/macos-release-intel.yml"
-      - ".github/workflows/_macos-release-runner.yml"
+      - ".github/workflows/*release*.yml"
       - "scripts/ci/publish_client_release.py"
   workflow_dispatch:
 

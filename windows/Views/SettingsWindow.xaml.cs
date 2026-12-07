@@ -752,9 +752,13 @@ public partial class SettingsWindow : Window
             {
                 StylePill(HubStatusPill, HubStatusPillText, "○ 云端未启用", Color.FromArgb(0x20, 0x80, 0x80, 0x80), Color.FromRgb(0x6B, 0x72, 0x80));
             }
-            else if (_app.IsHubConnected)
+            else if (_app.HubConnectionState == HubConnectionState.Connected)
             {
                 StylePill(HubStatusPill, HubStatusPillText, "● 云端已连接", Color.FromArgb(0x22, 0x16, 0xA3, 0x4A), Color.FromRgb(0x16, 0xA3, 0x4A));
+            }
+            else if (_app.HubConnectionState == HubConnectionState.Connecting)
+            {
+                StylePill(HubStatusPill, HubStatusPillText, "◐ 云端连接中", Color.FromArgb(0x22, 0x16, 0x77, 0xFF), Color.FromRgb(0x16, 0x77, 0xFF));
             }
             else
             {

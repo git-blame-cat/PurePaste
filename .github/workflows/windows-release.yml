@@ -4,15 +4,12 @@ on:
   push:
     branches: [master]
     paths:
+      - "VERSION"
+      - "macos/**"
       - "windows/**"
-      - "spec/schema.sql"
-      - ".github/workflows/windows-release.yml"
-      - "scripts/ci/publish_client_release.py"
-  pull_request:
-    paths:
-      - "windows/**"
-      - "spec/schema.sql"
-      - ".github/workflows/windows-release.yml"
+      - "android/**"
+      - "spec/**"
+      - ".github/workflows/*release*.yml"
       - "scripts/ci/publish_client_release.py"
   workflow_dispatch:
 
@@ -21,7 +18,7 @@ permissions:
 
 concurrency:
   group: release-windows-publish
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   package:
@@ -29,13 +26,35 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Skip if version installer already published
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::根目录 VERSION 必须是稳定语义化版本号：$version"; exit 1; }
+          exe_name="PurePaste-${version}.exe"
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v${version}" --jq '.assets[].name' 2>/dev/null | grep -Fxq "$exe_name"; then
+            echo "v${version} 的 ${exe_name} 已发布，跳过重复构建。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Set up .NET 10
+        if: steps.check.outputs.skip != 'true'
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
 
       - name: Publish single-file win-x64 executable
+        if: steps.check.outputs.skip != 'true'
         shell: pwsh
         run: >-
           dotnet publish windows/PurePaste.csproj
@@ -43,17 +62,18 @@ jobs:
           -r win-x64
           --self-contained true
           -p:PublishSingleFile=true
+          -p:Version=${{ steps.check.outputs.version }}
           -o artifacts/windows/publish
 
       - name: Generate Windows checksum and update manifest
+        if: steps.check.outputs.skip != 'true'
         id: manifest
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          [xml]$project = Get-Content windows/PurePaste.csproj
-          $version = [string]($project.Project.PropertyGroup.Version | Select-Object -First 1)
+          $version = (Get-Content -Raw VERSION).Trim()
           if ($version -notmatch '^\d+\.\d+\.\d+$') {
-            throw "PurePaste.csproj 中的 Version 不是 WindowsUpdateClient 可解析的稳定版本号：$version"
+            throw "根目录 VERSION 不是 WindowsUpdateClient 可解析的稳定版本号：$version"
           }
 
           $source = Get-Item artifacts/windows/publish/PurePaste.exe
@@ -69,9 +89,14 @@ jobs:
           $notes = "PurePaste $version Windows 更新"
           try {
             $prevTag = (git describe --tags --abbrev=0 --match "v*" "HEAD^" 2>$null)
-            $logLines = if ($prevTag) { git log "$prevTag..HEAD" --no-merges --pretty=format:"- %s" -- windows spec 2>$null } else { git log -n 5 --no-merges --pretty=format:"- %s" -- windows spec 2>$null }
-            $filtered = @($logLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 10)
-            if ($filtered.Count -gt 0) { $notes = ($filtered -join "`n") }
+            foreach ($scopePaths in @(@("windows", "spec"), @("macos", "windows", "android", "spec"))) {
+              $logLines = if ($prevTag) { git log "$prevTag..HEAD" --no-merges --pretty=format:"- %s" -- @scopePaths 2>$null } else { git log -n 5 --no-merges --pretty=format:"- %s" -- @scopePaths 2>$null }
+              $filtered = @($logLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 10)
+              if ($filtered.Count -gt 0) {
+                $notes = ($filtered -join "`n")
+                break
+              }
+            }
           } catch {}
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $manifest = [ordered]@{
@@ -95,6 +120,7 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Upload Windows release artifacts
+        if: steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: purepaste-windows-${{ steps.manifest.outputs.version }}-win-x64
@@ -105,7 +131,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish Windows GitHub Release and stable manifest
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch'
+        if: steps.check.outputs.skip != 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

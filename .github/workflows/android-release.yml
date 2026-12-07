@@ -4,13 +4,12 @@ on:
   push:
     branches: [master]
     paths:
+      - "VERSION"
+      - "macos/**"
+      - "windows/**"
       - "android/**"
-      - ".github/workflows/android-release.yml"
-      - "scripts/ci/publish_client_release.py"
-  pull_request:
-    paths:
-      - "android/**"
-      - ".github/workflows/android-release.yml"
+      - "spec/**"
+      - ".github/workflows/*release*.yml"
       - "scripts/ci/publish_client_release.py"
   workflow_dispatch:
 
@@ -19,7 +18,7 @@ permissions:
 
 concurrency:
   group: release-android-publish
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   package:
@@ -27,8 +26,28 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Skip if version APK already published
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::根目录 VERSION 必须是 x.y.z 语义化版本号：$version"; exit 1; }
+          apk_name="PurePaste-${version}-arm64-v8a.apk"
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v${version}" --jq '.assets[].name' 2>/dev/null | grep -Fxq "$apk_name"; then
+            echo "v${version} 的 ${apk_name} 已发布，跳过重复构建。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up JDK 21
+        if: steps.check.outputs.skip != 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -39,6 +58,7 @@ jobs:
             android/gradle/wrapper/gradle-wrapper.properties
 
       - name: Install Android 36 SDK
+        if: steps.check.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -51,6 +71,7 @@ jobs:
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Build signed Release or Debug fallback APK
+        if: steps.check.outputs.skip != 'true'
         id: build
         working-directory: android
         shell: bash
@@ -92,6 +113,7 @@ jobs:
           echo "variant=$variant" >> "$GITHUB_OUTPUT"
 
       - name: Generate Android checksum and update manifest
+        if: steps.check.outputs.skip != 'true'
         id: manifest
         shell: bash
         env:
@@ -105,12 +127,13 @@ jobs:
           import re
           from pathlib import Path
 
-          source = Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
-          version_name = re.search(r'\bversionName\s*=\s*"([0-9A-Za-z._+-]{1,64})"', source)
-          version_code = re.search(r'\bversionCode\s*=\s*([0-9]+)', source)
-          if not version_name or not version_code or int(version_code.group(1)) <= 0:
-              raise SystemExit("无法从 android/app/build.gradle.kts 解析合法版本")
-          print(version_name.group(1), version_code.group(1))
+          version_name = Path("VERSION").read_text(encoding="utf-8").strip()
+          match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version_name)
+          if not match:
+              raise SystemExit(f"根目录 VERSION 格式非法：{version_name}")
+          major, minor, patch = (int(match.group(i)) for i in (1, 2, 3))
+          version_code = major * 10000 + minor * 100 + patch
+          print(version_name, version_code)
           PY
           )
 
@@ -151,15 +174,16 @@ jobs:
                   rev_range = f"{prev_tag}..HEAD"
               except Exception:
                   rev_range = "-n 5"
-              cmd = ["git", "log"] + (rev_range.split() if rev_range.startswith("-") else [rev_range]) + [
-                  "--no-merges", "--pretty=format:- %s", "--", scope_path, "spec"
-              ]
-              try:
-                  lines = [l.strip() for l in subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).splitlines() if l.strip()]
-                  if lines:
-                      return "\n".join(lines[:10])
-              except Exception:
-                  pass
+              for paths in ([scope_path, "spec"], ["macos", "windows", "android", "spec"]):
+                  cmd = ["git", "log"] + (rev_range.split() if rev_range.startswith("-") else [rev_range]) + [
+                      "--no-merges", "--pretty=format:- %s", "--", *paths
+                  ]
+                  try:
+                      lines = [l.strip() for l in subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).splitlines() if l.strip()]
+                      if lines:
+                          return "\n".join(lines[:10])
+                  except Exception:
+                      pass
               return f"PurePaste {version} Android 更新"
 
           version_name = os.environ["PUREPASTE_VERSION_NAME"]
@@ -199,6 +223,7 @@ jobs:
           echo "apk_path=$apk_path" >> "$GITHUB_OUTPUT"
 
       - name: Upload Android release artifacts
+        if: steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: purepaste-android-${{ steps.manifest.outputs.version }}-arm64-v8a-${{ steps.build.outputs.variant }}
@@ -206,7 +231,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish signed Android GitHub Release and stable manifest
-        if: steps.build.outputs.variant == 'release' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch')
+        if: steps.check.outputs.skip != 'true' && steps.build.outputs.variant == 'release' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

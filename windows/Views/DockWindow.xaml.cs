@@ -601,9 +601,12 @@ public partial class DockWindow : Window
         CloudStatusIcon.Glyph = cloudConfigured ? "Cloud" : "CloudOff";
         CloudStatusIcon.IconBrush = !cloudConfigured
             ? null
-            : AppHost.IsHubConnected
-                ? CreateFrozenBrush(Color.FromRgb(0x22, 0xC5, 0x5E))
-                : CreateFrozenBrush(Color.FromRgb(0x16, 0x77, 0xFF));
+            : AppHost.HubConnectionState switch
+            {
+                PurePaste.Sync.HubConnectionState.Connected => CreateFrozenBrush(Color.FromRgb(0x22, 0xC5, 0x5E)),
+                PurePaste.Sync.HubConnectionState.Connecting => CreateFrozenBrush(Color.FromRgb(0x16, 0x77, 0xFF)),
+                _ => CreateFrozenBrush(Color.FromRgb(0xF5, 0x9E, 0x0B)),
+            };
     }
 
     private static Brush CreateFrozenBrush(Color color)

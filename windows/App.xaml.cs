@@ -55,6 +55,7 @@ public partial class App : Application
     public double? UpdateDownloadPercent { get; private set; }
     public string UpdateStatusMessage { get; private set; } = "尚未检查更新";
     public bool HubConfigured => _runtime?.HubConfigured == true;
+    public HubConnectionState HubConnectionState => _runtime?.HubConnectionState ?? HubConnectionState.Disconnected;
     public bool IsHubConnected => _runtime?.IsHubConnected == true;
     public string? HubServerVersion => _runtime?.HubServerVersion;
     public int LocalPort => _runtime?.LocalPort ?? 0;

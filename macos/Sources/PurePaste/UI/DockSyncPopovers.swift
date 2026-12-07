@@ -42,9 +42,14 @@ struct DesktopSyncToolbarCluster: View {
         }
 
         let cloudDisabled = !vm.settings.syncEnabled || !vm.settings.cloudEnabled || vm.settings.hubUrl.isEmpty
-        let cloudTint: Color = cloudDisabled
-            ? Color.primary.opacity(0.45)
-            : (sync.hubConnected ? Color(hex: colorScheme == .dark ? "#49AA19" : "#52C41A") : Color(hex: "#1677FF"))
+        let cloudTint: Color = {
+            if cloudDisabled { return Color.primary.opacity(0.45) }
+            switch sync.hubConnectionState {
+            case .connected: return Color(hex: colorScheme == .dark ? "#49AA19" : "#52C41A")
+            case .connecting: return Color(hex: "#1677FF")
+            case .disconnected: return Color(hex: "#F59E0B")
+            }
+        }()
         Button { ui.showCloudPopover.toggle() } label: {
             ZStack(alignment: .topTrailing) {
                 LucideIcon(cloudDisabled ? .cloudOff : .cloud, size: 16, strokeWidth: 2.0)
@@ -52,6 +57,12 @@ struct DesktopSyncToolbarCluster: View {
                     .frame(width: 28, height: 28)
                     .hoverHighlight(shape: Circle(), opacity: 0.06)
                     .contentShape(Circle())
+                if !cloudDisabled && sync.hubConnectionState == .disconnected {
+                    Circle()
+                        .fill(Color(hex: "#F59E0B"))
+                        .frame(width: 5, height: 5)
+                        .offset(x: -4, y: 4)
+                }
             }
         }
         .buttonStyle(.plain)
@@ -424,12 +435,33 @@ struct DockCloudPopoverView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Text("云端同步").font(.system(size: 13.5, weight: .semibold))
-                Text(sync.hubConnected ? "已连接" : (cloudConfigured ? "重连中" : "未启用"))
+                let cloudBadgeText: String = !cloudConfigured ? "未启用" : {
+                    switch sync.hubConnectionState {
+                    case .connected: return "已连接"
+                    case .connecting: return "连接中"
+                    case .disconnected: return "重连中"
+                    }
+                }()
+                let cloudBadgeBg: Color = !cloudConfigured ? Color.secondary : {
+                    switch sync.hubConnectionState {
+                    case .connected: return Color(hex: "#22C55E")
+                    case .connecting: return Color(hex: "#007AFF")
+                    case .disconnected: return Color(hex: "#F59E0B")
+                    }
+                }()
+                let cloudBadgeFg: Color = !cloudConfigured ? .secondary : {
+                    switch sync.hubConnectionState {
+                    case .connected: return Color(hex: "#16A34A")
+                    case .connecting: return Color(hex: "#007AFF")
+                    case .disconnected: return Color(hex: "#D97706")
+                    }
+                }()
+                Text(cloudBadgeText)
                     .font(.system(size: 10.5, weight: .medium))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background((sync.hubConnected ? Color(hex: "#22C55E") : (cloudConfigured ? Color(hex: "#007AFF") : Color.secondary)).opacity(0.14), in: Capsule())
-                    .foregroundStyle(sync.hubConnected ? Color(hex: "#16A34A") : (cloudConfigured ? Color(hex: "#007AFF") : .secondary))
+                    .background(cloudBadgeBg.opacity(0.14), in: Capsule())
+                    .foregroundStyle(cloudBadgeFg)
 
                 Spacer()
 

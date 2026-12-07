@@ -48,6 +48,7 @@ import com.purepaste.app.storage.ClipboardListItem
 import com.purepaste.app.storage.ClipboardQuery
 import com.purepaste.app.storage.DeletePolicy
 import com.purepaste.app.sync.ClipboardPasteMode
+import com.purepaste.app.sync.HubConnectionState
 import com.purepaste.app.sync.PurePasteRuntime
 import kotlinx.coroutines.launch
 import java.io.File
@@ -90,7 +91,8 @@ fun OverlayClipboardPanel(
     val discoveredPeers by runtime.discoveredPeers.collectAsState()
     val groups by runtime.groups.collectAsState(initial = emptyList())
     val syncState by runtime.syncState.collectAsState(initial = null)
-    val hubConnected by runtime.hubConnected.collectAsState()
+    val hubConnectionState by runtime.hubConnectionState.collectAsState()
+    val hubConnected = hubConnectionState == HubConnectionState.CONNECTED
     val hubServerVersion by runtime.hubServerVersion.collectAsState()
     val syncOn = remember(prefGen) { preferences.boolean("sync_enabled", true) }
     val hubConfigured = remember(prefGen) { syncOn && runtime.configuredHubUrl().isNotBlank() }
@@ -453,7 +455,7 @@ fun OverlayClipboardPanel(
                         }
                     }
                 }
-                // Cloud 按钮（已配置在线显绿，离线/异常显橙色与提示点）
+                // Cloud 按钮（已配置：连接中显蓝，在线显绿，断连失败显橙色与提示点）
                 IconButton(onClick = { syncSheetTab = "hub" }, modifier = Modifier.size(36.dp)) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -461,12 +463,13 @@ fun OverlayClipboardPanel(
                             contentDescription = "云端同步状态",
                             tint = when {
                                 !hubConfigured -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
-                                hubConnected -> colors.success
+                                hubConnectionState == HubConnectionState.CONNECTED -> colors.success
+                                hubConnectionState == HubConnectionState.CONNECTING -> colors.primary
                                 else -> colors.warning
                             },
                             modifier = Modifier.size(16.dp),
                         )
-                        if (hubConfigured && !hubConnected) {
+                        if (hubConfigured && hubConnectionState == HubConnectionState.DISCONNECTED) {
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
