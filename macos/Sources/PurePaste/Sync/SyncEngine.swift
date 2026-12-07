@@ -89,6 +89,7 @@ public final class SyncEngine: ObservableObject {
     @Published public var activeTransfers: [ActiveTransferSnapshot] = []
     @Published public var hubConnected = false
     @Published public var hubLatestSeq: Int64 = 0
+    @Published public var hubServerVersion: String? = nil
     @Published public var localLanPort: UInt16 = 0
     @Published public var lanNetworkDetails = "正在读取网络接口…"
     @Published public internal(set) var activeSpaceId: String

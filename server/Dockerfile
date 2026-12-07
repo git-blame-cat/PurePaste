@@ -2,12 +2,16 @@
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 ARG TARGETOS
 ARG TARGETARCH
+ARG BUILD_COMMIT=""
+ARG BUILD_TIME=""
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
-    go build -trimpath -ldflags="-s -w" -o /out/purepaste-hub ./cmd/hub \
+    go build -trimpath \
+      -ldflags="-s -w -X purepaste.local/server/internal/hub.BuildCommit=${BUILD_COMMIT} -X purepaste.local/server/internal/hub.BuildTime=${BUILD_TIME}" \
+      -o /out/purepaste-hub ./cmd/hub \
     && mkdir -p /out/data
 
 FROM alpine:3.21

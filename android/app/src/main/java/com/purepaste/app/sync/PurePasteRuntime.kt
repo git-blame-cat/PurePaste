@@ -522,14 +522,15 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             val cleanPin = spkiPin.trim().takeIf(String::isNotEmpty)
             val health = hub.health(normalized, cleanPin)
             require(health.protocolVersion == 3) { "Hub 协议版本不兼容 (v${health.protocolVersion})" }
+            val verLabel = health.serverVersion.trim().takeIf(String::isNotEmpty)?.let { "服务端 v$it" } ?: "协议 v${health.protocolVersion}"
             val cleanToken = token.trim()
             val state = syncRepository.activeState()
             if (cleanToken.isNotBlank() && state.spaceId.isNotBlank() && state.keyEpoch >= 1L) {
                 val probeCfg = HubConfig(normalized, cleanToken, deviceId, state.spaceId, state.keyEpoch, cleanPin)
                 hubManagement.devices(overrideConfig = probeCfg)
-                "连接成功（协议 v3，令牌鉴权通过）"
+                "连接成功（$verLabel，凭证鉴权通过）"
             } else {
-                "连接成功（服务可达，协议 v3）"
+                "连接成功（$verLabel，服务可达）"
             }
         }
     }

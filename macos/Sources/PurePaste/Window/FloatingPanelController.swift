@@ -43,7 +43,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var resizeStartHeight: CGFloat?
 
     public var isPinned: Bool = false
-    public var hasActiveModalOrPopover: Bool = false
+    public var hasActiveModal: Bool = false
+    public var onDismissPopovers: (() -> Void)?
     public var isClipboardPaused: Bool = false
     public var onTogglePanel: (() -> Void)?
     public var onPanelOpening: (() -> Void)?
@@ -121,47 +122,35 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.pasteTargetPID = pid
-                    if self.autoHideSuspendCount == 0 && !self.hasActiveModalOrPopover {
+                    if self.autoHideSuspendCount == 0 && !self.hasActiveModal {
+                        self.onDismissPopovers?()
                         self.hidePanelIfUnpinned()
                     }
                 }
             }
         }
 
-        // 全局外部点击 0ms 立即收起：addGlobalMonitorForEvents 已在主线程投递，严禁再套 Task 异步跳帧。
+        // 全局外部点击 0ms 立即收起：点击落在主面板、预览浮窗与所有子悬浮框之外时，一次性关闭悬浮框并缩回主面板。
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let panel = self.panel, panel.isVisible,
-                      !self.isPinned, self.autoHideSuspendCount == 0, !self.hasActiveModalOrPopover else { return }
+                      !self.isPinned, self.autoHideSuspendCount == 0, !self.hasActiveModal else { return }
                 let loc = NSEvent.mouseLocation
-                let insideMain = panel.frame.contains(loc)
-                let insidePreview: Bool = {
-                    guard let pf = self.previewPanel, pf.isVisible else { return false }
-                    let visibleCard = NSRect(
-                        x: pf.frame.minX + Self.previewShadowInsetX,
-                        y: pf.frame.minY + Self.previewShadowInsetBottom,
-                        width: max(0, pf.frame.width - Self.previewShadowInsetX * 2),
-                        height: max(0, pf.frame.height - Self.previewShadowInsetTop - Self.previewShadowInsetBottom)
-                    )
-                    return visibleCard.contains(loc)
-                }()
-                if !insideMain && !insidePreview {
+                if !self.isPointInsidePanelOrPopovers(loc, panel: panel) {
+                    self.onDismissPopovers?()
                     self.hidePanelIfUnpinned()
                 }
             }
         }
 
-        // 应用内其他窗口（如「PurePaste 设置」）点击时同样 0ms 同步收起未固定浮窗，且不拦截原点击事件。
+        // 应用内其他窗口（如「PurePaste 设置」）点击时同样 0ms 同步关闭悬浮框并收起未固定浮窗，且不拦截原点击事件。
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
             guard let self, let panel = self.panel, panel.isVisible,
-                  !self.isPinned, self.autoHideSuspendCount == 0, !self.hasActiveModalOrPopover else {
+                  !self.isPinned, self.autoHideSuspendCount == 0, !self.hasActiveModal else {
                 return event
             }
-            if let win = event.window,
-               win !== panel,
-               win !== self.previewPanel,
-               win.parent !== panel,
-               win.sheetParent !== panel {
+            if let win = event.window, !self.isWindowPanelOrChildPopover(win, panel: panel) {
+                self.onDismissPopovers?()
                 self.hidePanelIfUnpinned()
             }
             return event
@@ -226,12 +215,42 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
     }
 
+    private func isPointInsidePanelOrPopovers(_ loc: NSPoint, panel: NSPanel) -> Bool {
+        if panel.frame.contains(loc) { return true }
+        if let pf = previewPanel, pf.isVisible {
+            let visibleCard = NSRect(
+                x: pf.frame.minX + Self.previewShadowInsetX,
+                y: pf.frame.minY + Self.previewShadowInsetBottom,
+                width: max(0, pf.frame.width - Self.previewShadowInsetX * 2),
+                height: max(0, pf.frame.height - Self.previewShadowInsetTop - Self.previewShadowInsetBottom)
+            )
+            if visibleCard.contains(loc) { return true }
+        }
+        for child in panel.childWindows ?? [] where child.isVisible {
+            if child.frame.contains(loc) { return true }
+        }
+        return false
+    }
+
+    private func isWindowPanelOrChildPopover(_ win: NSWindow, panel: NSPanel) -> Bool {
+        if win === panel || win === previewPanel || win.parent === panel || win.sheetParent === panel {
+            return true
+        }
+        if panel.childWindows?.contains(where: { $0 === win }) == true {
+            return true
+        }
+        return false
+    }
+
     public func windowDidResignKey(_ notification: Notification) {
-        guard autoHideSuspendCount == 0, !hasActiveModalOrPopover else { return }
-        if NSApp.keyWindow === previewPanel { return }
+        guard autoHideSuspendCount == 0, !hasActiveModal else { return }
+        if let keyWin = NSApp.keyWindow, let panel, isWindowPanelOrChildPopover(keyWin, panel: panel) {
+            return
+        }
         if let panel, !panel.sheets.isEmpty {
             return
         }
+        onDismissPopovers?()
         hidePanelIfUnpinned()
     }
 
@@ -305,11 +324,19 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
     @objc private func handleQuit() { onQuit?() }
 
+    private func dismissPopoversAndOrderOut(_ panel: NSPanel) {
+        onDismissPopovers?()
+        for child in panel.childWindows ?? [] where child.isVisible {
+            child.orderOut(nil)
+        }
+        panel.orderOut(nil)
+    }
+
     public func togglePanel(positionMode: WindowPositionMode) {
         guard let panel else { return }
         if panel.isVisible {
             hidePreview()
-            panel.orderOut(nil)
+            dismissPopoversAndOrderOut(panel)
             DispatchQueue.main.async { [weak self] in self?.onPanelHidden?() }
             return
         }
@@ -328,16 +355,16 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public func hidePanelIfUnpinned() {
         guard !isPinned else { return }
         hidePreview()
-        if panel?.isVisible == true {
-            panel?.orderOut(nil)
+        if let panel, panel.isVisible {
+            dismissPopoversAndOrderOut(panel)
             DispatchQueue.main.async { [weak self] in self?.onPanelHidden?() }
         }
     }
 
     public func forceHidePanel() {
         hidePreview()
-        if panel?.isVisible == true {
-            panel?.orderOut(nil)
+        if let panel, panel.isVisible {
+            dismissPopoversAndOrderOut(panel)
             DispatchQueue.main.async { [weak self] in self?.onPanelHidden?() }
         }
     }

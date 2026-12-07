@@ -152,11 +152,13 @@ public struct HubHealth: Codable, Sendable {
     public let supportedProtocolVersions: [Int]
     public let cryptoProfile: Int
     public let envelopeVersion: Int
+    public let serverVersion: String?
     public let quota: Quota
     public let serverTime: String
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"; case supportedProtocolVersions = "supported_protocol_versions"
         case cryptoProfile = "crypto_profile"; case envelopeVersion = "envelope_version"
+        case serverVersion = "server_version"
         case quota; case serverTime = "server_time"
     }
 

@@ -156,11 +156,12 @@ func (s *Server) withAuth(allowEpochTransition bool, next func(http.ResponseWrit
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"protocol_version":            ProtocolVersion,
 		"supported_protocol_versions": []int{ProtocolVersion},
 		"crypto_profile":              CryptoProfile,
 		"envelope_version":            EnvelopeVersion,
+		"server_version":              ServerVersion,
 		"tls_min":                     "1.2",
 		"transports":                  []string{"https", "wss"},
 		"limits": map[string]int{
@@ -179,6 +180,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 			"space_reset":           true,
 			"epoch_cutover":         true,
 			"pairing_commit_reveal": true,
+			"space_entity":          true,
 		},
 		"quota": map[string]any{
 			"max_bytes":      s.cfg.MaxBlobStorageBytes(),
@@ -187,7 +189,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 			"blob_ttl_days":  s.cfg.BlobTTLDays,
 		},
 		"server_time": store.NowText(),
-	})
+	}
+	if BuildCommit != "" {
+		payload["build_commit"] = BuildCommit
+	}
+	if BuildTime != "" {
+		payload["build_time"] = BuildTime
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 type syncRequest struct {

@@ -31,6 +31,13 @@ const (
 	wsInlineMaxBytes       = 128 * 1024
 )
 
+// ServerVersion 由版本迭代维护；BuildCommit / BuildTime 可在 Docker/CI 构建时通过 -ldflags 注入。
+var (
+	ServerVersion = "3.0.4"
+	BuildCommit   = ""
+	BuildTime     = ""
+)
+
 type apiError struct {
 	Status  int
 	Code    string

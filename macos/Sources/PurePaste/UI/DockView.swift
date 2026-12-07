@@ -11,7 +11,8 @@ final class DockUIState: ObservableObject {
     @Published var newGroupColor = "#007AFF"
     @Published var cloudTab = 0
     @Published var cloudRefreshing = false
-    @Published var cloudSnapshot = "点击刷新读取 Hub 快照"
+    @Published var cloudErrorMessage: String? = nil
+    @Published var hubRecordsTotal: Int64 = 0
     @Published var hubDevices: [HubDeviceSnapshot] = []
     @Published var hubRecords: [DecryptedCloudRecord] = []
     @Published var hubStatus: HubStatusSnapshot?
@@ -151,15 +152,25 @@ public struct DockView: View {
         .onChange(of: vm.groupCreationRequested) { _, _ in
             ui.showCreateGroupPopover = true
         }
-        .onChange(of: anyPopoverOrModalOpen) { _, open in
-            vm.panelController.hasActiveModalOrPopover = open
+        .onChange(of: anyModalOpen) { _, open in
+            vm.panelController.hasActiveModal = open
+        }
+        .onAppear {
+            vm.panelController.hasActiveModal = anyModalOpen
+            vm.panelController.onDismissPopovers = { [weak ui, weak vm] in
+                ui?.showLanPopover = false
+                ui?.showCloudPopover = false
+                ui?.showTransferPopover = false
+                ui?.showCreateGroupPopover = false
+                vm?.shortcutGuidePresented = false
+            }
         }
     }
 
-    private var anyPopoverOrModalOpen: Bool {
-        ui.showLanPopover || ui.showCloudPopover || ui.showTransferPopover
-            || ui.showCreateGroupPopover || ui.showGroupManager
-            || vm.shortcutGuidePresented || vm.editingNoteItem != nil || vm.deleteGroupCandidate != nil
+    /// 仅真正的模态弹窗（画板管理、备注编辑、删除确认）阻止外部点击自动收起主面板；
+    /// 轻悬浮框（局域网/云端/传输/新建画板/快捷键）在点击主面板与悬浮框外部时随主面板一并收起。
+    private var anyModalOpen: Bool {
+        ui.showGroupManager || vm.editingNoteItem != nil || vm.deleteGroupCandidate != nil
     }
 
     private var activeFilterBadge: String? {
@@ -246,6 +257,7 @@ public struct DockView: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.trailing, 4)
+                    .hoverTooltip("搜索 (⌘F 或直接输入文字)", alignment: .bottom)
                     .help("搜索 (⌘F 或直接输入文字)")
 
                     let isAllActive = vm.selectedTab != .favorite && vm.selectedGroupId == nil
@@ -361,6 +373,7 @@ public struct DockView: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.leading, 4)
+                    .hoverTooltip("新建画板 (⌘N)", alignment: .bottom)
                     .help("新建画板 (⌘N)")
                     .popover(isPresented: $ui.showCreateGroupPopover) {
                         let palette = ["#007AFF", "#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#0D9488"]
@@ -429,6 +442,7 @@ public struct DockView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .hoverTooltip(vm.isPinned ? "取消固定窗口 (⌘P)" : "固定窗口 (⌘P)", alignment: .bottomTrailing)
                 .help(vm.isPinned ? "取消固定窗口 (⌘P)" : "固定窗口 (⌘P)")
 
                 Menu {
@@ -583,11 +597,12 @@ public struct DockView: View {
 
     private func refreshHubSnapshot(resetRecords: Bool) async {
         guard vm.settings.syncEnabled, vm.settings.cloudEnabled, !vm.settings.hubUrl.isEmpty else {
-            ui.cloudSnapshot = "尚未开启或配置自建 Go Hub（纯局域网模式下无需配置）"
+            ui.cloudErrorMessage = nil
             return
         }
         guard !ui.cloudRefreshing else { return }
         ui.cloudRefreshing = true
+        ui.cloudErrorMessage = nil
         defer { ui.cloudRefreshing = false }
         do {
             let before = resetRecords ? nil : ui.hubRecordsNextBefore
@@ -596,12 +611,12 @@ public struct DockView: View {
             let (deviceValue, recordValue) = try await (devices, records)
             ui.hubDevices = deviceValue.devices
             ui.hubStatus = deviceValue.hubStatus
+            ui.hubRecordsTotal = recordValue.total
             ui.hubRecords = resetRecords ? recordValue.records : ui.hubRecords + recordValue.records
             ui.hubRecordsNextBefore = recordValue.nextBeforeSequence
             ui.hubRecordsHasMore = recordValue.hasMore
-            ui.cloudSnapshot = "只读端到端解密视图 · 共 \(recordValue.total) 条云端记录（删除本地记录自动同步隐藏）"
         } catch {
-            ui.cloudSnapshot = "读取快照失败：\(error.localizedDescription)"
+            ui.cloudErrorMessage = "刷新云端状态失败：\(error.localizedDescription)"
         }
     }
 
@@ -677,32 +692,55 @@ public struct DockView: View {
                 }
                 Spacer()
                 Button { vm.sync.reconnectAllLANPeers() } label: {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 12))
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12))
+                        .frame(width: 24, height: 24)
+                        .hoverHighlight(enabled: lanEnabled && !sortedPeers.isEmpty, shape: Circle(), opacity: 0.08)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .disabled(!lanEnabled || sortedPeers.isEmpty)
-                .help("全部重连")
+                .hoverTooltip("重连全部局域网设备", alignment: .bottomTrailing)
+                .help("重连全部局域网设备")
 
                 Button { vm.sync.refreshNearbyDevices() } label: {
-                    Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 12))
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 12))
+                        .frame(width: 24, height: 24)
+                        .hoverHighlight(enabled: lanEnabled, shape: Circle(), opacity: 0.08)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .disabled(!lanEnabled)
-                .help("重新扫描局域网设备")
+                .hoverTooltip("重新扫描附近设备", alignment: .bottomTrailing)
+                .help("重新扫描附近设备")
 
                 Button {
                     ui.showLanPopover = false
                     vm.panelController.openSettingsWindow(vm: vm, initialSection: .sync)
                 } label: {
-                    Image(systemName: "gearshape").font(.system(size: 12))
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12))
+                        .frame(width: 24, height: 24)
+                        .hoverHighlight(shape: Circle(), opacity: 0.08)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.borderless)
-                .help("打开同步与配对设置")
+                .buttonStyle(.plain)
+                .hoverTooltip("打开同步设置", alignment: .bottomTrailing)
+                .help("打开同步设置")
             }
+            .zIndex(50)
 
             // 通道概览卡片
             HStack(alignment: .top, spacing: 10) {
                 let stateColor: Color = !lanEnabled ? .secondary : (onlineCount > 0 ? Color(hex: "#22C55E") : Color(hex: "#007AFF"))
+                let lanHeadline: String = {
+                    if !lanEnabled { return "局域网同步已关闭" }
+                    if vm.sync.lanStatusText.contains("失败") || vm.sync.lanStatusText.contains("异常") {
+                        return vm.sync.lanStatusText
+                    }
+                    return onlineCount > 0 ? "局域网就绪 · 已连接 \(onlineCount) 台设备" : "局域网就绪 · 等待发现同空间设备"
+                }()
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(stateColor.opacity(0.14))
@@ -712,7 +750,7 @@ public struct DockView: View {
                 .frame(width: 30, height: 30)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(vm.sync.lanStatusText)
+                    Text(lanHeadline)
                         .font(.system(size: 12.5, weight: .medium))
                     Text("本机：\(vm.clipboard.deviceName) · 端口 \(String(vm.sync.localLanPort))")
                         .font(.system(size: 11))
@@ -779,10 +817,15 @@ public struct DockView: View {
                                     Button {
                                         vm.sync.reconnectPeer(peer.deviceId)
                                     } label: {
-                                        Image(systemName: "arrow.clockwise").font(.system(size: 11))
+                                        Image(systemName: "arrow.clockwise")
+                                            .font(.system(size: 11))
+                                            .frame(width: 22, height: 22)
+                                            .hoverHighlight(enabled: lanEnabled, shape: Circle(), opacity: 0.08)
+                                            .contentShape(Circle())
                                     }
-                                    .buttonStyle(.borderless)
+                                    .buttonStyle(.plain)
                                     .disabled(!lanEnabled)
+                                    .hoverTooltip("重连 \(peer.deviceName)", alignment: .bottomTrailing)
                                     .help("重连 \(peer.deviceName)")
                                 }
 
@@ -848,37 +891,57 @@ public struct DockView: View {
     @ViewBuilder
     private var cloudPopoverContent: some View {
         let cloudConfigured = vm.settings.syncEnabled && vm.settings.cloudEnabled && !vm.settings.hubUrl.isEmpty
+        let cursor = vm.db.hubCursor()
+        let isCatchingUp = cloudConfigured && vm.sync.hubConnected && vm.sync.hubLatestSeq > cursor.applied
+        let spaceTitle = vm.sync.activeSpaceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "我的同步空间" : vm.sync.activeSpaceName
+        let serverVersionLabel: String = {
+            if let v = vm.sync.hubServerVersion, !v.isEmpty {
+                return v.hasPrefix("v") ? "服务端 \(v)" : "服务端 v\(v)"
+            }
+            return vm.sync.hubConnected ? "服务端版本未知 · 建议更新镜像" : "连接后读取服务端版本"
+        }()
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                Text("云端 Go Hub").font(.system(size: 13.5, weight: .semibold))
-                Text(vm.sync.hubConnected ? "Protocol v3" : (cloudConfigured ? "重连中" : "未启用"))
+                Text("云端同步").font(.system(size: 13.5, weight: .semibold))
+                Text(vm.sync.hubConnected ? "已连接" : (cloudConfigured ? "重连中" : "未启用"))
                     .font(.system(size: 10.5, weight: .medium))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background((vm.sync.hubConnected ? Color(hex: "#22C55E") : Color.secondary).opacity(0.14), in: Capsule())
-                    .foregroundStyle(vm.sync.hubConnected ? Color(hex: "#16A34A") : .secondary)
+                    .background((vm.sync.hubConnected ? Color(hex: "#22C55E") : (cloudConfigured ? Color(hex: "#007AFF") : Color.secondary)).opacity(0.14), in: Capsule())
+                    .foregroundStyle(vm.sync.hubConnected ? Color(hex: "#16A34A") : (cloudConfigured ? Color(hex: "#007AFF") : .secondary))
 
                 Spacer()
 
                 if cloudConfigured {
                     Button { vm.sync.reconnectHubOnly() } label: {
-                        Image(systemName: "bolt.horizontal").font(.system(size: 12))
+                        Image(systemName: "bolt.horizontal")
+                            .font(.system(size: 12))
+                            .frame(width: 24, height: 24)
+                            .hoverHighlight(shape: Circle(), opacity: 0.08)
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.borderless)
-                    .help("立即重连 Hub")
+                    .buttonStyle(.plain)
+                    .hoverTooltip("重新连接云端", alignment: .bottomTrailing)
+                    .help("重新连接云端")
 
                     if ui.cloudRefreshing {
                         ProgressView()
                             .controlSize(.small)
                             .scaleEffect(0.75)
-                            .frame(width: 16, height: 16)
+                            .frame(width: 24, height: 24)
                     } else {
                         Button { Task { await refreshHubSnapshot(resetRecords: true) } } label: {
-                            Image(systemName: "arrow.clockwise").font(.system(size: 12))
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 12))
+                                .frame(width: 24, height: 24)
+                                .hoverHighlight(shape: Circle(), opacity: 0.08)
+                                .contentShape(Circle())
                         }
-                        .buttonStyle(.borderless)
-                        .help("刷新快照")
+                        .buttonStyle(.plain)
+                        .hoverTooltip("刷新云端状态与记录", alignment: .bottomTrailing)
+                        .help("刷新云端状态与记录")
                     }
                 }
 
@@ -886,46 +949,73 @@ public struct DockView: View {
                     ui.showCloudPopover = false
                     vm.panelController.openSettingsWindow(vm: vm, initialSection: .sync)
                 } label: {
-                    Image(systemName: "gearshape").font(.system(size: 12))
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12))
+                        .frame(width: 24, height: 24)
+                        .hoverHighlight(shape: Circle(), opacity: 0.08)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
+                .hoverTooltip("打开同步设置", alignment: .bottomTrailing)
                 .help("打开同步设置")
             }
+            .zIndex(50)
 
             if cloudConfigured {
                 Picker("视图", selection: $ui.cloudTab) {
                     Text("概览").tag(0)
                     Text("设备 (\(ui.hubDevices.count))").tag(1)
-                    Text("记录 (\(ui.hubRecords.count))").tag(2)
+                    Text("记录 (\(ui.hubRecordsTotal > 0 ? Int(ui.hubRecordsTotal) : ui.hubRecords.count))").tag(2)
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
             }
 
             if !cloudConfigured || ui.cloudTab == 0 {
                 HStack(alignment: .top, spacing: 10) {
-                    let badgeColor: Color = !cloudConfigured ? .secondary : (vm.sync.hubConnected ? Color(hex: "#22C55E") : Color(hex: "#007AFF"))
+                    let badgeColor: Color = !cloudConfigured ? .secondary : (vm.sync.hubConnected ? (isCatchingUp ? Color(hex: "#007AFF") : Color(hex: "#22C55E")) : Color(hex: "#007AFF"))
                     ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
                             .fill(badgeColor.opacity(0.14))
                         LucideIcon(cloudConfigured ? .cloud : .cloudOff, size: 15, strokeWidth: 2.0)
                             .foregroundStyle(badgeColor)
                     }
-                    .frame(width: 30, height: 30)
+                    .frame(width: 32, height: 32)
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(
-                            !cloudConfigured
-                                ? "未配置云端 Go Hub"
-                                : (vm.sync.hubConnected ? "已连接 · 最新序号 #\(vm.sync.hubLatestSeq)" : "未连接（正在等待重连）")
-                        )
-                        .font(.system(size: 12.5, weight: .medium))
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text(
+                                !cloudConfigured
+                                    ? "未启用云端同步"
+                                    : (!vm.sync.hubConnected
+                                        ? "正在等待重连…"
+                                        : (isCatchingUp ? "正在同步云端变更…" : "云端已同步"))
+                            )
+                            .font(.system(size: 12.5, weight: .semibold))
+
+                            if cloudConfigured {
+                                Spacer(minLength: 4)
+                                Text(spaceTitle)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
 
                         if cloudConfigured {
+                            Text(serverVersionLabel)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+
                             Button { copyChip(vm.settings.hubUrl) } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: ui.copiedChipValue == vm.settings.hubUrl ? "checkmark" : "link")
                                         .font(.system(size: 9.5))
-                                    Text(ui.copiedChipValue == vm.settings.hubUrl ? "已复制 Hub 地址" : vm.settings.hubUrl)
+                                        .foregroundStyle(ui.copiedChipValue == vm.settings.hubUrl ? Color(hex: "#16A34A") : .secondary)
+                                    Text(ui.copiedChipValue == vm.settings.hubUrl ? "已复制云端地址" : vm.settings.hubUrl)
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .lineLimit(1)
                                 }
@@ -935,8 +1025,10 @@ public struct DockView: View {
                                 .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .hoverTooltip("点击复制云端地址", alignment: .bottomLeading)
+                            .help("点击复制云端地址")
                         } else {
-                            Text("纯局域网模式下无需配置；启用后可获得跨公网离线中转。")
+                            Text("纯局域网模式下无需配置；开启后支持跨公网加密同步与离线中转。")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                             Button("前往同步设置") {
@@ -956,33 +1048,41 @@ public struct DockView: View {
                 if let status = ui.hubStatus {
                     let formatter = ByteCountFormatter()
                     let ratio = status.maxBytes > 0 ? min(1.0, Double(status.usedBytes) / Double(status.maxBytes)) : 0
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("云端空间配额").font(.system(size: 12, weight: .medium))
+                    let percent = Int((ratio * 100).rounded())
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("云端存储").font(.system(size: 12, weight: .medium))
                             Spacer()
-                            Text("\(Int((ratio * 100).rounded()))%")
+                            Text("\(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · \(percent)%")
                                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
                         ProgressView(value: ratio)
-                        Text("已用 \(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · 记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · 保留 \(status.retentionDays) 天")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            cloudStatPill(
+                                title: "剪贴板记录",
+                                value: status.maxItems > 0 ? "\(status.itemCount) / \(status.maxItems)" : "\(status.itemCount) 条"
+                            )
+                            cloudStatPill(title: "云端附件", value: "\(status.blobCount) 个")
+                            cloudStatPill(title: "自动保留", value: "\(status.retentionDays) 天")
+                        }
                     }
                     .padding(10)
                     .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 } else if cloudConfigured && ui.cloudRefreshing {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("正在读取云端空间配额与快照…")
+                        Text("正在读取云端空间配额…")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                     .padding(10)
                 }
 
-                if cloudConfigured {
-                    Text(ui.cloudSnapshot).font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                if let err = ui.cloudErrorMessage {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
                 }
             } else if ui.cloudTab == 1 {
                 if ui.cloudRefreshing && ui.hubDevices.isEmpty {
@@ -992,7 +1092,7 @@ public struct DockView: View {
                     }
                     .padding(.vertical, 12)
                 } else if ui.hubDevices.isEmpty {
-                    Text("Hub 暂未返回设备记录").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
+                    Text("云端暂未登记设备").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 6) {
@@ -1002,8 +1102,21 @@ public struct DockView: View {
                                         .font(.system(size: 13))
                                         .foregroundStyle(device.online ? Color(hex: "#16A34A") : .secondary)
                                     VStack(alignment: .leading, spacing: 1) {
-                                        Text(device.deviceName).font(.system(size: 12, weight: .medium))
-                                        Text(platformTitle(device.platform)).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                        HStack(spacing: 5) {
+                                            Text(device.deviceName).font(.system(size: 12, weight: .medium))
+                                            if device.current {
+                                                Text("本机")
+                                                    .font(.system(size: 9.5, weight: .medium))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color(hex: "#007AFF").opacity(0.14), in: Capsule())
+                                                    .foregroundStyle(Color(hex: "#007AFF"))
+                                            }
+                                        }
+                                        let verText = device.appVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        Text(verText.isEmpty ? platformTitle(device.platform) : "\(platformTitle(device.platform)) · v\(verText)")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.secondary)
                                     }
                                     Spacer()
                                     Text(device.online ? "在线" : "离线")
@@ -1021,7 +1134,10 @@ public struct DockView: View {
                     .frame(maxHeight: 220)
                 }
             } else {
-                Text(ui.cloudSnapshot).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Text("共 \(ui.hubRecordsTotal) 条云端记录（端到端加密只读视图）")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 if ui.cloudRefreshing && ui.hubRecords.isEmpty {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -1051,8 +1167,23 @@ public struct DockView: View {
             }
         }
         .padding(12)
-        .frame(width: 390)
+        .frame(width: 396)
         .onAppear { Task { await refreshHubSnapshot(resetRecords: true) } }
+    }
+
+    private func cloudStatPill(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 
     @ViewBuilder
@@ -1510,6 +1641,7 @@ private struct DesktopSyncToolbarCluster<LanPopover: View, CloudPopover: View, T
             }
         }
         .buttonStyle(.plain)
+        .hoverTooltip("局域网同步状态", alignment: .bottom)
         .help("局域网同步状态")
         .popover(isPresented: $ui.showLanPopover) {
             lanPopover()
@@ -1529,7 +1661,8 @@ private struct DesktopSyncToolbarCluster<LanPopover: View, CloudPopover: View, T
             }
         }
         .buttonStyle(.plain)
-        .help("云端 Go Hub 同步状态")
+        .hoverTooltip("云端同步状态", alignment: .bottom)
+        .help("云端同步状态")
         .popover(isPresented: $ui.showCloudPopover) {
             cloudPopover()
         }
@@ -1556,6 +1689,7 @@ private struct DesktopSyncToolbarCluster<LanPopover: View, CloudPopover: View, T
             }
         }
         .buttonStyle(.plain)
+        .hoverTooltip("传输中心", alignment: .bottom)
         .help("传输中心")
         .popover(isPresented: $ui.showTransferPopover) {
             transferPopover()
@@ -1619,9 +1753,75 @@ private struct HoverHighlightModifier<S: Shape>: ViewModifier {
     }
 }
 
+@MainActor
+private final class HoverTooltipState: ObservableObject {
+    @Published var visible = false
+    var showTask: Task<Void, Never>?
+
+    func setHovering(_ hovering: Bool) {
+        showTask?.cancel()
+        showTask = nil
+        if hovering {
+            showTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(220))
+                guard !Task.isCancelled else { return }
+                self?.visible = true
+            }
+        } else {
+            visible = false
+        }
+    }
+
+    deinit {
+        showTask?.cancel()
+    }
+}
+
+/// 非激活 NSPanel / NSPopover 中稳定显示的轻量鼠标悬浮提示（绕开 macOS 在非活跃 App 下吞掉原生 .help() 的限制）。
+private struct HoverTooltipModifier: ViewModifier {
+    let text: String
+    let alignment: Alignment
+    @StateObject private var state = HoverTooltipState()
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let yOffset: CGFloat = (alignment == .top || alignment == .topLeading || alignment == .topTrailing) ? -28 : 28
+        content
+            .onHover { state.setHovering($0) }
+            .zIndex(state.visible ? 200 : 0)
+            .overlay(alignment: alignment) {
+                if state.visible && !text.isEmpty {
+                    Text(text)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(colorScheme == .dark ? Color.white : Color.primary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(colorScheme == .dark ? Color(hex: "#2B2D30") : Color(hex: "#FFFFFF"))
+                                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.16), radius: 6, y: 2)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.1), lineWidth: 0.5)
+                        )
+                        .fixedSize()
+                        .offset(y: yOffset)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.12), value: state.visible)
+    }
+}
+
 private extension View {
     func hoverHighlight<S: Shape>(enabled: Bool = true, shape: S, opacity: Double = 0.06) -> some View {
         modifier(HoverHighlightModifier(enabled: enabled, shape: shape, opacity: opacity))
+    }
+
+    func hoverTooltip(_ text: String, alignment: Alignment = .bottom) -> some View {
+        modifier(HoverTooltipModifier(text: text, alignment: alignment))
     }
 }
 

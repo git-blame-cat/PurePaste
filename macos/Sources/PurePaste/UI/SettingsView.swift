@@ -1576,7 +1576,8 @@ public struct SettingsView: View {
                                 let formatter = ByteCountFormatter()
                                 let used = formatter.string(fromByteCount: result.devices.hubStatus.usedBytes)
                                 let maxBytes = formatter.string(fromByteCount: max(health.quota.maxBytes, result.devices.hubStatus.maxBytes))
-                                ui.hubTestFeedback = "当前空间凭证连接成功：Protocol v\(health.protocolVersion) · 已登记设备 \(result.devices.devices.count) 台 · 已用 \(used) / \(maxBytes)"
+                                let verPart = health.serverVersion.flatMap { $0.isEmpty ? nil : "服务端 v\($0)" } ?? "协议 v\(health.protocolVersion)"
+                                ui.hubTestFeedback = "连接成功：\(verPart) · 已登记设备 \(result.devices.devices.count) 台 · 已用 \(used) / \(maxBytes)"
                             } catch {
                                 ui.hubTestFeedback = "连接失败：\(error.localizedDescription)"
                             }
@@ -2286,7 +2287,9 @@ private struct CloudInspectorSheetView: View {
                 Text("云端记录与设备")
                     .font(.headline)
                 StatusPill(
-                    text: sync.hubConnected ? "已连接 · Epoch #\(sync.activeKeyEpoch)" : "未连接",
+                    text: sync.hubConnected
+                        ? (sync.hubServerVersion.map { "已连接 · 服务端 v\($0)" } ?? "已连接")
+                        : "未连接",
                     color: sync.hubConnected ? .green : .orange
                 )
                 Spacer()
@@ -2310,15 +2313,15 @@ private struct CloudInspectorSheetView: View {
                 let ratio = status.maxBytes > 0 ? min(1.0, Double(status.usedBytes) / Double(status.maxBytes)) : 0
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("云端空间配额")
+                        Text("云端存储")
                             .font(.system(size: 12, weight: .semibold))
                         Spacer()
-                        Text("\(Int((ratio * 100).rounded()))%")
+                        Text("\(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · \(Int((ratio * 100).rounded()))%")
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
                     ProgressView(value: ratio)
-                    Text("已用 \(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · 记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · 保留 \(status.retentionDays) 天")
+                    Text("记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · 自动保留 \(status.retentionDays) 天")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

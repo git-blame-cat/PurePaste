@@ -574,7 +574,8 @@ public sealed record HubHealthResponse(
     [property: JsonPropertyName("crypto_profile")] int CryptoProfile,
     [property: JsonPropertyName("envelope_version")] int EnvelopeVersion,
     [property: JsonPropertyName("server_time")] string ServerTime,
-    [property: JsonPropertyName("quota")] HubHealthQuota? Quota);
+    [property: JsonPropertyName("quota")] HubHealthQuota? Quota,
+    [property: JsonPropertyName("server_version")] string? ServerVersion = null);
 
 public sealed record HubDeviceItem(
     [property: JsonPropertyName("device_id")] string DeviceId,

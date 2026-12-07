@@ -959,7 +959,8 @@ public partial class SettingsWindow : Window
             _settings = _app.CurrentSettings;
 
             var health = await _app.ValidateHubHealthAsync();
-            ShowInlineFeedback(HubFeedbackText, $"✓ 已保存并连接 Go Hub（协议 v{health.ProtocolVersion}，局域网直连未中断）。", isError: false);
+            var verText = string.IsNullOrWhiteSpace(health.ServerVersion) ? $"协议 v{health.ProtocolVersion}" : $"服务端 v{health.ServerVersion}";
+            ShowInlineFeedback(HubFeedbackText, $"✓ 已保存并连接云端同步（{verText}，局域网直连未中断）。", isError: false);
             await RefreshSyncOverviewAsync();
         }
         catch (Exception ex)
@@ -980,7 +981,8 @@ public partial class SettingsWindow : Window
             if (cleanToken.Length > 0 && Uri.TryCreate(HubUrl.Text.Trim(), UriKind.Absolute, out var uri))
                 await _app.ConfigureHubAsync(uri, cleanToken, EmptyToNull(HubTlsSpkiPin.Text));
             var health = await _app.ValidateHubHealthAsync();
-            ShowInlineFeedback(HubFeedbackText, $"✓ Hub 连接正常（协议 v{health.ProtocolVersion}）。", isError: false);
+            var verText = string.IsNullOrWhiteSpace(health.ServerVersion) ? $"协议 v{health.ProtocolVersion}" : $"服务端 v{health.ServerVersion}";
+            ShowInlineFeedback(HubFeedbackText, $"✓ 云端连接正常（{verText}）。", isError: false);
             await RefreshSyncOverviewAsync();
         }
         catch (Exception ex)

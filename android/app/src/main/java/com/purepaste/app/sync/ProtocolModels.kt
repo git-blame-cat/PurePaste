@@ -648,6 +648,7 @@ data class HubHealthResponse(
     @SerialName("protocol_version") val protocolVersion: Int = 3,
     @SerialName("crypto_profile") val cryptoProfile: Int = 1,
     @SerialName("envelope_version") val envelopeVersion: Int = 1,
+    @SerialName("server_version") val serverVersion: String = "",
     @SerialName("server_time") val serverTime: String = "",
     val quota: HubHealthQuota = HubHealthQuota(),
 )

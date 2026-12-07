@@ -42,7 +42,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ../artifacts/server
-          go build -trimpath -ldflags="-s -w" -o ../artifacts/server/purepaste-hub-linux-amd64 ./cmd/hub
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          go build -trimpath \
+            -ldflags="-s -w -X purepaste.local/server/internal/hub.BuildCommit=${SHORT_SHA} -X purepaste.local/server/internal/hub.BuildTime=${BUILD_TIME}" \
+            -o ../artifacts/server/purepaste-hub-linux-amd64 ./cmd/hub
           sha256sum ../artifacts/server/purepaste-hub-linux-amd64 > ../artifacts/server/purepaste-hub-linux-amd64.sha256
 
       - name: Upload Hub binary
@@ -90,5 +94,7 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
+          build-args: |
+            BUILD_COMMIT=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -332,7 +332,7 @@ bootstrap_aad   = UTF8("pair:3:" + request_id + ":" + transcript_hash_hex + ":bo
 
 | 端点 | 方法 | 契约说明 |
 | --- | --- | --- |
-| `/v3/health` | GET | 返回 `protocol_version:3`、`crypto_profile:1`、`envelope_version:1`、限额与能力 |
+| `/v3/health` | GET | 返回 `protocol_version:3`、`crypto_profile:1`、`envelope_version:1`、`server_version`、限额与能力（含 `space_entity:true`） |
 | `/v3/sync` | POST | 双向 CAS 推送 + 三元滑动窗口倒序拉取（上限截断于 `pre_write_latest_seq`）+ `removed_devices` 合并 + `space_reset_generation` 校验 |
 | `/v3/ws` | GET (WS) | 首帧 `hello(latest_seq, pruned_through_seq, space_reset_generation, latest_removed_at_ms)`；推送 `hub_changed(cursor_from_seq, latest_seq, pruned_through_seq, items[])` / `space_reset` / `epoch_cutover`；30s Ping / 10s Pong 保活 |
 | `/v3/records` | GET | `?before=<seq>&limit=30`，仅查 `entity_kind='item' AND deleted=0 ORDER BY seq DESC`，客户端只读端到端解密渲染 |
