@@ -81,7 +81,7 @@ extension View {
         isPresented: Binding<Bool>,
         id: String,
         panelController: FloatingPanelController,
-        edge: NSRectEdge = .minY,
+        edge: NSRectEdge = .maxY,
         @ViewBuilder content: @escaping () -> PopoverContent
     ) -> some View {
         modifier(NativePopoverModifier(

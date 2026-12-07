@@ -219,7 +219,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
     public func showNativePopover<Content: View>(
         id: String,
         from anchorView: NSView,
-        preferredEdge: NSRectEdge = .minY,
+        preferredEdge: NSRectEdge = .maxY,
         onDismiss: @escaping () -> Void,
         @ViewBuilder content: () -> Content
     ) {
