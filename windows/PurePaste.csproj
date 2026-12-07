@@ -9,7 +9,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>PurePaste</AssemblyName>
     <RootNamespace>PurePaste</RootNamespace>
-    <Version>3.0.7</Version>
+    <Version>3.0.8</Version>
     <ApplicationIcon>Resources\PurePaste.ico</ApplicationIcon>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
@@ -25,7 +25,6 @@
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
     <PackageReference Include="ZstdSharp.Port" Version="0.8.6" />
     <PackageReference Include="QRCoder" Version="1.6.0" />
-    <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 
   <ItemGroup>

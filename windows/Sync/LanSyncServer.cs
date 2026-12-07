@@ -1,24 +1,36 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.Json;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Microsoft.AspNetCore.Server.Kestrel.Https;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using PurePaste.Crypto;
 using PurePaste.Storage;
 
 namespace PurePaste.Sync;
 
-/// <summary>Protocol Suite v3 纯 HTTP/1.1 Keep-Alive mTLS Kestrel LAN 服务端（零 WebSocket，严格 5 组 v3 路由）。</summary>
+/// <summary>
+/// Protocol Suite v3 纯原生 .NET 10 TcpListener + SslStream HTTP/1.1 Keep-Alive mTLS LAN 服务端
+/// （零 ASP.NET Core / Kestrel 依赖，严格 5 组 v3 路由，与 Android SSLServerSocket 架构完全对称）。
+/// </summary>
 public sealed class LanSyncServer : IAsyncDisposable
 {
+    private const int MaxHeaderBytes = 64 * 1024;
+    private const int MaxHeaderCount = 100;
+    private const int MaxRequestBodyBytes = 16 * 1024 * 1024;
+    private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan KeepAliveIdleTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan RequestIoTimeout = TimeSpan.FromSeconds(60);
+
+    private static readonly JsonSerializerOptions HttpJsonOptions = new(ProtocolV3Constants.JsonOptions)
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+    };
+
     private readonly LocalIdentity _identity;
     private readonly PurePasteDatabase _database;
     private readonly SyncStore _store;
@@ -37,7 +49,12 @@ public sealed class LanSyncServer : IAsyncDisposable
     private readonly Action _onLocalDeviceRevoked;
     private readonly Action? _onDataChanged;
     private readonly ConcurrentDictionary<string, long> _lastRoutePersistMs = new(StringComparer.OrdinalIgnoreCase);
-    private WebApplication? _application;
+    private readonly ConcurrentDictionary<long, Task> _activeConnections = new();
+    private long _nextConnectionId;
+
+    private TcpListener? _listener;
+    private CancellationTokenSource? _shutdownCts;
+    private Task? _acceptLoopTask;
 
     public int Port { get; private set; }
 
@@ -79,7 +96,7 @@ public sealed class LanSyncServer : IAsyncDisposable
         _onDataChanged = onDataChanged;
     }
 
-    public async Task StartAsync(CancellationToken ct)
+    public Task StartAsync(CancellationToken ct)
     {
         var preferred = SyncCrypto.StableLanPort(_identity.DeviceId);
         Exception? last = null;
@@ -89,191 +106,489 @@ public sealed class LanSyncServer : IAsyncDisposable
             if (port > 49000) port = 23000 + (port - 49001);
             try
             {
-                var app = Build(port);
-                await app.StartAsync(ct);
-                _application = app;
+                var listener = BindListener(port);
+                _listener = listener;
                 Port = port;
-                return;
+                _shutdownCts = new CancellationTokenSource();
+                _acceptLoopTask = Task.Run(() => AcceptLoopAsync(listener, _shutdownCts.Token), CancellationToken.None);
+                return Task.CompletedTask;
             }
             catch (Exception ex) { last = ex; }
         }
         throw new IOException("没有可用的 PurePaste LAN 端口", last);
     }
 
-    private WebApplication Build(int port)
+    private static TcpListener BindListener(int port)
     {
-        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
+        try
         {
-            ApplicationName = typeof(LanSyncServer).Assembly.FullName,
-            EnvironmentName = Environments.Production
-        });
-        builder.Services.ConfigureHttpJsonOptions(o =>
-            o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
-
-        builder.WebHost.ConfigureKestrel(k =>
+            // 优先双栈监听（同时接受 IPv4 与 IPv6 局域网连接），IPv6 被禁用时回退纯 IPv4。
+            var dual = TcpListener.Create(port);
+            dual.Start(backlog: 64);
+            return dual;
+        }
+        catch (SocketException)
         {
-            k.Limits.MaxRequestBodySize = 16 * 1024 * 1024;
-            k.Limits.KeepAliveTimeout = TimeSpan.FromSeconds(60);
-            k.ListenAnyIP(port, listen =>
-            {
-                listen.Protocols = HttpProtocols.Http1;
-                listen.UseHttps(https =>
-                {
-                    https.ServerCertificate = _certificate;
-                    https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
-                    https.ClientCertificateMode = ClientCertificateMode.AllowCertificate;
-                    https.ClientCertificateValidation = (_, _, _) => true;
-                });
-            });
-        });
-
-        var app = builder.Build();
-
-        app.Use(async (context, next) =>
-        {
-            context.Response.Headers["X-PurePaste-Protocol"] = "3";
-            var path = context.Request.Path;
-            if (path.StartsWithSegments("/v1") || path.StartsWithSegments("/v2")
-                || path.StartsWithSegments("/lan/v1") || path.StartsWithSegments("/lan/v2"))
-            {
-                await ErrorAsync(context, 426, "unsupported_protocol_version", "仅支持协议套件 v3");
-                return;
-            }
-            var protocol = context.Request.Headers["X-PurePaste-Protocol"].ToString();
-            if (protocol != "3")
-            {
-                await ErrorAsync(context, 426,
-                    string.IsNullOrEmpty(protocol) ? "protocol_version_required" : "unsupported_protocol_version",
-                    "需要 X-PurePaste-Protocol: 3");
-                return;
-            }
-            try { await next(); }
-            catch (PairRateLimitException)
-            {
-                context.Response.Headers.RetryAfter = "5";
-                await ErrorAsync(context, 429, "rate_limited", "配对请求过于频繁");
-            }
-            catch (InvalidDataException ex) { await ErrorAsync(context, 400, ex.Message, "请求数据无效"); }
-            catch (CryptographicException) { await ErrorAsync(context, 400, "authentication_failed", "认证或密文校验失败"); }
-            catch (KeyNotFoundException ex) { await ErrorAsync(context, 404, ex.Message, "请求记录不存在"); }
-            catch (InvalidOperationException ex) when (ex.Message == "pair_rejected") { await ErrorAsync(context, 403, "pair_rejected", "配对已拒绝"); }
-            catch (InvalidOperationException ex) { await ErrorAsync(context, 409, ex.Message, "当前状态冲突"); }
-        });
-
-        app.Use(async (context, next) =>
-        {
-            var path = context.Request.Path;
-            if (path.StartsWithSegments("/lan/v3/pair") || path == "/lan/v3/health" || path == "/v3/health")
-            {
-                await next();
-                return;
-            }
-            if (!await AuthenticateLanAsync(context)) return;
-            await next();
-        });
-
-        MapRoutes(app);
-        return app;
+            var ipv4 = new TcpListener(IPAddress.Any, port);
+            ipv4.Start(backlog: 64);
+            return ipv4;
+        }
     }
 
-    private void MapRoutes(WebApplication app)
+    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken shutdownCt)
     {
-        app.MapGet("/lan/v3/health", HealthPayload);
-        app.MapGet("/v3/health", HealthPayload);
-
-        app.MapPost("/lan/v3/pair/request", async (HttpContext context, PairRequest request, CancellationToken ct) =>
+        while (!shutdownCt.IsCancellationRequested)
         {
-            var certificate = await context.Connection.GetClientCertificateAsync(ct)
-                ?? throw new CryptographicException("pair_client_certificate_required");
-            DeviceCertificateStore.RequireP256Certificate(certificate);
-            var actualPin = DeviceCertificateStore.SpkiPin(certificate);
-            if (!DeviceCertificateStore.FixedPinText(actualPin, request.TlsSpkiSha256))
-                throw new CryptographicException("pair_client_pin_mismatch");
-            var remoteIp = NormalizeIp(context.Connection.RemoteIpAddress) ?? "unknown";
-            return Results.Json(_pairing.Request(request, remoteIp), statusCode: 202);
-        });
-        app.MapPost("/lan/v3/pair/reveal", (PairReveal request) => _pairing.Reveal(request));
-        app.MapPost("/lan/v3/pair/approve", (PairApprove request) =>
-        {
-            var result = _pairing.Approve(request);
-            return Results.Json(result.Body, statusCode: result.StatusCode);
-        });
-        app.MapPost("/lan/v3/pair/confirm", (PairConfirm request, CancellationToken ct) => _pairing.ConfirmAsync(request, ct));
-
-        app.MapPost("/lan/v3/key-rotate", async (HttpContext context, KeyRotateRequest request, CancellationToken ct) =>
-        {
-            var device = context.Request.Headers["X-Device-Id"].ToString();
-            var epoch = long.Parse(context.Request.Headers["X-Key-Epoch"]!);
-            var result = await _rotation.ApplyAsync(request, device, epoch, ct);
-            // 仅首次真正提交切代（status == "committed"）时重启同步引擎，already_committed 幂等重放不中断在途传输
-            if (string.Equals(result.Status, "committed", StringComparison.OrdinalIgnoreCase))
+            TcpClient client;
+            try
             {
-                context.Response.OnCompleted(() =>
-                {
-                    _onEpochChanged(result.HubUrl, result.HubTlsSpkiPin);
-                    return Task.CompletedTask;
-                });
+                client = await listener.AcceptTcpClientAsync(shutdownCt);
             }
-            return Results.Json(new { protocol_version = 3, status = result.Status, to_key_epoch = request.ToKeyEpoch });
-        });
+            catch (OperationCanceledException) when (shutdownCt.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (SocketException)
+            {
+                if (shutdownCt.IsCancellationRequested) break;
+                continue;
+            }
 
-        app.MapPost("/lan/v3/sync", HandleLanSyncAsync);
-        app.MapPost("/lan/v3/acks", HandleLanAcksAsync);
+            var connId = Interlocked.Increment(ref _nextConnectionId);
+            var connTask = Task.Run(async () =>
+            {
+                try { await HandleConnectionAsync(client, shutdownCt); }
+                catch { }
+                finally { _activeConnections.TryRemove(connId, out _); }
+            }, CancellationToken.None);
+            _activeConnections[connId] = connTask;
+        }
+    }
 
-        app.MapMethods("/lan/v3/blobs/{blobId}", ["HEAD"], async (HttpContext context, string blobId, CancellationToken ct) =>
+    private async Task HandleConnectionAsync(TcpClient client, CancellationToken shutdownCt)
+    {
+        using (client)
         {
-            var lowerId = blobId.ToLowerInvariant();
-            if (!SyncTransportHelpers.IsLowerHex(lowerId, 64))
-                return Results.Json(new { protocol_version = 3, error = new { code = "invalid_blob_id" } }, statusCode: 400);
-            var blob = await _store.FindLocalBlobAsync(lowerId, ct);
-            if (blob is null) return Results.NotFound();
-            var epoch = Convert.ToInt64(context.Items["auth_key_epoch"]);
-            context.Response.Headers["X-Blob-Status"] = "frozen";
-            context.Response.Headers["X-Chunk-Count"] = blob.ChunkCount.ToString();
-            context.Response.Headers["X-Key-Epoch"] = epoch.ToString();
-            return Results.Ok();
-        });
+            client.NoDelay = true;
+            var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
 
-        app.MapGet("/lan/v3/blobs/{blobId}/chunks/{index:int}", async (HttpContext context, string blobId, int index, CancellationToken ct) =>
+            await using var ssl = new SslStream(
+                client.GetStream(),
+                leaveInnerStreamOpen: false,
+                userCertificateValidationCallback: static (_, _, _, _) => true);
+
+            using (var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCt))
+            {
+                handshakeCts.CancelAfter(HandshakeTimeout);
+                try
+                {
+                    await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _certificate,
+                        // 主动索要客户端证书以支持 mTLS，但自定义校验回调放行未带证书/自签证书，
+                        // 由路由层按端点策略精确校验（/health 免证书，/pair/request 与业务路由强制校验 SPKI）。
+                        ClientCertificateRequired = true,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                    }, handshakeCts.Token);
+                }
+                catch
+                {
+                    return;
+                }
+            }
+
+            X509Certificate2? ownedClientCert = null;
+            X509Certificate2? clientCert = ssl.RemoteCertificate switch
+            {
+                X509Certificate2 c2 => c2,
+                { } raw => ownedClientCert = new X509Certificate2(raw),
+                null => null,
+            };
+
+            try
+            {
+                var reader = new HttpStreamReader(ssl);
+                while (!shutdownCt.IsCancellationRequested)
+                {
+                    LanHttpRequest? request;
+                    try
+                    {
+                        request = await ReadHttpRequestAsync(reader, ssl, remoteIp, clientCert, shutdownCt);
+                    }
+                    catch (PayloadTooLargeException)
+                    {
+                        await WriteBufferedResponseAsync(
+                            ssl,
+                            LanHttpResponse.JsonError(413, "payload_too_large", "请求体超过 16 MiB 上限"),
+                            isHead: false,
+                            keepAlive: false,
+                            shutdownCt);
+                        return;
+                    }
+                    catch (BadHttpRequestException)
+                    {
+                        await WriteBufferedResponseAsync(
+                            ssl,
+                            LanHttpResponse.JsonError(400, "invalid_request", "HTTP 请求格式无效"),
+                            isHead: false,
+                            keepAlive: false,
+                            shutdownCt);
+                        return;
+                    }
+                    catch
+                    {
+                        return;
+                    }
+
+                    if (request is null) return;
+
+                    using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCt);
+                    reqCts.CancelAfter(RequestIoTimeout);
+
+                    var response = await DispatchRequestAsync(request, reqCts.Token);
+                    var keepAlive = request.KeepAlive && !response.ForceClose && !shutdownCt.IsCancellationRequested;
+                    var isHead = string.Equals(request.Method, "HEAD", StringComparison.OrdinalIgnoreCase);
+
+                    try
+                    {
+                        if (response.ChunkStreamWriter is not null)
+                        {
+                            await WriteStreamedResponseAsync(ssl, response, keepAlive, reqCts.Token);
+                        }
+                        else
+                        {
+                            await WriteBufferedResponseAsync(ssl, response, isHead, keepAlive, reqCts.Token);
+                        }
+                    }
+                    catch
+                    {
+                        return;
+                    }
+
+                    if (response.AfterSend is not null)
+                    {
+                        try { await response.AfterSend(); } catch { }
+                    }
+
+                    if (!keepAlive) return;
+                }
+            }
+            finally
+            {
+                ownedClientCert?.Dispose();
+            }
+        }
+    }
+
+    private async Task<LanHttpRequest?> ReadHttpRequestAsync(
+        HttpStreamReader reader,
+        Stream rawStream,
+        IPAddress? remoteIp,
+        X509Certificate2? clientCert,
+        CancellationToken shutdownCt)
+    {
+        string? requestLine;
+        using (var idleCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCt))
         {
-            var lowerId = blobId.ToLowerInvariant();
+            idleCts.CancelAfter(KeepAliveIdleTimeout);
+            requestLine = await reader.ReadLineAsync(MaxHeaderBytes, idleCts.Token);
+        }
+        if (requestLine is null) return null;
+        if (requestLine.Length == 0)
+        {
+            // 容忍 Keep-Alive 复用连接前导空行（RFC 9112 §2.2）
+            using var retryCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCt);
+            retryCts.CancelAfter(KeepAliveIdleTimeout);
+            requestLine = await reader.ReadLineAsync(MaxHeaderBytes, retryCts.Token);
+            if (string.IsNullOrEmpty(requestLine)) return null;
+        }
+
+        var parts = requestLine.Split(' ');
+        if (parts.Length != 3 || !parts[2].StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase))
+            throw new BadHttpRequestException();
+
+        var method = parts[0].ToUpperInvariant();
+        var rawTarget = parts[1];
+        var version = parts[2];
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var headerBytes = requestLine.Length + 2;
+        using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCt);
+        headerCts.CancelAfter(RequestIoTimeout);
+        while (true)
+        {
+            var line = await reader.ReadLineAsync(MaxHeaderBytes - headerBytes, headerCts.Token);
+            if (line is null) throw new BadHttpRequestException();
+            headerBytes += line.Length + 2;
+            if (line.Length == 0) break;
+            if (headers.Count >= MaxHeaderCount || headerBytes > MaxHeaderBytes)
+                throw new BadHttpRequestException();
+            var colon = line.IndexOf(':');
+            if (colon <= 0) throw new BadHttpRequestException();
+            var name = line[..colon].Trim();
+            var val = line[(colon + 1)..].Trim();
+            headers[name] = headers.TryGetValue(name, out var prev) ? $"{prev}, {val}" : val;
+        }
+
+        if (headers.TryGetValue("Expect", out var expect)
+            && expect.Contains("100-continue", StringComparison.OrdinalIgnoreCase))
+        {
+            await rawStream.WriteAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray(), headerCts.Token);
+            await rawStream.FlushAsync(headerCts.Token);
+        }
+
+        byte[] body;
+        if (headers.TryGetValue("Transfer-Encoding", out var te)
+            && te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+        {
+            body = await ReadChunkedBodyAsync(reader, headerCts.Token);
+        }
+        else if (headers.TryGetValue("Content-Length", out var clText))
+        {
+            if (!long.TryParse(clText, NumberStyles.None, CultureInfo.InvariantCulture, out var contentLength) || contentLength < 0)
+                throw new BadHttpRequestException();
+            if (contentLength > MaxRequestBodyBytes)
+                throw new PayloadTooLargeException();
+            body = contentLength == 0 ? [] : await reader.ReadExactAsync((int)contentLength, headerCts.Token);
+        }
+        else
+        {
+            body = [];
+        }
+
+        var connHeader = headers.TryGetValue("Connection", out var connVal) ? connVal : string.Empty;
+        var isHttp10 = string.Equals(version, "HTTP/1.0", StringComparison.OrdinalIgnoreCase);
+        var keepAlive = isHttp10
+            ? connHeader.Contains("keep-alive", StringComparison.OrdinalIgnoreCase)
+            : !connHeader.Contains("close", StringComparison.OrdinalIgnoreCase);
+
+        var queryIdx = rawTarget.IndexOf('?');
+        var path = queryIdx >= 0 ? rawTarget[..queryIdx] : rawTarget;
+
+        return new LanHttpRequest(method, rawTarget, path, headers, body, remoteIp, clientCert, keepAlive);
+    }
+
+    private static async Task<byte[]> ReadChunkedBodyAsync(HttpStreamReader reader, CancellationToken ct)
+    {
+        using var ms = new MemoryStream();
+        while (true)
+        {
+            var sizeLine = await reader.ReadLineAsync(1024, ct) ?? throw new BadHttpRequestException();
+            var semi = sizeLine.IndexOf(';');
+            var hexPart = (semi >= 0 ? sizeLine[..semi] : sizeLine).Trim();
+            if (!int.TryParse(hexPart, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var chunkLen) || chunkLen < 0)
+                throw new BadHttpRequestException();
+            if (chunkLen == 0)
+            {
+                // 消耗尾部 trailers 直到空行
+                while (true)
+                {
+                    var trailer = await reader.ReadLineAsync(4096, ct) ?? throw new BadHttpRequestException();
+                    if (trailer.Length == 0) break;
+                }
+                return ms.ToArray();
+            }
+            if (ms.Length + chunkLen > MaxRequestBodyBytes)
+                throw new PayloadTooLargeException();
+            var chunk = await reader.ReadExactAsync(chunkLen, ct);
+            ms.Write(chunk, 0, chunk.Length);
+            var crlf = await reader.ReadLineAsync(16, ct);
+            if (crlf is null || crlf.Length != 0) throw new BadHttpRequestException();
+        }
+    }
+
+    private async Task<LanHttpResponse> DispatchRequestAsync(LanHttpRequest request, CancellationToken ct)
+    {
+        var path = request.Path;
+        if (HasSegmentPrefix(path, "/v1") || HasSegmentPrefix(path, "/v2")
+            || HasSegmentPrefix(path, "/lan/v1") || HasSegmentPrefix(path, "/lan/v2"))
+        {
+            return LanHttpResponse.JsonError(426, "unsupported_protocol_version", "仅支持协议套件 v3");
+        }
+
+        var protocol = request.Header("X-PurePaste-Protocol");
+        if (protocol != "3")
+        {
+            return LanHttpResponse.JsonError(
+                426,
+                string.IsNullOrEmpty(protocol) ? "protocol_version_required" : "unsupported_protocol_version",
+                "需要 X-PurePaste-Protocol: 3");
+        }
+
+        try
+        {
+            var isPublicRoute = HasSegmentPrefix(path, "/lan/v3/pair")
+                || string.Equals(path, "/lan/v3/health", StringComparison.Ordinal)
+                || string.Equals(path, "/v3/health", StringComparison.Ordinal);
+
+            AuthenticatedLanContext? auth = null;
+            if (!isPublicRoute)
+            {
+                var (ok, ctx, errResp) = await AuthenticateLanAsync(request, ct);
+                if (!ok) return errResp!;
+                auth = ctx!;
+            }
+
+            return (request.Method, path) switch
+            {
+                ("GET", "/lan/v3/health") or ("GET", "/v3/health") => LanHttpResponse.Json(200, HealthPayload()),
+                ("POST", "/lan/v3/pair/request") => HandlePairRequest(request),
+                ("POST", "/lan/v3/pair/reveal") => LanHttpResponse.Json(200, _pairing.Reveal(DeserializeJson<PairReveal>(request.Body))),
+                ("POST", "/lan/v3/pair/approve") => HandlePairApprove(request),
+                ("POST", "/lan/v3/pair/confirm") => LanHttpResponse.Json(200, await _pairing.ConfirmAsync(DeserializeJson<PairConfirm>(request.Body), ct)),
+                ("POST", "/lan/v3/key-rotate") => await HandleKeyRotateAsync(request, ct),
+                ("POST", "/lan/v3/sync") => await HandleLanSyncAsync(request, auth!, ct),
+                ("POST", "/lan/v3/acks") => await HandleLanAcksAsync(request, auth!, ct),
+                _ => await HandleBlobRoutesAsync(request, auth, ct),
+            };
+        }
+        catch (PairRateLimitException)
+        {
+            var resp = LanHttpResponse.JsonError(429, "rate_limited", "配对请求过于频繁");
+            resp.Headers["Retry-After"] = "5";
+            return resp;
+        }
+        catch (JsonException)
+        {
+            return LanHttpResponse.JsonError(400, "invalid_json", "请求数据无效");
+        }
+        catch (InvalidDataException ex)
+        {
+            return LanHttpResponse.JsonError(400, ex.Message, "请求数据无效");
+        }
+        catch (CryptographicException)
+        {
+            return LanHttpResponse.JsonError(400, "authentication_failed", "认证或密文校验失败");
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return LanHttpResponse.JsonError(404, ex.Message, "请求记录不存在");
+        }
+        catch (InvalidOperationException ex) when (ex.Message == "pair_rejected")
+        {
+            return LanHttpResponse.JsonError(403, "pair_rejected", "配对已拒绝");
+        }
+        catch (InvalidOperationException ex)
+        {
+            return LanHttpResponse.JsonError(409, ex.Message, "当前状态冲突");
+        }
+    }
+
+    private LanHttpResponse HandlePairRequest(LanHttpRequest request)
+    {
+        var req = DeserializeJson<PairRequest>(request.Body);
+        var certificate = request.ClientCertificate
+            ?? throw new CryptographicException("pair_client_certificate_required");
+        DeviceCertificateStore.RequireP256Certificate(certificate);
+        var actualPin = DeviceCertificateStore.SpkiPin(certificate);
+        if (!DeviceCertificateStore.FixedPinText(actualPin, req.TlsSpkiSha256))
+            throw new CryptographicException("pair_client_pin_mismatch");
+        var remoteIp = NormalizeIp(request.RemoteIpAddress) ?? "unknown";
+        return LanHttpResponse.Json(202, _pairing.Request(req, remoteIp));
+    }
+
+    private LanHttpResponse HandlePairApprove(LanHttpRequest request)
+    {
+        var req = DeserializeJson<PairApprove>(request.Body);
+        var result = _pairing.Approve(req);
+        return LanHttpResponse.Json(result.StatusCode, result.Body);
+    }
+
+    private async Task<LanHttpResponse> HandleKeyRotateAsync(LanHttpRequest request, CancellationToken ct)
+    {
+        var req = DeserializeJson<KeyRotateRequest>(request.Body);
+        var device = request.Header("X-Device-Id");
+        var epoch = long.Parse(request.Header("X-Key-Epoch"), CultureInfo.InvariantCulture);
+        var result = await _rotation.ApplyAsync(req, device, epoch, ct);
+        Func<Task>? afterSend = null;
+        // 仅首次真正提交切代（status == "committed"）时重启同步引擎，already_committed 幂等重放不中断在途传输
+        if (string.Equals(result.Status, "committed", StringComparison.OrdinalIgnoreCase))
+        {
+            afterSend = () =>
+            {
+                _onEpochChanged(result.HubUrl, result.HubTlsSpkiPin);
+                return Task.CompletedTask;
+            };
+        }
+        return LanHttpResponse.Json(200, new { protocol_version = 3, status = result.Status, to_key_epoch = req.ToKeyEpoch }, afterSend);
+    }
+
+    private async Task<LanHttpResponse> HandleBlobRoutesAsync(LanHttpRequest request, AuthenticatedLanContext? auth, CancellationToken ct)
+    {
+        var segs = request.Path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        // HEAD /lan/v3/blobs/{blobId}
+        if (request.Method == "HEAD"
+            && segs.Length == 4
+            && segs[0] == "lan" && segs[1] == "v3" && segs[2] == "blobs")
+        {
+            var lowerId = segs[3].ToLowerInvariant();
             if (!SyncTransportHelpers.IsLowerHex(lowerId, 64))
-                return Results.Json(new { protocol_version = 3, error = new { code = "invalid_blob_id" } }, statusCode: 400);
+                return LanHttpResponse.Json(400, new { protocol_version = 3, error = new { code = "invalid_blob_id" } });
             var blob = await _store.FindLocalBlobAsync(lowerId, ct);
-            if (blob is null) return Results.NotFound();
-            var space = Convert.ToString(context.Items["auth_space_id"])!;
-            var epoch = Convert.ToInt64(context.Items["auth_key_epoch"]);
+            if (blob is null) return LanHttpResponse.Empty(404);
+            var resp = LanHttpResponse.Empty(200);
+            resp.Headers["X-Blob-Status"] = "frozen";
+            resp.Headers["X-Chunk-Count"] = blob.ChunkCount.ToString(CultureInfo.InvariantCulture);
+            resp.Headers["X-Key-Epoch"] = auth!.KeyEpoch.ToString(CultureInfo.InvariantCulture);
+            return resp;
+        }
+
+        // GET /lan/v3/blobs/{blobId}/chunks/{index}
+        if (request.Method == "GET"
+            && segs.Length == 6
+            && segs[0] == "lan" && segs[1] == "v3" && segs[2] == "blobs" && segs[4] == "chunks"
+            && int.TryParse(segs[5], NumberStyles.None, CultureInfo.InvariantCulture, out var index))
+        {
+            var lowerId = segs[3].ToLowerInvariant();
+            if (!SyncTransportHelpers.IsLowerHex(lowerId, 64))
+                return LanHttpResponse.Json(400, new { protocol_version = 3, error = new { code = "invalid_blob_id" } });
+            var blob = await _store.FindLocalBlobAsync(lowerId, ct);
+            if (blob is null) return LanHttpResponse.Empty(404);
+
+            var space = auth!.SpaceId;
+            var epoch = auth.KeyEpoch;
             var keys = _vault.TryGetDerivedKeys(space, epoch) ?? throw new CryptographicException("key_unavailable");
             var (cipher, sha) = _blobs.SealChunkZeroCopy(blob, index, space, epoch, keys);
             _blobs.BeginLanChunkServe(blob, index);
-            context.Response.StatusCode = 200;
-            context.Response.ContentType = "application/octet-stream";
-            context.Response.ContentLength = cipher.Length;
-            context.Response.Headers["X-Chunk-Sha256"] = sha;
-            context.Response.Headers["X-Chunk-Length"] = cipher.Length.ToString();
-            context.Response.Headers["X-Chunk-Count"] = blob.ChunkCount.ToString();
 
-            var chunkPlain = Math.Max(0L, Math.Min(blob.ChunkSize, blob.PlaintextBytes - (long)index * blob.ChunkSize));
-            var cipherTotal = Math.Max(1L, cipher.Length);
-            long writtenCipher = 0;
-            long accountedPlain = 0;
-            const int sliceSize = 65536;
-            for (var offset = 0; offset < cipher.Length; offset += sliceSize)
-            {
-                var len = Math.Min(sliceSize, cipher.Length - offset);
-                await context.Response.Body.WriteAsync(cipher.AsMemory(offset, len), ct);
-                writtenCipher += len;
-                var targetPlain = writtenCipher * chunkPlain / cipherTotal;
-                var plainStep = Math.Max(0L, targetPlain - accountedPlain);
-                accountedPlain += plainStep;
-                if (plainStep > 0)
-                    _blobs.RecordLanBytesWritten(blob, index, plainStep, chunkFinished: false);
-            }
-            await context.Response.Body.FlushAsync(ct);
-            var remainder = Math.Max(0L, chunkPlain - accountedPlain);
-            _blobs.RecordLanBytesWritten(blob, index, remainder, chunkFinished: true);
-            return Results.Empty;
-        });
+            var resp = LanHttpResponse.StreamedBinary(
+                statusCode: 200,
+                contentType: "application/octet-stream",
+                contentLength: cipher.Length,
+                writer: async (stream, token) =>
+                {
+                    var chunkPlain = Math.Max(0L, Math.Min(blob.ChunkSize, blob.PlaintextBytes - (long)index * blob.ChunkSize));
+                    var cipherTotal = Math.Max(1L, cipher.Length);
+                    long writtenCipher = 0;
+                    long accountedPlain = 0;
+                    const int sliceSize = 65536;
+                    for (var offset = 0; offset < cipher.Length; offset += sliceSize)
+                    {
+                        var len = Math.Min(sliceSize, cipher.Length - offset);
+                        await stream.WriteAsync(cipher.AsMemory(offset, len), token);
+                        writtenCipher += len;
+                        var targetPlain = writtenCipher * chunkPlain / cipherTotal;
+                        var plainStep = Math.Max(0L, targetPlain - accountedPlain);
+                        accountedPlain += plainStep;
+                        if (plainStep > 0)
+                            _blobs.RecordLanBytesWritten(blob, index, plainStep, chunkFinished: false);
+                    }
+                    await stream.FlushAsync(token);
+                    var remainder = Math.Max(0L, chunkPlain - accountedPlain);
+                    _blobs.RecordLanBytesWritten(blob, index, remainder, chunkFinished: true);
+                });
+            resp.Headers["X-Chunk-Sha256"] = sha;
+            resp.Headers["X-Chunk-Length"] = cipher.Length.ToString(CultureInfo.InvariantCulture);
+            resp.Headers["X-Chunk-Count"] = blob.ChunkCount.ToString(CultureInfo.InvariantCulture);
+            return resp;
+        }
+
+        return LanHttpResponse.JsonError(404, "not_found", "未知接口路径");
     }
 
     private object HealthPayload() => new
@@ -290,10 +605,11 @@ public sealed class LanSyncServer : IAsyncDisposable
         server_time = Rfc3339Milliseconds.Now()
     };
 
-    private async Task<IResult> HandleLanAcksAsync(HttpContext context, LanAcksRequest ackReq, CancellationToken ct)
+    private async Task<LanHttpResponse> HandleLanAcksAsync(LanHttpRequest request, AuthenticatedLanContext auth, CancellationToken ct)
     {
+        var ackReq = DeserializeJson<LanAcksRequest>(request.Body);
         if (ackReq.ProtocolVersion != 3) throw new InvalidDataException("unsupported_protocol_version");
-        var peerId = Convert.ToString(context.Items["auth_device_id"])!;
+        var peerId = auth.DeviceId;
         var targetId = "peer:" + peerId;
         var ts = Rfc3339Milliseconds.Now();
         var updated = 0;
@@ -314,28 +630,27 @@ public sealed class LanSyncServer : IAsyncDisposable
                 _blobs.CompleteLanServe(si.SyncKey);
             updated++;
         }
+        Func<Task>? afterSend = null;
         if (updated > 0 && _onDataChanged is not null)
         {
-            context.Response.OnCompleted(() =>
+            afterSend = () =>
             {
                 _onDataChanged();
                 return Task.CompletedTask;
-            });
+            };
         }
-        return Results.Json(new { protocol_version = 3, accepted = ackReq.Acks.Count });
+        return LanHttpResponse.Json(200, new { protocol_version = 3, accepted = ackReq.Acks.Count }, afterSend);
     }
 
-    private async Task<IResult> HandleLanSyncAsync(HttpContext context, CancellationToken ct)
+    private async Task<LanHttpResponse> HandleLanSyncAsync(LanHttpRequest request, AuthenticatedLanContext auth, CancellationToken ct)
     {
-        var peerId = Convert.ToString(context.Items["auth_device_id"])!;
-        var space = Convert.ToString(context.Items["auth_space_id"])!;
-        var epoch = Convert.ToInt64(context.Items["auth_key_epoch"]);
+        var peerId = auth.DeviceId;
+        var space = auth.SpaceId;
+        var epoch = auth.KeyEpoch;
         var keys = _vault.TryGetDerivedKeys(space, epoch) ?? throw new CryptographicException("key_unavailable");
 
-        using var ms = new MemoryStream();
-        await context.Request.Body.CopyToAsync(ms, ct);
-        var rawBody = ms.ToArray();
-        var contentType = context.Request.ContentType?.ToLowerInvariant() ?? "";
+        var rawBody = request.Body;
+        var contentType = request.Header("Content-Type").ToLowerInvariant();
 
         LanSyncRequest req;
         List<byte[]> sidecarBlobs;
@@ -366,14 +681,14 @@ public sealed class LanSyncServer : IAsyncDisposable
             localRevoked = await _store.MergeRemovedPeersAsync(req.RemovedDevices, ct);
         if (localRevoked)
         {
-            context.Response.OnCompleted(() =>
-            {
-                _onLocalDeviceRevoked();
-                return Task.CompletedTask;
-            });
-            return Results.Json(
+            return LanHttpResponse.Json(
+                403,
                 new { protocol_version = 3, error = new { code = "device_revoked", message = "本机已被移除" } },
-                statusCode: 403);
+                afterSend: () =>
+                {
+                    _onLocalDeviceRevoked();
+                    return Task.CompletedTask;
+                });
         }
         if (req.Acks.Count > 0)
         {
@@ -462,16 +777,16 @@ public sealed class LanSyncServer : IAsyncDisposable
         var respJson = JsonSerializer.SerializeToUtf8Bytes(respObj, ProtocolV3Constants.JsonOptions);
 
         var anyInboundChanges = mergedOutcomes.Any(o => o.Changed) || sidecarReadyKeys.Count > 0;
-        context.Response.OnCompleted(async () =>
+        Func<Task> afterSend = async () =>
         {
             foreach (var o in mergedOutcomes) await _onRemoteMerged(o);
             if (peerNameChanged && !anyInboundChanges) _onDataChanged?.Invoke();
             if (anyInboundChanges) _onWakeSync();
-        });
+        };
 
         return outBytes.Count > 0
-            ? Results.Bytes(SyncBundleCodec.Encode(respJson, outBytes), ProtocolV3Constants.SyncBundleContentType)
-            : Results.Bytes(respJson, "application/json");
+            ? LanHttpResponse.Bytes(200, ProtocolV3Constants.SyncBundleContentType, SyncBundleCodec.Encode(respJson, outBytes), afterSend)
+            : LanHttpResponse.Bytes(200, "application/json", respJson, afterSend);
     }
 
     internal async Task<(List<HubSyncPushItem> Wires, List<LanSidecarBlobMeta> Meta, List<byte[]> Blobs)> BuildLanPushWireBatchAsync(
@@ -549,54 +864,43 @@ public sealed class LanSyncServer : IAsyncDisposable
         }
     }
 
-    private async Task<bool> AuthenticateLanAsync(HttpContext context)
+    private async Task<(bool Ok, AuthenticatedLanContext? Context, LanHttpResponse? Error)> AuthenticateLanAsync(
+        LanHttpRequest request, CancellationToken ct)
     {
-        var cert = await context.Connection.GetClientCertificateAsync(context.RequestAborted);
-        if (cert is null) { await ErrorAsync(context, 401, "client_certificate_required", "需要客户端 TLS 证书"); return false; }
+        var cert = request.ClientCertificate;
+        if (cert is null)
+            return (false, null, LanHttpResponse.JsonError(401, "client_certificate_required", "需要客户端 TLS 证书"));
 
-        var deviceId = context.Request.Headers["X-Device-Id"].ToString();
-        var spaceId = context.Request.Headers["X-Space-Id"].ToString();
-        var epochText = context.Request.Headers["X-Key-Epoch"].ToString();
-        var timestamp = context.Request.Headers["X-Timestamp"].ToString();
-        var sig = context.Request.Headers["X-Lan-Signature"].ToString();
-        if (!long.TryParse(epochText, out var epoch) || epoch < 1)
-        {
-            await ErrorAsync(context, 401, "invalid_key_epoch", "无效密钥纪元");
-            return false;
-        }
+        var deviceId = request.Header("X-Device-Id");
+        var spaceId = request.Header("X-Space-Id");
+        var epochText = request.Header("X-Key-Epoch");
+        var timestamp = request.Header("X-Timestamp");
+        var sig = request.Header("X-Lan-Signature");
+        if (!long.TryParse(epochText, NumberStyles.None, CultureInfo.InvariantCulture, out var epoch) || epoch < 1)
+            return (false, null, LanHttpResponse.JsonError(401, "invalid_key_epoch", "无效密钥纪元"));
 
-        var state = await _database.GetSyncStateAsync(context.RequestAborted);
+        var state = await _database.GetSyncStateAsync(ct);
         if (!string.Equals(spaceId, state.SpaceId, StringComparison.OrdinalIgnoreCase))
-        {
-            await ErrorAsync(context, 401, "epoch_mismatch", "空间不匹配");
-            return false;
-        }
-        var isRotationRetry = context.Request.Path == "/lan/v3/key-rotate" && _rotation.CanAuthenticateRetry(spaceId, deviceId, epoch, state.KeyEpoch);
+            return (false, null, LanHttpResponse.JsonError(401, "epoch_mismatch", "空间不匹配"));
+
+        var isRotationRetry = request.Path == "/lan/v3/key-rotate"
+            && _rotation.CanAuthenticateRetry(spaceId, deviceId, epoch, state.KeyEpoch);
         var isPendingKnock = epoch != state.KeyEpoch && !isRotationRetry
             && _rotation.CanAuthenticatePendingKnock(spaceId, deviceId, epoch, state.KeyEpoch);
         if (epoch != state.KeyEpoch && !isRotationRetry && !isPendingKnock)
-        {
-            await ErrorAsync(context, 401, "epoch_mismatch", "密钥纪元不匹配");
-            return false;
-        }
+            return (false, null, LanHttpResponse.JsonError(401, "epoch_mismatch", "密钥纪元不匹配"));
 
-        var peer = await _store.FindPeerAsync(deviceId, context.RequestAborted);
+        var peer = await _store.FindPeerAsync(deviceId, ct);
         if (peer is null || !DeviceCertificateStore.FixedPin(cert, peer.SpkiPin))
-        {
-            await ErrorAsync(context, 401, "peer_not_trusted", "设备未受信任或证书指纹不匹配");
-            return false;
-        }
+            return (false, null, LanHttpResponse.JsonError(401, "peer_not_trusted", "设备未受信任或证书指纹不匹配"));
 
         var lanKey = _vault.TryGet(state.SpaceId, epoch, "lan_auth_key");
-        var rawTarget = context.Request.Path.ToUriComponent() + context.Request.QueryString.ToUriComponent();
-        if (lanKey is null || !SyncCrypto.VerifyLanHmac(sig, context.Request.Method, rawTarget, timestamp, deviceId, state.SpaceId, epoch, lanKey, DateTimeOffset.UtcNow))
-        {
-            await ErrorAsync(context, 401, "invalid_signature", "LAN 签名校验失败");
-            return false;
-        }
+        if (lanKey is null || !SyncCrypto.VerifyLanHmac(sig, request.Method, request.RawTarget, timestamp, deviceId, state.SpaceId, epoch, lanKey, DateTimeOffset.UtcNow))
+            return (false, null, LanHttpResponse.JsonError(401, "invalid_signature", "LAN 签名校验失败"));
 
-        var host = NormalizeIp(context.Connection.RemoteIpAddress);
-        var advPort = int.TryParse(context.Request.Headers["X-Lan-Port"].ToString(), out var p) && p is >= 1 and <= 65535 ? p : peer.Port;
+        var host = NormalizeIp(request.RemoteIpAddress);
+        var advPort = int.TryParse(request.Header("X-Lan-Port"), NumberStyles.None, CultureInfo.InvariantCulture, out var p) && p is >= 1 and <= 65535
+            ? p : peer.Port;
         if (host is not null && advPort > 0)
         {
             var routeChanged = _peerDirectory.RecordInboundVerified(deviceId, host, advPort);
@@ -608,7 +912,7 @@ public sealed class LanSyncServer : IAsyncDisposable
             if (persistDue)
             {
                 _lastRoutePersistMs[deviceId] = nowMs;
-                await _store.RefreshInboundRouteAsync(deviceId, host, advPort, context.RequestAborted);
+                await _store.RefreshInboundRouteAsync(deviceId, host, advPort, ct);
             }
             if (routeChanged || isPendingKnock)
                 _onWakeSync();
@@ -616,15 +920,82 @@ public sealed class LanSyncServer : IAsyncDisposable
         if (isPendingKnock)
         {
             // 已验证离线旧代次对端敲门：路由已刷新并将由后台循环补发 /lan/v3/key-rotate，普通数据接口仍返回 409
-            await ErrorAsync(context, 409, "key_epoch_mismatch", "对端密钥代次已过期，正在补发新密钥");
-            return false;
+            return (false, null, LanHttpResponse.JsonError(409, "key_epoch_mismatch", "对端密钥代次已过期，正在补发新密钥"));
         }
 
-        context.Items["auth_device_id"] = deviceId;
-        context.Items["auth_space_id"] = state.SpaceId;
-        context.Items["auth_key_epoch"] = epoch;
-        return true;
+        return (true, new AuthenticatedLanContext(deviceId, state.SpaceId, epoch), null);
     }
+
+    private static async Task WriteBufferedResponseAsync(
+        Stream stream,
+        LanHttpResponse response,
+        bool isHead,
+        bool keepAlive,
+        CancellationToken ct)
+    {
+        var body = response.Body ?? [];
+        var headerBytes = BuildResponseHeaderBytes(response, body.Length, keepAlive);
+        await stream.WriteAsync(headerBytes, ct);
+        if (!isHead && body.Length > 0)
+            await stream.WriteAsync(body, ct);
+        await stream.FlushAsync(ct);
+    }
+
+    private static async Task WriteStreamedResponseAsync(
+        Stream stream,
+        LanHttpResponse response,
+        bool keepAlive,
+        CancellationToken ct)
+    {
+        var headerBytes = BuildResponseHeaderBytes(response, response.StreamContentLength, keepAlive);
+        await stream.WriteAsync(headerBytes, ct);
+        await response.ChunkStreamWriter!(stream, ct);
+    }
+
+    private static byte[] BuildResponseHeaderBytes(LanHttpResponse response, long contentLength, bool keepAlive)
+    {
+        var sb = new StringBuilder(256);
+        sb.Append("HTTP/1.1 ").Append(response.StatusCode).Append(' ').Append(ReasonPhrase(response.StatusCode)).Append("\r\n");
+        sb.Append("X-PurePaste-Protocol: 3\r\n");
+        if (!string.IsNullOrEmpty(response.ContentType))
+            sb.Append("Content-Type: ").Append(response.ContentType).Append("\r\n");
+        sb.Append("Content-Length: ").Append(contentLength.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+        sb.Append("Connection: ").Append(keepAlive ? "keep-alive" : "close").Append("\r\n");
+        if (keepAlive)
+            sb.Append("Keep-Alive: timeout=60\r\n");
+        foreach (var (k, v) in response.Headers)
+        {
+            sb.Append(k).Append(": ").Append(v).Append("\r\n");
+        }
+        sb.Append("\r\n");
+        return Encoding.ASCII.GetBytes(sb.ToString());
+    }
+
+    private static string ReasonPhrase(int statusCode) => statusCode switch
+    {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        426 => "Upgrade Required",
+        429 => "Too Many Requests",
+        _ => "Error",
+    };
+
+    private static T DeserializeJson<T>(byte[] body)
+    {
+        if (body.Length == 0) throw new InvalidDataException("empty_body");
+        return JsonSerializer.Deserialize<T>(body, HttpJsonOptions)
+            ?? throw new InvalidDataException("invalid_json");
+    }
+
+    private static bool HasSegmentPrefix(string path, string prefix) =>
+        path.Equals(prefix, StringComparison.Ordinal)
+        || (path.StartsWith(prefix, StringComparison.Ordinal) && path.Length > prefix.Length && path[prefix.Length] == '/');
 
     private static string? NormalizeIp(IPAddress? address)
     {
@@ -633,19 +1004,165 @@ public sealed class LanSyncServer : IAsyncDisposable
         return address.ToString();
     }
 
-    private static Task ErrorAsync(HttpContext context, int status, string code, string message)
-    {
-        context.Response.StatusCode = status;
-        return context.Response.WriteAsJsonAsync(new { protocol_version = 3, error = new { code, message } });
-    }
-
     public async ValueTask DisposeAsync()
     {
-        if (_application is not null)
+        if (_shutdownCts is not null)
         {
-            try { await _application.StopAsync(); } catch { }
-            await _application.DisposeAsync();
-            _application = null;
+            try { _shutdownCts.Cancel(); } catch { }
+        }
+        if (_listener is not null)
+        {
+            try { _listener.Stop(); } catch { }
+            _listener = null;
+        }
+        if (_acceptLoopTask is not null)
+        {
+            try { await _acceptLoopTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+            _acceptLoopTask = null;
+        }
+        var pending = _activeConnections.Values.ToArray();
+        if (pending.Length > 0)
+        {
+            try { await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+        }
+        _shutdownCts?.Dispose();
+        _shutdownCts = null;
+    }
+
+    // --- 轻量内部 HTTP/1.1 传输模型与缓冲读取器 ---
+
+    private sealed record AuthenticatedLanContext(string DeviceId, string SpaceId, long KeyEpoch);
+
+    private sealed record LanHttpRequest(
+        string Method,
+        string RawTarget,
+        string Path,
+        Dictionary<string, string> Headers,
+        byte[] Body,
+        IPAddress? RemoteIpAddress,
+        X509Certificate2? ClientCertificate,
+        bool KeepAlive)
+    {
+        public string Header(string name) => Headers.TryGetValue(name, out var value) ? value : string.Empty;
+    }
+
+    private sealed class LanHttpResponse
+    {
+        public int StatusCode { get; init; }
+        public string? ContentType { get; init; }
+        public byte[]? Body { get; init; }
+        public long StreamContentLength { get; init; }
+        public Func<Stream, CancellationToken, Task>? ChunkStreamWriter { get; init; }
+        public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Func<Task>? AfterSend { get; init; }
+        public bool ForceClose { get; init; }
+
+        public static LanHttpResponse Empty(int statusCode) => new() { StatusCode = statusCode, Body = [] };
+
+        public static LanHttpResponse Json(int statusCode, object payload, Func<Task>? afterSend = null) => new()
+        {
+            StatusCode = statusCode,
+            ContentType = "application/json; charset=utf-8",
+            Body = JsonSerializer.SerializeToUtf8Bytes(payload, HttpJsonOptions),
+            AfterSend = afterSend,
+        };
+
+        public static LanHttpResponse JsonError(int statusCode, string code, string message) => new()
+        {
+            StatusCode = statusCode,
+            ContentType = "application/json; charset=utf-8",
+            Body = JsonSerializer.SerializeToUtf8Bytes(
+                new { protocol_version = 3, error = new { code, message } },
+                HttpJsonOptions),
+            ForceClose = statusCode is 400 or 413,
+        };
+
+        public static LanHttpResponse Bytes(int statusCode, string contentType, byte[] data, Func<Task>? afterSend = null) => new()
+        {
+            StatusCode = statusCode,
+            ContentType = contentType,
+            Body = data,
+            AfterSend = afterSend,
+        };
+
+        public static LanHttpResponse StreamedBinary(
+            int statusCode,
+            string contentType,
+            long contentLength,
+            Func<Stream, CancellationToken, Task> writer) => new()
+        {
+            StatusCode = statusCode,
+            ContentType = contentType,
+            StreamContentLength = contentLength,
+            ChunkStreamWriter = writer,
+        };
+    }
+
+    private sealed class BadHttpRequestException : Exception;
+    private sealed class PayloadTooLargeException : Exception;
+
+    /// <summary>支持 HTTP/1.1 Keep-Alive 文本头与二进制体无损混读的定长字节缓冲读取器。</summary>
+    private sealed class HttpStreamReader
+    {
+        private readonly Stream _stream;
+        private readonly byte[] _buffer = new byte[16 * 1024];
+        private int _pos;
+        private int _end;
+
+        public HttpStreamReader(Stream stream) => _stream = stream;
+
+        public async Task<string?> ReadLineAsync(int maxBytes, CancellationToken ct)
+        {
+            using var lineBuf = new MemoryStream(128);
+            while (true)
+            {
+                if (_pos < _end)
+                {
+                    var nlIdx = Array.IndexOf(_buffer, (byte)'\n', _pos, _end - _pos);
+                    if (nlIdx >= 0)
+                    {
+                        var segLen = nlIdx - _pos;
+                        if (lineBuf.Length + segLen > maxBytes) throw new BadHttpRequestException();
+                        if (segLen > 0) lineBuf.Write(_buffer, _pos, segLen);
+                        _pos = nlIdx + 1;
+                        var raw = lineBuf.ToArray();
+                        var trimLen = raw.Length > 0 && raw[^1] == (byte)'\r' ? raw.Length - 1 : raw.Length;
+                        return Encoding.ASCII.GetString(raw, 0, trimLen);
+                    }
+                    var rem = _end - _pos;
+                    if (lineBuf.Length + rem > maxBytes) throw new BadHttpRequestException();
+                    lineBuf.Write(_buffer, _pos, rem);
+                    _pos = _end;
+                }
+
+                var read = await _stream.ReadAsync(_buffer, ct);
+                if (read == 0)
+                {
+                    return lineBuf.Length == 0 ? null : throw new BadHttpRequestException();
+                }
+                _pos = 0;
+                _end = read;
+            }
+        }
+
+        public async Task<byte[]> ReadExactAsync(int length, CancellationToken ct)
+        {
+            var result = new byte[length];
+            var copied = 0;
+            if (_pos < _end)
+            {
+                var take = Math.Min(length, _end - _pos);
+                Buffer.BlockCopy(_buffer, _pos, result, 0, take);
+                _pos += take;
+                copied += take;
+            }
+            while (copied < length)
+            {
+                var read = await _stream.ReadAsync(result.AsMemory(copied, length - copied), ct);
+                if (read == 0) throw new BadHttpRequestException();
+                copied += read;
+            }
+            return result;
         }
     }
 }
