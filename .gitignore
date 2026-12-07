@@ -30,4 +30,6 @@ server/purepaste-hub
 artifacts/
 *.log
 .DS_Store
+__pycache__/
+*.pyc
 android/hidden-api-stubs/build/
