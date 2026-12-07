@@ -7,134 +7,22 @@ on:
       - "macos/**"
       - "spec/**"
       - ".github/workflows/macos-release.yml"
+      - ".github/workflows/_macos-release-runner.yml"
       - "scripts/ci/publish_client_release.py"
   workflow_dispatch:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
-  group: release-macos-publish
-  cancel-in-progress: false
+  group: release-macos-arm64
+  cancel-in-progress: true
 
 jobs:
-  package:
-    runs-on: macos-26
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Verify Apple Silicon runner
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$(uname -m)" == "arm64" ]] || { echo "::error::macOS 发布必须在 Apple Silicon runner 上执行"; exit 1; }
-
-      - name: Import and trust fixed self-signed signing certificate
-        shell: bash
-        env:
-          MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
-          MACOS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
-        run: bash macos/scripts/trust_macos_release_certificate.sh
-
-      - name: Build, sign, package and verify DMG
-        shell: bash
-        env:
-          PUREPASTE_SIGNING_IDENTITY: "Mac Development: PurePaste Self-Signed"
-        run: bash macos/scripts/package_macos.sh
-
-      - name: Generate macOS update manifest
-        id: manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          dmg_files=(artifacts/macos/PurePaste-*-arm64.dmg)
-          [[ ${#dmg_files[@]} -eq 1 ]] || { echo "::error::预期恰好生成一个 arm64 DMG，实际为 ${#dmg_files[@]} 个"; exit 1; }
-
-          dmg_path="${dmg_files[0]}"
-          dmg_name="$(basename "$dmg_path")"
-          version="${dmg_name#PurePaste-}"
-          version="${version%-arm64.dmg}"
-          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?([+][0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || { echo "::error::无法从 DMG 文件名解析合法语义化版本号"; exit 1; }
-
-          sha256="$(shasum -a 256 "$dmg_path" | awk '{print $1}')"
-          size="$(stat -f '%z' "$dmg_path")"
-          printf '%s  %s\n' "$sha256" "$dmg_name" > "${dmg_path}.sha256"
-
-          export PUREPASTE_VERSION="$version"
-          export PUREPASTE_FILENAME="$dmg_name"
-          export PUREPASTE_SHA256="$sha256"
-          export PUREPASTE_SIZE="$size"
-          export PUREPASTE_DOWNLOAD_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/v${version}/${dmg_name}"
-          python3 - <<'PY'
-          import datetime
-          import json
-          import os
-          import subprocess
-          from pathlib import Path
-
-          def build_notes(version: str, scope_path: str) -> str:
-              try:
-                  prev_tag = subprocess.check_output(
-                      ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"],
-                      text=True, stderr=subprocess.DEVNULL
-                  ).strip()
-                  rev_range = f"{prev_tag}..HEAD"
-              except Exception:
-                  rev_range = "-n 5"
-              cmd = ["git", "log"] + (rev_range.split() if rev_range.startswith("-") else [rev_range]) + [
-                  "--no-merges", "--pretty=format:- %s", "--", scope_path, "spec"
-              ]
-              try:
-                  lines = [l.strip() for l in subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).splitlines() if l.strip()]
-                  if lines:
-                      return "\n".join(lines[:10])
-              except Exception:
-                  pass
-              return f"PurePaste {version} macOS 更新"
-
-          version = os.environ["PUREPASTE_VERSION"]
-          manifest = {
-              "protocol_version": 3,
-              "version": version,
-              "url": os.environ["PUREPASTE_DOWNLOAD_URL"],
-              "sha256": os.environ["PUREPASTE_SHA256"],
-              "size": int(os.environ["PUREPASTE_SIZE"]),
-              "arch": "arm64",
-              "channel": "beta" if "-" in version.split("+", 1)[0] else "stable",
-              "notes": build_notes(version, "macos"),
-              "pub_date": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
-          }
-          Path("artifacts/macos/macos-update.json").write_text(
-              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-              encoding="utf-8",
-          )
-          PY
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: purepaste-macos-${{ steps.manifest.outputs.version }}-arm64
-          path: |
-            artifacts/macos/PurePaste-*-arm64.dmg
-            artifacts/macos/PurePaste-*-arm64.dmg.sha256
-            artifacts/macos/macos-update.json
-          if-no-files-found: error
-
-      - name: Publish macOS GitHub Release and stable manifest
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PUREPASTE_VERSION: ${{ steps.manifest.outputs.version }}
-        run: |
-          set -euo pipefail
-          dmg_path="artifacts/macos/PurePaste-${PUREPASTE_VERSION}-arm64.dmg"
-          python3 scripts/ci/publish_client_release.py \
-            --platform macos \
-            --version "$PUREPASTE_VERSION" \
-            --asset "$dmg_path" \
-            --checksum "${dmg_path}.sha256" \
-            --manifest artifacts/macos/macos-update.json
+  release:
+    uses: ./.github/workflows/_macos-release-runner.yml
+    with:
+      runner: macos-26
+      sibling_workflow: macos-release-intel.yml
+    secrets: inherit

@@ -114,10 +114,22 @@ rm -rf "${STAGING}"
 mkdir -p "${STAGING}"
 cp -R "${APP_DIR}" "${STAGING}/PurePaste.app"
 ln -s /Applications "${STAGING}/Applications"
-if hdiutil create -volname "PurePaste" -srcfolder "${STAGING}" -ov -format UDZO "${DMG_PATH}" 2>/dev/null; then
+dmg_created=false
+for attempt in 1 2 3 4 5; do
+  rm -f "${DMG_PATH}"
+  if hdiutil create -volname "PurePaste" -srcfolder "${STAGING}" -ov -format UDZO "${DMG_PATH}"; then
+    dmg_created=true
+    break
+  fi
+  if [[ "${attempt}" -lt 5 ]]; then
+    echo "Notice: hdiutil create 第 ${attempt} 次失败，2 秒后重试..." >&2
+    sleep 2
+  fi
+done
+if [[ "${dmg_created}" == true ]]; then
   echo "Packaged macOS DMG: ${DMG_PATH}"
 else
-  echo "Notice: hdiutil unavailable; PurePaste.app and ${ZIP_PATH} are ready."
+  echo "Notice: hdiutil unavailable; PurePaste.app and ${ZIP_PATH} are ready." >&2
 fi
 rm -rf "${STAGING}"
 

@@ -1,0 +1,28 @@
+name: macOS Release (Intel)
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "macos/**"
+      - "spec/**"
+      - ".github/workflows/macos-release-intel.yml"
+      - ".github/workflows/_macos-release-runner.yml"
+      - "scripts/ci/publish_client_release.py"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release-macos-intel
+  cancel-in-progress: true
+
+jobs:
+  release:
+    uses: ./.github/workflows/_macos-release-runner.yml
+    with:
+      runner: macos-26-intel
+      sibling_workflow: macos-release.yml
+    secrets: inherit

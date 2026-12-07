@@ -12,6 +12,27 @@ if [[ ! -d "${APP_PATH}" ]]; then
   exit 1
 fi
 
+binary_archs="$(lipo -archs "${APP_PATH}/Contents/MacOS/PurePaste")"
+if [[ "${binary_archs}" != "arm64" ]]; then
+  echo "Error: 预期产出纯 arm64 二进制，实际为 '${binary_archs}'。" >&2
+  exit 1
+fi
+
+# macOS CI 虚拟机在 DMG 刚生成后偶发因 diskimagesiod / Spotlight 占用报 Resource temporarily unavailable，做有界退避重试。
+run_hdiutil_with_retry() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if "$@"; then
+      return 0
+    fi
+    if [[ "${attempt}" -lt 5 ]]; then
+      echo "Notice: $* 第 ${attempt} 次失败，${attempt} 秒后重试..." >&2
+      sleep "${attempt}"
+    fi
+  done
+  return 1
+}
+
 codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
 
 signature_details="$(codesign --display --verbose=4 "${APP_PATH}" 2>&1)"
@@ -40,19 +61,19 @@ dmg_paths=("${OUT_DIR}"/PurePaste-*-arm64.dmg)
 shopt -u nullglob
 if [[ ${#dmg_paths[@]} -eq 1 ]]; then
   dmg_path="${dmg_paths[0]}"
-  hdiutil verify "${dmg_path}"
+  run_hdiutil_with_retry hdiutil verify "${dmg_path}"
 
   mount_dir="$(mktemp -d "${TMPDIR:-/tmp}/purepaste-dmg-verify.XXXXXX")"
   mounted=false
   cleanup() {
     if [[ "${mounted}" == true ]]; then
-      hdiutil detach "${mount_dir}" >/dev/null 2>&1 || true
+      hdiutil detach "${mount_dir}" >/dev/null 2>&1 || hdiutil detach -force "${mount_dir}" >/dev/null 2>&1 || true
     fi
     rmdir "${mount_dir}" 2>/dev/null || true
   }
   trap cleanup EXIT
 
-  hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "${mount_dir}" "${dmg_path}" >/dev/null
+  run_hdiutil_with_retry hdiutil attach -readonly -nobrowse -noautoopen -noverify -mountpoint "${mount_dir}" "${dmg_path}" >/dev/null
   mounted=true
 
   codesign --verify --deep --strict --verbose=2 "${mount_dir}/PurePaste.app"
