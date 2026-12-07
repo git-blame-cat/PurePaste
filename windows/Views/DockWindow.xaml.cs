@@ -508,6 +508,7 @@ public partial class DockWindow : Window
     private string? _groupId;
     private string? _sourceAppId;
     private string _sort;
+    private string _imeCompositionText = string.Empty;
     private bool _isPinned;
     private bool _editing;
     private bool _materialEnabled;
@@ -529,6 +530,9 @@ public partial class DockWindow : Window
         _dataRoot = dataRoot;
         _sort = settings.DefaultSort;
         InitializeComponent();
+        TextCompositionManager.AddPreviewTextInputStartHandler(SearchBox, SearchBox_PreviewTextInputUpdate);
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(SearchBox, SearchBox_PreviewTextInputUpdate);
+        TextCompositionManager.AddPreviewTextInputHandler(SearchBox, SearchBox_PreviewTextInputCommit);
         CardList.ItemsSource = _items;
         Height = Math.Clamp(settings.DockHeight, MinHeight, MaxHeight);
         ShowInTaskbar = settings.ShowTaskbarIcon;
@@ -641,9 +645,10 @@ public partial class DockWindow : Window
         try
         {
             await Task.Delay(60, cancellation);
+            var queryText = EffectiveSearchText();
             var onlinePeers = AppHost.OnlinePeerIds;
             var rows = await _uiStore.QueryCardsAsync(
-                new UiQuery(SearchBox.Text, _scope, _sourceAppId, _groupId, _sort),
+                new UiQuery(queryText, _scope, _sourceAppId, _groupId, _sort),
                 onlinePeers,
                 cancellation);
             var selectedId = Selected?.Id;
@@ -652,7 +657,7 @@ public partial class DockWindow : Window
             foreach (var row in rows)
             {
                 var transfer = AppHost.ActiveTransferFor(row.SyncKey);
-                _items.Add(new ClipboardCardModel(row, _settings, _dataRoot, SearchBox.Text, hasOnlineLan, transfer));
+                _items.Add(new ClipboardCardModel(row, _settings, _dataRoot, queryText, hasOnlineLan, transfer));
             }
             SelectById(selectedId ?? _items.FirstOrDefault()?.Id);
             ResultCount.Text = $"{_items.Count} 条";
@@ -712,6 +717,9 @@ public partial class DockWindow : Window
     {
         UninstallOutsideClickHook();
         AppHost.SyncStatusUpdated -= OnSyncStatusUpdated;
+        TextCompositionManager.RemovePreviewTextInputStartHandler(SearchBox, SearchBox_PreviewTextInputUpdate);
+        TextCompositionManager.RemovePreviewTextInputUpdateHandler(SearchBox, SearchBox_PreviewTextInputUpdate);
+        TextCompositionManager.RemovePreviewTextInputHandler(SearchBox, SearchBox_PreviewTextInputCommit);
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         CloseHoverPreview();
         _shortcuts?.Dispose();
@@ -895,6 +903,7 @@ public partial class DockWindow : Window
 
     private void EndEditing(bool restoreForeground)
     {
+        _imeCompositionText = string.Empty;
         if (!_editing) return;
         Keyboard.ClearFocus();
         SetNoActivate(new WindowInteropHelper(this).Handle, true);
@@ -1263,7 +1272,39 @@ public partial class DockWindow : Window
 
     private void SearchBox_PreviewMouseDown(object sender, MouseButtonEventArgs e) => BeginEditing(SearchBox);
     private void SearchBox_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => BeginEditing(SearchBox);
-    private async void SearchBox_TextChanged(object sender, TextChangedEventArgs e) => await ReloadAsync();
+    private async void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        _imeCompositionText = string.Empty;
+        await ReloadAsync();
+    }
+
+    private void SearchBox_PreviewTextInputUpdate(object sender, TextCompositionEventArgs e)
+    {
+        var comp = !string.IsNullOrEmpty(e.TextComposition.CompositionText) ? e.TextComposition.CompositionText : e.Text;
+        if (string.Equals(_imeCompositionText, comp, StringComparison.Ordinal)) return;
+        _imeCompositionText = comp ?? string.Empty;
+        ScheduleReload();
+    }
+
+    private void SearchBox_PreviewTextInputCommit(object sender, TextCompositionEventArgs e)
+    {
+        if (!string.IsNullOrEmpty(_imeCompositionText))
+        {
+            _imeCompositionText = string.Empty;
+            ScheduleReload();
+        }
+    }
+
+    private string EffectiveSearchText()
+    {
+        var committed = SearchBox.Text ?? string.Empty;
+        if (string.IsNullOrEmpty(_imeCompositionText)) return committed;
+        // 中文输入法组合态（未上屏拼音）期间实时拼接组合串参与检索，不回写 SearchBox.Text 以免打断选词。
+        var comp = _imeCompositionText.Replace("'", string.Empty);
+        if (string.IsNullOrEmpty(comp)) return committed;
+        var caret = Math.Clamp(SearchBox.CaretIndex, 0, committed.Length);
+        return committed.Insert(caret, comp);
+    }
 
     private async void ScopeButton_Click(object sender, RoutedEventArgs e)
     {

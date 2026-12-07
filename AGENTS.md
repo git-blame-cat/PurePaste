@@ -15,6 +15,7 @@ PurePaste 是一款面向 **macOS + Windows + Android** 的三端纯原生、本
 - **仅支持 macOS + Windows + Android**：不新增 Linux 桌面或 iOS 客户端代码与承诺（`server/` 运行于 Linux Docker）。
 - **纯中文 + 跟随系统外观**：不做多语言 i18n，不做自定义主题色系统；三端直接跟随操作系统浅色/深色模式与原生材质。
 - **契约先行（Spec-First）**：任何数据结构、加密格式、同步状态机与 API 变更必须先更新 `spec/`（`schema.sql`、`sync-protocol.md`、`test-vectors.json`），再同步修改 `server/` 与三端客户端。
+- **三端同步改动（macOS + Windows + Android）**：凡涉及公共功能、同步规则、状态语义、UI 文案/交互优化或协议行为的代码改动，**必须同步检查并落地到 macOS、Windows、Android 三端**（仅纯单端平台底层 Bug、系统权限或特定 OS 窗口机制除外，并在回复中明确说明原因），严禁只改单端而遗漏其他两端。
 - **协议套件 v3（Per-Item State + 7 字段 CRDT）硬拒绝旧版**：mDNS（`v=3`）、二维码（`protocol_version=3`）、配对、HTTP/WSS 与状态快照格式统一为 `protocol_version=3` 与 `/v3/*`、`/lan/v3/*`；旧 v1/v2 不协商、不降级，并在解密前稳定返回 `426` 拒绝。`crypto_profile=1` 与 AEAD `envelope_version=0x01` 是独立密码学版本，严禁混作协议版本。
 - **功能与 UI 红线**：
   - 全部保留功能见 `docs/feature-parity.md`，一项不得遗漏；
