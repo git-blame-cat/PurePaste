@@ -49,16 +49,20 @@ struct FocusableSearchField: NSViewRepresentable {
         let editor = nsView.currentEditor() as? NSTextView
         let isComposing = editor?.hasMarkedText() ?? false
 
-        // 搜索栏从展开切回关闭时，显式结束残留的拼音组合态并清空文本，同时保留 firstResponder 供下次首键直输。
-        if context.coordinator.wasSearchOpen && !isSearchOpen {
+        // 搜索栏关闭或外部主动清空（如点击清除按钮 ×）时结束残留组合态并清空文本；
+        // 普通刷新在拼音组合态期间绝不回写 stringValue，避免打断输入法候选取词。
+        let externallyCleared = text.isEmpty && !context.coordinator.lastSyncedText.isEmpty
+        if (context.coordinator.wasSearchOpen && !isSearchOpen) || externallyCleared {
             if isComposing {
                 editor?.unmarkText()
             }
             if !nsView.stringValue.isEmpty {
                 nsView.stringValue = ""
             }
+            context.coordinator.lastSyncedText = ""
         } else if !isComposing && nsView.stringValue != text {
             nsView.stringValue = text
+            context.coordinator.lastSyncedText = text
         }
         context.coordinator.wasSearchOpen = isSearchOpen
 
@@ -83,21 +87,23 @@ struct FocusableSearchField: NSViewRepresentable {
         var parent: FocusableSearchField
         var lastFocusToken: Int = -1
         var wasSearchOpen: Bool = false
+        var lastSyncedText: String = ""
         init(parent: FocusableSearchField) { self.parent = parent }
 
         func controlTextDidChange(_ obj: Notification) {
             guard let tf = obj.object as? NSTextField else { return }
             let isComposing = (tf.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
-            if isComposing || !tf.stringValue.isEmpty {
+            let current = tf.stringValue
+            if isComposing || !current.isEmpty {
                 parent.onInputStarted()
             }
-            // 中文拼音组合态期间不回写 SwiftUI Binding，避免触发 updateNSView 打断输入法候选取词。
-            if !isComposing {
-                if parent.text != tf.stringValue {
-                    parent.text = tf.stringValue
-                }
-                parent.onTextChange()
+            // 拼音组合态下也实时同步搜索词，支持中文输入法下直接搜英文词（如 ssh / git）；
+            // updateNSView 的 !isComposing 守卫确保不会回写 stringValue 打断选词。
+            lastSyncedText = current
+            if parent.text != current {
+                parent.text = current
             }
+            parent.onTextChange()
         }
     }
 }
