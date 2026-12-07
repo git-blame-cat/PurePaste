@@ -24,6 +24,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     private var panel: NSPanel?
     private weak var searchTextField: NSTextField?
+    private var searchFieldEditor: SearchFieldEditor?
+    private var onSearchEditorChange: ((String, Bool) -> Void)?
     private var previewPanel: NSPanel?
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
@@ -298,6 +300,20 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         hidePanelIfUnpinned()
     }
 
+    public func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? {
+        guard sender === panel, let tf = client as? NSTextField, tf === searchTextField else {
+            return nil
+        }
+        if searchFieldEditor == nil {
+            let editor = SearchFieldEditor()
+            editor.isFieldEditor = true
+            editor.isRichText = false
+            searchFieldEditor = editor
+        }
+        searchFieldEditor?.onTextOrMarkedChange = onSearchEditorChange
+        return searchFieldEditor
+    }
+
     public func windowDidMove(_ notification: Notification) {
         guard currentPositionMode == .remember, let frame = panel?.frame else { return }
         UserDefaults.standard.set(NSStringFromRect(frame), forKey: Self.rememberedFrameKey)
@@ -392,8 +408,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         onDismissPopovers?()
     }
 
-    public func registerSearchField(_ field: NSTextField) {
+    public func registerSearchField(_ field: NSTextField, onTextOrMarkedChange: @escaping (String, Bool) -> Void) {
         searchTextField = field
+        onSearchEditorChange = onTextOrMarkedChange
+        searchFieldEditor?.onTextOrMarkedChange = onTextOrMarkedChange
     }
 
     public func focusSearchField(selectEnd: Bool = true) {
@@ -837,6 +855,27 @@ private final class NonActivatingPreviewPanel: NSPanel {
 
 private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// 专供常驻搜索框使用的 Field Editor：直接拦截 IME 的 `setMarkedText` / `unmarkText` / `didChangeText`，
+/// 解决 AppKit 在拼音组合态期间不派发 `controlTextDidChange` 导致搜索栏不展开、不实时检索的问题。
+private final class SearchFieldEditor: NSTextView {
+    var onTextOrMarkedChange: ((String, Bool) -> Void)?
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        onTextOrMarkedChange?(self.string, hasMarkedText())
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        onTextOrMarkedChange?(self.string, hasMarkedText())
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        onTextOrMarkedChange?(self.string, hasMarkedText())
+    }
 }
 
 /// 独立顶层悬浮提示面板（免激活、穿透点击、位于主面板与 NSPopover 之上）：

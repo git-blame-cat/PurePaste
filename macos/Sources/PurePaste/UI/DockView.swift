@@ -26,7 +26,7 @@ struct FocusableSearchField: NSViewRepresentable {
     @Binding var text: String
     let isSearchOpen: Bool
     let focusToken: Int
-    let onRegister: (NSTextField) -> Void
+    let onRegister: (NSTextField, @escaping (String, Bool) -> Void) -> Void
     let onInputStarted: () -> Void
     let onTextChange: () -> Void
 
@@ -38,13 +38,19 @@ struct FocusableSearchField: NSViewRepresentable {
         tf.focusRingType = .none
         tf.font = .systemFont(ofSize: 13)
         tf.delegate = context.coordinator
-        onRegister(tf)
+        let coordinator = context.coordinator
+        onRegister(tf) { raw, isComposing in
+            coordinator.handleEditorUpdate(raw: raw, isComposing: isComposing)
+        }
         return tf
     }
 
     func updateNSView(_ nsView: NSTextField, context: Context) {
         context.coordinator.parent = self
-        onRegister(nsView)
+        let coordinator = context.coordinator
+        onRegister(nsView) { raw, isComposing in
+            coordinator.handleEditorUpdate(raw: raw, isComposing: isComposing)
+        }
 
         let editor = nsView.currentEditor() as? NSTextView
         let isComposing = editor?.hasMarkedText() ?? false
@@ -90,20 +96,24 @@ struct FocusableSearchField: NSViewRepresentable {
         var lastSyncedText: String = ""
         init(parent: FocusableSearchField) { self.parent = parent }
 
+        func handleEditorUpdate(raw: String, isComposing: Bool) {
+            // 中文输入法组合态会在拼音音节间插入单引号或分词空格（如 "do'c'ker"），检索时剔除单引号以便直接命中英文词。
+            let query = isComposing ? raw.replacingOccurrences(of: "'", with: "") : raw
+            if isComposing || !query.isEmpty {
+                parent.onInputStarted()
+            }
+            guard query != lastSyncedText else { return }
+            lastSyncedText = query
+            if parent.text != query {
+                parent.text = query
+            }
+            parent.onTextChange()
+        }
+
         func controlTextDidChange(_ obj: Notification) {
             guard let tf = obj.object as? NSTextField else { return }
             let isComposing = (tf.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
-            let current = tf.stringValue
-            if isComposing || !current.isEmpty {
-                parent.onInputStarted()
-            }
-            // 拼音组合态下也实时同步搜索词，支持中文输入法下直接搜英文词（如 ssh / git）；
-            // updateNSView 的 !isComposing 守卫确保不会回写 stringValue 打断选词。
-            lastSyncedText = current
-            if parent.text != current {
-                parent.text = current
-            }
-            parent.onTextChange()
+            handleEditorUpdate(raw: tf.stringValue, isComposing: isComposing)
         }
     }
 }
@@ -429,7 +439,9 @@ public struct DockView: View {
                         text: $vm.keyword,
                         isSearchOpen: vm.searchOpen,
                         focusToken: vm.searchFocusToken,
-                        onRegister: { vm.panelController.registerSearchField($0) },
+                        onRegister: { field, handler in
+                            vm.panelController.registerSearchField(field, onTextOrMarkedChange: handler)
+                        },
                         onInputStarted: {
                             if !vm.searchOpen { vm.searchOpen = true }
                         },
