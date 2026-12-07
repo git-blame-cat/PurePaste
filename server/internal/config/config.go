@@ -19,6 +19,7 @@ type Config struct {
 	AllowInsecureHTTP bool
 	MaxBlobStorageGB  int64
 	MaxItems          int
+	EnableCloudTTL    bool
 	BlobTTLDays       int
 	MaxItemDays       int
 	MaxChunkBytes     int64
@@ -46,6 +47,7 @@ func Load(devMode bool) Config {
 		AllowInsecureHTTP: envBool("PUREPASTE_ALLOW_INSECURE_HTTP", false),
 		MaxBlobStorageGB:  int64(envInt("MAX_BLOB_STORAGE_GB", 20)),
 		MaxItems:          envInt("MAX_ITEMS", 50000),
+		EnableCloudTTL:    envBool("ENABLE_CLOUD_TTL", false),
 		BlobTTLDays:       envInt("BLOB_TTL_DAYS", 7),
 		MaxItemDays:       maxItemDays,
 		// 4 MiB 明文分块加上固定 30 字节 AEAD envelope 开销。
@@ -61,6 +63,22 @@ func (c Config) MaxBlobStorageBytes() int64 {
 		return 0
 	}
 	return c.MaxBlobStorageGB * gib
+}
+
+// EffectiveBlobTTLDays 返回实际生效的已冻结附件过期天数；未开启 ENABLE_CLOUD_TTL 时固定返回 0（不按时间淘汰）。
+func (c Config) EffectiveBlobTTLDays() int {
+	if !c.EnableCloudTTL {
+		return 0
+	}
+	return c.BlobTTLDays
+}
+
+// EffectiveMaxItemDays 返回实际生效的云端记录保留天数；未开启 ENABLE_CLOUD_TTL 时固定返回 0（永久保留）。
+func (c Config) EffectiveMaxItemDays() int {
+	if !c.EnableCloudTTL {
+		return 0
+	}
+	return c.MaxItemDays
 }
 
 func envString(key, fallback string) string {

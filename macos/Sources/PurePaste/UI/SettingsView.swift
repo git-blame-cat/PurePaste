@@ -2321,7 +2321,8 @@ private struct CloudInspectorSheetView: View {
                             .foregroundStyle(.secondary)
                     }
                     ProgressView(value: ratio)
-                    Text("已用 \(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · 记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · 保留 \(status.retentionDays) 天")
+                    let retentionText = status.retentionDays > 0 ? "保留 \(status.retentionDays) 天" : "永久保留"
+                    Text("已用 \(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · 记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · \(retentionText)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

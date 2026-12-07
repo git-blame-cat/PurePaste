@@ -33,7 +33,7 @@ const (
 
 // ServerVersion 由版本迭代维护；BuildCommit / BuildTime 可在 Docker/CI 构建时通过 -ldflags 注入。
 var (
-	ServerVersion = "3.0.4"
+	ServerVersion = "3.0.5"
 	BuildCommit   = ""
 	BuildTime     = ""
 )

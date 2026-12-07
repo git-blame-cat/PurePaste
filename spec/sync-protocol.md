@@ -318,6 +318,7 @@ bootstrap_aad   = UTF8("pair:3:" + request_id + ":" + transcript_hash_hex + ":bo
 4. `hub_blobs_v3(space_id, key_epoch, blob_id PK, status, chunk_count, ciphertext_total_bytes, manifest_sha256, created_at, last_accessed_at)` + `hub_blob_chunks_v3(space_id, key_epoch, blob_id, chunk_index PK, chunk_sha256, chunk_length)`
 
 - **前缀安全 `pruned_through_seq` 不变式**：淘汰过期或超配额的 `hub_items_v3` 时，`pruned_through_seq` 只能推进至 **`MIN(存活 hub_items_v3.seq) - 1`**（空表时推进至 `latest_seq`），严禁越过任何存活行。
+- **云端时间过期默认关闭（开关可控）**：Hub 通过 `ENABLE_CLOUD_TTL` 控制是否启用基于时间的过期淘汰，**默认 `false`（关闭）**。关闭时 `retention_days = 0`、`blob_ttl_days = 0`，云端记录与已冻结附件均不按时间过期（仅受容量/条数配额 LRU 与 24 小时未冻结上传残片清理约束）；显式开启 `ENABLE_CLOUD_TTL=true` 后按 `MAX_ITEM_DAYS` / `BLOB_TTL_DAYS` 执行时间过期淘汰。
 - **90%→70% 分批滞回清理**：每次按 100 行小事务淘汰非 `protected` 行（优先淘汰旧墓碑与旧普通项），先提交 SQLite 事务再删除磁盘分块文件，避免长事务锁单连接 SQLite。
 - **Blob 变更通知不变式**：`POST /v3/blobs/{id}/complete` 冻结（响应附 `latest_seq`）与 Blob TTL/LRU 淘汰均在同事务内 bump 所有引用该 `blob_id` 的存活 `hub_items_v3.seq`（**不修改 `hub_rev`**）并推送 WSS `hub_changed`。
 - **权威状态覆写 vs CRDT 合并**：

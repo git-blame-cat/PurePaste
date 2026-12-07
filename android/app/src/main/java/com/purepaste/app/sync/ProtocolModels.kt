@@ -639,8 +639,8 @@ data class HubSyncResponse(
 data class HubHealthQuota(
     @SerialName("max_bytes") val maxBytes: Long = 0,
     @SerialName("max_items") val maxItems: Int = 0,
-    @SerialName("retention_days") val retentionDays: Int = 90,
-    @SerialName("blob_ttl_days") val blobTtlDays: Int = 7,
+    @SerialName("retention_days") val retentionDays: Int = 0,
+    @SerialName("blob_ttl_days") val blobTtlDays: Int = 0,
 )
 
 @Serializable
@@ -675,7 +675,7 @@ data class HubSpaceStatus(
     @SerialName("used_bytes") val usedBytes: Long = 0,
     @SerialName("max_bytes") val maxBytes: Long = 0,
     @SerialName("max_items") val maxItems: Int = 0,
-    @SerialName("retention_days") val retentionDays: Int = 90,
+    @SerialName("retention_days") val retentionDays: Int = 0,
 )
 
 @Serializable

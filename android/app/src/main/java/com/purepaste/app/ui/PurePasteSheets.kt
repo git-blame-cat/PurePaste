@@ -1329,8 +1329,9 @@ internal fun CloudQuotaSummaryCard(
                 modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
                 color = if (ratio > 0.85f) colors.warning else colors.primary,
             )
+            val retentionPart = if (st.retentionDays > 0) "保留 ${st.retentionDays} 天" else "永久保留"
             Text(
-                text = "已用 ${formatBytesCompact(st.usedBytes)} / ${formatBytesCompact(st.maxBytes)} · $itemsPart · 附件 ${st.blobCount} · 保留 ${st.retentionDays} 天",
+                text = "已用 ${formatBytesCompact(st.usedBytes)} / ${formatBytesCompact(st.maxBytes)} · $itemsPart · 附件 ${st.blobCount} · $retentionPart",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

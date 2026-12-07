@@ -25,7 +25,7 @@ extension SyncEngine {
                     if self.hubGeneration == gen {
                         self.hubServerVersion = health.serverVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
                     }
-                    try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.9", spkiPin: identityPin)
+                    try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.10", spkiPin: identityPin)
                     try await client.connectWebSocket { [weak self] msg in
                         await MainActor.run {
                             guard let self, self.hubGeneration == gen else { return }
@@ -179,7 +179,7 @@ extension SyncEngine {
             let pullWin = SyncPullWindow(afterSeq: readCursor.syncedSeq, beforeSeq: readCursor.catchupBefore, limit: 50)
             let req = HubSyncRequest(
                 spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, deviceId: deviceId,
-                deviceName: deviceName, platform: "macos", appVersion: "3.0.9",
+                deviceName: deviceName, platform: "macos", appVersion: "3.0.10",
                 tlsSpkiSha256: identityPin, spaceResetGeneration: localGen,
                 pushItems: pushItems, pull: pullWin, removedDevices: db.listRemovedPeers()
             )
@@ -292,7 +292,7 @@ extension SyncEngine {
         defer { Task { await client.disconnect() } }
         let health = try await client.fetchHealth()
         hubServerVersion = health.serverVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
-        try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.9", spkiPin: identityPin)
+        try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.10", spkiPin: identityPin)
         let devices = try await client.fetchDevices()
         for dev in devices.devices {
             applyPeerDeviceNameIfChanged(deviceId: dev.deviceId, name: dev.deviceName)

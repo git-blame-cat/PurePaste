@@ -69,7 +69,7 @@ func main() {
 	go func() {
 		defer bgWG.Done()
 		runCleanup := func() {
-			changes, err := st.CleanupExpired(ctx, cfg.MaxBlobStorageBytes(), cfg.MaxItems, cfg.BlobTTLDays, cfg.MaxItemDays)
+			changes, err := st.CleanupExpired(ctx, cfg.MaxBlobStorageBytes(), cfg.MaxItems, cfg.EffectiveBlobTTLDays(), cfg.EffectiveMaxItemDays())
 			if err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("cleanup failed: %v", err)
 				return

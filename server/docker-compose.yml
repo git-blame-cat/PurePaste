@@ -19,6 +19,9 @@ services:
       PUREPASTE_ALLOW_INSECURE_HTTP: "${PUREPASTE_ALLOW_INSECURE_HTTP:-false}"
       MAX_BLOB_STORAGE_GB: "20"
       MAX_ITEMS: "50000"
+      # 云端时间过期清理开关：默认关闭（false，永久保留，仅受上方容量/条数配额约束）；
+      # 如需按天自动清理，请将 ENABLE_CLOUD_TTL 设为 "true" 并按需调整 BLOB_TTL_DAYS / MAX_ITEM_DAYS。
+      ENABLE_CLOUD_TTL: "${ENABLE_CLOUD_TTL:-false}"
       BLOB_TTL_DAYS: "7"
       MAX_ITEM_DAYS: "90"
     volumes:

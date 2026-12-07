@@ -185,8 +185,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"quota": map[string]any{
 			"max_bytes":      s.cfg.MaxBlobStorageBytes(),
 			"max_items":      s.cfg.MaxItems,
-			"retention_days": s.cfg.MaxItemDays,
-			"blob_ttl_days":  s.cfg.BlobTTLDays,
+			"ttl_enabled":    s.cfg.EnableCloudTTL,
+			"retention_days": s.cfg.EffectiveMaxItemDays(),
+			"blob_ttl_days":  s.cfg.EffectiveBlobTTLDays(),
 		},
 		"server_time": store.NowText(),
 	}
