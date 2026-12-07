@@ -18,28 +18,20 @@ namespace PurePaste.Views;
 
 public partial class SettingsWindow : Window
 {
-    private const int MaxActiveCardActions = 6;
     private static readonly string[] AllCaptureOrderItems = ["文件", "图片", "HTML", "RTF", "纯文本"];
-    private static readonly string[] AllCardActions =
-    [
-        "复制", "粘贴", "纯文本粘贴", "粘贴路径", "复制纯文本", "打开链接",
-        "发邮件", "资源管理器", "备注", "收藏", "置顶", "删除"
-    ];
 
     private readonly App _app;
     private readonly WindowsUiStore _store;
     private readonly DispatcherTimer _debounceTimer;
     private RuntimeSettings _settings;
-    private WindowsUpdateInfo? _availableUpdate;
     private bool _loading;
     private string _openShortcutValue = "Alt+C";
     private string _settingsShortcutValue = "Alt+X";
     private Button? _recordingTarget;
     private List<string> _captureOrder = [];
     private List<string> _ignoredApps = [];
-    private List<(string Name, bool Enabled)> _cardActionStates = [];
 
-    public SettingsWindow(App app, WindowsUiStore store, RuntimeSettings settings)
+    public SettingsWindow(App app, WindowsUiStore store, RuntimeSettings settings, int initialPage = 0)
     {
         _app = app;
         _store = store;
@@ -58,21 +50,36 @@ public partial class SettingsWindow : Window
 
         _app.SyncStatusUpdated += OnAppSyncStatusUpdated;
         _app.SettingsChanged += OnAppSettingsChanged;
+        _app.UpdateStateChanged += OnAppUpdateStateChanged;
         Closing += OnWindowClosing;
         Closed += (_, _) =>
         {
             _debounceTimer.Stop();
             _app.SyncStatusUpdated -= OnAppSyncStatusUpdated;
             _app.SettingsChanged -= OnAppSettingsChanged;
+            _app.UpdateStateChanged -= OnAppUpdateStateChanged;
         };
 
         Loaded += async (_, _) =>
         {
+            SelectPage(initialPage);
+            RefreshUpdateUi();
             HubToken.Text = await _app.ReadCurrentHubTokenAsync();
             await RefreshSyncOverviewAsync();
             await RefreshHubTokenHandoffAsync();
             await RefreshStorageAsync();
         };
+    }
+
+    public void SelectPage(int index)
+    {
+        NavRail.SelectedIndex = Math.Clamp(index, 0, 5);
+    }
+
+    private void OnAppUpdateStateChanged()
+    {
+        if (!IsVisible) return;
+        _ = Dispatcher.InvokeAsync(RefreshUpdateUi);
     }
 
     private void OnAppSyncStatusUpdated()
@@ -191,19 +198,6 @@ public partial class SettingsWindow : Window
             FileItemLimit.Text = value.FileCardItemLimit.ToString();
             Select(DefaultSort, value.DefaultSort);
 
-            // 与 DockWindow 前 6 项上限严格对齐：已启用的放前面（最多 6 项），未启用的跟在后面
-            var enabledOrdered = value.CardActions
-                .Where(x => AllCardActions.Contains(x, StringComparer.Ordinal))
-                .Distinct(StringComparer.Ordinal)
-                .Take(MaxActiveCardActions)
-                .ToList();
-            if (enabledOrdered.Count == 0) enabledOrdered.Add("复制");
-            _cardActionStates = enabledOrdered.Select(name => (name, true)).ToList();
-            foreach (var act in AllCardActions)
-                if (!enabledOrdered.Contains(act, StringComparer.Ordinal))
-                    _cardActionStates.Add((act, false));
-            BindCardActions();
-
             ConfirmDelete.IsChecked = value.ConfirmDelete;
             DeleteFavorites.IsChecked = value.DeleteFavoriteItems;
             FavoriteScopeOnly.IsChecked = value.DeleteFavoriteItemsOnlyInFavoriteGroup;
@@ -215,8 +209,6 @@ public partial class SettingsWindow : Window
             QuotaMb.Text = (value.LocalQuotaBytes / 1024L / 1024L).ToString();
             TriggerPercent.Text = value.QuotaTriggerPercent.ToString("0.##");
             TargetPercent.Text = value.QuotaTargetPercent.ToString("0.##");
-            QuotaCheckMinutes.Text = value.QuotaCheckMinutes.ToString();
-            CleanupIntervalHours.Text = value.CleanupIntervalHours.ToString();
 
             DeviceNameBox.Text = _app.Identity.DeviceName;
             LanEnabled.IsChecked = value.LanEnabled;
@@ -228,9 +220,8 @@ public partial class SettingsWindow : Window
             HubTlsSpkiPin.Text = value.HubTlsSpkiPin ?? string.Empty;
 
             AutoCheckUpdates.IsChecked = value.AutoCheckUpdates;
+            AutoDownloadUpdates.IsChecked = value.AutoDownloadUpdates;
             Select(UpdateFrequency, value.UpdateFrequency);
-            Prerelease.IsChecked = value.ReceivePrerelease;
-            ManifestUrl.Text = value.UpdateManifestUrl ?? string.Empty;
             VersionText.Text = $"版本 {Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "3.0.0"} · Windows 原生 (.NET 10)";
 
             UpdateDependentControlStates();
@@ -246,7 +237,11 @@ public partial class SettingsWindow : Window
         HoverDelay.IsEnabled = HoverPreview.IsChecked == true;
         FavoriteScopeOnly.IsEnabled = DeleteFavorites.IsChecked == true;
         RetentionValue.IsEnabled = !string.Equals(Selected(RetentionUnit), "永久", StringComparison.Ordinal);
+        var hasQuota = int.TryParse(QuotaMb.Text.Trim(), out var quotaMb) && quotaMb > 0;
+        TriggerPercent.IsEnabled = hasQuota;
+        TargetPercent.IsEnabled = hasQuota;
         UpdateFrequency.IsEnabled = AutoCheckUpdates.IsChecked == true;
+        AutoDownloadUpdates.IsEnabled = AutoCheckUpdates.IsChecked == true;
     }
 
     private void ShowSaveStatus(string message, bool isError = false)
@@ -270,8 +265,6 @@ public partial class SettingsWindow : Window
             || !TryInt(QuotaMb, 0, int.MaxValue, "最大空间 MB", out var quotaMb, out error)
             || !TryDouble(TriggerPercent, 10, 100, "配额触发阈值 %", out var trigger, out error)
             || !TryDouble(TargetPercent, 5, 100, "配额清理目标 %", out var target, out error)
-            || !TryInt(QuotaCheckMinutes, 1, 1440, "配额巡检间隔", out var quotaCheckMinutes, out error)
-            || !TryInt(CleanupIntervalHours, 1, 720, "过期清理间隔", out var cleanupIntervalHours, out error)
             || !TryInt(AutoUploadMb, 0, 102400, "自动上传阈值 MB", out var autoUploadMb, out error)
             || !TryInt(AutoDownloadMb, 0, 102400, "自动下载阈值 MB", out var autoDownloadMb, out error))
         {
@@ -285,16 +278,6 @@ public partial class SettingsWindow : Window
             StorageValidationText.Visibility = Visibility.Visible;
             return false;
         }
-
-        var manifest = EmptyToNull(ManifestUrl.Text);
-        if (manifest is not null && (!Uri.TryCreate(manifest, UriKind.Absolute, out var manifestUri) || manifestUri.Scheme != Uri.UriSchemeHttps))
-        {
-            error = "更新清单必须是有效的 HTTPS 地址。";
-            return false;
-        }
-
-        var enabledCardActions = _cardActionStates.Where(x => x.Enabled).Select(x => x.Name).Take(MaxActiveCardActions).ToArray();
-        if (enabledCardActions.Length == 0) enabledCardActions = ["复制"];
 
         var current = _app.CurrentSettings;
         result = current with
@@ -336,7 +319,6 @@ public partial class SettingsWindow : Window
             UpdateOnReuse = Checked(UpdateOnReuse),
             AlwaysShowCardActions = Checked(AlwaysActions),
             CopySound = Checked(CopySound),
-            CardActions = enabledCardActions,
             FileCardItemLimit = fileItemLimit,
             DefaultSort = Selected(DefaultSort),
             ConfirmDelete = Checked(ConfirmDelete),
@@ -349,16 +331,13 @@ public partial class SettingsWindow : Window
             LocalQuotaBytes = quotaMb == 0 ? 0 : quotaMb * 1024L * 1024L,
             QuotaTriggerPercent = trigger,
             QuotaTargetPercent = target,
-            QuotaCheckMinutes = quotaCheckMinutes,
-            CleanupIntervalHours = cleanupIntervalHours,
             LanEnabled = Checked(LanEnabled),
             AutoWriteClipboard = Checked(AutoWriteClipboard),
             AutoUploadMb = autoUploadMb,
             AutoDownloadMb = autoDownloadMb,
             AutoCheckUpdates = Checked(AutoCheckUpdates),
-            UpdateFrequency = Selected(UpdateFrequency),
-            ReceivePrerelease = Checked(Prerelease),
-            UpdateManifestUrl = manifest
+            AutoDownloadUpdates = Checked(AutoDownloadUpdates),
+            UpdateFrequency = Selected(UpdateFrequency)
         };
         return true;
     }
@@ -377,6 +356,7 @@ public partial class SettingsWindow : Window
             await _app.ApplySettingsAsync(next);
             _settings = next;
             ShowSaveStatus($"已保存 · {DateTime.Now:HH:mm:ss}");
+            await RefreshStorageAsync();
             await RefreshSyncOverviewAsync();
         }
         catch (Exception ex)
@@ -627,64 +607,6 @@ public partial class SettingsWindow : Window
         await CommitImmediateSettingsAsync();
     }
 
-    // --- Card Actions Checklist & Reorder (aligned to DockWindow 6-item limit) ---
-
-    private void BindCardActions()
-    {
-        var enabledCount = _cardActionStates.Count(x => x.Enabled);
-        CardActionsCountText.Text = $"已启用 {enabledCount} / {MaxActiveCardActions}";
-        CardActionsList.ItemsSource = _cardActionStates
-            .Select((item, i) => new CardActionItemModel(
-                item.Name,
-                item.Enabled,
-                CanToggle: item.Enabled ? enabledCount > 1 : enabledCount < MaxActiveCardActions,
-                CanMoveUp: i > 0,
-                CanMoveDown: i < _cardActionStates.Count - 1))
-            .ToArray();
-    }
-
-    private async void CardActionToggle_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not CheckBox { Tag: string name } box) return;
-        var idx = _cardActionStates.FindIndex(x => x.Name == name);
-        if (idx < 0) return;
-        var wantEnabled = box.IsChecked == true;
-        var currentEnabled = _cardActionStates.Count(x => x.Enabled);
-        if (wantEnabled && currentEnabled >= MaxActiveCardActions)
-        {
-            BindCardActions();
-            return;
-        }
-        if (!wantEnabled && currentEnabled <= 1)
-        {
-            BindCardActions();
-            return;
-        }
-        _cardActionStates[idx] = (name, wantEnabled);
-        BindCardActions();
-        await CommitImmediateSettingsAsync();
-    }
-
-    private async void CardActionUp_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Button { Tag: string name }) return;
-        var idx = _cardActionStates.FindIndex(x => x.Name == name);
-        if (idx <= 0) return;
-        (_cardActionStates[idx - 1], _cardActionStates[idx]) = (_cardActionStates[idx], _cardActionStates[idx - 1]);
-        BindCardActions();
-        await CommitImmediateSettingsAsync();
-    }
-
-    private async void CardActionDown_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Button { Tag: string name }) return;
-        var idx = _cardActionStates.FindIndex(x => x.Name == name);
-        if (idx < 0 || idx >= _cardActionStates.Count - 1) return;
-        (_cardActionStates[idx + 1], _cardActionStates[idx]) = (_cardActionStates[idx], _cardActionStates[idx + 1]);
-        BindCardActions();
-        await CommitImmediateSettingsAsync();
-    }
-
     private void ManageGroups_Click(object sender, RoutedEventArgs e) => ManagementWindows.ShowGroupManager(_app, this);
 
     // --- Onboarding & Reset ---
@@ -746,17 +668,47 @@ public partial class SettingsWindow : Window
         try
         {
             var s = await _store.GetStorageSnapshotAsync();
-            var quota = _app.CurrentSettings.LocalQuotaBytes;
-            StorageBar.Value = quota > 0 ? Math.Min(100, s.TotalBytes * 100.0 / quota) : 0;
-            var quotaLabel = quota > 0 ? $" / 配额 {FormatBytes(quota)}" : "（空间不限）";
+            var settings = _app.CurrentSettings;
+            var quota = settings.LocalQuotaBytes;
+            var rawPct = quota > 0 ? s.TotalBytes * 100.0 / quota : 0;
+            StorageBar.Value = quota > 0 ? Math.Min(100, rawPct) : 0;
+            if (quota > 0)
+            {
+                var pctText = FormatPercent(rawPct, s.TotalBytes);
+                StoragePercentText.Text = $"已占 {pctText}";
+                var tintColor = rawPct >= 100
+                    ? Color.FromRgb(0xDC, 0x26, 0x26)
+                    : (rawPct >= settings.QuotaTriggerPercent ? Color.FromRgb(0xD9, 0x77, 0x06) : Color.FromRgb(0x25, 0x63, 0xEB));
+                StoragePercentText.Foreground = FrozenBrush(tintColor);
+                StorageBar.Foreground = FrozenBrush(tintColor);
+            }
+            else
+            {
+                StoragePercentText.Text = "不限上限";
+                StoragePercentText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+                StorageBar.ClearValue(ProgressBar.ForegroundProperty);
+            }
+
+            string Share(long bytes) => s.TotalBytes > 0 ? $" ({FormatPercent(bytes * 100.0 / s.TotalBytes, bytes)})" : string.Empty;
+            var quotaLabel = quota > 0
+                ? $" / 配额 {FormatBytes(quota)}（已占 {FormatPercent(rawPct, s.TotalBytes)} · 达到 {settings.QuotaTriggerPercent:0.##}% 自动清理至 {settings.QuotaTargetPercent:0.##}%）"
+                : "（未设空间上限）";
             StorageDetails.Text =
                 $"共 {s.ItemCount} 条记录 · 已占用 {FormatBytes(s.TotalBytes)}{quotaLabel}\n" +
-                $"数据库 {FormatBytes(s.DatabaseBytes)} · 内容 {FormatBytes(s.ContentBytes)} · 缩略图 {FormatBytes(s.ThumbnailBytes)} · 云端预览 {FormatBytes(s.CloudPreviewBytes)} · 图标 {FormatBytes(s.AppIconBytes)}";
+                $"数据库 {FormatBytes(s.DatabaseBytes)}{Share(s.DatabaseBytes)} · 内容 {FormatBytes(s.ContentBytes)}{Share(s.ContentBytes)} · 缩略图 {FormatBytes(s.ThumbnailBytes)}{Share(s.ThumbnailBytes)} · 云端预览 {FormatBytes(s.CloudPreviewBytes)}{Share(s.CloudPreviewBytes)} · 图标 {FormatBytes(s.AppIconBytes)}{Share(s.AppIconBytes)}";
         }
         catch (Exception ex)
         {
             StorageDetails.Text = "统计失败：" + ex.Message;
         }
+    }
+
+    private static string FormatPercent(double percent, long bytes)
+    {
+        if (bytes <= 0 || percent <= 0) return "0%";
+        if (percent < 0.1) return "<0.1%";
+        if (percent < 10) return $"{percent:0.0}%";
+        return $"{Math.Round(percent):0}%";
     }
 
     // --- Sync Hero Card, LAN & Hub ---
@@ -1126,36 +1078,72 @@ public partial class SettingsWindow : Window
 
     // --- Update & About ---
 
+    private void RefreshUpdateUi()
+    {
+        var upd = _app.AvailableUpdate;
+        var ready = _app.IsUpdateReady;
+        var busy = _app.IsUpdateBusy;
+        CheckUpdateBtn.IsEnabled = !busy;
+        InstallUpdateBtn.Visibility = upd is not null ? Visibility.Visible : Visibility.Collapsed;
+        SkipUpdateBtn.Visibility = upd is not null ? Visibility.Visible : Visibility.Collapsed;
+        if (upd is not null)
+        {
+            InstallUpdateBtn.Content = ready ? $"立即重启更新 (v{upd.VersionText})" : $"下载并更新 (v{upd.VersionText})";
+            InstallUpdateBtn.IsEnabled = !busy;
+            SkipUpdateBtn.IsEnabled = !busy;
+            UpdateNotesCard.Visibility = string.IsNullOrWhiteSpace(upd.Notes) ? Visibility.Collapsed : Visibility.Visible;
+            UpdateNotesText.Text = upd.Notes;
+        }
+        else
+        {
+            UpdateNotesCard.Visibility = Visibility.Collapsed;
+        }
+
+        if (_app.UpdateDownloadPercent is { } pct)
+        {
+            UpdateProgress.Visibility = Visibility.Visible;
+            UpdateProgress.Value = pct;
+        }
+        else
+        {
+            UpdateProgress.Visibility = Visibility.Collapsed;
+        }
+        UpdateStatus.Text = _app.UpdateStatusMessage;
+
+        var skipped = _app.CurrentSettings.SkippedVersion;
+        if (!string.IsNullOrWhiteSpace(skipped))
+        {
+            SkippedVersionRow.Visibility = Visibility.Visible;
+            SkippedVersionText.Text = $"已跳过版本：{skipped}";
+        }
+        else
+        {
+            SkippedVersionRow.Visibility = Visibility.Collapsed;
+        }
+    }
+
     private async void CheckUpdate_Click(object sender, RoutedEventArgs e)
     {
-        try
-        {
-            if (_availableUpdate is not null)
-            {
-                UpdateProgress.Visibility = Visibility.Visible;
-                var progress = new Progress<UpdateDownloadProgress>(value =>
-                {
-                    if (value.Percent is { } percent) UpdateProgress.Value = percent;
-                    UpdateStatus.Text = $"正在下载 {FormatBytes(value.ReceivedBytes)}";
-                });
-                var file = await _app.UpdateClient.DownloadAsync(_availableUpdate, progress);
-                if (_app.UpdateClient.Launch(_availableUpdate, file)) _app.ExitApplication();
-                return;
-            }
-            var manifest = EmptyToNull(ManifestUrl.Text)
-                ?? throw new InvalidDataException("请先在下方「高级更新源」中填写 Windows v3 更新清单 HTTPS 地址。");
-            _availableUpdate = await _app.UpdateClient.CheckAsync(new Uri(manifest), Checked(Prerelease));
-            if (_availableUpdate is null)
-            {
-                UpdateStatus.Text = "当前已是最新版本。";
-            }
-            else
-            {
-                CheckUpdateBtn.Content = $"下载并安装 v{_availableUpdate.VersionText}";
-                UpdateStatus.Text = $"发现版本 {_availableUpdate.VersionText}\n{_availableUpdate.Notes}\n点击按钮将下载、校验 SHA-256 并自动启动安装。";
-            }
-        }
-        catch (Exception ex) { Error(ex.Message); }
+        await _app.CheckForUpdatesAsync(manual: true);
+        RefreshUpdateUi();
+    }
+
+    private async void InstallUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        await _app.InstallAvailableUpdateAsync();
+        RefreshUpdateUi();
+    }
+
+    private void SkipUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        _app.SkipAvailableUpdate();
+        RefreshUpdateUi();
+    }
+
+    private void ClearSkippedVersion_Click(object sender, RoutedEventArgs e)
+    {
+        _app.ClearSkippedUpdateVersion();
+        RefreshUpdateUi();
     }
 
     private void OpenGitHub_Click(object sender, RoutedEventArgs e) =>
@@ -1240,5 +1228,4 @@ public partial class SettingsWindow : Window
     }
 
     public sealed record OrderItemModel(string Name, int Rank, bool CanMoveUp, bool CanMoveDown);
-    public sealed record CardActionItemModel(string Name, bool IsEnabled, bool CanToggle, bool CanMoveUp, bool CanMoveDown);
 }

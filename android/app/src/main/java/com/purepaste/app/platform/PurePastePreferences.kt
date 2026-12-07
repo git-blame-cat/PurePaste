@@ -81,9 +81,6 @@ class PurePastePreferences private constructor(context: Context) : SharedPrefere
     fun resolvedDeviceName(): String =
         string(Keys.CUSTOM_DEVICE_NAME, "").trim().ifEmpty { defaultSystemDeviceName() }.take(80)
 
-    fun resolvedUpdateManifestUrl(): String =
-        string(Keys.UPDATE_MANIFEST_URL, "").trim().ifEmpty { Keys.DEFAULT_UPDATE_MANIFEST_URL }
-
     fun hideOverlayHandle(mode: AndroidRunMode): Boolean =
         boolean(Keys.HIDE_OVERLAY_HANDLE, default = mode == AndroidRunMode.FULL)
 
@@ -148,9 +145,8 @@ class PurePastePreferences private constructor(context: Context) : SharedPrefere
         const val AUTO_UPLOAD_MB = "auto_upload_mb"
         const val AUTO_DOWNLOAD_MB = "auto_download_mb"
         const val UPDATE_AUTO = "update_auto"
+        const val UPDATE_AUTO_DOWNLOAD = "update_auto_download"
         const val UPDATE_FREQUENCY = "update_frequency"
-        const val UPDATE_BETA = "update_beta"
-        const val UPDATE_MANIFEST_URL = "update_manifest_url"
         const val UPDATE_LAST_CHECK_AT = "update_last_check_at"
         const val SKIPPED_VERSION = "skipped_version"
         const val LAN_ENABLED = "lan_enabled_ui"

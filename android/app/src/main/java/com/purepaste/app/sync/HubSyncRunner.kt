@@ -32,6 +32,7 @@ internal class HubSyncRunner(
     private val onLocalDeviceRevoked: suspend () -> Unit,
     private val onHubEpochStale: suspend () -> Unit = {},
     private val wakeHub: () -> Unit,
+    private val wakeLan: () -> Unit,
     private val wakeBlobs: () -> Unit,
 ) {
     private val hubSyncMutex = Mutex()
@@ -115,6 +116,7 @@ internal class HubSyncRunner(
             ),
         )
         if (needPull || needRepushAny || change.latestRemovedAtMs > lastObservedRemovedAtMs) wakeHub()
+        if (needRepushAny) wakeLan()
         wakeBlobs()
     }
 
@@ -352,6 +354,7 @@ internal class HubSyncRunner(
             if (resp.conflicts.isNotEmpty() || needRepushFromInbound) {
                 syncRepository.sealPendingItems(limit = 64)
             }
+            if (needRepushFromInbound) wakeLan()
             wakeBlobs()
             if (decodeFailedAny) break
             val hasMorePush = database.syncDao().itemsToPush("hub", curState.keyEpoch, allowSensitive, ProtocolTime.now(), limit = 1).isNotEmpty()

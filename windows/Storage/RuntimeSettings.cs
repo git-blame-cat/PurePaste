@@ -26,8 +26,6 @@ public sealed record RuntimeSettings
     public int MaxCount { get; init; }
     public int RetentionValue { get; init; }
     public string RetentionUnit { get; init; } = "永久";
-    public int QuotaCheckMinutes { get; init; } = 15;
-    public int CleanupIntervalHours { get; init; } = 24;
     public bool RunAtStartup { get; init; }
     public bool RunAsAdmin { get; init; }
     public bool ShowTrayIcon { get; init; } = true;
@@ -64,16 +62,16 @@ public sealed record RuntimeSettings
     public bool UpdateOnReuse { get; init; } = true;
     public string DefaultSort { get; init; } = "最近使用";
     public bool AlwaysShowCardActions { get; init; }
-    public string[] CardActions { get; init; } = ["复制", "粘贴", "纯文本粘贴", "粘贴路径", "复制纯文本", "打开链接", "发邮件", "资源管理器", "备注", "收藏", "置顶", "删除"];
     public int FileCardItemLimit { get; init; } = 3;
     public bool CopySound { get; init; }
     public int AutoUploadMb { get; init; } = 10;
     public int AutoDownloadMb { get; init; } = 100;
+    public const string DefaultUpdateManifestUrl = "https://github.com/git-blame-cat/PurePaste/releases/download/updates/windows-update.json";
     public bool AutoCheckUpdates { get; init; } = true;
-    public string UpdateFrequency { get; init; } = "每周";
-    public bool ReceivePrerelease { get; init; }
+    public bool AutoDownloadUpdates { get; init; } = true;
+    public string UpdateFrequency { get; init; } = "每日";
     public string? SkippedVersion { get; init; }
-    public string? UpdateManifestUrl { get; init; }
+    public long LastUpdateCheckUnixMs { get; init; }
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? ForwardCompatibleValues { get; init; }

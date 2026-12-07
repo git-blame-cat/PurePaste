@@ -155,7 +155,7 @@ public sealed partial class SyncRuntimeCoordinator
         if (downloadedPrimary)
         {
             await OnItemBlobsReadyAsync(syncKey, autoWriteEligible: !forceManual);
-            await _quota.EvictOverQuotaAsync(ct);
+            _quota.ScheduleCleanup(forceMeasure: true);
         }
         else if (forceManual && missingRequired)
         {
@@ -250,6 +250,7 @@ public sealed partial class SyncRuntimeCoordinator
             {
                 try { await _onAutoWriteItem(item); } catch { }
             }
+            _quota.ScheduleCleanup(item.SizeBytes);
         }
         _onDataChanged?.Invoke();
     }

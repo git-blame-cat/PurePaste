@@ -738,12 +738,18 @@ class SyncRepository(
                 if (nameChanged) {
                     syncDao.updateSpaceName(cleanName, now)
                 }
-                val needsReseal = old != null && (
+                val remoteDiffers = old != null && (
                     !remoteWins ||
                         finalContentVer > remote.versions.content ||
                         finalPresenceVer > remote.versions.presence
                     )
-                val nextSeq = if (needsReseal) nextLocalSeq(now) else (old?.localSeq ?: nextLocalSeq(now))
+                val localChanged = old == null || nameChanged ||
+                    finalContentVer > localContentVer ||
+                    finalPresenceVer > localPresenceVer
+                val canReuseSealedLocal = !localChanged && old != null && old.prepState == "ready" && old.localSeq > 0L &&
+                    syncDao.payload(remote.syncKey)?.keyEpoch == keys.keyEpoch
+                val needsReseal = remoteDiffers && !canReuseSealedLocal
+                val nextSeq = if (needsReseal || old == null) nextLocalSeq(now) else old.localSeq
                 val resolvedHubRev = if (sourceTargetId == "hub") (hubRev ?: 0L) else (old?.hubRev ?: 0L)
                 syncDao.upsertSyncItem(
                     (old ?: SyncItemEntity(syncKey = remote.syncKey, entityKind = "space", origin = "remote", updatedAt = now)).copy(
@@ -765,7 +771,7 @@ class SyncRepository(
                         updatedAt = now,
                     ),
                 )
-                if (!needsReseal) {
+                if (!remoteDiffers) {
                     syncDao.upsertPayload(SyncItemPayloadEntity(remote.syncKey, keys.keyEpoch, false, true, envelope, ProtocolCrypto.sha256Hex(envelope), now))
                 }
                 val existingTarget = syncDao.target(remote.syncKey, sourceTargetId)
@@ -774,15 +780,19 @@ class SyncRepository(
                         syncKey = remote.syncKey,
                         targetId = sourceTargetId,
                         confirmedContent = "complete",
-                        pushedLocalSeq = if (needsReseal) (existingTarget?.pushedLocalSeq ?: 0L) else nextSeq,
+                        pushedLocalSeq = if (remoteDiffers) 0L else nextSeq,
                         remoteSeq = maxOf(existingTarget?.remoteSeq ?: 0L, remoteSeq),
                         updatedAt = now,
                     ),
                 )
-                RemoteMergeOutcome(remote.syncKey, "space", nameChanged, nameChanged, true, null, false, needRepush = needsReseal)
+                Triple(
+                    RemoteMergeOutcome(remote.syncKey, "space", nameChanged, nameChanged, true, null, false, needRepush = remoteDiffers),
+                    needsReseal,
+                    Unit,
+                )
             }
-            if (spaceOutcome.needRepush) sealPendingItems(limit = 4)
-            return spaceOutcome
+            if (spaceOutcome.second) sealPendingItems(limit = 4)
+            return spaceOutcome.first
         }
 
         if (entityKind == "group") {
@@ -806,13 +816,21 @@ class SyncRepository(
                 } else if (!present) {
                     clipboardDao.deleteGroupById(remote.syncKey)
                 }
-                // 与 macOS 对齐：比较合并结果与远端快照，彻底消除反向重推回声与并发删改 AAD 撕裂
-                val needsReseal = old != null && (
+                // 区分“仅来源端落后”与“本地状态真实变化”：收到旧快照时不递增共享 local_seq，绝不误伤其他已同步通道
+                val remoteDiffers = old != null && (
                     present != remote.isPresent ||
                         presVer > remote.versions.presence ||
                         finalContentVer > remote.versions.content
                     )
-                val nextSeq = if (needsReseal) nextLocalSeq(now) else (old?.localSeq ?: nextLocalSeq(now))
+                val localChanged = old == null ||
+                    present != localPresent ||
+                    presVer > CrdtVersion(old.presenceVerSeq, old.presenceVerDevice) ||
+                    finalContentVer > localContentVer ||
+                    (present && localGroup == null)
+                val canReuseSealedLocal = !localChanged && old != null && old.prepState == "ready" && old.localSeq > 0L &&
+                    syncDao.payload(remote.syncKey)?.keyEpoch == keys.keyEpoch
+                val needsReseal = remoteDiffers && !canReuseSealedLocal
+                val nextSeq = if (needsReseal || old == null) nextLocalSeq(now) else old.localSeq
                 val resolvedHubRev = if (sourceTargetId == "hub") (hubRev ?: 0L) else (old?.hubRev ?: 0L)
                 syncDao.upsertSyncItem(
                     (old ?: SyncItemEntity(syncKey = remote.syncKey, entityKind = "group", origin = "remote", updatedAt = now)).copy(
@@ -830,7 +848,7 @@ class SyncRepository(
                         updatedAt = now,
                     ),
                 )
-                if (!needsReseal) {
+                if (!remoteDiffers) {
                     syncDao.upsertPayload(SyncItemPayloadEntity(remote.syncKey, keys.keyEpoch, !present, true, envelope, ProtocolCrypto.sha256Hex(envelope), now))
                 }
                 val existingTarget = syncDao.target(remote.syncKey, sourceTargetId)
@@ -839,15 +857,15 @@ class SyncRepository(
                         syncKey = remote.syncKey,
                         targetId = sourceTargetId,
                         confirmedContent = "complete",
-                        pushedLocalSeq = if (needsReseal) (existingTarget?.pushedLocalSeq ?: 0L) else nextSeq,
+                        pushedLocalSeq = if (remoteDiffers) 0L else nextSeq,
                         remoteSeq = maxOf(existingTarget?.remoteSeq ?: 0L, remoteSeq),
                         updatedAt = now,
                     ),
                 )
-                RemoteMergeOutcome(remote.syncKey, "group", true, contentWins, present, null, false, needRepush = needsReseal)
+                RemoteMergeOutcome(remote.syncKey, "group", true, contentWins, present, null, false, needRepush = remoteDiffers) to needsReseal
             }
-            if (groupOutcome.needRepush) sealPendingItems(limit = 4)
-            return groupOutcome
+            if (groupOutcome.second) sealPendingItems(limit = 4)
+            return groupOutcome.first
         }
 
         val remote = ProtocolJson.codec.decodeFromString<ItemSnapshotPayload>(plain.decodeToString())
@@ -877,7 +895,7 @@ class SyncRepository(
                         updatedAt = now,
                     ),
                 )
-                return@inImmediateTransaction RemoteMergeOutcome(remote.syncKey, "item", false, false, true, oldRow, false, needRepush = false)
+                return@inImmediateTransaction RemoteMergeOutcome(remote.syncKey, "item", false, false, true, oldRow, false, needRepush = false) to false
             }
             val merged = if (localSnap != null) CrdtMerge.mergeItemSnapshots(localSnap, remote) else remote
 
@@ -965,7 +983,11 @@ class SyncRepository(
             }
 
             val mergedDiffersFromRemote = localSnap != null && snapshotNeedsRepush(merged, remote)
-            val nextSeq = if (mergedDiffersFromRemote || oldSync == null) nextLocalSeq(now) else oldSync.localSeq
+            val localChanged = localSnap == null || snapshotNeedsRepush(merged, localSnap)
+            val canReuseSealedLocal = !localChanged && oldSync != null && oldSync.prepState == "ready" && oldSync.localSeq > 0L &&
+                syncDao.payload(remote.syncKey)?.keyEpoch == keys.keyEpoch
+            val needsReseal = mergedDiffersFromRemote && !canReuseSealedLocal
+            val nextSeq = if (needsReseal || oldSync == null) nextLocalSeq(now) else oldSync.localSeq
             val isProt = merged.isPresent && (mergedBody?.isFavorite == true || mergedBody?.isPinned == true)
             val isHubSource = sourceTargetId == "hub"
             // 先写父表 sync_items，再写子表 sync_blobs / sync_item_blobs / sync_item_payloads / sync_item_targets，避免外键约束失败
@@ -990,7 +1012,7 @@ class SyncRepository(
                     localSeq = nextSeq,
                     hubRev = if (isHubSource) (hubRev ?: 0L) else (oldSync?.hubRev ?: 0L),
                     payloadUpdatedAtMs = nowMs,
-                    prepState = if (mergedDiffersFromRemote) "pending_state" else "ready",
+                    prepState = if (needsReseal) "pending_state" else "ready",
                     prepError = null,
                     historyBackfill = false,
                     cloudBlobPolicy = oldSync?.cloudBlobPolicy ?: "defer",
@@ -1059,16 +1081,16 @@ class SyncRepository(
                     syncKey = remote.syncKey,
                     targetId = sourceTargetId,
                     confirmedContent = confirmed,
-                    pushedLocalSeq = if (mergedDiffersFromRemote) (existingTarget?.pushedLocalSeq ?: 0L) else nextSeq,
+                    pushedLocalSeq = if (mergedDiffersFromRemote) 0L else nextSeq,
                     remoteSeq = maxOf(existingTarget?.remoteSeq ?: 0L, remoteSeq),
                     updatedAt = now,
                 ),
             )
-            RemoteMergeOutcome(remote.syncKey, "item", true, contentChanged, merged.isPresent, finalRow, needsBlobPull, needRepush = mergedDiffersFromRemote)
+            RemoteMergeOutcome(remote.syncKey, "item", true, contentChanged, merged.isPresent, finalRow, needsBlobPull, needRepush = mergedDiffersFromRemote) to needsReseal
         }
 
-        if (outcome.needRepush) sealPendingItems(limit = 4)
-        return outcome
+        if (outcome.second) sealPendingItems(limit = 4)
+        return outcome.first
     }
 
     private suspend fun buildLocalSnapshot(

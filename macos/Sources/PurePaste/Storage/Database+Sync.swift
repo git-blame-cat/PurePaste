@@ -534,7 +534,13 @@ extension Database {
             || mergedContentVer > remote.versions.content
             || mergedPresenceVer > remote.versions.presence
         )
-        let localSeq = needRepush ? (try nextLocalSeqUnlocked()) : (localVer?.localSeq ?? 0)
+        let localChanged = (localVer == nil)
+            || (remoteWins && currentState.spaceName != cleanName)
+            || mergedContentVer > localContentVer
+            || mergedPresenceVer > localPresenceVer
+        let canReuseSealedLocal = !localChanged && hasReadyLocalPayloadUnlocked(syncKey: remote.syncKey, keyEpoch: wire.keyEpoch)
+        let needsReseal = needRepush && !canReuseSealedLocal
+        let localSeq = needsReseal ? (try nextLocalSeqUnlocked()) : (localVer?.localSeq ?? 0)
         let spaceIdLower = remote.space.spaceId.lowercased()
 
         var appliedName: String? = nil
@@ -552,7 +558,7 @@ extension Database {
             changed = true
         }
 
-        let prepState = needRepush ? "pending_state" : "ready"
+        let prepState = needsReseal ? "pending_state" : "ready"
         try withThrowingStatement("""
         INSERT INTO sync_items(
             sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
@@ -623,7 +629,13 @@ extension Database {
             || mergedPresenceVer > remote.versions.presence
             || mergedContentVer > remote.versions.content
         )
-        let localSeq = needRepush ? (try nextLocalSeqUnlocked()) : (localVer?.localSeq ?? 0)
+        let localChanged = (localVer == nil)
+            || mergedPresent != (localVer?.isPresent ?? false)
+            || mergedPresenceVer > (localVer?.versions.presence ?? .init())
+            || mergedContentVer > (localVer?.versions.content ?? .init())
+        let canReuseSealedLocal = !localChanged && hasReadyLocalPayloadUnlocked(syncKey: remote.syncKey, keyEpoch: wire.keyEpoch)
+        let needsReseal = needRepush && !canReuseSealedLocal
+        let localSeq = needsReseal ? (try nextLocalSeqUnlocked()) : (localVer?.localSeq ?? 0)
         if !mergedPresent {
             try withThrowingStatement("UPDATE clipboard_items SET group_id=NULL WHERE group_id=?;", on: writeDB) { st in
                 bindText(st, 1, remote.syncKey); try requireDone(st)
@@ -643,7 +655,7 @@ extension Database {
                 bindText(st, 6, g.createdAt); bindText(st, 7, g.updatedAt); try requireDone(st)
             }
         }
-        let groupPrepState = needRepush ? "pending_state" : "ready"
+        let groupPrepState = needsReseal ? "pending_state" : "ready"
         try withThrowingStatement("""
         INSERT INTO sync_items(
             sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
@@ -726,8 +738,11 @@ extension Database {
         }
         let merged = localSnap.map { CRDTMerge.mergeItemSnapshots(local: $0, remote: remote) } ?? remote
         let needRepush = localSnap != nil && Self.snapshotNeedsRepush(merged: merged, remote: remote)
+        let localChanged = localSnap.map { Self.snapshotNeedsRepush(merged: merged, remote: $0) } ?? true
+        let canReuseSealedLocal = !localChanged && hasReadyLocalPayloadUnlocked(syncKey: remote.syncKey, keyEpoch: keys.keyEpoch)
+        let needsReseal = needRepush && !canReuseSealedLocal
         let existingLocalSeq = loadSyncItemLocalSeqUnlocked(syncKey: remote.syncKey)
-        let nextLocalSeq = needRepush ? (try nextLocalSeqUnlocked()) : existingLocalSeq
+        let nextLocalSeq = needsReseal ? (try nextLocalSeqUnlocked()) : existingLocalSeq
 
         var liveItem: ClipboardItem? = nil
         var allRequiredLocal = true
@@ -890,7 +905,7 @@ extension Database {
         let isProt = merged.isPresent && ((merged.item?.isPinned ?? false) || (merged.item?.isFavorite ?? false))
         let isSens = merged.item?.isSensitive ?? false
         let localState = allRequiredLocal ? (merged.item?.kind == "files" && localSnap != nil ? "external" : "managed") : "metadata"
-        let prepState = needRepush ? "pending_state" : "ready"
+        let prepState = needsReseal ? "pending_state" : "ready"
         let liveRowId: String? = merged.isPresent ? liveItem?.id : nil
 
         try withThrowingStatement("""

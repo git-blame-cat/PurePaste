@@ -432,13 +432,11 @@ extension SettingsView {
             }
 
             LabeledContent {
-                EditableIntStepper(
+                NumericSettingField(
                     value: $vm.settings.autoUploadMaxMB,
                     range: 0...500,
-                    step: 5,
                     unit: "MB",
-                    zeroLabel: "不自动",
-                    presets: [0, 10, 20, 50, 100]
+                    zeroLabel: "不自动"
                 )
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
@@ -451,13 +449,11 @@ extension SettingsView {
             .disabled(!vm.settings.syncEnabled)
 
             LabeledContent {
-                EditableIntStepper(
+                NumericSettingField(
                     value: $vm.settings.autoDownloadMaxMB,
                     range: 0...1000,
-                    step: 10,
                     unit: "MB",
-                    zeroLabel: "不自动",
-                    presets: [0, 20, 50, 100, 200]
+                    zeroLabel: "不自动"
                 )
             } label: {
                 VStack(alignment: .leading, spacing: 2) {

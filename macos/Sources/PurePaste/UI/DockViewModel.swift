@@ -47,6 +47,7 @@ public final class AppViewModel: ObservableObject {
     private var searchDebounceTask: Task<Void, Never>?
     private var copiedFeedbackTask: Task<Void, Never>?
     private var reloadTask: Task<Void, Never>?
+    private var syncStatusReloadTask: Task<Void, Never>?
     private var reloadGeneration: Int = 0
 
     public init() throws {
@@ -116,6 +117,9 @@ public final class AppViewModel: ObservableObject {
         }
         syncEngine.onCommittedRemoteItem = { [weak self] item in
             guard let self else { return }
+            self.db.scheduleCleanupIfNeeded(settings: self.settings, addedBytes: item.sizeBytes) { [weak self] in
+                Task { @MainActor in self?.reloadItems(refreshFilters: false) }
+            }
             self.reloadItems(onComplete: { [weak self] in
                 guard let self else { return }
                 if self.sort == .updatedAtDesc {
@@ -143,7 +147,7 @@ public final class AppViewModel: ObservableObject {
             self.clipboard.writeToClipboard(item: item, recordReuse: false)
         }
         syncEngine.onSyncStatusChanged = { [weak self] in
-            self?.reloadItems()
+            self?.scheduleSyncStatusReload()
         }
         syncEngine.onTransferProgressChanged = { [weak self] in
             self?.refreshActiveTransferFactsInPlace()
@@ -217,15 +221,22 @@ public final class AppViewModel: ObservableObject {
         }
         panel.onCheckUpdate = { [weak self] in
             guard let self else { return }
+            if self.updater.isReadyToInstall {
+                Task { await self.updater.installAndRelaunch() }
+                return
+            }
             self.panelController.openSettingsWindow(vm: self, initialSection: .update)
             Task {
                 await self.updater.check(
-                    manifestURL: self.settings.updateManifestURL.trimmingCharacters(in: .whitespacesAndNewlines),
                     currentVersion: UpdateClient.currentAppVersion,
-                    includeBeta: self.settings.includeBeta,
-                    skippedVersion: self.settings.skippedVersion
+                    skippedVersion: self.settings.skippedVersion,
+                    autoDownload: self.settings.autoDownloadUpdate
                 )
             }
+        }
+        updater.onUpdateStateChanged = { [weak self] in
+            guard let self else { return }
+            self.refreshTrayMenu()
         }
         panel.onOpenSettings = { [weak self] in
             guard let self else { return }
@@ -234,7 +245,17 @@ public final class AppViewModel: ObservableObject {
         panel.onQuit = {
             NSApp.terminate(nil)
         }
-        panel.onWakeFromSleep = nil
+        panel.onWakeFromSleep = { [weak self] in
+            guard let self else { return }
+            let database = self.db
+            let snapshot = self.settings
+            Task.detached(priority: .utility) { [weak self] in
+                let removed = database.runCleanup(settings: snapshot, includeOrphanScan: true, forceMeasure: true)
+                if removed > 0 {
+                    await MainActor.run { self?.reloadItems(refreshFilters: false) }
+                }
+            }
+        }
         panel.onPanelKeyDown = { [weak self] event in
             self?.handlePanelKeyDown(event) ?? false
         }
@@ -264,6 +285,16 @@ public final class AppViewModel: ObservableObject {
         )
         configureUpdateSchedule()
         configureCleanupSchedule()
+    }
+
+    /// 合并高频同步 ACK / 状态回调（60ms 防抖且跳过 groups/apps 重查），避免多页同步期间反复取消重跑 SQLite 查询。
+    private func scheduleSyncStatusReload() {
+        syncStatusReloadTask?.cancel()
+        syncStatusReloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, let self else { return }
+            self.reloadItems(refreshFilters: false)
+        }
     }
 
     /// 异步卸载 SQLite 查询（避免大库搜索/同步刷新阻塞主线程），通过递增代次自动丢弃过期结果。
@@ -392,12 +423,7 @@ public final class AppViewModel: ObservableObject {
         } else {
             clipboard.startMonitoring()
         }
-        panelController.setupTray(
-            visible: settings.trayIcon,
-            clipboardShortcut: settings.openClipboardShortcut,
-            preferenceShortcut: settings.openPreferenceShortcut,
-            paused: isClipboardPaused
-        )
+        refreshTrayMenu()
     }
 
     public func presentPreview(_ item: ClipboardItem?) {
@@ -503,12 +529,7 @@ public final class AppViewModel: ObservableObject {
         let shortcutChanged = prev.openClipboardShortcut != current.openClipboardShortcut
             || prev.openPreferenceShortcut != current.openPreferenceShortcut
         if prev.trayIcon != current.trayIcon || shortcutChanged {
-            panelController.setupTray(
-                visible: current.trayIcon,
-                clipboardShortcut: current.openClipboardShortcut,
-                preferenceShortcut: current.openPreferenceShortcut,
-                paused: isClipboardPaused
-            )
+            refreshTrayMenu()
         }
         if shortcutChanged {
             hotKeyConflictMessage = panelController.registerHotKeys(
@@ -535,15 +556,25 @@ public final class AppViewModel: ObservableObject {
         }
 
         let updateChanged = prev.autoCheckUpdate != current.autoCheckUpdate
+            || prev.autoDownloadUpdate != current.autoDownloadUpdate
             || prev.updateFrequency != current.updateFrequency
-            || prev.includeBeta != current.includeBeta
             || prev.skippedVersion != current.skippedVersion
-            || prev.updateManifestURL != current.updateManifestURL
         if updateChanged {
             configureUpdateSchedule()
+            if current.autoDownloadUpdate, updater.available != nil, !updater.isReadyToInstall {
+                Task { await updater.downloadIfNeeded() }
+            }
         }
-        if prev.storageFallbackIntervalMinutes != current.storageFallbackIntervalMinutes {
+        let storagePolicyChanged = prev.retention != current.retention
+            || prev.maxCount != current.maxCount
+            || prev.maxStorageMB != current.maxStorageMB
+            || prev.storageCleanupTriggerPercent != current.storageCleanupTriggerPercent
+            || prev.storageCleanupTargetPercent != current.storageCleanupTargetPercent
+        if storagePolicyChanged {
             configureCleanupSchedule()
+            db.scheduleCleanupIfNeeded(settings: current, addedBytes: 0, forceMeasure: true) { [weak self] in
+                Task { @MainActor in self?.reloadItems(refreshFilters: false) }
+            }
         }
         if prev.defaultSort != current.defaultSort {
             sort = current.defaultSort
@@ -554,12 +585,21 @@ public final class AppViewModel: ObservableObject {
             || prev.fileMaxCount != current.fileMaxCount
             || prev.showOriginalPreview != current.showOriginalPreview
             || prev.alwaysShowItemActions != current.alwaysShowItemActions
-            || prev.enabledItemActions != current.enabledItemActions
-            || prev.itemActionOrder != current.itemActionOrder
             || syncChanged
         if uiListChanged {
             reloadItems()
         }
+    }
+
+    private func refreshTrayMenu() {
+        panelController.setupTray(
+            visible: settings.trayIcon,
+            clipboardShortcut: settings.openClipboardShortcut,
+            preferenceShortcut: settings.openPreferenceShortcut,
+            paused: isClipboardPaused,
+            availableUpdateVersion: updater.available?.version,
+            updateReady: updater.isReadyToInstall
+        )
     }
 
     private func configureUpdateSchedule() {
@@ -571,16 +611,20 @@ public final class AppViewModel: ObservableObject {
 
     private func configureCleanupSchedule() {
         cleanupScheduleTask?.cancel()
+        cleanupScheduleTask = nil
+        // 仅在配置了非永久保留时长时启动低频后台过期清理；永久保留模式零空转
+        guard settings.retention.unit != .forever else { return }
         cleanupScheduleTask = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
-                let minutes = max(5, self.settings.storageFallbackIntervalMinutes)
-                do { try await Task.sleep(for: .seconds(TimeInterval(minutes * 60))) }
+                do { try await Task.sleep(for: .seconds(3600)) }
                 catch { return }
                 guard !Task.isCancelled else { return }
                 let database = self.db
                 let snapshot = self.settings
-                await Task.detached(priority: .utility) { _ = database.runCleanup(settings: snapshot) }.value
-                self.reloadItems()
+                let removed = await Task.detached(priority: .utility) {
+                    database.runCleanup(settings: snapshot, includeOrphanScan: false, forceMeasure: false)
+                }.value
+                if removed > 0 { self.reloadItems(refreshFilters: false) }
             }
         }
     }

@@ -180,7 +180,12 @@
                         <local:LucideIcon Glyph="Pin" Size="14" />
                     </Button>
                     <Button x:Name="MoreMenuBtn" Style="{StaticResource IconButtonStyle}" ToolTip="设置与快捷键" ToolTipService.InitialShowDelay="650" Click="MoreMenu_Click" Margin="1,0">
-                        <local:LucideIcon Glyph="MoreHorizontal" Size="14" />
+                        <Grid>
+                            <local:LucideIcon Glyph="MoreHorizontal" Size="14" />
+                            <Ellipse x:Name="MoreMenuUpdateDot" Width="6" Height="6" Fill="#1677FF"
+                                     HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-2,-2,0"
+                                     Visibility="Collapsed" IsHitTestVisible="False" />
+                        </Grid>
                     </Button>
                 </StackPanel>
             </Grid>

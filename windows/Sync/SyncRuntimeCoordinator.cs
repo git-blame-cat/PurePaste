@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net.NetworkInformation;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
@@ -48,6 +49,9 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     private CancellationTokenSource? _hubCts;
     private LanSyncServer? _lanServer;
     private LanDiscoveryService? _discovery;
+    private string? _lastLanNetworkFingerprint;
+    private CancellationTokenSource? _networkChangeDebounceCts;
+    private bool _networkChangeSubscribed;
     private HubClient? _hub;
     private Task? _hubLoop;
     private Task? _lanLoop;
@@ -515,6 +519,12 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
                     _identity.DeviceId, state.SpaceId, _identity.DeviceName, _lanServer.Port,
                     peer => OnDiscovered(peer, state.SpaceId, generation));
                 _discovery.Start();
+                _lastLanNetworkFingerprint = LanInterfaces.NetworkFingerprint();
+                if (!_networkChangeSubscribed)
+                {
+                    NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+                    _networkChangeSubscribed = true;
+                }
             }
 
             BuildHubLocked(state, expectedSpaceId);
@@ -674,8 +684,59 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
         }
     }
 
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        var prev = Interlocked.Exchange(ref _networkChangeDebounceCts, new CancellationTokenSource());
+        try { prev?.Cancel(); prev?.Dispose(); } catch { }
+        var cts = _networkChangeDebounceCts;
+        if (cts is null) return;
+        var token = cts.Token;
+        var expectedGen = Generation;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(500, token);
+                var nextFp = LanInterfaces.NetworkFingerprint();
+                if (string.Equals(nextFp, _lastLanNetworkFingerprint, StringComparison.Ordinal))
+                    return;
+                await _transition.WaitAsync(token);
+                try
+                {
+                    if (Generation != expectedGen || !_settings.LanEnabled || _lanServer is null)
+                        return;
+                    _lastLanNetworkFingerprint = nextFp;
+                    var state = await _database.GetSyncStateAsync(token);
+                    if (_discovery is not null)
+                    {
+                        await _discovery.DisposeAsync();
+                        _discovery = null;
+                    }
+                    _discovery = new LanDiscoveryService(
+                        _identity.DeviceId, state.SpaceId, _identity.DeviceName, _lanServer.Port,
+                        peer => OnDiscovered(peer, state.SpaceId, expectedGen));
+                    _discovery.Start();
+                    DisposePeerClients();
+                    SignalLan();
+                }
+                finally
+                {
+                    _transition.Release();
+                }
+            }
+            catch { }
+        }, token);
+    }
+
     private async Task StopLockedAsync()
     {
+        if (_networkChangeSubscribed)
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+            _networkChangeSubscribed = false;
+        }
+        var debounce = Interlocked.Exchange(ref _networkChangeDebounceCts, null);
+        try { debounce?.Cancel(); debounce?.Dispose(); } catch { }
         await StopBackgroundLoopsLockedAsync();
         if (_discovery is not null) { await _discovery.DisposeAsync(); _discovery = null; }
         if (_hub is not null) { await _hub.DisposeAsync(); _hub = null; }

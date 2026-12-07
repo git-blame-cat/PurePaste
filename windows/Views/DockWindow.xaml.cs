@@ -301,7 +301,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
             ColorSwatchBrush = TryParseColorBrush(row.Summary);
 
         AlwaysShowActions = settings.AlwaysShowCardActions;
-        Actions = settings.CardActions.Take(6).Select(name => BuildCardAction(name, row.IsFavorite, row.IsPinned)).ToArray();
+        Actions = new[] { "复制", "收藏", "置顶", "删除" }.Select(name => BuildCardAction(name, row.IsFavorite, row.IsPinned)).ToArray();
     }
 
     public void SetHovered(bool value)
@@ -554,8 +554,10 @@ public partial class DockWindow : Window
         Loaded += async (_, _) =>
         {
             AppHost.SyncStatusUpdated += OnSyncStatusUpdated;
+            AppHost.UpdateStateChanged += OnUpdateStateChanged;
             UpdateScopePills();
             UpdateSyncToolbarIcons();
+            UpdateMoreMenuDot();
             await ReloadFiltersAsync();
             await ReloadAsync();
         };
@@ -571,6 +573,21 @@ public partial class DockWindow : Window
             return;
         }
         UpdateSyncToolbarIcons();
+    }
+
+    private void OnUpdateStateChanged()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.BeginInvoke(UpdateMoreMenuDot);
+            return;
+        }
+        UpdateMoreMenuDot();
+    }
+
+    private void UpdateMoreMenuDot()
+    {
+        MoreMenuUpdateDot.Visibility = AppHost.AvailableUpdate is not null ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void UpdateSyncToolbarIcons()
@@ -782,6 +799,7 @@ public partial class DockWindow : Window
     {
         UninstallOutsideClickHook();
         AppHost.SyncStatusUpdated -= OnSyncStatusUpdated;
+        AppHost.UpdateStateChanged -= OnUpdateStateChanged;
         TextCompositionManager.RemovePreviewTextInputStartHandler(SearchBox, SearchBox_PreviewTextInputUpdate);
         TextCompositionManager.RemovePreviewTextInputUpdateHandler(SearchBox, SearchBox_PreviewTextInputUpdate);
         TextCompositionManager.RemovePreviewTextInputHandler(SearchBox, SearchBox_PreviewTextInputCommit);
@@ -1305,6 +1323,20 @@ public partial class DockWindow : Window
     private void MoreMenu_Click(object sender, RoutedEventArgs e)
     {
         var menu = new ContextMenu();
+        if (AppHost.AvailableUpdate is { } upd)
+        {
+            var updateItem = new MenuItem
+            {
+                Header = AppHost.IsUpdateReady ? $"重启更新到 v{upd.VersionText}" : $"发现新版本 v{upd.VersionText}…"
+            };
+            updateItem.Click += async (_, _) =>
+            {
+                if (AppHost.IsUpdateReady) await AppHost.InstallAvailableUpdateAsync();
+                else AppHost.ShowSettings(5);
+            };
+            menu.Items.Add(updateItem);
+            menu.Items.Add(new Separator());
+        }
         var settingsItem = new MenuItem { Header = "设置 (Ctrl+,)" };
         settingsItem.Click += (_, _) => AppHost.ShowSettings();
         menu.Items.Add(settingsItem);

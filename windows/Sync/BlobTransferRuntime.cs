@@ -24,6 +24,9 @@ public sealed class BlobTransferRuntime
         public readonly HashSet<int> ServedChunks = [];
         public long ServedBytes;
         public long LastPublishMs = -1000;
+        public long LastActivityMs;
+        public int IdleTimeoutMs = 4000;
+        public bool WatchdogRunning;
         public readonly Stopwatch Watch = Stopwatch.StartNew();
         public CancellationTokenSource? CleanupCts;
     }
@@ -174,7 +177,7 @@ public sealed class BlobTransferRuntime
         }
     }
 
-    /// LAN 服务端每真实写出 64 KiB 分片到 HTTP 响应流时流式推进发送进度（120ms 节流，与接收端对齐）。
+    /// LAN 服务端流式推进发送进度（120ms 节流，每文件仅启动 1 个看门狗循环避免按 64 KiB 重复分配 CTS/Task）。
     public void RecordLanBytesWritten(SyncItemBlobRecord blob, int chunkIndex, long plainDelta, bool chunkFinished)
     {
         if (blob.Optional) return;
@@ -183,17 +186,15 @@ public sealed class BlobTransferRuntime
         long servedBytes;
         long bps;
         bool shouldPublish;
-        CancellationTokenSource cts;
-        int delayMs;
+        CancellationTokenSource? startWatchdogCts = null;
+        LanServeTracker tracker;
         lock (_lanServeLock)
         {
-            if (!_lanServeTrackers.TryGetValue(blob.SyncKey, out var tracker))
+            if (!_lanServeTrackers.TryGetValue(blob.SyncKey, out tracker!))
             {
                 tracker = new LanServeTracker();
                 _lanServeTrackers[blob.SyncKey] = tracker;
             }
-            tracker.CleanupCts?.Cancel();
-            tracker.CleanupCts?.Dispose();
             if (plainDelta > 0)
                 tracker.ServedBytes = Math.Min(blob.PlaintextBytes, tracker.ServedBytes + plainDelta);
             if (chunkFinished)
@@ -202,12 +203,17 @@ public sealed class BlobTransferRuntime
             servedBytes = tracker.ServedBytes;
             var nowMs = tracker.Watch.ElapsedMilliseconds;
             var isDone = doneCount >= blob.ChunkCount || servedBytes >= blob.PlaintextBytes;
+            tracker.LastActivityMs = nowMs;
+            tracker.IdleTimeoutMs = isDone ? 1200 : 4000;
             shouldPublish = isDone || chunkFinished || nowMs - tracker.LastPublishMs >= 120;
             if (shouldPublish) tracker.LastPublishMs = nowMs;
             bps = (long)(servedBytes / Math.Max(0.05, nowMs / 1000.0));
-            delayMs = isDone ? 1200 : 4000;
-            cts = new CancellationTokenSource();
-            tracker.CleanupCts = cts;
+            if (!tracker.WatchdogRunning)
+            {
+                tracker.WatchdogRunning = true;
+                startWatchdogCts = new CancellationTokenSource();
+                tracker.CleanupCts = startWatchdogCts;
+            }
         }
         if (shouldPublish)
         {
@@ -215,15 +221,35 @@ public sealed class BlobTransferRuntime
                 transferId, blob.SyncKey, blob.BlobId, "upload", "lan", "running",
                 blob.PlaintextBytes, doneCount, blob.ChunkCount, BytesPerSecond: bps, DoneBytes: servedBytes));
         }
-        _ = Task.Run(async () =>
+        if (startWatchdogCts is not null)
         {
-            try
+            var token = startWatchdogCts.Token;
+            var capturedTracker = tracker;
+            _ = Task.Run(async () =>
             {
-                await Task.Delay(delayMs, cts.Token);
-                FinishLanServe(blob.SyncKey, transferId, blob.ChunkCount, blob.PlaintextBytes);
-            }
-            catch (OperationCanceledException) { }
-        });
+                try
+                {
+                    while (!token.IsCancellationRequested)
+                    {
+                        int waitMs;
+                        lock (_lanServeLock)
+                        {
+                            if (!_lanServeTrackers.TryGetValue(blob.SyncKey, out var current) || !ReferenceEquals(current, capturedTracker))
+                                return;
+                            var elapsed = capturedTracker.Watch.ElapsedMilliseconds - capturedTracker.LastActivityMs;
+                            waitMs = (int)(capturedTracker.IdleTimeoutMs - elapsed);
+                        }
+                        if (waitMs <= 0)
+                        {
+                            FinishLanServe(blob.SyncKey, transferId, blob.ChunkCount, blob.PlaintextBytes);
+                            return;
+                        }
+                        await Task.Delay(Math.Max(100, waitMs), token);
+                    }
+                }
+                catch (OperationCanceledException) { }
+            }, CancellationToken.None);
+        }
     }
 
     /// 收到对端 complete ACK 后立刻收起发送进度条，与对端亮绿标精确同步。

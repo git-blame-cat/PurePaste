@@ -82,10 +82,16 @@ public sealed partial class SyncStore
                     await upd.ExecuteNonQueryAsync(ct);
                 }
 
-                var needsReseal = old is not null && (
+                var remoteDiffers = old is not null && (
                     !remoteWins
                     || finalContentVer > remote.Versions.Content
                     || finalPresenceVer > remote.Versions.Presence);
+                var localChanged = old is null || nameChanged
+                    || finalContentVer > localContentVer
+                    || finalPresenceVer > localPresenceVer;
+                var canReuseSealedLocal = !localChanged && old is not null && old.PrepState == "ready" && old.LocalSeq > 0
+                    && await HasPayloadForEpochTxAsync(c, tx, remote.SyncKey, state.KeyEpoch, ct);
+                var needsReseal = remoteDiffers && !canReuseSealedLocal;
                 var nextSeq = needsReseal || old is null ? await PurePasteDatabase.NextLocalSeqAsync(c, tx, now, ct) : old.LocalSeq;
                 var resolvedHubRev = sourceTargetId == "hub" ? (hubRev ?? 0) : (old?.HubRev ?? 0);
                 await UpsertSyncItemTxAsync(c, tx, (old ?? new SyncItemRecord(
@@ -110,17 +116,17 @@ public sealed partial class SyncStore
                     HistoryBackfill = false,
                     UpdatedAt = now,
                 }, ct);
-                if (!needsReseal)
+                if (!remoteDiffers)
                     await UpsertPayloadTxAsync(c, tx, new SyncItemPayloadRecord(remote.SyncKey, state.KeyEpoch, false, true, envelope, SyncCrypto.Sha256Hex(envelope), now), ct);
                 var oldTarget = await GetTargetTxAsync(c, tx, remote.SyncKey, sourceTargetId, ct);
                 await UpsertTargetTxAsync(c, tx, new SyncItemTargetRecord(
                     remote.SyncKey, sourceTargetId, "complete",
-                    needsReseal ? (oldTarget?.PushedLocalSeq ?? 0) : nextSeq,
+                    remoteDiffers ? 0 : nextSeq,
                     Math.Max(oldTarget?.RemoteSeq ?? 0, remoteSeq), false, null, 0, null, now), ct);
-                return new RemoteMergeOutcome(remote.SyncKey, "space", nameChanged, nameChanged, true, null, false, NeedRepush: needsReseal);
+                return (new RemoteMergeOutcome(remote.SyncKey, "space", nameChanged, nameChanged, true, null, false, NeedRepush: remoteDiffers), needsReseal);
             }, ct);
-            if (spaceOutcome.NeedRepush) await SealPendingItemsAsync(4, ct);
-            return spaceOutcome;
+            if (spaceOutcome.Item2) await SealPendingItemsAsync(4, ct);
+            return spaceOutcome.Item1;
         }
 
         if (entityKind == "group")
@@ -172,11 +178,19 @@ public sealed partial class SyncStore
                     await del.ExecuteNonQueryAsync(ct);
                 }
 
-                // 与 macOS/Android 对齐：比较合并结果与远端快照，杜绝反向重推回声与并发删改 AAD 撕裂
-                var needsReseal = old is not null && (
+                // 区分“仅来源端落后”与“本地状态真实变化”：收到旧快照时不递增共享 local_seq，绝不误伤其他已同步通道
+                var remoteDiffers = old is not null && (
                     present != remote.IsPresent
                     || presVer > remote.Versions.Presence
                     || finalContentVer > remote.Versions.Content);
+                var localChanged = old is null
+                    || present != localPresent
+                    || presVer > new CrdtVersion(old.PresenceVerSeq, old.PresenceVerDevice)
+                    || finalContentVer > localContentVer
+                    || (present && localGroup is null);
+                var canReuseSealedLocal = !localChanged && old is not null && old.PrepState == "ready" && old.LocalSeq > 0
+                    && await HasPayloadForEpochTxAsync(c, tx, remote.SyncKey, state.KeyEpoch, ct);
+                var needsReseal = remoteDiffers && !canReuseSealedLocal;
                 var nextSeq = needsReseal || old is null ? await PurePasteDatabase.NextLocalSeqAsync(c, tx, now, ct) : old.LocalSeq;
                 var resolvedHubRev = sourceTargetId == "hub" ? (hubRev ?? 0) : (old?.HubRev ?? 0);
                 await UpsertSyncItemTxAsync(c, tx, (old ?? new SyncItemRecord(
@@ -198,17 +212,17 @@ public sealed partial class SyncStore
                     PrepError = null,
                     UpdatedAt = now,
                 }, ct);
-                if (!needsReseal)
+                if (!remoteDiffers)
                     await UpsertPayloadTxAsync(c, tx, new SyncItemPayloadRecord(remote.SyncKey, state.KeyEpoch, !present, true, envelope, SyncCrypto.Sha256Hex(envelope), now), ct);
                 var oldTarget = await GetTargetTxAsync(c, tx, remote.SyncKey, sourceTargetId, ct);
                 await UpsertTargetTxAsync(c, tx, new SyncItemTargetRecord(
                     remote.SyncKey, sourceTargetId, "complete",
-                    needsReseal ? (oldTarget?.PushedLocalSeq ?? 0) : nextSeq,
+                    remoteDiffers ? 0 : nextSeq,
                     Math.Max(oldTarget?.RemoteSeq ?? 0, remoteSeq), false, null, 0, null, now), ct);
-                return new RemoteMergeOutcome(remote.SyncKey, "group", true, contentWins, present, null, false, NeedRepush: needsReseal);
+                return (new RemoteMergeOutcome(remote.SyncKey, "group", true, contentWins, present, null, false, NeedRepush: remoteDiffers), needsReseal);
             }, ct);
-            if (groupOutcome.NeedRepush) await SealPendingItemsAsync(4, ct);
-            return groupOutcome;
+            if (groupOutcome.Item2) await SealPendingItemsAsync(4, ct);
+            return groupOutcome.Item1;
         }
 
         var remoteItem = JsonSerializer.Deserialize<ItemSnapshotPayload>(plain, ProtocolV3Constants.JsonOptions)
@@ -234,7 +248,7 @@ public sealed partial class SyncStore
                     remoteItem.SyncKey, sourceTargetId, "complete",
                     Math.Max(prevTarget?.PushedLocalSeq ?? 0, oldSync.LocalSeq),
                     Math.Max(prevTarget?.RemoteSeq ?? 0, remoteSeq), false, null, 0, null, now), ct);
-                return new RemoteMergeOutcome(remoteItem.SyncKey, "item", false, false, true, oldRow, false, NeedRepush: false);
+                return (new RemoteMergeOutcome(remoteItem.SyncKey, "item", false, false, true, oldRow, false, NeedRepush: false), false);
             }
             var merged = localSnap is not null ? CrdtMerge.MergeItemSnapshots(localSnap, remoteItem) : remoteItem;
 
@@ -318,7 +332,11 @@ public sealed partial class SyncStore
             }
 
             var mergedDiffers = localSnap is not null && SnapshotNeedsRepush(merged, remoteItem);
-            var nextSeq = mergedDiffers || oldSync is null ? await PurePasteDatabase.NextLocalSeqAsync(c, tx, now, ct) : oldSync.LocalSeq;
+            var localChanged = localSnap is null || SnapshotNeedsRepush(merged, localSnap);
+            var canReuseSealedLocal = !localChanged && oldSync is not null && oldSync.PrepState == "ready" && oldSync.LocalSeq > 0
+                && await HasPayloadForEpochTxAsync(c, tx, remoteItem.SyncKey, state.KeyEpoch, ct);
+            var needsReseal = mergedDiffers && !canReuseSealedLocal;
+            var nextSeq = needsReseal || oldSync is null ? await PurePasteDatabase.NextLocalSeqAsync(c, tx, now, ct) : oldSync.LocalSeq;
             var isProt = merged.IsPresent && (mergedBody?.IsFavorite == true || mergedBody?.IsPinned == true);
             await UpsertSyncItemTxAsync(c, tx, new SyncItemRecord(
                 remoteItem.SyncKey, "item", finalRow?.Id, itemKey,
@@ -331,7 +349,7 @@ public sealed partial class SyncStore
                 merged.Versions.GroupRef.Seq, merged.Versions.GroupRef.DeviceId,
                 merged.Versions.Sensitive.Seq, merged.Versions.Sensitive.DeviceId,
                 nextSeq, isHub ? (hubRev ?? 0) : (oldSync?.HubRev ?? 0), nowMs,
-                mergedDiffers ? "pending_state" : "ready", null, false, oldSync?.SyncEligible ?? true,
+                needsReseal ? "pending_state" : "ready", null, false, oldSync?.SyncEligible ?? true,
                 oldSync?.CloudBlobPolicy ?? "defer", (!merged.IsPresent || !primaryMissingLocal) ? "managed" : "metadata",
                 (!merged.IsPresent || !primaryMissingLocal) ? false : ((oldSync?.NeedsBlobPull == true) || needsAutoBlobPull), now), ct);
 
@@ -372,13 +390,28 @@ public sealed partial class SyncStore
                 : reqBlobs.All(b => availableSet.Contains(b.BlobId)) ? "complete" : "metadata";
             await UpsertTargetTxAsync(c, tx, new SyncItemTargetRecord(
                 remoteItem.SyncKey, sourceTargetId, confirmed,
-                mergedDiffers ? (existingTarget?.PushedLocalSeq ?? 0) : nextSeq,
+                mergedDiffers ? 0 : nextSeq,
                 Math.Max(existingTarget?.RemoteSeq ?? 0, remoteSeq), false, null, 0, null, now), ct);
-            return new RemoteMergeOutcome(remoteItem.SyncKey, "item", true, contentChanged, merged.IsPresent, finalRow, needsAutoBlobPull, NeedRepush: mergedDiffers);
+            return (new RemoteMergeOutcome(remoteItem.SyncKey, "item", true, contentChanged, merged.IsPresent, finalRow, needsAutoBlobPull, NeedRepush: mergedDiffers), needsReseal);
         }, ct);
 
-        if (outcome.NeedRepush) await SealPendingItemsAsync(4, ct);
-        return outcome;
+        if (outcome.Item2) await SealPendingItemsAsync(4, ct);
+        return outcome.Item1;
+    }
+
+    private static async Task<bool> HasPayloadForEpochTxAsync(
+        SqliteConnection c,
+        SqliteTransaction tx,
+        string syncKey,
+        long keyEpoch,
+        CancellationToken ct)
+    {
+        await using var cmd = c.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT 1 FROM sync_item_payloads WHERE sync_key = $sk AND key_epoch = $ep LIMIT 1";
+        PurePasteDatabase.Add(cmd, "$sk", syncKey);
+        PurePasteDatabase.Add(cmd, "$ep", keyEpoch);
+        return await cmd.ExecuteScalarAsync(ct) is not null;
     }
 
     public async Task RequestManualSyncAsync(string syncKey, string channel, CancellationToken ct = default)

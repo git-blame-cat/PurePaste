@@ -9,7 +9,6 @@ final class SettingsUIState: ObservableObject {
     @Published var deviceNameInput: String = ""
     @Published var hubUrlInput: String = ""
     @Published var hubCertPinInput: String = ""
-    @Published var updateManifestURLInput: String = ""
     @Published var accessKeyInput: String = ""
     @Published var copiedSpaceId: Bool = false
     @Published var copiedHubToken: Bool = false
@@ -37,8 +36,6 @@ final class SettingsUIState: ObservableObject {
     @Published var showResetCloudSpaceConfirmation: Bool = false
     @Published var resetCloudSpaceBusy: Bool = false
     @Published var resetCloudSpaceFeedback: String = ""
-    @Published var advancedCleanupExpanded: Bool = false
-    @Published var advancedUpdateSourceExpanded: Bool = false
 }
 
 enum PairingSheetTab: Int, Hashable {
@@ -180,46 +177,37 @@ struct StatusPill: View {
     }
 }
 
-struct EditableIntStepper: View {
+struct NumericSettingField: View {
     @Binding var value: Int
     let range: ClosedRange<Int>
-    let step: Int
     let unit: String
+    var prefix: String? = nil
     var zeroLabel: String? = nil
-    var presets: [Int] = []
+    var fieldWidth: CGFloat = 72
 
     var body: some View {
         HStack(spacing: 6) {
-            TextField("", value: $value, format: .number)
+            if let prefix {
+                Text(prefix)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            TextField("", value: $value, format: .number.grouping(.never))
                 .textFieldStyle(.roundedBorder)
                 .multilineTextAlignment(.trailing)
                 .font(.system(size: 12, design: .monospaced))
-                .frame(width: 72)
+                .frame(width: fieldWidth)
                 .onChange(of: value) { _, newVal in
                     let clamped = min(range.upperBound, max(range.lowerBound, newVal))
                     if clamped != newVal { value = clamped }
                 }
+                .onChange(of: range.upperBound) { _, upper in
+                    if value > upper { value = upper }
+                }
             Text(value == 0 && zeroLabel != nil ? (zeroLabel ?? unit) : unit)
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
-                .frame(minWidth: 26, alignment: .leading)
-            Stepper("", value: $value, in: range, step: step)
-                .labelsHidden()
-            if !presets.isEmpty {
-                Menu {
-                    ForEach(presets, id: \.self) { preset in
-                        Button(preset == 0 ? (zeroLabel ?? "0 \(unit)") : "\(preset) \(unit)") {
-                            value = preset
-                        }
-                    }
-                } label: {
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10))
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 18)
-                .help("快速选择常用值")
-            }
+                .frame(minWidth: 28, alignment: .leading)
         }
     }
 }
@@ -373,7 +361,6 @@ public struct SettingsView: View {
                 ui.deviceNameInput = vm.settings.resolvedDeviceName
                 ui.hubUrlInput = vm.settings.hubUrl
                 ui.hubCertPinInput = vm.settings.resolvedHubTlsSpkiPin
-                ui.updateManifestURLInput = vm.settings.updateManifestURL
                 ui.accessKeyInput = sync.currentHubToken()
                 ui.accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted()
                 ui.fullDiskAccessGranted = FloatingPanelController.isFullDiskAccessGranted()
@@ -403,7 +390,6 @@ public struct SettingsView: View {
                     ui.deviceNameInput = vm.settings.resolvedDeviceName
                     ui.hubUrlInput = vm.settings.hubUrl
                     ui.hubCertPinInput = vm.settings.resolvedHubTlsSpkiPin
-                    ui.updateManifestURLInput = vm.settings.updateManifestURL
                 }
             } message: {
                 Text("仅恢复设置项与窗口高度，不删除剪贴板历史、同步收据或密钥。")
@@ -684,12 +670,12 @@ public struct SettingsView: View {
             Toggle("文件", isOn: $vm.settings.captureFiles)
 
             LabeledContent {
-                Stepper(
-                    vm.settings.maxTextMB == 0 ? "不限" : "\(vm.settings.maxTextMB) MB",
+                NumericSettingField(
                     value: $vm.settings.maxTextMB,
-                    in: 0...100
+                    range: 0...100,
+                    unit: "MB",
+                    zeroLabel: "不限"
                 )
-                .fixedSize()
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("文本最大收录体积")
@@ -700,13 +686,12 @@ public struct SettingsView: View {
             }
 
             LabeledContent {
-                Stepper(
-                    vm.settings.maxImageMB == 0 ? "不限" : "\(vm.settings.maxImageMB) MB",
+                NumericSettingField(
                     value: $vm.settings.maxImageMB,
-                    in: 0...500,
-                    step: 10
+                    range: 0...500,
+                    unit: "MB",
+                    zeroLabel: "不限"
                 )
-                .fixedSize()
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("图片最大收录体积")
@@ -907,8 +892,12 @@ public struct SettingsView: View {
                 }
             }
             LabeledContent("文件卡片展示条目上限") {
-                Stepper("\(vm.settings.fileMaxCount) 条", value: $vm.settings.fileMaxCount, in: 1...5)
-                    .fixedSize()
+                NumericSettingField(
+                    value: $vm.settings.fileMaxCount,
+                    range: 1...5,
+                    unit: "条",
+                    fieldWidth: 56
+                )
             }
         }
 
@@ -924,51 +913,20 @@ public struct SettingsView: View {
                 .disabled(!vm.settings.deletePinnedItems)
         }
 
-        Section("自定义画板") {
+        Section("自定义分组") {
             LabeledContent {
-                Button("管理画板…") { ui.showGroupManager = true }
+                Button("管理分组…") { ui.showGroupManager = true }
                     .controlSize(.small)
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("画板列表")
+                    Text("分组列表")
                     Text(
                         vm.groups.isEmpty
-                            ? "当前无自定义画板，可创建并按主题归类剪贴板内容"
-                            : "当前共 \(vm.groups.count) 个画板（\(vm.groups.filter { !$0.isHidden }.count) 个显示中）"
+                            ? "当前无自定义分组，可创建并按主题归类剪贴板内容"
+                            : "当前共 \(vm.groups.count) 个分组（\(vm.groups.filter { !$0.isHidden }.count) 个显示中）"
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                }
-            }
-        }
-
-        Section("卡片快捷动作排序") {
-            ForEach(Array(vm.settings.itemActionOrder.enumerated()), id: \.element) { index, action in
-                HStack(spacing: 8) {
-                    Text(action.rawValue)
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { vm.settings.enabledItemActions.contains(action) },
-                        set: { enabled in
-                            if enabled {
-                                if !vm.settings.enabledItemActions.contains(action) {
-                                    vm.settings.enabledItemActions.append(action)
-                                }
-                            } else {
-                                vm.settings.enabledItemActions.removeAll { $0 == action }
-                            }
-                        }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-
-                    Button { moveAction(from: index, offset: -1) } label: { Image(systemName: "chevron.up") }
-                        .controlSize(.small)
-                        .disabled(index == 0)
-                    Button { moveAction(from: index, offset: 1) } label: { Image(systemName: "chevron.down") }
-                        .controlSize(.small)
-                        .disabled(index == vm.settings.itemActionOrder.count - 1)
                 }
             }
         }
@@ -999,12 +957,12 @@ public struct SettingsView: View {
             let hasUnknownGroup = vm.settings.selectGroupOnOpen != "preserve"
                 && vm.settings.selectGroupOnOpen != "all"
                 && !visibleGroups.contains(where: { $0.id == vm.settings.selectGroupOnOpen })
-            Picker("打开时默认画板", selection: $vm.settings.selectGroupOnOpen) {
-                Text("保持上次画板").tag("preserve")
-                Text("不指定画板").tag("all")
+            Picker("打开时默认分组", selection: $vm.settings.selectGroupOnOpen) {
+                Text("保持上次分组").tag("preserve")
+                Text("不指定分组").tag("all")
                 ForEach(visibleGroups) { group in Text(group.name).tag(group.id) }
                 if hasUnknownGroup {
-                    Text("已删除或已隐藏的画板").tag(vm.settings.selectGroupOnOpen)
+                    Text("已删除或已隐藏的分组").tag(vm.settings.selectGroupOnOpen)
                 }
             }
             .disabled(vm.settings.selectRangeOnOpen == .favorite)
@@ -1032,23 +990,20 @@ public struct SettingsView: View {
 
             if vm.settings.retention.unit != .forever {
                 LabeledContent("保留时长") {
-                    Stepper(
-                        "\(vm.settings.retention.value) \(vm.settings.retention.unit.title)",
+                    NumericSettingField(
                         value: $vm.settings.retention.value,
-                        in: 1...1000
+                        range: 1...1000,
+                        unit: vm.settings.retention.unit.title
                     )
-                    .fixedSize()
                 }
             }
 
             LabeledContent {
-                EditableIntStepper(
+                NumericSettingField(
                     value: $vm.settings.maxCount,
                     range: 0...50_000,
-                    step: 500,
                     unit: "条",
-                    zeroLabel: "不限",
-                    presets: [0, 500, 2000, 5000, 10000]
+                    zeroLabel: "不限"
                 )
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
@@ -1060,13 +1015,11 @@ public struct SettingsView: View {
             }
 
             LabeledContent {
-                EditableIntStepper(
+                NumericSettingField(
                     value: $vm.settings.maxStorageMB,
                     range: 0...102_400,
-                    step: 256,
                     unit: "MB",
-                    zeroLabel: "不限",
-                    presets: [0, 512, 1024, 2048, 5120]
+                    zeroLabel: "不限"
                 )
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
@@ -1076,34 +1029,30 @@ public struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+        }
 
-            DisclosureGroup("高级清理策略", isExpanded: $ui.advancedCleanupExpanded) {
-                LabeledContent("触发自动清理水位") {
-                    Stepper("达到上限 \(vm.settings.storageCleanupTriggerPercent)%", value: $vm.settings.storageCleanupTriggerPercent, in: 50...100)
-                        .fixedSize()
-                }
-                .disabled(vm.settings.maxStorageMB == 0)
-
-                LabeledContent("自动清理目标水位") {
-                    Stepper(
-                        "降至上限 \(vm.settings.storageCleanupTargetPercent)%",
-                        value: $vm.settings.storageCleanupTargetPercent,
-                        in: 10...max(10, vm.settings.storageCleanupTriggerPercent - 1)
-                    )
-                    .fixedSize()
-                }
-                .disabled(vm.settings.maxStorageMB == 0)
-
-                LabeledContent("存储检查最短间隔") {
-                    Stepper("\(vm.settings.storageCheckMinIntervalMinutes) 分钟", value: $vm.settings.storageCheckMinIntervalMinutes, in: 1...1440)
-                        .fixedSize()
-                }
-
-                LabeledContent("兜底巡检周期") {
-                    Stepper("\(vm.settings.storageFallbackIntervalMinutes) 分钟", value: $vm.settings.storageFallbackIntervalMinutes, in: 5...10080, step: 5)
-                        .fixedSize()
-                }
+        Section("高级清理策略") {
+            LabeledContent("触发自动清理水位") {
+                NumericSettingField(
+                    value: $vm.settings.storageCleanupTriggerPercent,
+                    range: 50...100,
+                    unit: "%",
+                    prefix: "达到上限",
+                    fieldWidth: 56
+                )
             }
+            .disabled(vm.settings.maxStorageMB == 0)
+
+            LabeledContent("自动清理目标水位") {
+                NumericSettingField(
+                    value: $vm.settings.storageCleanupTargetPercent,
+                    range: 10...max(10, vm.settings.storageCleanupTriggerPercent - 1),
+                    unit: "%",
+                    prefix: "降至上限",
+                    fieldWidth: 56
+                )
+            }
+            .disabled(vm.settings.maxStorageMB == 0)
         }
 
         Section("本地存储占用与清理") {
@@ -1142,6 +1091,13 @@ public struct SettingsView: View {
         let detail = ui.storageDetail ?? StorageBreakdown(databaseBytes: 0, imageBytes: 0, thumbnailBytes: 0, fileCacheBytes: 0, appIconBytes: 0)
         let rawTotal = detail.databaseBytes + detail.imageBytes + detail.thumbnailBytes + detail.fileCacheBytes + detail.appIconBytes
         let total = max(1, rawTotal)
+        let limitMB = vm.settings.maxStorageMB
+        let limitBytes = limitMB > 0 ? Int64(limitMB) * 1_024 * 1_024 : 0
+        let quotaPercent = limitBytes > 0 ? Double(rawTotal) * 100.0 / Double(limitBytes) : 0
+        let quotaRatio = limitBytes > 0 ? min(1.0, Double(rawTotal) / Double(limitBytes)) : 0
+        let quotaTint: Color = quotaPercent >= 100
+            ? .red
+            : (quotaPercent >= Double(vm.settings.storageCleanupTriggerPercent) ? .orange : .blue)
         let segments: [(String, Int64, Color)] = [
             ("数据库", detail.databaseBytes, .blue),
             ("图片", detail.imageBytes, .green),
@@ -1152,12 +1108,37 @@ public struct SettingsView: View {
         let fmt = ByteCountFormatter()
 
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("总占用空间")
                     .font(.system(size: 12.5, weight: .medium))
                 Spacer()
-                Text(fmt.string(fromByteCount: rawTotal))
-                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                if limitMB > 0 {
+                    let limitText = limitMB >= 1024 && limitMB % 1024 == 0 ? "\(limitMB / 1024) GB" : "\(limitMB) MB"
+                    Text("\(fmt.string(fromByteCount: rawTotal)) / \(limitText)")
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    Text(Self.formatStoragePercent(quotaPercent, bytes: rawTotal))
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(quotaTint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(quotaTint.opacity(0.12), in: Capsule())
+                } else {
+                    Text(fmt.string(fromByteCount: rawTotal))
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    Text("不限上限")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if limitBytes > 0 {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: quotaRatio)
+                        .tint(quotaTint)
+                    Text("已占配额 \(Self.formatStoragePercent(quotaPercent, bytes: rawTotal)) · 达到 \(vm.settings.storageCleanupTriggerPercent)% 自动清理至 \(vm.settings.storageCleanupTargetPercent)%")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
 
             GeometryReader { geo in
@@ -1179,11 +1160,12 @@ public struct SettingsView: View {
             .frame(height: 9)
             .clipShape(Capsule())
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], alignment: .leading, spacing: 6) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 8)], alignment: .leading, spacing: 6) {
                 ForEach(segments, id: \.0) { seg in
+                    let shareText = rawTotal > 0 ? " (\(Self.formatStoragePercent(Double(seg.1) * 100.0 / Double(rawTotal), bytes: seg.1)))" : ""
                     HStack(spacing: 5) {
                         Circle().fill(seg.2).frame(width: 7, height: 7)
-                        Text("\(seg.0) \(fmt.string(fromByteCount: seg.1))")
+                        Text("\(seg.0) \(fmt.string(fromByteCount: seg.1))\(shareText)")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -1191,6 +1173,13 @@ public struct SettingsView: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    private static func formatStoragePercent(_ percent: Double, bytes: Int64) -> String {
+        if bytes <= 0 || percent <= 0 { return "0%" }
+        if percent < 0.1 { return "<0.1%" }
+        if percent < 10 { return String(format: "%.1f%%", percent) }
+        return "\(Int(percent.rounded()))%"
     }
 
     // 5. 多端同步见 SettingsSyncSection.swift
@@ -1223,41 +1212,47 @@ public struct SettingsView: View {
 
         Section {
             Toggle("自动检查更新", isOn: $vm.settings.autoCheckUpdate)
-            Toggle("接收测试版本", isOn: $vm.settings.includeBeta)
             Picker("自动检查频率", selection: $vm.settings.updateFrequency) {
                 Text("每天").tag(UpdateFrequency.daily)
                 Text("每周").tag(UpdateFrequency.weekly)
                 Text("每月").tag(UpdateFrequency.monthly)
             }
             .disabled(!vm.settings.autoCheckUpdate)
+            Toggle("后台自动下载更新", isOn: $vm.settings.autoDownloadUpdate)
+                .disabled(!vm.settings.autoCheckUpdate)
 
             HStack(spacing: 8) {
-                Button("立即检查更新") {
-                    commitManifestURL()
+                if let release = updater.available {
+                    Button(updater.isReadyToInstall ? "立即重启更新 (v\(release.version))" : "下载并更新 (v\(release.version))") {
+                        Task { await updater.installAndRelaunch() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(updater.busy || updater.installing)
+
+                    Button("跳过此版本") {
+                        vm.settings.skippedVersion = release.version
+                        updater.applySkippedVersion(release.version)
+                    }
+                    .controlSize(.small)
+                    .disabled(updater.installing)
+                }
+
+                Button("检查更新") {
                     Task {
                         await updater.check(
-                            manifestURL: vm.settings.updateManifestURL,
                             currentVersion: UpdateClient.currentAppVersion,
-                            includeBeta: vm.settings.includeBeta,
-                            skippedVersion: vm.settings.skippedVersion
+                            skippedVersion: vm.settings.skippedVersion,
+                            autoDownload: vm.settings.autoDownloadUpdate
                         )
                     }
                 }
-                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(updater.busy || ui.updateManifestURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(updater.busy || updater.installing)
 
-                if updater.available != nil {
-                    Button("下载并打开 .dmg") { Task { await updater.downloadAndOpen() } }
-                        .controlSize(.small)
-                        .disabled(updater.busy)
-                    Button("跳过此版本") {
-                        vm.settings.skippedVersion = updater.available?.version ?? ""
-                        updater.applySkippedVersion(vm.settings.skippedVersion)
-                    }
-                    .controlSize(.small)
+                if (updater.busy && updater.progress == nil) || updater.installing {
+                    ProgressView().controlSize(.small)
                 }
-                if updater.busy && updater.progress == nil { ProgressView().controlSize(.small) }
                 Spacer()
             }
 
@@ -1265,7 +1260,7 @@ public struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ProgressView(value: progress, total: 1.0)
                         .progressViewStyle(.linear)
-                    Text("正在下载安装包… \(Int((progress * 100).rounded()))%")
+                    Text("正在下载更新… \(Int((progress * 100).rounded()))%")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1293,30 +1288,10 @@ public struct SettingsView: View {
                         .font(.caption)
                 }
             }
-
-            DisclosureGroup("高级更新源", isExpanded: $ui.advancedUpdateSourceExpanded) {
-                HStack(spacing: 8) {
-                    TextField("", text: $ui.updateManifestURLInput, prompt: Text(AppSettings.defaultUpdateManifestURL))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { commitManifestURL() }
-                    if ui.updateManifestURLInput.trimmingCharacters(in: .whitespacesAndNewlines) != vm.settings.updateManifestURL {
-                        Button("保存") { commitManifestURL() }
-                            .controlSize(.small)
-                    }
-                    if ui.updateManifestURLInput.trimmingCharacters(in: .whitespacesAndNewlines) != AppSettings.defaultUpdateManifestURL {
-                        Button("恢复默认") {
-                            ui.updateManifestURLInput = AppSettings.defaultUpdateManifestURL
-                            commitManifestURL()
-                        }
-                        .controlSize(.small)
-                    }
-                }
-            }
         } header: {
             Text("软件更新")
         } footer: {
-            Text("下载安装包时强制校验 manifest v3、HTTPS、arm64 架构、文件大小与 SHA-256，校验通过后直接打开 .dmg。")
+            Text("更新包经 HTTPS、SHA-256 与固定代码签名三重校验后原地替换并自动重启，保留辅助功能权限与本机数据。")
         }
 
         Section("项目与开源") {
@@ -1340,14 +1315,6 @@ public struct SettingsView: View {
 
     // MARK: - Helpers
 
-    private func commitManifestURL() {
-        let trimmed = ui.updateManifestURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalUrl = trimmed.isEmpty ? AppSettings.defaultUpdateManifestURL : trimmed
-        ui.updateManifestURLInput = finalUrl
-        vm.settings.updateManifestURL = finalUrl
-        vm.saveSettings()
-    }
-
     func platformSymbol(_ platform: String) -> String {
         let lower = platform.lowercased()
         if lower.contains("mac") { return "laptopcomputer" }
@@ -1369,13 +1336,6 @@ public struct SettingsView: View {
 
     private func refreshStorage(_ breakdown: StorageBreakdown? = nil) {
         ui.storageDetail = breakdown ?? vm.db.storageBreakdown()
-    }
-
-    private func moveAction(from index: Int, offset: Int) {
-        let target = index + offset
-        guard vm.settings.itemActionOrder.indices.contains(index),
-              vm.settings.itemActionOrder.indices.contains(target) else { return }
-        vm.settings.itemActionOrder.swapAt(index, target)
     }
 
     private func moveCaptureKind(from index: Int, offset: Int) {

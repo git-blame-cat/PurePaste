@@ -369,7 +369,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         visible: Bool,
         clipboardShortcut: String = "Alt+C",
         preferenceShortcut: String = "Alt+X",
-        paused: Bool = false
+        paused: Bool = false,
+        availableUpdateVersion: String? = nil,
+        updateReady: Bool = false
     ) {
         isClipboardPaused = paused
         if !visible {
@@ -397,7 +399,13 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         menu.addItem(withTitle: paused ? "恢复剪贴板监听" : "暂停剪贴板监听", action: #selector(handleTogglePause), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "设置 (\(ShortcutCodec.displayLabel(preferenceShortcut)))", action: #selector(handleSettings), keyEquivalent: ",")
-        menu.addItem(withTitle: "检查更新...", action: #selector(handleCheckUpdate), keyEquivalent: "")
+        let updateTitle: String
+        if let ver = availableUpdateVersion, !ver.isEmpty {
+            updateTitle = updateReady ? "重启更新到 v\(ver)" : "发现新版本 v\(ver)..."
+        } else {
+            updateTitle = "检查更新..."
+        }
+        menu.addItem(withTitle: updateTitle, action: #selector(handleCheckUpdate), keyEquivalent: "")
         let versionText = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.0.0"
         let versionItem = NSMenuItem(title: "版本 \(versionText)", action: nil, keyEquivalent: "")
         versionItem.isEnabled = false

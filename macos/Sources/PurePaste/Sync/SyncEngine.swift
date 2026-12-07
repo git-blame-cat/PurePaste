@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import Network
 import OSLog
+import SystemConfiguration
 
 public struct NearbyLanDevice: Identifiable, @unchecked Sendable {
     public var id: String { deviceId }
@@ -126,14 +127,20 @@ public final class SyncEngine: ObservableObject {
     var lastObservedRemovedAtMs: Int64 = 0
     var lastPeerRoutePersistAt: [String: Date] = [:]
     var lastPublishedOnlinePeerIds: Set<String> = []
+    var lastLanNetworkFingerprint: String?
+    var isProbingOfflinePeers = false
     var lastRunningTransferKeys: Set<String> = []
     var optionalIconAttemptCounts: [String: Int] = [:]
     var manualDownloadSyncKeys: Set<String> = []
     var hubReconnectTask: Task<Void, Never>?
     var peerSweepTask: Task<Void, Never>?
-    var syncPumpTask: Task<Void, Never>?
+    var prepPumpTask: Task<Void, Never>?
+    var lanPumpTask: Task<Void, Never>?
+    var hubPumpTask: Task<Void, Never>?
     var blobPumpTask: Task<Void, Never>?
-    var syncPumpPending = false
+    var prepPumpPending = false
+    var lanPumpPending = false
+    var hubPumpPending = false
     var blobPumpPending = false
     var reconnectDelayIndex = 0
     let backoffSeconds = [2, 5, 15, 30, 60, 300]
@@ -202,7 +209,19 @@ public final class SyncEngine: ObservableObject {
             }
             let st = path.status == .satisfied ? "网络可用" : "网络不可用"
             let detail = ([st] + interfaces).joined(separator: " · ")
-            Task { @MainActor in self?.lanNetworkDetails = detail }
+            let fingerprint = Self.lanNetworkFingerprint()
+            let satisfied = path.status == .satisfied
+            Task { @MainActor in
+                guard let self else { return }
+                self.lanNetworkDetails = detail
+                if fingerprint != self.lastLanNetworkFingerprint {
+                    let hadPrevious = self.lastLanNetworkFingerprint != nil
+                    self.lastLanNetworkFingerprint = fingerprint
+                    if hadPrevious && satisfied {
+                        self.handleLANNetworkChanged()
+                    }
+                }
+            }
         }
         pathMonitor.start(queue: .global(qos: .utility))
 
@@ -372,7 +391,9 @@ public final class SyncEngine: ObservableObject {
     public func stop() {
         stopLAN()
         disconnectHub(scheduleReconnect: false)
-        syncPumpTask?.cancel(); syncPumpTask = nil
+        prepPumpTask?.cancel(); prepPumpTask = nil
+        lanPumpTask?.cancel(); lanPumpTask = nil
+        hubPumpTask?.cancel(); hubPumpTask = nil
         blobPumpTask?.cancel(); blobPumpTask = nil
     }
 
@@ -393,7 +414,7 @@ public final class SyncEngine: ObservableObject {
         let s = settingsProvider()
         if s.syncEnabled && s.cloudEnabled && !s.hubUrl.isEmpty {
             connectHub()
-            scheduleSyncPump()
+            scheduleHubPump()
         }
         onSyncStatusChanged?()
     }
@@ -407,8 +428,16 @@ public final class SyncEngine: ObservableObject {
     }
 
     public func reconnectPeer(_ peerId: String) {
-        lanClient.cancelOutstandingRequests(for: peerId)
-        Task { await syncWithLANPeer(peerId: peerId) }
+        let lower = peerId.lowercased()
+        lanClient.cancelOutstandingRequests(for: lower)
+        let gen = lanGeneration
+        Task {
+            if peerDirectory.route(for: lower) != nil {
+                await syncWithLANPeer(peerId: lower)
+            } else {
+                await probeOfflinePairedPeers(generation: gen, targetPeerId: lower)
+            }
+        }
     }
 
     public func refreshNearbyDevices() {
@@ -416,6 +445,11 @@ public final class SyncEngine: ObservableObject {
             stopLAN(); lanStatusText = "局域网直连已关闭"; return
         }
         startBrowser()
+        let gen = lanGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            await self.probeOfflinePairedPeers(generation: gen)
+        }
     }
 
     private func handleWake() {
@@ -518,45 +552,93 @@ public final class SyncEngine: ObservableObject {
         notifyLocalMutation()
     }
 
-    // MARK: - 同步调度泵（快照准备 -> Hub /v3/sync + 在线 LAN /lan/v3/sync + Blob 泵）
+    // MARK: - 正交三路同步调度泵（prepPump 后台准备与密封 / lanPump 多对端并发 / hubPump 独立云端推拉 + blobPump）
 
     func scheduleSyncPump() {
-        syncPumpPending = true
-        guard syncPumpTask == nil else { return }
-        syncPumpTask = Task { [weak self] in
-            defer { self?.syncPumpTask = nil }
+        schedulePrepPump()
+        scheduleLanPump()
+        scheduleHubPump()
+    }
+
+    func schedulePrepPump() {
+        prepPumpPending = true
+        guard prepPumpTask == nil else { return }
+        prepPumpTask = Task { [weak self] in
+            defer { self?.prepPumpTask = nil }
             guard let self else { return }
-            while self.syncPumpPending {
-                self.syncPumpPending = false
-                await self.runSyncPass()
+            while self.prepPumpPending {
+                self.prepPumpPending = false
+                await self.runPrepPass()
             }
         }
     }
 
-    func runSyncPass() async {
-        guard settingsProvider().syncEnabled else { return }
-        let db = self.db
-        let keys = self.keys
-        // 1. 先在后台线程读取待定型草稿、图片与来源图标清单，避免阻塞主线程
-        let (drafts, imgItems, iconItems) = await Task.detached(priority: .utility) {
-            (
-                db.pendingDraftFileItems(),
-                db.itemsNeedingImageBlobRegistration(),
-                db.itemsNeedingSourceIconRegistration()
-            )
-        }.value
-
-        for draft in drafts {
-            do {
-                _ = try await blobService.finalizeFilesItem(item: draft, keys: keys)
-            } catch {
-                await Task.detached(priority: .utility) {
-                    db.markDraftPrepError(syncKey: draft.syncKey, error: error.localizedDescription)
-                }.value
-                Self.logger.error("文件草稿定型失败 sync_key=\(draft.syncKey, privacy: .public): \(error.localizedDescription, privacy: .public)")
+    func scheduleLanPump() {
+        lanPumpPending = true
+        guard lanPumpTask == nil else { return }
+        lanPumpTask = Task { [weak self] in
+            defer { self?.lanPumpTask = nil }
+            guard let self else { return }
+            while self.lanPumpPending {
+                self.lanPumpPending = false
+                await self.runLanPass()
             }
         }
-        // 2. 为未注册 Blob 的本机图片补登记单 Blob
+    }
+
+    func scheduleHubPump() {
+        hubPumpPending = true
+        guard hubPumpTask == nil else { return }
+        hubPumpTask = Task { [weak self] in
+            defer { self?.hubPumpTask = nil }
+            guard let self else { return }
+            while self.hubPumpPending {
+                self.hubPumpPending = false
+                await self.runHubPass()
+            }
+        }
+    }
+
+    /// 后台准备泵：先登记轻量本机图片/应用图标 Blob 并一次密封（杜绝先推空壳再补挂二次重推），再异步定型大文件草稿 ZIP。
+    private func runPrepPass() async {
+        guard settingsProvider().syncEnabled else { return }
+        let database = db
+        let currentKeys = keys
+        let blobSvc = blobService
+
+        let registeredImmediate = await Self.registerImmediateMediaBlobsOffMain(db: database, blobService: blobSvc, keys: currentKeys)
+        let sealedFirst = await Self.sealPendingSnapshotsOffMain(db: database, keys: currentKeys, limit: 64)
+        if sealedFirst > 0 || registeredImmediate {
+            scheduleLanPump()
+            scheduleHubPump()
+            if registeredImmediate {
+                scheduleBlobPump()
+            }
+        }
+
+        let finalizedDrafts = await Self.finalizePendingDraftFilesOffMain(db: database, blobService: blobSvc, keys: currentKeys)
+        if finalizedDrafts {
+            _ = await Self.sealPendingSnapshotsOffMain(db: database, keys: currentKeys, limit: 64)
+            scheduleLanPump()
+            scheduleHubPump()
+            scheduleBlobPump()
+        }
+    }
+
+    nonisolated private static func sealPendingSnapshotsOffMain(db: Database, keys: DerivedKeys, limit: Int) async -> Int {
+        (try? db.preparePendingSnapshots(keys: keys, limit: limit)) ?? 0
+    }
+
+    /// 首次密封前登记本机图片与缓存来源应用图标 Blob，保证文本/图片条目单次密封、单次推送。
+    nonisolated private static func registerImmediateMediaBlobsOffMain(
+        db: Database,
+        blobService: BlobTransferService,
+        keys: DerivedKeys
+    ) async -> Bool {
+        var changed = false
+        let imgItems = db.itemsNeedingImageBlobRegistration()
+        let iconItems = db.itemsNeedingSourceIconRegistration()
+
         for imgItem in imgItems {
             let url = db.dataDir.appendingPathComponent(imgItem.content)
             if FileManager.default.fileExists(atPath: url.path),
@@ -564,12 +646,10 @@ public final class SyncEngine: ObservableObject {
                 syncKey: imgItem.syncKey, fileURL: url, role: "image",
                 optional: false, isZip: false, fileName: url.lastPathComponent, keys: keys
                ) {
-                await Task.detached(priority: .utility) {
-                    try? db.registerLocalBlob(syncKey: imgItem.syncKey, blob: blob)
-                }.value
+                try? db.registerLocalBlob(syncKey: imgItem.syncKey, blob: blob)
+                changed = true
             }
         }
-        // 3. 为已定型的本机条目补登记可选 source_icon Blob
         for entry in iconItems {
             let iconURL = db.dataDir.appendingPathComponent("app-icons/\(entry.iconHash).png")
             if FileManager.default.fileExists(atPath: iconURL.path),
@@ -577,33 +657,56 @@ public final class SyncEngine: ObservableObject {
                 syncKey: entry.syncKey, fileURL: iconURL, role: "source_icon",
                 optional: true, isZip: false, fileName: "\(entry.iconHash).png", keys: keys
                ) {
-                await Task.detached(priority: .utility) {
-                    try? db.registerLocalBlob(syncKey: entry.syncKey, blob: blob)
-                }.value
+                try? db.registerLocalBlob(syncKey: entry.syncKey, blob: blob)
+                changed = true
             }
         }
-        // 4. 在后台线程批量密封 pending_state 快照（Zstd 压缩 + AES-GCM 加密 + SQLite 写入）
-        await Task.detached(priority: .userInitiated) {
-            _ = try? db.preparePendingSnapshots(keys: keys, limit: 64)
-        }.value
+        return changed
+    }
 
-        // 4.5 续传待提交的配对 confirm（避免申请方切入新空间后因网络抖动留单边 401）
+    /// 后台定型大文件/目录草稿（prep_state='pending_content'），绝不阻塞文本/图片首次密封与推送。
+    nonisolated private static func finalizePendingDraftFilesOffMain(
+        db: Database,
+        blobService: BlobTransferService,
+        keys: DerivedKeys
+    ) async -> Bool {
+        var changed = false
+        let drafts = db.pendingDraftFileItems()
+        for draft in drafts {
+            do {
+                _ = try await blobService.finalizeFilesItem(item: draft, keys: keys)
+                changed = true
+            } catch {
+                db.markDraftPrepError(syncKey: draft.syncKey, error: error.localizedDescription)
+                Self.logger.error("文件草稿定型失败 sync_key=\(draft.syncKey, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        return changed
+    }
+
+    /// 独立局域网同步泵：续传待提交 confirm、下发待补发密钥轮换，并多对端并发执行双向同步（单台慢设备绝不拖住其他对端或云端 Hub）。
+    private func runLanPass() async {
+        guard settingsProvider().syncEnabled else { return }
         await resumePendingPairConfirmIfNeeded()
-
-        // 5. 若有待下发的密钥轮换计划，先向在线目标设备下发
-        for peerId in peerDirectory.routedPeerIds {
+        let peerIds = peerDirectory.routedPeerIds
+        guard !peerIds.isEmpty else { return }
+        for peerId in peerIds {
             await deliverPendingRotationIfNeeded(peerId: peerId)
         }
-
-        // 6. 推送与拉取在线 LAN 对端
-        for peerId in peerDirectory.routedPeerIds {
-            await syncWithLANPeer(peerId: peerId)
+        let tasks = peerIds.map { peerId in
+            Task { @MainActor [weak self] in
+                await self?.syncWithLANPeer(peerId: peerId)
+            }
         }
-
-        // 7. 推送与拉取 Hub（三元滑动窗口连续排空；若处于旧代次暂停态则跳过直到收到新密钥）
-        if settingsProvider().cloudEnabled, hub != nil, !hubEpochStale {
-            await syncWithHub()
+        for task in tasks {
+            await task.value
         }
+    }
+
+    /// 独立云端同步泵：不受大文件 ZIP 定型或局域网慢对端阻塞。
+    private func runHubPass() async {
+        guard settingsProvider().syncEnabled, settingsProvider().cloudEnabled, hub != nil, !hubEpochStale else { return }
+        await syncWithHub()
     }
 
     func scheduleBlobPump() {
@@ -742,10 +845,17 @@ public final class SyncEngine: ObservableObject {
         return nil
     }
 
-    static func primaryLocalIPv4() -> String? {
+    struct LocalIPv4Subnet: Sendable {
+        let ip: String
+        let addr: UInt32
+        let mask: UInt32
+    }
+
+    nonisolated static func activeIPv4Subnets() -> [LocalIPv4Subnet] {
         var addrList: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&addrList) == 0, let first = addrList else { return nil }
+        guard getifaddrs(&addrList) == 0, let first = addrList else { return [] }
         defer { freeifaddrs(addrList) }
+        var result: [LocalIPv4Subnet] = []
         var cur: UnsafeMutablePointer<ifaddrs>? = first
         while let iface = cur?.pointee {
             defer { cur = iface.ifa_next }
@@ -755,11 +865,64 @@ public final class SyncEngine: ObservableObject {
             let name = String(cString: iface.ifa_name).lowercased()
             if ["utun", "awdl", "llw", "lo", "bridge", "gif", "stf", "anpi", "vmenet"].contains(where: name.hasPrefix) { continue }
             var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
-                let ip = String(cString: hostname)
-                if !ip.hasPrefix("169.254.") { return ip }
+            guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let ip = String(cString: hostname)
+            guard !ip.hasPrefix("169.254.") else { continue }
+            let addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+            let mask: UInt32
+            if let nm = iface.ifa_netmask, nm.pointee.sa_family == UInt8(AF_INET) {
+                mask = nm.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+            } else {
+                mask = 0xFFFF_FF00
+            }
+            result.append(LocalIPv4Subnet(ip: ip, addr: addr, mask: mask))
+        }
+        return result
+    }
+
+    /// 读取 macOS 当前活跃物理网络的默认 IPv4 网关（用于手机热点/USB 共享 1-RTT 直连探测，零子进程）。
+    nonisolated static func defaultIPv4Gateways() -> [String] {
+        guard let store = SCDynamicStoreCreate(nil, "com.purepaste.lan" as CFString, nil, nil) else { return [] }
+        var gateways: [String] = []
+        var seen = Set<String>()
+        func addRouter(_ raw: Any?) {
+            guard let router = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !router.isEmpty, !router.hasPrefix("127."), !router.hasPrefix("169.254."),
+                  router != "0.0.0.0", ipv4AddressUInt32(router) != nil,
+                  seen.insert(router).inserted else { return }
+            gateways.append(router)
+        }
+        if let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any] {
+            addRouter(global["Router"])
+        }
+        if let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/[^/]+/IPv4" as CFString) as? [String] {
+            for key in keys {
+                if let dict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] {
+                    addRouter(dict["Router"])
+                }
             }
         }
-        return nil
+        return gateways
+    }
+
+    nonisolated static func ipv4AddressUInt32(_ host: String) -> UInt32? {
+        var inAddr = in_addr()
+        guard host.withCString({ inet_pton(AF_INET, $0, &inAddr) }) == 1 else { return nil }
+        return UInt32(bigEndian: inAddr.s_addr)
+    }
+
+    nonisolated static func isIPv4InSubnets(_ host: String, subnets: [LocalIPv4Subnet]) -> Bool {
+        guard let addr = ipv4AddressUInt32(host) else { return false }
+        return subnets.contains { $0.mask != 0 && (addr & $0.mask) == ($0.addr & $0.mask) }
+    }
+
+    nonisolated static func lanNetworkFingerprint() -> String {
+        let ips = activeIPv4Subnets().map(\.ip).sorted().joined(separator: ",")
+        let gws = defaultIPv4Gateways().sorted().joined(separator: ",")
+        return "\(ips)|\(gws)"
+    }
+
+    static func primaryLocalIPv4() -> String? {
+        activeIPv4Subnets().first?.ip
     }
 }

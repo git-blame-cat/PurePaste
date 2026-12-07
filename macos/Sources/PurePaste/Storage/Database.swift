@@ -143,7 +143,12 @@ public final class Database: @unchecked Sendable {
     let writeQueue = DispatchQueue(label: "com.purepaste.db.write", qos: .userInitiated)
     let readQueue = DispatchQueue(label: "com.purepaste.db.read", qos: .userInitiated)
     let cleanupGate = DispatchQueue(label: "com.purepaste.db.cleanup-gate")
-    var lastAutomaticCleanupAt = Date.distantPast
+    var cleanupDebounceWorkItem: DispatchWorkItem?
+    var cachedStorageBytes: Int64?
+    var pendingAddedBytes: Int64 = 0
+    var pendingForceMeasure: Bool = false
+    var pendingCleanupSettings: AppSettings?
+    var pendingCleanupOnEvicted: (@Sendable () -> Void)?
     var writeDB: OpaquePointer?
     var readDB: OpaquePointer?
     let databaseURL: URL
@@ -834,21 +839,14 @@ public final class Database: @unchecked Sendable {
         }
         if ![300, 500, 1_000].contains(decoded.hoverDelayMs) { decoded.hoverDelayMs = 500 }
         decoded.captureOrder = decoded.orderedCaptureKinds
-        decoded.itemActionOrder = Self.normalizedActionOrder(decoded.itemActionOrder)
-        decoded.enabledItemActions = decoded.itemActionOrder.filter(Set(decoded.enabledItemActions).contains)
         decoded.storageCleanupTriggerPercent = max(50, min(100, decoded.storageCleanupTriggerPercent))
         decoded.storageCleanupTargetPercent = max(10, min(decoded.storageCleanupTriggerPercent - 1, decoded.storageCleanupTargetPercent))
-        decoded.storageCheckMinIntervalMinutes = max(1, decoded.storageCheckMinIntervalMinutes)
-        decoded.storageFallbackIntervalMinutes = max(5, decoded.storageFallbackIntervalMinutes)
         if decoded.retention.unit == .forever && decoded.retentionDays > 0 {
             decoded.retention = RetentionPolicy(value: decoded.retentionDays, unit: .days)
             decoded.retentionDays = 0
         }
         if decoded.retention.unit != .forever && decoded.retention.value <= 0 {
             decoded.retention.value = 30
-        }
-        if decoded.updateManifestURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            decoded.updateManifestURL = AppSettings.defaultUpdateManifestURL
         }
         return decoded
     }
@@ -871,12 +869,6 @@ public final class Database: @unchecked Sendable {
                 result[key] = value
             }
         }
-        return result
-    }
-
-    private static func normalizedActionOrder(_ saved: [ItemActionKind]) -> [ItemActionKind] {
-        var result: [ItemActionKind] = []
-        for action in saved + ItemActionKind.allCases where !result.contains(action) { result.append(action) }
         return result
     }
 
@@ -1087,6 +1079,22 @@ public final class Database: @unchecked Sendable {
             if sqlite3_step(st) == SQLITE_ROW { seq = sqlite3_column_int64(st, 0) }
         }
         return seq
+    }
+
+    /// 检查本机是否已持有可直接复用的就绪密文快照（prep_state='ready'、local_seq>0 且 epoch 匹配）。
+    func hasReadyLocalPayloadUnlocked(syncKey: String, keyEpoch: Int) -> Bool {
+        var ready = false
+        withStatement("""
+        SELECT 1 FROM sync_items si
+        JOIN sync_item_payloads p ON p.sync_key=si.sync_key
+        WHERE si.sync_key=? AND si.prep_state='ready' AND si.local_seq>0 AND p.key_epoch=?
+        LIMIT 1;
+        """, on: writeDB) { st in
+            bindText(st, 1, syncKey)
+            sqlite3_bind_int64(st, 2, Int64(keyEpoch))
+            if sqlite3_step(st) == SQLITE_ROW { ready = true }
+        }
+        return ready
     }
 
     func loadSyncItemSensitiveFlagsUnlocked(syncKey: String) -> (isPresent: Bool, isSensitive: Bool, syncEligible: Bool)? {

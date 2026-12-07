@@ -6,8 +6,6 @@ import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.NetworkInterface
-import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 
@@ -21,6 +19,7 @@ class LanDiscovery(
     private val onPeer: (DiscoveredPeer) -> Unit,
     private val onPeerLost: (String) -> Unit = {},
 ) {
+    private val appContext = context.applicationContext
     private val nsd = context.getSystemService(NsdManager::class.java)
     private val wifi = context.getSystemService(WifiManager::class.java)
     private val executor: Executor = context.mainExecutor
@@ -28,15 +27,23 @@ class LanDiscovery(
     private val releaseMulticastTask = Runnable { releaseMulticast() }
     private val callbacks = ConcurrentHashMap<String, NsdManager.ServiceInfoCallback>()
     private val serviceDeviceIds = ConcurrentHashMap<String, String>()
+    private val lifecycleLock = Any()
     private var registration: NsdManager.RegistrationListener? = null
     private var discovery: NsdManager.DiscoveryListener? = null
     private var multicast: WifiManager.MulticastLock? = null
+    @Volatile private var registeredServiceName: String? = null
+    @Volatile private var activePort: Int = 0
+    @Volatile private var lastInterfaceFingerprint: String = ""
 
-    fun start(port: Int) {
+    fun start(port: Int) = synchronized(lifecycleLock) {
         if (registration != null) return
+        activePort = port
+        lastInterfaceFingerprint = LanInterfaceClassifier.networkFingerprint(appContext)
         acquireMulticastLease()
+        val desiredName = "PurePaste-${deviceId.take(8)}"
+        registeredServiceName = desiredName
         val info = NsdServiceInfo().apply {
-            serviceName = "PurePaste-${deviceId.take(8)}"
+            serviceName = desiredName
             serviceType = "_purepaste._tcp."
             setPort(port)
             setAttribute("v", "3")
@@ -47,7 +54,9 @@ class LanDiscovery(
             setAttribute("port", port.toString())
         }
         registration = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) = Unit
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                registeredServiceName = serviceInfo.serviceName
+            }
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) { registration = null }
             override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
@@ -64,21 +73,45 @@ class LanDiscovery(
                 acquireMulticastLease()
             }
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                if (serviceInfo.serviceName == info.serviceName || callbacks.containsKey(serviceInfo.serviceName)) return
+                val selfName = registeredServiceName ?: desiredName
+                if (serviceInfo.serviceName == selfName || callbacks.containsKey(serviceInfo.serviceName)) return
                 registerInfo(serviceInfo)
             }
         }.also { nsd.discoverServices("_purepaste._tcp.", NsdManager.PROTOCOL_DNS_SD, it) }
     }
 
-    fun refreshLease() = acquireMulticastLease()
+    /** 仅当物理 Wi-Fi / 热点网卡集合真正变化时重启 NsdManager，使 Android 15+ MdnsAdvertiser 立即覆盖新开启的热点或新 Wi-Fi。 */
+    fun refreshForNetworkChange() = synchronized(lifecycleLock) {
+        acquireMulticastLease()
+        val port = activePort
+        if (port !in 1..65535) return
+        val nextFp = LanInterfaceClassifier.networkFingerprint(appContext)
+        if (nextFp == lastInterfaceFingerprint && registration != null) return
+        lastInterfaceFingerprint = nextFp
+        stopLocked()
+        if (nextFp != "|") {
+            start(port)
+        }
+    }
 
-    fun stop() {
+    fun refreshLease() {
+        acquireMulticastLease()
+    }
+
+    fun stop() = synchronized(lifecycleLock) {
+        activePort = 0
+        lastInterfaceFingerprint = ""
+        stopLocked()
+    }
+
+    private fun stopLocked() {
         discovery?.let { runCatching { nsd.stopServiceDiscovery(it) } }
         discovery = null
         callbacks.keys.toList().forEach(::unregisterInfo)
         serviceDeviceIds.clear()
         registration?.let { runCatching { nsd.unregisterService(it) } }
         registration = null
+        registeredServiceName = null
         mainHandler.removeCallbacks(releaseMulticastTask)
         releaseMulticast()
     }
@@ -127,11 +160,6 @@ class LanDiscovery(
     private fun usableAddress(address: String): Boolean {
         val remote = runCatching { InetAddress.getByName(address) }.getOrNull() ?: return false
         if (remote.isLoopbackAddress || remote.isLinkLocalAddress || remote.isMulticastAddress || !remote.isSiteLocalAddress) return false
-        return Collections.list(NetworkInterface.getNetworkInterfaces()).any { network ->
-            val name = network.name.lowercase()
-            network.isUp && !network.isLoopback && !network.isVirtual &&
-                listOf("tun", "tap", "vpn", "docker", "veth", "virbr", "wg", "ppp").none(name::startsWith) &&
-                Collections.list(network.inetAddresses).any { it is Inet4Address && it.isSiteLocalAddress }
-        }
+        return LanInterfaceClassifier.activePhysicalIpv4Subnets().isNotEmpty()
     }
 }

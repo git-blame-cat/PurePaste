@@ -208,6 +208,8 @@ public sealed partial class SyncRuntimeCoordinator
                 var hasConflicts = (resp.Conflicts?.Count ?? 0) > 0;
                 if (hasConflicts || needRepushAny)
                     await _store.SealPendingItemsAsync(64, ct);
+                if (needRepushAny)
+                    SignalLan();
                 if (decodeFailedAny) break;
                 if (!resp.HasMore && cursor.CatchupBefore is null && cursor.SyncedSeq >= resp.LatestSeq && !hasConflicts && !needRepushAny)
                 {
@@ -407,6 +409,7 @@ public sealed partial class SyncRuntimeCoordinator
                 "hub", cursor.SyncedSeq, cursor.WindowHigh, cursor.CatchupBefore, Rfc3339Milliseconds.Now()));
             var hasNewRemoval = change.LatestRemovedAtMs > Volatile.Read(ref _lastObservedRemovedAtMs);
             if (needsPull || needRepushAny || change.InlineItems.Count == 0 || hasNewRemoval) SignalHub();
+            if (needRepushAny) SignalLan();
         }
         finally
         {

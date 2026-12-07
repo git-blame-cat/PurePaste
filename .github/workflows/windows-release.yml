@@ -63,15 +63,31 @@ jobs:
           Copy-Item $source.FullName $target
 
           $sha256 = (Get-FileHash -Algorithm SHA256 $target).Hash.ToLowerInvariant()
+          $size = (Get-Item $target).Length
           [IO.File]::WriteAllText("$target.sha256", "$sha256  $fileName`n", [Text.UTF8Encoding]::new($false))
           $downloadUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/v$version/$fileName"
+          $notes = "PurePaste $version Windows 更新"
+          try {
+            $prevTag = (git describe --tags --abbrev=0 --match "v*" "HEAD^" 2>$null)
+            $logLines = if ($prevTag) { git log "$prevTag..HEAD" --no-merges --pretty=format:"- %s" -- windows spec 2>$null } else { git log -n 5 --no-merges --pretty=format:"- %s" -- windows spec 2>$null }
+            $filtered = @($logLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 10)
+            if ($filtered.Count -gt 0) { $notes = ($filtered -join "`n") }
+          } catch {}
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $manifest = [ordered]@{
             protocol_version = 3
+            version = $version
+            url = $downloadUrl
+            sha256 = $sha256
+            size = $size
+            notes = $notes
+            pub_date = $pubDate
             windows = [ordered]@{
               version = $version
               download_url = $downloadUrl
               sha256 = $sha256
-              notes_zh_cn = "PurePaste $version Windows 更新"
+              size = $size
+              notes_zh_cn = $notes
               prerelease = $false
             }
           } | ConvertTo-Json -Depth 4

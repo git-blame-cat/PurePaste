@@ -57,9 +57,7 @@ import com.purepaste.app.sync.LiveTransferState
 import com.purepaste.app.sync.PendingPairing
 import com.purepaste.app.sync.PurePasteRuntime
 import com.purepaste.app.sync.TransferBadgeSummary
-import com.purepaste.app.update.AndroidRelease
-import com.purepaste.app.update.AndroidUpdateClient
-import com.purepaste.app.update.UpdateCheckResult
+import com.purepaste.app.update.AndroidUpdateManager
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -443,7 +441,9 @@ fun PurePasteApp(
     var showTransferSheet by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var deleteConfirmTarget by remember { mutableStateOf<ClipboardListItem?>(null) }
-    var availableRelease by remember { mutableStateOf<AndroidRelease?>(null) }
+    val updateManager = remember(context) { AndroidUpdateManager.get(context) }
+    val updateState by updateManager.state.collectAsState()
+    var dismissedUpdateVersion by remember { mutableStateOf<String?>(null) }
 
     var actionTarget by remember { mutableStateOf<ClipboardListItem?>(null) }
     var previewTarget by remember { mutableStateOf<ClipboardItemEntity?>(null) }
@@ -453,21 +453,19 @@ fun PurePasteApp(
     var assignGroupTarget by remember { mutableStateOf<ClipboardListItem?>(null) }
 
     LaunchedEffect(Unit) {
-        val updater = AndroidUpdateClient(context)
-        if (updater.shouldAutoCheck(preferences)) {
-            val url = preferences.resolvedUpdateManifestUrl()
-            if (url.startsWith("https://")) {
-                val res = runCatching {
-                    updater.checkResult(
-                        manifestUrl = url,
-                        acceptPrerelease = preferences.boolean(PurePastePreferences.UPDATE_BETA, false),
-                        skippedVersion = preferences.string(PurePastePreferences.SKIPPED_VERSION, ""),
-                        preferences = preferences,
-                    )
-                }.getOrNull()
-                if (res is UpdateCheckResult.Available) availableRelease = res.release
+        updateManager.autoCheckIfDue()
+    }
+
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                updateManager.resumePendingInstallIfPermitted()
+                updateManager.autoCheckIfDue()
             }
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val pageBg = colors.pageBg
@@ -799,9 +797,39 @@ fun PurePasteApp(
             // ⋮ 更多菜单
             Box {
                 IconButton(onClick = { showMoreMenu = true }, modifier = Modifier.size(38.dp)) {
-                    Icon(LucideIcons.MoreVertical, contentDescription = "更多", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(LucideIcons.MoreVertical, contentDescription = "更多", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                        if (updateState.available != null) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = 3.dp, y = (-1).dp)
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.primary),
+                            )
+                        }
+                    }
                 }
                 DropdownMenu(expanded = showMoreMenu, onDismissRequest = { showMoreMenu = false }) {
+                    updateState.available?.let { rel ->
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(LucideIcons.Download, null, tint = colors.primary) },
+                            text = {
+                                Text(
+                                    if (updateState.isReadyToInstall) "立即安装 v${rel.versionName}" else "发现新版本 v${rel.versionName}",
+                                    color = colors.primary,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                if (updateState.isReadyToInstall) updateManager.downloadAndInstall()
+                                else openSettings(SettingsDetail.ABOUT)
+                            },
+                        )
+                        HorizontalDivider()
+                    }
                     DropdownMenuItem(
                         leadingIcon = { Icon(LucideIcons.ShieldCheck, null, tint = colors.primary) },
                         text = { Text("运行模式与权限") },
@@ -850,6 +878,68 @@ fun PurePasteApp(
                         text = { Text("清空历史记录...", color = colors.danger) },
                         onClick = { showMoreMenu = false; showClearConfirm = true },
                     )
+                }
+            }
+        }
+
+        // 非打断式新版本轻横幅（Wi-Fi 自动预下载完成后点击即可秒装）
+        val bannerRelease = updateState.available
+        if (bannerRelease != null && dismissedUpdateVersion != bannerRelease.versionName) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.primary.copy(alpha = 0.09f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .border(0.6.dp, colors.primary.copy(alpha = 0.25f), RoundedCornerShape(12.dp)),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(LucideIcons.Download, null, tint = colors.primary, modifier = Modifier.size(15.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = when {
+                                    updateState.isReadyToInstall -> "新版本 v${bannerRelease.versionName} 已就绪"
+                                    updateState.progress != null -> "正在下载 v${bannerRelease.versionName}… ${(updateState.progress!! * 100f).toInt()}%"
+                                    else -> "发现新版本 v${bannerRelease.versionName}"
+                                },
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.primary,
+                            )
+                            if (bannerRelease.notes.isNotBlank()) {
+                                Text(
+                                    text = bannerRelease.notes.lineSequence().firstOrNull().orEmpty(),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (updateState.progress == null) {
+                            TextButton(
+                                onClick = { updateManager.downloadAndInstall() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) {
+                                Text(if (updateState.isReadyToInstall) "立即安装" else "更新", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        IconButton(
+                            onClick = { dismissedUpdateVersion = bannerRelease.versionName },
+                            modifier = Modifier.size(24.dp),
+                        ) {
+                            Icon(LucideIcons.X, contentDescription = "关闭提示", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(13.dp))
+                        }
+                    }
+                    updateState.progress?.let { pct ->
+                        LinearProgressIndicator(
+                            progress = { pct },
+                            modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
+                            color = colors.primary,
+                        )
+                    }
                 }
             }
         }
@@ -1141,31 +1231,6 @@ fun PurePasteApp(
                 }) { Text("清空", color = Color(0xFFFF3B30)) }
             },
             dismissButton = { TextButton(onClick = { showClearConfirm = false }) { Text("取消") } },
-        )
-    }
-
-    // 启动发现新版本提醒弹窗（支持直达「更新与关于」及「跳过此版本」）
-    availableRelease?.let { rel ->
-        AlertDialog(
-            onDismissRequest = { availableRelease = null },
-            title = { Text("发现新版本 ${rel.versionName}") },
-            text = { Text(rel.notes.ifBlank { "包含体验与同步稳定性改进，可前往「更新与关于」下载安装。" }) },
-            confirmButton = {
-                TextButton(onClick = {
-                    availableRelease = null
-                    openSettings(SettingsDetail.ABOUT)
-                }) { Text("前往更新") }
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(onClick = {
-                        preferences.putString(PurePastePreferences.SKIPPED_VERSION, rel.versionName)
-                        availableRelease = null
-                        Toast.makeText(context, "已跳过 ${rel.versionName}", Toast.LENGTH_SHORT).show()
-                    }) { Text("跳过此版") }
-                    TextButton(onClick = { availableRelease = null }) { Text("稍后") }
-                }
-            },
         )
     }
 

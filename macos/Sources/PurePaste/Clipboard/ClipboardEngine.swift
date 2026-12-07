@@ -289,7 +289,7 @@ public final class ClipboardEngine: ObservableObject {
             Self.logger.error("文本记录提交失败：\(String(describing: error), privacy: .public)")
             return true
         }
-        db.scheduleCleanupIfNeeded(settings: settings)
+        db.scheduleCleanupIfNeeded(settings: settings, addedBytes: item.sizeBytes)
         if settings.copySound { playCopySound() }
         onItemCaptured?(item)
         return true
@@ -368,7 +368,7 @@ public final class ClipboardEngine: ObservableObject {
                     Self.logger.error("缩略图 revision 原子回填失败：\(revision, privacy: .public)")
                 }
             }
-            database.scheduleCleanupIfNeeded(settings: settings)
+            database.scheduleCleanupIfNeeded(settings: settings, addedBytes: Int64(pngData.count))
             await MainActor.run {
                 guard let self else { return }
                 if settings.copySound { self.playCopySound() }
@@ -445,7 +445,7 @@ public final class ClipboardEngine: ObservableObject {
             Self.logger.error("文件记录提交失败：\(String(describing: error), privacy: .public)")
             return
         }
-        db.scheduleCleanupIfNeeded(settings: settings)
+        db.scheduleCleanupIfNeeded(settings: settings, addedBytes: item.sizeBytes)
         if settings.copySound { playCopySound() }
         onItemCaptured?(item)
     }

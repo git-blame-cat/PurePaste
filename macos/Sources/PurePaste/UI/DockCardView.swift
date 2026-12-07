@@ -72,32 +72,63 @@ struct SearchHighlightedText: View {
     }
 }
 
-struct ClipboardCardView: View {
+/// 卡片渲染所需的高频/全局环境值快照：配合 Equatable 隔离单卡重绘，避免 AppViewModel 任意 @Published 变动触发整列 100 张卡片重算。
+struct CardRenderEnv: Equatable {
+    let deviceId: String
+    let onlinePeerCount: Int
+    let lanEnabled: Bool
+    let hubConfigured: Bool
+    let hubConnected: Bool
+    let autoUploadMaxMB: Int
+    let syncSensitive: Bool
+    let keyword: String
+    let showOriginalPreview: Bool
+    let alwaysShowItemActions: Bool
+    let redactSecrets: Bool
+    let fileMaxCount: Int
+    let groups: [ClipboardGroup]
+}
+
+struct ClipboardCardView: View, Equatable {
     let item: ClipboardItem
     let index: Int
     let isSelected: Bool
+    let isCopiedFeedback: Bool
+    let isCommandLinkActive: Bool
     let cardWidth: CGFloat
     let cardHeight: CGFloat
-    @ObservedObject var vm: AppViewModel
+    let env: CardRenderEnv
+    let vm: AppViewModel
     @StateObject private var hover = CardHoverState()
     @Environment(\.colorScheme) private var colorScheme
 
+    nonisolated static func == (lhs: ClipboardCardView, rhs: ClipboardCardView) -> Bool {
+        lhs.item == rhs.item
+            && lhs.index == rhs.index
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isCopiedFeedback == rhs.isCopiedFeedback
+            && lhs.isCommandLinkActive == rhs.isCommandLinkActive
+            && lhs.cardWidth == rhs.cardWidth
+            && lhs.cardHeight == rhs.cardHeight
+            && lhs.env == rhs.env
+    }
+
     var body: some View {
         let lanPres = item.lanPresentation(
-            localDeviceId: vm.deviceId,
-            onlinePeerCount: vm.sync.onlinePeerIds.count,
-            lanEnabled: vm.settings.syncEnabled && vm.settings.lanEnabled,
-            autoUploadMaxMB: vm.settings.autoUploadMaxMB,
-            syncSensitive: vm.settings.syncSensitive
+            localDeviceId: env.deviceId,
+            onlinePeerCount: env.onlinePeerCount,
+            lanEnabled: env.lanEnabled,
+            autoUploadMaxMB: env.autoUploadMaxMB,
+            syncSensitive: env.syncSensitive
         )
         let cloudPres = item.cloudPresentation(
-            localDeviceId: vm.deviceId,
-            hubConfigured: vm.settings.syncEnabled && vm.settings.cloudEnabled && !vm.settings.hubUrl.isEmpty,
-            hubConnected: vm.sync.hubConnected,
-            autoUploadMaxMB: vm.settings.autoUploadMaxMB,
-            syncSensitive: vm.settings.syncSensitive
+            localDeviceId: env.deviceId,
+            hubConfigured: env.hubConfigured,
+            hubConnected: env.hubConnected,
+            autoUploadMaxMB: env.autoUploadMaxMB,
+            syncSensitive: env.syncSensitive
         )
-        let deviceLabel = item.isLocalOrigin(localDeviceId: vm.deviceId) ? "本机" : item.contentDeviceName
+        let deviceLabel = item.isLocalOrigin(localDeviceId: env.deviceId) ? "本机" : item.contentDeviceName
         let sourceDesc = "\(item.sourceAppName ?? "未知应用") · \(deviceLabel)"
 
         VStack(spacing: 0) {
@@ -168,12 +199,12 @@ struct ClipboardCardView: View {
 
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 6) {
-                    if let note = item.note, !note.isEmpty, !(hover.isHovered && vm.settings.showOriginalPreview) {
+                    if let note = item.note, !note.isEmpty, !(hover.isHovered && env.showOriginalPreview) {
                         HStack(alignment: .top, spacing: 5) {
                             LucideIcon(.notebookPen, size: 14, strokeWidth: 1.85)
                                 .foregroundStyle(Color(hex: "#1677FF"))
                                 .padding(.top, 2)
-                            SearchHighlightedText(value: note, keyword: vm.keyword)
+                            SearchHighlightedText(value: note, keyword: env.keyword)
                                 .font(.system(size: 14, weight: .regular))
                                 .tracking(-0.2)
                                 .lineSpacing(4)
@@ -244,7 +275,7 @@ struct ClipboardCardView: View {
                     Spacer(minLength: 4)
 
                     HStack(spacing: 4) {
-                        if hover.isFooterHovered || vm.settings.alwaysShowItemActions {
+                        if hover.isFooterHovered || env.alwaysShowItemActions {
                             HStack(spacing: 2) {
                                 ForEach(visibleActions) { action in
                                     CardQuickActionButton(
@@ -259,7 +290,7 @@ struct ClipboardCardView: View {
                                 }
                             }
                         }
-                        if index < 10 && (!hover.isFooterHovered || vm.settings.alwaysShowItemActions) {
+                        if index < 10 && (!hover.isFooterHovered || env.alwaysShowItemActions) {
                             HStack(spacing: 2) {
                                 Text("≡").font(.system(size: 9)).opacity(0.75)
                                 Text(index == 9 ? "0" : "\(index + 1)").font(.system(size: 10.5, design: .monospaced))
@@ -376,19 +407,19 @@ struct ClipboardCardView: View {
             Button(item.isFavorite ? "取消收藏 (⌘D)" : "收藏 (⌘D)") { vm.toggleFavorite(item) }
             Button(item.isPinned ? "取消置顶 (⌘T)" : "置顶 (⌘T)") { vm.togglePinned(item) }
             Button((item.note?.isEmpty == false) ? "编辑备注 (⌘M)" : "添加备注 (⌘M)") { vm.beginEditNote(item) }
-            if !vm.groups.isEmpty {
-                Menu("移动到画板") {
+            if !env.groups.isEmpty {
+                Menu("移动到分组") {
                     Button {
                         vm.assignItem(item, toGroup: nil)
                     } label: {
                         if item.groupId == nil {
-                            Label("移出画板（仅保留在剪贴板）", systemImage: "checkmark")
+                            Label("移出分组（仅保留在剪贴板）", systemImage: "checkmark")
                         } else {
-                            Text("移出画板（仅保留在剪贴板）")
+                            Text("移出分组（仅保留在剪贴板）")
                         }
                     }
                     Divider()
-                    ForEach(vm.groups.filter { !$0.isHidden }) { grp in
+                    ForEach(env.groups.filter { !$0.isHidden }) { grp in
                         Button {
                             vm.assignItem(item, toGroup: grp.id)
                         } label: {
@@ -412,7 +443,7 @@ struct ClipboardCardView: View {
     private var cardBody: some View {
         switch item.kind {
         case .text:
-            if item.isSensitive && vm.settings.redactSecrets {
+            if item.isSensitive && env.redactSecrets {
                 Text("••••••••••••••••（敏感内容已脱敏）")
                     .font(.system(size: 13.5, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -443,16 +474,16 @@ struct ClipboardCardView: View {
                         .lineLimit(2)
                 }
             } else {
-                let actionableLink = vm.commandPressed && (item.subKind == .url || item.subKind == .email)
+                let actionableLink = isCommandLinkActive
                 Group {
                     if actionableLink {
                         Button { perform(item.subKind == .email ? .sendEmail : .openLink) } label: {
-                            SearchHighlightedText(value: item.summary, keyword: vm.keyword, linkActive: true)
+                            SearchHighlightedText(value: item.summary, keyword: env.keyword, linkActive: true)
                         }
                         .buttonStyle(.plain)
                         .help(item.subKind == .email ? "按住 ⌘ 点击写邮件" : "按住 ⌘ 点击打开链接")
                     } else {
-                        SearchHighlightedText(value: item.summary, keyword: vm.keyword)
+                        SearchHighlightedText(value: item.summary, keyword: env.keyword)
                             .foregroundStyle(colorScheme == .dark ? Color(hex: "#F5F5F5") : Color(hex: "#171717"))
                     }
                 }
@@ -530,21 +561,21 @@ struct ClipboardCardView: View {
                         }
                     }
                 } else {
-                    ForEach(Array(entries.prefix(vm.settings.fileMaxCount))) { entry in
+                    ForEach(Array(entries.prefix(env.fileMaxCount))) { entry in
                         let missingLocal = !entry.exists && !item.isRemoteBlobUnready
                         HStack(spacing: 6) {
                             Image(nsImage: FileTypeIconCache.icon(forPath: entry.path, isDir: entry.isDir))
                                 .resizable()
                                 .frame(width: 20, height: 20)
-                            SearchHighlightedText(value: entry.name, keyword: vm.keyword)
+                            SearchHighlightedText(value: entry.name, keyword: env.keyword)
                                 .font(.system(size: 13))
                                 .strikethrough(missingLocal)
                                 .foregroundStyle((entry.exists || item.isRemoteBlobUnready) ? .primary : .secondary)
                                 .lineLimit(1)
                         }
                     }
-                    if entries.count > vm.settings.fileMaxCount {
-                        Text("+\(entries.count - vm.settings.fileMaxCount) 项更多文件")
+                    if entries.count > env.fileMaxCount {
+                        Text("+\(entries.count - env.fileMaxCount) 项更多文件")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -626,18 +657,9 @@ struct ClipboardCardView: View {
     }
 
     private var visibleActions: [ItemActionKind] {
-        let enabled = Set(vm.settings.enabledItemActions)
-        return vm.settings.itemActionOrder.filter { action in
-            guard enabled.contains(action) else { return false }
-            switch action {
-            case .pastePlain, .copyPlain: return item.kind == .text
-            case .pastePath: return item.kind == .files
-            case .reveal: return item.kind == .files || item.subKind == .path
-            case .openLink: return item.subKind == .url
-            case .sendEmail: return item.subKind == .email
-            case .delete: return vm.canDelete(item)
-            default: return true
-            }
+        let fixed: [ItemActionKind] = [.copy, .star, .pinItem, .delete]
+        return fixed.filter { action in
+            action != .delete || vm.canDelete(item)
         }
     }
 
@@ -687,8 +709,8 @@ struct ClipboardCardView: View {
 
     private func tint(for action: ItemActionKind) -> Color {
         switch action {
-        case .copy where vm.copiedFeedbackItemId == item.id,
-             .copyPlain where vm.copiedFeedbackItemId == item.id: Color(hex: "#52C41A")
+        case .copy where isCopiedFeedback,
+             .copyPlain where isCopiedFeedback: Color(hex: "#52C41A")
         case .star where item.isFavorite: Color(hex: "#F59E0B")
         case .pinItem where item.isPinned: Color(hex: "#1677FF")
         case .note where (item.note?.isEmpty == false): Color(hex: "#1677FF")
@@ -698,8 +720,8 @@ struct ClipboardCardView: View {
     private func hoverTint(for action: ItemActionKind) -> Color {
         switch action {
         case .delete: Color(hex: "#FF4D4F")
-        case .copy where vm.copiedFeedbackItemId == item.id,
-             .copyPlain where vm.copiedFeedbackItemId == item.id: Color(hex: "#52C41A")
+        case .copy where isCopiedFeedback,
+             .copyPlain where isCopiedFeedback: Color(hex: "#52C41A")
         case .star where item.isFavorite: Color(hex: "#F59E0B")
         case .pinItem where item.isPinned: Color(hex: "#1677FF")
         case .note where (item.note?.isEmpty == false): Color(hex: "#1677FF")

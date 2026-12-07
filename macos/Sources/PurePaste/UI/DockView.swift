@@ -121,11 +121,13 @@ struct FocusableSearchField: NSViewRepresentable {
 /// 1:1 复刻原 EcoPaste 桌面端 Paste 风格横向毛玻璃底栏。
 public struct DockView: View {
     @ObservedObject var vm: AppViewModel
+    @ObservedObject private var updater: UpdateClient
     @StateObject private var ui = DockUIState()
     @Environment(\.colorScheme) private var colorScheme
 
     public init(vm: AppViewModel) {
         self.vm = vm
+        self.updater = vm.updater
     }
 
     public var body: some View {
@@ -179,7 +181,7 @@ public struct DockView: View {
         .sheet(isPresented: $ui.showGroupManager) {
             GroupManagerView(vm: vm)
         }
-        .alert("确认删除画板？", isPresented: Binding(
+        .alert("确认删除分组？", isPresented: Binding(
             get: { vm.deleteGroupCandidate != nil },
             set: { if !$0 { vm.deleteGroupCandidate = nil } }
         )) {
@@ -191,7 +193,7 @@ public struct DockView: View {
                 vm.deleteGroupCandidate = nil
             }
         } message: {
-            Text("删除画板「\(vm.deleteGroupCandidate?.name ?? "")」后，画板内记录会保留在剪贴板历史中。")
+            Text("删除分组「\(vm.deleteGroupCandidate?.name ?? "")」后，分组内记录会保留在剪贴板历史中。")
         }
         .onChange(of: vm.groupCreationRequested) { _, _ in
             ui.showCreateGroupPopover = true
@@ -213,8 +215,8 @@ public struct DockView: View {
         }
     }
 
-    /// 仅真正的模态弹窗（画板管理、备注编辑、删除确认）阻止外部点击自动收起主面板；
-    /// 轻悬浮框（局域网/云端/传输/新建画板/快捷键）在点击主面板与悬浮框外部时随主面板一并收起。
+    /// 仅真正的模态弹窗（分组管理、备注编辑、删除确认）阻止外部点击自动收起主面板；
+    /// 轻悬浮框（局域网/云端/传输/新建分组/快捷键）在点击主面板与悬浮框外部时随主面板一并收起。
     private var anyModalOpen: Bool {
         ui.showGroupManager || vm.editingNoteItem != nil || vm.deleteGroupCandidate != nil
     }
@@ -260,7 +262,7 @@ public struct DockView: View {
             }
 
             if !vm.searchOpen {
-                // 居中极简画板胶囊栏（1:1 复刻 EcoPaste HeaderDesktopBar 图标/字号/字重与间距）
+                // 居中极简分组胶囊栏（1:1 复刻 EcoPaste HeaderDesktopBar 图标/字号/字重与间距）
                 HStack(spacing: 8) {
                     Button { vm.openSearch(initialText: nil) } label: {
                         LucideIcon(.search, size: 16, strokeWidth: 1.75)
@@ -372,8 +374,8 @@ public struct DockView: View {
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
-                            Button("管理画板...") { ui.showGroupManager = true }
-                            Button("删除画板「\(grp.name)」", role: .destructive) { vm.deleteGroupCandidate = grp }
+                            Button("管理分组...") { ui.showGroupManager = true }
+                            Button("删除分组「\(grp.name)」", role: .destructive) { vm.deleteGroupCandidate = grp }
                         }
                     }
 
@@ -385,7 +387,7 @@ public struct DockView: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.leading, 4)
-                    .hoverTooltip("新建画板 (⌘N)", alignment: .bottom)
+                    .hoverTooltip("新建分组 (⌘N)", alignment: .bottom)
                     .nativePopover(isPresented: $ui.showCreateGroupPopover, id: "createGroup", panelController: vm.panelController) {
                         DockCreateGroupPopoverView(vm: vm, ui: ui)
                     }
@@ -459,6 +461,16 @@ public struct DockView: View {
                 .hoverTooltip(vm.isPinned ? "取消固定窗口 (⌘P)" : "固定窗口 (⌘P)", alignment: .bottomTrailing)
 
                 Menu {
+                    if let release = updater.available {
+                        Button(updater.isReadyToInstall ? "重启更新到 v\(release.version)" : "发现新版本 v\(release.version)…") {
+                            if updater.isReadyToInstall {
+                                Task { await updater.installAndRelaunch() }
+                            } else {
+                                vm.panelController.openSettingsWindow(vm: vm, initialSection: .update)
+                            }
+                        }
+                        Divider()
+                    }
                     Menu("按类型筛选") {
                         ForEach(ClipboardFilterTab.allCases, id: \.self) { tab in
                             Button {
@@ -504,7 +516,7 @@ public struct DockView: View {
                             }
                         }
                     }
-                    Button("管理画板...") { ui.showGroupManager = true }
+                    Button("管理分组...") { ui.showGroupManager = true }
                     Button("快捷键速查 (⌘K)") { vm.shortcutGuidePresented = true }
                     Divider()
                     Button("当前共 \(vm.totalCount) 条记录") {}.disabled(true)
@@ -512,12 +524,20 @@ public struct DockView: View {
                     Button("设置... (⌘,)") { vm.panelController.openSettingsWindow(vm: vm) }
                     Button("退出 PurePaste") { NSApp.terminate(nil) }
                 } label: {
-                    Image(nsImage: LucideIcon.templateNSImage(.moreHorizontal, size: 16, strokeWidth: 2.0))
-                        .renderingMode(.template)
-                        .foregroundStyle(Color.primary.opacity(0.45))
-                        .frame(width: 28, height: 28)
-                        .hoverHighlight(shape: Circle(), opacity: 0.06)
-                        .contentShape(Circle())
+                    ZStack(alignment: .topTrailing) {
+                        Image(nsImage: LucideIcon.templateNSImage(.moreHorizontal, size: 16, strokeWidth: 2.0))
+                            .renderingMode(.template)
+                            .foregroundStyle(Color.primary.opacity(0.45))
+                            .frame(width: 28, height: 28)
+                            .hoverHighlight(shape: Circle(), opacity: 0.06)
+                            .contentShape(Circle())
+                        if updater.available != nil {
+                            Circle()
+                                .fill(Color(hex: "#1677FF"))
+                                .frame(width: 6, height: 6)
+                                .offset(x: -4, y: 5)
+                        }
+                    }
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -554,16 +574,35 @@ public struct DockView: View {
                         }
                         .frame(width: max(geo.size.width - 44, 400), height: shellHeight)
                     } else {
+                        let cardEnv = CardRenderEnv(
+                            deviceId: vm.deviceId,
+                            onlinePeerCount: vm.sync.onlinePeerIds.count,
+                            lanEnabled: vm.settings.syncEnabled && vm.settings.lanEnabled,
+                            hubConfigured: vm.settings.syncEnabled && vm.settings.cloudEnabled && !vm.settings.hubUrl.isEmpty,
+                            hubConnected: vm.sync.hubConnected,
+                            autoUploadMaxMB: vm.settings.autoUploadMaxMB,
+                            syncSensitive: vm.settings.syncSensitive,
+                            keyword: vm.keyword,
+                            showOriginalPreview: vm.settings.showOriginalPreview,
+                            alwaysShowItemActions: vm.settings.alwaysShowItemActions,
+                            redactSecrets: vm.settings.redactSecrets,
+                            fileMaxCount: vm.settings.fileMaxCount,
+                            groups: vm.groups
+                        )
                         LazyHStack(spacing: 12) {
                             ForEach(Array(vm.items.enumerated()), id: \.element.id) { index, item in
                                 ClipboardCardView(
                                     item: item,
                                     index: index,
                                     isSelected: vm.selectedItemId == item.id,
+                                    isCopiedFeedback: vm.copiedFeedbackItemId == item.id,
+                                    isCommandLinkActive: vm.commandPressed && (item.subKind == .url || item.subKind == .email),
                                     cardWidth: cardWidth,
                                     cardHeight: cardHeight,
+                                    env: cardEnv,
                                     vm: vm
                                 )
+                                .equatable()
                                 .id(item.id)
                                 .onAppear {
                                     vm.loadMoreIfNeeded(currentIndex: index)

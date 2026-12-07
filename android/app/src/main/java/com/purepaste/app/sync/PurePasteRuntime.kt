@@ -134,6 +134,8 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private val captureMutex = Mutex()
     private val rotationMutex = Mutex()
     private val blobPullMutex = Mutex()
+    private val cleanupMutex = Mutex()
+    private val cleanupScheduleLock = Any()
     private val hubWake = Channel<Unit>(Channel.CONFLATED)
     private val lanWake = Channel<Unit>(Channel.CONFLATED)
     private val blobWake = Channel<Unit>(Channel.CONFLATED)
@@ -142,8 +144,12 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private var lanLoopJob: Job? = null
     private var blobLoopJob: Job? = null
     private var cleanupJob: Job? = null
+    private var cleanupDebounceJob: Job? = null
     private var peerSweepJob: Job? = null
     private val activeBlobJobs = ConcurrentHashMap<String, Job>()
+    private var cachedStorageBytes: Long? = null
+    private var pendingAddedBytes: Long = 0L
+    private var pendingForceMeasure: Boolean = false
 
     private lateinit var lanAuthenticator: LanRequestAuthenticator
     private lateinit var hub: HubClient
@@ -164,6 +170,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     @Volatile private var lanEnabled = false
     @Volatile private var syncEnabled = true
     @Volatile private var hubEpochStale = false
+    private val probeOfflineRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     private val leaveMutex = Mutex()
     private val optionalIconAttempts = ConcurrentHashMap<String, Int>()
     private val lastPeerRoutePersistMs = ConcurrentHashMap<String, Long>()
@@ -261,6 +268,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             onLocalDeviceRevoked = { leaveAfterRemoval(stateSnapshot.get().spaceId) },
             onHubEpochStale = ::enterHubEpochStaleState,
             wakeHub = ::wakeHub,
+            wakeLan = ::wakeLan,
             wakeBlobs = ::wakeBlobs,
         )
 
@@ -280,6 +288,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             onRemoteItemMerged = ::onRemoteItemMerged,
             onLocalDeviceRevoked = { leaveAfterRemoval(stateSnapshot.get().spaceId) },
             wakeHub = ::wakeHub,
+            wakeLan = ::wakeLan,
             wakeBlobs = ::wakeBlobs,
         )
 
@@ -343,10 +352,13 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             },
         )
         networkMonitor = LanNetworkMonitor(context) {
-            discovery.refreshLease()
-            hub.networkChanged()
-            wakeAll()
-            scope.launch(Dispatchers.IO) { if (pairingOrchestrator.resumePending()) refreshAfterStateChange() }
+            scope.launch(Dispatchers.IO) {
+                runCatching { discovery.refreshForNetworkChange() }
+                hub.networkChanged()
+                wakeAll()
+                runCatching { probeOfflinePairedPeers() }
+                if (pairingOrchestrator.resumePending()) refreshAfterStateChange()
+            }
         }
     }
 
@@ -372,14 +384,8 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         pairCommitStore.cleanup()
         pairRequestGuards.cleanup()
         clipboard.start()
-        cleanupAccordingToPreferences(100)
-        cleanupJob?.cancel()
-        cleanupJob = scope.launch(Dispatchers.IO) {
-            while (isActive) {
-                delay(60L * 60L * 1000L)
-                runCatching { cleanupAccordingToPreferences(100) }
-            }
-        }
+        cleanupAccordingToPreferences(100, forceMeasure = true)
+        configureRetentionSweep()
         syncEnabled = uiPreferences.getBoolean("sync_enabled", true)
         if (syncEnabled) {
             startSyncLoops()
@@ -398,6 +404,10 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         stopSyncLoops()
         hub.stop()
         cleanupJob?.cancel(); cleanupJob = null
+        synchronized(cleanupScheduleLock) {
+            cleanupDebounceJob?.cancel()
+            cleanupDebounceJob = null
+        }
         peerSweepJob?.cancel(); peerSweepJob = null
         peerDirectory.clearAllOnline()
         started = false
@@ -464,7 +474,64 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
 
     fun policy(): ClipboardPolicy = policyStore.load()
 
-    suspend fun cleanupAccordingToPreferences(limit: Int = 100): Int {
+    /** 统计应用本地物理占用明细（与设置页和配额淘汰使用同一口径），并顺手刷新内存容量缓存。 */
+    fun measureLocalStorageBreakdown(): Map<String, Long> {
+        fun fileSize(file: File): Long = if (file.isFile) file.length() else 0L
+        fun dirSize(dir: File): Long = if (!dir.exists()) 0L else dir.walkTopDown().filter(File::isFile).sumOf(File::length)
+        val dbFile = context.getDatabasePath("purepaste.db")
+        val dbBytes = fileSize(dbFile) + fileSize(File("${dbFile.path}-wal")) + fileSize(File("${dbFile.path}-shm"))
+        val map = linkedMapOf(
+            "数据库" to dbBytes,
+            "图片与文件" to dirSize(File(context.filesDir, "clipboard-content")),
+            "缩略图" to dirSize(File(context.cacheDir, "thumbnails")),
+            "应用图标" to dirSize(File(context.filesDir, "app-icons")),
+            "云端预览缓存" to dirSize(File(context.cacheDir, "cloud-preview")),
+        )
+        synchronized(cleanupScheduleLock) {
+            cachedStorageBytes = map.values.sum()
+            pendingAddedBytes = 0L
+        }
+        return map
+    }
+
+    /** 3 秒合并防抖：本地复制、远端同步落盘或修改配额时合并为一次后台检查。 */
+    fun scheduleCleanup(addedBytes: Long = 0L, forceMeasure: Boolean = false) {
+        synchronized(cleanupScheduleLock) {
+            pendingAddedBytes += addedBytes.coerceAtLeast(0L)
+            pendingForceMeasure = pendingForceMeasure || forceMeasure
+            cleanupDebounceJob?.cancel()
+            cleanupDebounceJob = scope.launch(Dispatchers.IO) {
+                delay(3_000L)
+                val shouldForce = synchronized(cleanupScheduleLock) {
+                    val f = pendingForceMeasure
+                    pendingForceMeasure = false
+                    f
+                }
+                runCatching { cleanupAccordingToPreferences(100, forceMeasure = shouldForce) }
+            }
+        }
+    }
+
+    /** 存储策略变更后同步启停内置过期巡检，并触发一次带校准的防抖清理。 */
+    fun onStoragePolicyChanged() {
+        configureRetentionSweep()
+        scheduleCleanup(forceMeasure = true)
+    }
+
+    private fun configureRetentionSweep() {
+        cleanupJob?.cancel()
+        cleanupJob = null
+        // 仅在设置了非永久保留时长时启动 1 小时低频纯 SQL 过期检查；永久模式零空转
+        if (uiPreferences.getString("retention_unit", "day") == "forever") return
+        cleanupJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(60L * 60L * 1000L)
+                runCatching { cleanupAccordingToPreferences(100, forceMeasure = false) }
+            }
+        }
+    }
+
+    suspend fun cleanupAccordingToPreferences(limit: Int = 100, forceMeasure: Boolean = true): Int = cleanupMutex.withLock {
         val unit = uiPreferences.getString("retention_unit", "day")
         var removed = 0
         if (unit != "forever") {
@@ -478,23 +545,35 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             val excess = (clipboardRepository.activeCount() - maxCount).coerceAtLeast(0)
             if (excess > 0) removed += clipboardRepository.evictForQuota(minOf(remaining, excess), 24)
         }
+        var measuredStorage = false
         val storageLimit = uiPreferences.getInt("max_storage_mb", 0).takeIf { it > 0 }?.toLong()?.times(1024 * 1024)
         if (storageLimit != null) {
             val triggerPct = uiPreferences.getInt(PurePastePreferences.STORAGE_TRIGGER_PERCENT, 90).coerceIn(50, 100)
             val targetPct = uiPreferences.getInt(PurePastePreferences.STORAGE_TARGET_PERCENT, 80).coerceIn(30, triggerPct)
             val triggerBytes = storageLimit * triggerPct / 100
             val targetBytes = storageLimit * targetPct / 100
-            var budget = (limit - removed).coerceAtLeast(0)
-            if (budget > 0 && clipboardRepository.activeSizeBytes() > triggerBytes) {
-                while (budget > 0 && clipboardRepository.activeSizeBytes() > targetBytes) {
-                    val batch = clipboardRepository.evictForQuota(minOf(25, budget), 24)
-                    if (batch == 0) break
-                    removed += batch
-                    budget -= batch
+            val shouldMeasure = synchronized(cleanupScheduleLock) {
+                forceMeasure || cachedStorageBytes == null || (cachedStorageBytes!! + pendingAddedBytes) >= (triggerBytes * 85L / 100L)
+            }
+            if (shouldMeasure) {
+                measuredStorage = true
+                var currentBytes = measureLocalStorageBreakdown().values.sum()
+                var budget = (limit - removed).coerceAtLeast(0)
+                if (budget > 0 && currentBytes > triggerBytes) {
+                    while (budget > 0 && currentBytes > targetBytes) {
+                        val batch = clipboardRepository.evictForQuota(minOf(25, budget), 24)
+                        if (batch == 0) break
+                        removed += batch
+                        budget -= batch
+                        currentBytes = measureLocalStorageBreakdown().values.sum()
+                    }
                 }
             }
         }
-        return removed
+        if (removed > 0 && !measuredStorage) {
+            synchronized(cleanupScheduleLock) { cachedStorageBytes = null }
+        }
+        removed
     }
 
     suspend fun clearRegenerableCaches(): Int = withContext(Dispatchers.IO) {
@@ -830,6 +909,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         if (!started || !syncEnabled) return@withContext
         if (lanEnabled) {
             discovery.refreshLease()
+            scope.launch(Dispatchers.IO) { runCatching { probeOfflinePairedPeers() } }
             database.syncDao().activePeers().forEach { peer ->
                 scope.launch(Dispatchers.IO) {
                     runCatching { lanRunner.syncPeerOnce(peer, allowFallbackDbHint = true) }
@@ -850,6 +930,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                     discovery.stop()
                     discovery.start(lanServer.boundPort)
                 }
+                probeOfflinePairedPeers()
             }
         }
     }
@@ -1000,7 +1081,12 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         val peer = database.syncDao().activePeer(peerDeviceId) ?: return
         discovery.refreshLease()
         scope.launch(Dispatchers.IO) {
-            runCatching { lanRunner.syncPeerOnce(peer, allowFallbackDbHint = true) }
+            runCatching {
+                if (!peerDirectory.isOnline(peer.deviceId)) {
+                    probeOfflinePairedPeers(targetPeerId = peer.deviceId)
+                }
+                lanRunner.syncPeerOnce(peer, allowFallbackDbHint = true)
+            }
         }
         wakeBlobs()
     }
@@ -1291,9 +1377,8 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                         val powerManager = context.getSystemService(PowerManager::class.java)
                         while (isActive) {
                             delay(30_000L)
-                            val expired = peerDirectory.expiredInboundRoutes(120_000L)
-                            if (expired.isEmpty()) continue
                             val interactive = powerManager?.isInteractive != false
+                            val expired = peerDirectory.expiredInboundRoutes(120_000L)
                             for ((peerId, route) in expired) {
                                 if (!interactive) {
                                     peerDirectory.markOffline(peerId)
@@ -1311,8 +1396,12 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                                     peerDirectory.markOffline(peerId)
                                 }
                             }
+                            if (interactive) {
+                                runCatching { probeOfflinePairedPeers() }
+                            }
                         }
                     }
+                    scope.launch(Dispatchers.IO) { runCatching { probeOfflinePairedPeers() } }
                     wakeLan()
                 } else {
                     peerSweepJob?.cancel(); peerSweepJob = null
@@ -1447,7 +1536,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             val uri = captured.contentFile?.let(Uri::fromFile) ?: captured.sourceUri
             if (uri != null) runCatching { thumbnailStore.ensureImageThumbnail(saved, uri) }
         }
-        runCatching { cleanupAccordingToPreferences(25) }
+        scheduleCleanup(addedBytes = saved.sizeBytes)
         wakeAll()
     }
 
@@ -1736,6 +1825,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         } else if (refreshed.kind == "files" && canAutoWrite) {
             localContentInfo(syncKey)?.file?.takeIf(File::exists)?.let { clipboard.writeFiles(refreshed, it) }
         }
+        scheduleCleanup(forceMeasure = true)
     }
 
     private fun isFreshRemoteItem(item: ClipboardItemEntity): Boolean =
@@ -1763,6 +1853,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                 if (canAutoWrite) clipboard.writeImage(item)
             }
         }
+        scheduleCleanup(addedBytes = item.sizeBytes)
     }
 
     private suspend fun refreshPeerRoute(peerId: String, host: String, advertisedPort: Int?, fromMdns: Boolean = false) {
@@ -1820,13 +1911,61 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         return HubConfig(url, token, deviceId, state.spaceId, state.keyEpoch, pin)
     }
 
-    private fun localIpv4(): String? = Collections.list(NetworkInterface.getNetworkInterfaces()).asSequence()
-        .filter { runCatching { it.isUp && !it.isLoopback && !it.isVirtual }.getOrDefault(false) }
-        .filter { network -> listOf("tun", "tap", "vpn", "docker", "veth", "virbr", "wg", "ppp").none(network.name.lowercase()::startsWith) }
-        .flatMap { Collections.list(it.inetAddresses).asSequence() }
-        .filterIsInstance<Inet4Address>()
-        .firstOrNull { it.isSiteLocalAddress && !it.isLinkLocalAddress }
-        ?.hostAddress
+    /** 对当前离线的已配对设备做确定性单播直连探测（默认 IPv4 网关 + 同子网历史 IP，2s 超时 + mTLS SPKI Pin + device_id 双重核验）。 */
+    private suspend fun probeOfflinePairedPeers(targetPeerId: String? = null) {
+        if (!syncEnabled || !lanEnabled) return
+        if (targetPeerId == null && !probeOfflineRunning.compareAndSet(false, true)) return
+        try {
+            val offlinePeers = database.syncDao().activePeers().filter { peer ->
+                !peerDirectory.isOnline(peer.deviceId) &&
+                    (targetPeerId == null || peer.deviceId.equals(targetPeerId, ignoreCase = true))
+            }
+            if (offlinePeers.isEmpty()) return
+
+            val subnets = LanInterfaceClassifier.activePhysicalIpv4Subnets()
+            val gateways = LanInterfaceClassifier.defaultLanIpv4Gateways(context)
+            val localIps = subnets.mapTo(mutableSetOf()) { it.ip }
+            if (gateways.isEmpty() && subnets.isEmpty()) return
+
+            for (peer in offlinePeers) {
+                val candidates = LinkedHashSet<Pair<String, Int>>()
+                val stablePort = ProtocolCrypto.stableLanPort(peer.deviceId)
+                val primaryPort = peer.lanPort?.takeIf { it in 1..65535 } ?: stablePort
+
+                for (gw in gateways) {
+                    if (gw !in localIps) {
+                        candidates += gw to primaryPort
+                        if (stablePort != primaryPort) candidates += gw to stablePort
+                    }
+                }
+                val savedHost = peer.lanHost?.trim().orEmpty()
+                if (savedHost.isNotEmpty() && savedHost !in localIps && subnets.any { it.contains(savedHost) }) {
+                    candidates += savedHost to primaryPort
+                }
+
+                for ((host, port) in candidates) {
+                    val (matched, respName) = pinnedLan.probeHealthIdentity(
+                        host = host,
+                        port = port,
+                        spkiBase64Url = peer.tlsSpkiSha256,
+                        expectedDeviceId = peer.deviceId,
+                        timeoutMs = 2_000L,
+                    )
+                    if (matched) {
+                        if (!respName.isNullOrBlank()) {
+                            runCatching { database.syncDao().updatePeerDeviceName(peer.deviceId, respName) }
+                        }
+                        refreshPeerRoute(peer.deviceId, host, port, fromMdns = false)
+                        break
+                    }
+                }
+            }
+        } finally {
+            if (targetPeerId == null) probeOfflineRunning.set(false)
+        }
+    }
+
+    private fun localIpv4(): String? = LanInterfaceClassifier.preferredLanIpv4()
 
     private suspend fun refreshActiveSnapshot() { stateSnapshot.set(syncRepository.activeState()) }
 

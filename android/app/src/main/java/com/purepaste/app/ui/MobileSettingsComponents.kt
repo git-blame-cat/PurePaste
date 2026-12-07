@@ -75,7 +75,6 @@ import com.purepaste.app.update.UpdateCheckResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 
 internal data class NumericPreset(val label: String, val value: Int)
@@ -727,7 +726,9 @@ internal fun formatLimitMbLabel(mb: Int, zeroText: String): String = when {
     else -> "$mb MB"
 }
 
-internal fun dirSize(dir: File): Long {
-    if (!dir.exists()) return 0L
-    return dir.walkTopDown().filter(File::isFile).sumOf(File::length)
+internal fun formatStoragePercent(percent: Double, bytes: Long): String = when {
+    bytes <= 0L || percent <= 0.0 -> "0%"
+    percent < 0.1 -> "<0.1%"
+    percent < 10.0 -> String.format(java.util.Locale.US, "%.1f%%", percent)
+    else -> "${Math.round(percent)}%"
 }

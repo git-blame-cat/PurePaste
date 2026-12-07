@@ -24,41 +24,41 @@ public sealed partial class SyncRuntimeCoordinator
                     await _rotation.RetryPendingLanDistributionsAsync(_store, _peerDirectory, _certificate, _lanServer.Port, ct);
 
                     var peers = await _store.GetPeerRoutesAsync(ct);
-                    // 并发同步所有局域网对端，未验证的 DB 历史冷路由施加 4s 短超时防止离线节点拖慢全局
+                    var subnets = LanInterfaces.ValidIpv4Subnets();
+                    var gateways = LanInterfaces.DefaultIpv4Gateways();
+                    var localIps = subnets.Select(s => s.Address.ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                    // 并发同步所有局域网对端：在线路由直接同步；离线设备先按「默认 IPv4 网关 + 同子网历史 IP」2s 单播探测（SPKI Pin + device_id 双重核验）
                     using var peerSem = new SemaphoreSlim(4, 4);
                     var peerTasks = peers.Select(async peer =>
                     {
                         if (ct.IsCancellationRequested || Generation != generation) return;
-                        PeerRoute effectiveRoute;
-                        bool isColdRoute;
-                        if (_peerDirectory.TryGetVerifiedRoute(peer.DeviceId, out var live))
-                        {
-                            effectiveRoute = peer with { Host = live.Host, Port = live.Port };
-                            isColdRoute = false;
-                        }
-                        else if (!string.IsNullOrWhiteSpace(peer.Host) && peer.Port > 0)
-                        {
-                            effectiveRoute = peer;
-                            isColdRoute = true;
-                        }
-                        else
-                        {
-                            return;
-                        }
-
                         await peerSem.WaitAsync(ct);
                         try
                         {
-                            using var peerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                            if (isColdRoute) peerCts.CancelAfter(TimeSpan.FromSeconds(4));
-                            await SyncPeerOnceAsync(effectiveRoute, peerCts.Token);
+                            PeerRoute effectiveRoute;
+                            if (_peerDirectory.TryGetVerifiedRoute(peer.DeviceId, out var live))
+                            {
+                                effectiveRoute = peer with { Host = live.Host, Port = live.Port };
+                            }
+                            else
+                            {
+                                var probed = await ProbeOfflinePeerRouteAsync(peer, gateways, subnets, localIps, ct);
+                                if (probed is null) return;
+                                effectiveRoute = probed;
+                                _peerDirectory.RecordOutboundSuccess(effectiveRoute.DeviceId, effectiveRoute.Host, effectiveRoute.Port);
+                                await _store.RefreshInboundRouteAsync(effectiveRoute.DeviceId, effectiveRoute.Host, effectiveRoute.Port, ct);
+                                _onDataChanged?.Invoke();
+                            }
+
+                            await SyncPeerOnceAsync(effectiveRoute, ct);
                             _peerDirectory.RecordOutboundSuccess(effectiveRoute.DeviceId, effectiveRoute.Host, effectiveRoute.Port);
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
                         catch
                         {
-                            _peerDirectory.MarkOffline(effectiveRoute.DeviceId);
-                            if (_peerClients.TryRemove(effectiveRoute.DeviceId, out var stale)) stale.Dispose();
+                            _peerDirectory.MarkOffline(peer.DeviceId);
+                            if (_peerClients.TryRemove(peer.DeviceId, out var stale)) stale.Dispose();
                         }
                         finally
                         {
@@ -82,6 +82,73 @@ public sealed partial class SyncRuntimeCoordinator
 
             await WaitSignalOrDelayAsync(_lanWake, TimeSpan.FromSeconds(15), ct);
         }
+    }
+
+    /// <summary>对离线已配对设备探测默认 IPv4 网关与同子网历史 IP（2s 超时 + SPKI Pin + device_id 双重核验）。</summary>
+    private async Task<PeerRoute?> ProbeOfflinePeerRouteAsync(
+        PeerRoute peer,
+        IReadOnlyList<IPAddress> gateways,
+        IReadOnlyList<(IPAddress Address, IPAddress Mask)> subnets,
+        HashSet<string> localIps,
+        CancellationToken ct)
+    {
+        var candidates = new List<(string Host, int Port)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var stablePort = SyncCrypto.StableLanPort(peer.DeviceId);
+        var primaryPort = peer.Port is >= 1 and <= 65535 ? peer.Port : stablePort;
+
+        void AddCandidate(string? host, int port)
+        {
+            if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535) return;
+            var clean = host.Trim();
+            if (localIps.Contains(clean)) return;
+            if (seen.Add($"{clean}:{port}")) candidates.Add((clean, port));
+        }
+
+        foreach (var gw in gateways)
+        {
+            var gwStr = gw.ToString();
+            AddCandidate(gwStr, primaryPort);
+            if (stablePort != primaryPort) AddCandidate(gwStr, stablePort);
+        }
+        if (LanInterfaces.IsSameSubnet(peer.Host, subnets))
+        {
+            AddCandidate(peer.Host, primaryPort);
+        }
+
+        foreach (var (host, port) in candidates)
+        {
+            if (ct.IsCancellationRequested) return null;
+            var candidateRoute = peer with { Host = host, Port = port };
+            try
+            {
+                var client = GetOrCreatePeerClient(candidateRoute);
+                using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                probeCts.CancelAfter(TimeSpan.FromSeconds(2));
+                using var req = new HttpRequestMessage(HttpMethod.Get, "/lan/v3/health");
+                req.Headers.Add("X-PurePaste-Protocol", "3");
+                using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, probeCts.Token);
+                if (!resp.IsSuccessStatusCode) continue;
+                var json = await resp.Content.ReadAsByteArrayAsync(probeCts.Token);
+                using var doc = JsonDocument.Parse(json);
+                if (!doc.RootElement.TryGetProperty("device_id", out var didEl)) continue;
+                var respDid = didEl.GetString();
+                if (!string.Equals(respDid, peer.DeviceId, StringComparison.OrdinalIgnoreCase)) continue;
+                if (doc.RootElement.TryGetProperty("device_name", out var nameEl))
+                {
+                    var respName = nameEl.GetString();
+                    if (!string.IsNullOrWhiteSpace(respName))
+                        await _store.UpdatePeerDeviceNameAsync(peer.DeviceId, respName, ct);
+                }
+                return candidateRoute;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return null; }
+            catch
+            {
+                if (_peerClients.TryRemove(peer.DeviceId, out var failed)) failed.Dispose();
+            }
+        }
+        return null;
     }
 
     private async Task SyncPeerOnceAsync(PeerRoute peer, CancellationToken ct)

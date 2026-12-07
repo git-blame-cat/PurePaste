@@ -42,7 +42,7 @@ public final class PeerDirectory {
         activePeersById: [String: StoredSyncPeer]
     ) -> (newlyOnlinePeerIds: [String], changed: Bool) {
         let prevOnline = onlinePeerIds
-        var found: [NearbyLanDevice] = []
+        var foundById: [String: NearbyLanDevice] = [:]
         var mdnsSameSpaceIds = Set<String>()
 
         for r in results {
@@ -60,7 +60,7 @@ public final class PeerDirectory {
                 port: port, isSameSpace: same, endpoint: r.endpoint,
                 tlsSPKIPin: paired?.tlsSPKISHA256
             )
-            found.append(dev)
+            foundById[did] = dev
             if same, paired != nil {
                 mdnsSameSpaceIds.insert(did)
                 // 同端口下保留已解析直连 .hostPort，防止 Bonjour 周期回调把 .hostPort 覆回 .service 拆散 Keep-Alive 连接池
@@ -97,7 +97,7 @@ public final class PeerDirectory {
             }
         }
 
-        nearbyDevices = found.sorted { $0.deviceName < $1.deviceName }
+        nearbyDevices = foundById.values.sorted { $0.deviceName < $1.deviceName }
         rebuildLanPeers(activePeersById: activePeersById)
 
         let nextOnline = onlinePeerIds
@@ -330,7 +330,7 @@ public final class PeerDirectory {
         }
     }
 
-    public static func hostString(from endpoint: NWEndpoint) -> String? {
+    nonisolated public static func hostString(from endpoint: NWEndpoint) -> String? {
         if case .hostPort(let host, _) = endpoint {
             return "\(host)"
         }

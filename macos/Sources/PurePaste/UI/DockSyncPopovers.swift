@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - 顶栏同步按钮组、局域网/云端/传输中心弹出视图、画板管理与快捷键速查
+// MARK: - 顶栏同步按钮组、局域网/云端/传输中心弹出视图、分组管理与快捷键速查
 
 /// 独立观察 SyncEngine 的顶栏状态按钮组：实时响应局域网/云端/传输态变化，且不触发下方卡片列表重绘。
 struct DesktopSyncToolbarCluster: View {
@@ -902,8 +902,8 @@ struct DockCreateGroupPopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("新建画板").font(.headline)
-            TextField("输入画板名称", text: $ui.newGroupName)
+            Text("新建分组").font(.headline)
+            TextField("输入分组名称", text: $ui.newGroupName)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit {
                     vm.createGroup(name: ui.newGroupName, icon: ui.newGroupColor)
@@ -943,12 +943,12 @@ struct DockCreateGroupPopoverView: View {
 
 struct ShortcutGuideView: View {
     private let rows = [
-        ("⌘Q", "全部 / 收藏切换"), ("Tab / ⇧Tab", "切换画板"),
+        ("⌘Q", "全部 / 收藏切换"), ("Tab / ⇧Tab", "切换分组"),
         ("← / →", "选择卡片"), ("↑ / ↓", "聚焦搜索 / 返回卡片"),
         ("Enter / ⌘Enter", "粘贴 / 纯文本粘贴"), ("Space", "预览详情"),
         ("⌘1…9 / ⌘0", "粘贴第 1~10 张卡片"), ("⌘C", "复制当前卡片"),
         ("⌘O / ⌘M", "外部打开 / 编辑备注"), ("⌘D / ⌘T / ⌘P", "收藏 / 置顶 / 固定窗口"),
-        ("⌘N / ⌘F / ⌘,", "新建画板 / 搜索 / 偏好设置"), ("⌘⌫ / Esc", "删除 / 逐层关闭")
+        ("⌘N / ⌘F / ⌘,", "新建分组 / 搜索 / 偏好设置"), ("⌘⌫ / Esc", "删除 / 逐层关闭")
     ]
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -992,7 +992,7 @@ private struct GroupColorDotPicker: View {
         }
         .buttonStyle(.plain)
         .frame(width: 24, height: 24)
-        .help("选择画板颜色")
+        .help("选择分组颜色")
         .popover(isPresented: $state.open, arrowEdge: .bottom) {
             HStack(spacing: 8) {
                 ForEach(palette, id: \.hex) { entry in
@@ -1036,7 +1036,7 @@ struct GroupManagerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("管理画板").font(.headline)
+                Text("管理分组").font(.headline)
                 Spacer()
                 Text("共 \(state.draft.count) 个")
                     .font(.system(size: 11.5))
@@ -1047,7 +1047,7 @@ struct GroupManagerView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.uturn.backward.circle.fill")
                         .foregroundStyle(.orange)
-                    Text("已移除画板「\(removed.group.name)」，点击保存后生效（原记录会保留在历史中）")
+                    Text("已移除分组「\(removed.group.name)」，点击保存后生效（原记录会保留在历史中）")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1065,7 +1065,7 @@ struct GroupManagerView: View {
             }
 
             if state.draft.isEmpty {
-                Text("暂无自定义画板，可在下方直接新建。")
+                Text("暂无自定义分组，可在下方直接新建。")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 6)
@@ -1075,7 +1075,7 @@ struct GroupManagerView: View {
                         ForEach(state.draft.indices, id: \.self) { index in
                             HStack(spacing: 8) {
                                 GroupColorDotPicker(selectedHex: $state.draft[index].icon, palette: palette)
-                                TextField("画板名称", text: $state.draft[index].name)
+                                TextField("分组名称", text: $state.draft[index].name)
                                     .textFieldStyle(.roundedBorder)
                                 Toggle("隐藏", isOn: $state.draft[index].isHidden).toggleStyle(.checkbox)
                                 Button { move(index, -1) } label: { Image(systemName: "chevron.up") }
@@ -1100,10 +1100,10 @@ struct GroupManagerView: View {
 
             HStack(spacing: 8) {
                 GroupColorDotPicker(selectedHex: $state.newColor, palette: palette)
-                TextField("输入新画板名称…", text: $state.newName)
+                TextField("输入新分组名称…", text: $state.newName)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { appendNewDraft() }
-                Button("添加画板") { appendNewDraft() }
+                Button("添加分组") { appendNewDraft() }
                     .disabled(state.newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 

@@ -37,6 +37,7 @@ internal class LanSyncRunner(
     private val onRemoteItemMerged: suspend (RemoteMergeOutcome) -> Unit,
     private val onLocalDeviceRevoked: suspend () -> Unit,
     private val wakeHub: () -> Unit,
+    private val wakeLan: () -> Unit,
     private val wakeBlobs: () -> Unit,
 ) {
     private val peerSyncLocks = ConcurrentHashMap<String, Mutex>()
@@ -257,11 +258,15 @@ internal class LanSyncRunner(
         )
         val respJson = ProtocolJson.codec.encodeToString(respObj).toByteArray(Charsets.UTF_8)
         val hasChanges = mergedOutcomes.any { it.changed } || readySidecarSyncKeys.isNotEmpty()
+        val hasRepush = mergedOutcomes.any { it.needRepush }
         val afterFlushCallback: suspend () -> Unit = {
             mergedOutcomes.forEach { onRemoteItemMerged(it) }
             if (hasChanges) {
                 wakeBlobs()
                 wakeHub()
+            }
+            if (hasRepush) {
+                wakeLan()
             }
         }
         return if (outSidecarBytes.isNotEmpty()) {
@@ -506,16 +511,9 @@ internal class LanSyncRunner(
         items: List<SyncItemEntity>,
         keyEpoch: Int,
         keys: DerivedKeys,
-    ): Triple<List<HubSyncPushItem>, List<LanSidecarBlobMeta>, List<ByteArray>> {
-        val wires = mutableListOf<HubSyncPushItem>()
-        val sidecarMeta = mutableListOf<LanSidecarBlobMeta>()
-        val sidecarBytes = mutableListOf<ByteArray>()
-        var sidecarBudget = 0
-        for (si in items) {
-            val payload = database.syncDao().payload(si.syncKey) ?: continue
-            val itemKey = si.itemKey ?: ProtocolCrypto.itemKey(si.syncKey, keys.itemKeySecret)
-            val blobs = if (payload.sealedDeleted) emptyList() else database.syncDao().blobsForItem(si.syncKey)
-            wires += HubSyncPushItem(
+    ): Triple<List<HubSyncPushItem>, List<LanSidecarBlobMeta>, List<ByteArray>> =
+        buildLanWireBatch(items, keys) { si, itemKey, payload, blobs ->
+            HubSyncPushItem(
                 itemKey = itemKey,
                 entityKind = si.entityKind,
                 keyEpoch = keyEpoch,
@@ -528,38 +526,15 @@ internal class LanSyncRunner(
                 envelope = ProtocolCrypto.base64Url(payload.envelope),
                 envelopeSha256 = payload.envelopeSha256,
             )
-            for (blob in blobs) {
-                val eligibleSidecar = blob.localAvailable && blob.chunkCount == 1 &&
-                    ((blob.role == "image" && blob.plaintextBytes <= INLINE_BLOB_LIMIT_BYTES) || blob.role == "source_icon")
-                if (eligibleSidecar && sidecarBudget + blob.plaintextBytes.toInt() + 128 <= LAN_BUNDLE_MAX_BLOB_BYTES) {
-                    runCatching {
-                        val (cipher, sha) = blobEngine.sealChunkZeroCopy(blob, 0, keys)
-                        if (sidecarBudget + cipher.size <= LAN_BUNDLE_MAX_BLOB_BYTES) {
-                            sidecarMeta += LanSidecarBlobMeta(blob.blobId, blob.chunkCount, cipher.size, sha)
-                            sidecarBytes += cipher
-                            sidecarBudget += cipher.size
-                        }
-                    }
-                }
-            }
         }
-        return Triple(wires, sidecarMeta, sidecarBytes)
-    }
 
     private suspend fun buildLanPullWireBatch(
         items: List<SyncItemEntity>,
         keyEpoch: Int,
         keys: DerivedKeys,
-    ): Triple<List<HubSyncPulledItem>, List<LanSidecarBlobMeta>, List<ByteArray>> {
-        val wires = mutableListOf<HubSyncPulledItem>()
-        val sidecarMeta = mutableListOf<LanSidecarBlobMeta>()
-        val sidecarBytes = mutableListOf<ByteArray>()
-        var sidecarBudget = 0
-        for (si in items) {
-            val payload = database.syncDao().payload(si.syncKey) ?: continue
-            val itemKey = si.itemKey ?: ProtocolCrypto.itemKey(si.syncKey, keys.itemKeySecret)
-            val blobs = if (payload.sealedDeleted) emptyList() else database.syncDao().blobsForItem(si.syncKey)
-            wires += HubSyncPulledItem(
+    ): Triple<List<HubSyncPulledItem>, List<LanSidecarBlobMeta>, List<ByteArray>> =
+        buildLanWireBatch(items, keys) { si, itemKey, payload, blobs ->
+            HubSyncPulledItem(
                 seq = si.localSeq,
                 itemKey = itemKey,
                 entityKind = si.entityKind,
@@ -574,6 +549,28 @@ internal class LanSyncRunner(
                 envelopeSha256 = payload.envelopeSha256,
                 updatedAt = si.updatedAt,
             )
+        }
+
+    /** 统一构造 LAN 推/拉批次与零 Base64 小图旁路载荷（sync-bundle-v3），消除 push/pull 重复封帧逻辑。 */
+    private suspend fun <T> buildLanWireBatch(
+        items: List<SyncItemEntity>,
+        keys: DerivedKeys,
+        buildWire: (
+            si: SyncItemEntity,
+            itemKey: String,
+            payload: com.purepaste.app.storage.SyncItemPayloadEntity,
+            blobs: List<com.purepaste.app.storage.SyncItemBlobDetail>,
+        ) -> T,
+    ): Triple<List<T>, List<LanSidecarBlobMeta>, List<ByteArray>> {
+        val wires = mutableListOf<T>()
+        val sidecarMeta = mutableListOf<LanSidecarBlobMeta>()
+        val sidecarBytes = mutableListOf<ByteArray>()
+        var sidecarBudget = 0
+        for (si in items) {
+            val payload = database.syncDao().payload(si.syncKey) ?: continue
+            val itemKey = si.itemKey ?: ProtocolCrypto.itemKey(si.syncKey, keys.itemKeySecret)
+            val blobs = if (payload.sealedDeleted) emptyList() else database.syncDao().blobsForItem(si.syncKey)
+            wires += buildWire(si, itemKey, payload, blobs)
             for (blob in blobs) {
                 val eligibleSidecar = blob.localAvailable && blob.chunkCount == 1 &&
                     ((blob.role == "image" && blob.plaintextBytes <= INLINE_BLOB_LIMIT_BYTES) || blob.role == "source_icon")

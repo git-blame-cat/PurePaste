@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 MACOS_DIR="${ROOT_DIR}/macos"
 OUT_DIR="${ROOT_DIR}/artifacts/macos"
 APP_DIR="${OUT_DIR}/PurePaste.app"
-VERSION="${PUREPASTE_VERSION:-3.0.16}"
+VERSION="${PUREPASTE_VERSION:-3.0.17}"
 BUILD_CONFIG="${PUREPASTE_BUILD_CONFIG:-release}"
 FAST_LOCAL="${PUREPASTE_FAST:-0}"
 if [[ "${FAST_LOCAL}" == "1" && -z "${PUREPASTE_BUILD_CONFIG:-}" ]]; then

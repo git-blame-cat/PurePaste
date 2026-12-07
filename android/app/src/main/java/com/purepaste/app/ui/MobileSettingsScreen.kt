@@ -68,14 +68,10 @@ import com.purepaste.app.service.PurePasteOverlayService
 import com.purepaste.app.storage.PeerWithStatus
 import com.purepaste.app.sync.DiscoveredPeer
 import com.purepaste.app.sync.PurePasteRuntime
-import com.purepaste.app.update.AndroidRelease
-import com.purepaste.app.update.AndroidUpdateClient
-import com.purepaste.app.update.InstallerLaunchResult
-import com.purepaste.app.update.UpdateCheckResult
+import com.purepaste.app.update.AndroidUpdateManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 
 internal enum class SettingsDetail(val title: String) {
@@ -123,15 +119,7 @@ internal fun MobileSettingsScreen(
 
     fun reloadStorage() {
         scope.launch {
-            val map = withContext(Dispatchers.IO) {
-                mapOf(
-                    "数据库" to (context.getDatabasePath("purepaste.db").length()),
-                    "图片与文件" to dirSize(File(context.filesDir, "clipboard-content")),
-                    "缩略图" to dirSize(File(context.cacheDir, "thumbnails")),
-                    "应用图标" to dirSize(File(context.filesDir, "app-icons")),
-                    "云端预览缓存" to dirSize(File(context.cacheDir, "cloud-preview")),
-                )
-            }
+            val map = withContext(Dispatchers.IO) { runtime.measureLocalStorageBreakdown() }
             storageDetail = map
             storageTotalText = formatBytesCompact(map.values.sum())
         }
@@ -235,12 +223,20 @@ internal fun MobileSettingsScreen(
                         }
 
                         SettingsSectionCard("数据与同步", colors) {
+                            val overviewMaxStorageMb = remember(prefGen) { preferences.int(PurePastePreferences.MAX_STORAGE_MB, 0).coerceAtLeast(0) }
+                            val overviewStorageBytes = storageDetail.values.sum()
+                            val overviewStorageBadge = if (storageDetail.isNotEmpty() && overviewMaxStorageMb > 0) {
+                                val limitBytes = overviewMaxStorageMb.toLong() * 1024L * 1024L
+                                "$storageTotalText · ${formatStoragePercent(overviewStorageBytes.toDouble() * 100.0 / limitBytes.toDouble(), overviewStorageBytes)}"
+                            } else {
+                                storageTotalText
+                            }
                             SettingsEntryRow(
                                 icon = LucideIcons.HardDrive,
                                 iconBg = colors.purple,
                                 title = "历史保留与存储",
                                 subtitle = "保留时长、配额限制与本地缓存",
-                                badge = storageTotalText,
+                                badge = overviewStorageBadge,
                                 badgeColor = colors.slate,
                                 onClick = { detail = SettingsDetail.STORAGE; reloadStorage() },
                             )
@@ -783,15 +779,60 @@ private fun StorageSettingsDetail(
     var maxStorageMb by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.MAX_STORAGE_MB, 0).coerceAtLeast(0)) }
     var triggerPct by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.STORAGE_TRIGGER_PERCENT, 90).coerceIn(50, 100)) }
     var targetPct by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.STORAGE_TARGET_PERCENT, 80).coerceIn(30, triggerPct)) }
-    var showAdvancedCleanup by remember { mutableStateOf(false) }
     var numericDialog by remember { mutableStateOf<NumericDialogRequest?>(null) }
 
     SettingsSectionCard("本地占用明细", colors) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val total = storageDetail.values.sum().coerceAtLeast(1L)
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            val rawTotal = storageDetail.values.sum()
+            val total = rawTotal.coerceAtLeast(1L)
+            val limitBytes = if (maxStorageMb > 0) maxStorageMb.toLong() * 1024L * 1024L else 0L
+            val quotaPercent = if (limitBytes > 0L) rawTotal.toDouble() * 100.0 / limitBytes.toDouble() else 0.0
+            val quotaRatio = if (limitBytes > 0L) (rawTotal.toFloat() / limitBytes.toFloat()).coerceIn(0f, 1f) else 0f
+            val quotaTint = when {
+                quotaPercent >= 100.0 -> colors.danger
+                quotaPercent >= triggerPct.toDouble() -> colors.warning
+                else -> colors.primary
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Text("总计占用", fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                Text(formatBytesCompact(storageDetail.values.sum()), fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                if (limitBytes > 0L) {
+                    Text(
+                        "${formatBytesCompact(rawTotal)} / ${formatLimitMbLabel(maxStorageMb, zeroText = "不限")}",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Surface(shape = CircleShape, color = quotaTint.copy(alpha = 0.14f)) {
+                        Text(
+                            text = formatStoragePercent(quotaPercent, rawTotal),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = quotaTint,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                } else {
+                    Text(formatBytesCompact(rawTotal), fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                    Text("不限上限", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (limitBytes > 0L) {
+                LinearProgressIndicator(
+                    progress = { quotaRatio },
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                    color = quotaTint,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                )
+                Text(
+                    "已占配额 ${formatStoragePercent(quotaPercent, rawTotal)} · 达到 $triggerPct% 自动清理至 $targetPct%",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             val barColors = listOf(colors.primary, colors.success, colors.teal, colors.warning, colors.purple)
             Row(
@@ -805,10 +846,16 @@ private fun StorageSettingsDetail(
                 }
             }
             storageDetail.entries.forEachIndexed { idx, (label, bytes) ->
+                val shareText = if (rawTotal > 0L) " (${formatStoragePercent(bytes.toDouble() * 100.0 / rawTotal.toDouble(), bytes)})" else ""
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                     Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(barColors[idx % barColors.size]))
                     Text(label, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    Text(formatBytesCompact(bytes), fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "${formatBytesCompact(bytes)}$shareText",
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 2.dp)) {
@@ -831,9 +878,18 @@ private fun StorageSettingsDetail(
     }
 
     SettingsSectionCard("历史保留与容量上限（24 小时未同步宽限）", colors) {
-        Box(modifier = Modifier.padding(10.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("保留周期", fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                Text(
+                    text = if (unit == "forever") "永久保留" else "按${unitLabel}清理",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (unit == "forever") colors.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             SegmentedPillBar(
-                options = listOf("hour" to "小时", "day" to "天", "week" to "周", "month" to "月", "forever" to "永久"),
+                options = listOf("forever" to "永久", "hour" to "小时", "day" to "天", "week" to "周", "month" to "月"),
                 selectedKey = unit,
                 onSelect = { nextUnit ->
                     val nextMax = when (nextUnit) {
@@ -848,8 +904,16 @@ private fun StorageSettingsDetail(
                         retentionVal = clamped
                         preferences.putInt(PurePastePreferences.RETENTION_VALUE, clamped)
                     }
+                    runtime.onStoragePolicyChanged()
                 },
             )
+            if (unit == "forever") {
+                Text(
+                    "历史记录将永久保留，不会按时间自动清理",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         if (unit != "forever") {
             SectionDivider(colors.hairline)
@@ -863,6 +927,7 @@ private fun StorageSettingsDetail(
                 onSelectPreset = { v ->
                     retentionVal = v
                     preferences.putInt(PurePastePreferences.RETENTION_VALUE, v)
+                    runtime.onStoragePolicyChanged()
                 },
                 onOpenCustomDialog = {
                     numericDialog = NumericDialogRequest(
@@ -874,6 +939,7 @@ private fun StorageSettingsDetail(
                         onConfirm = { v ->
                             retentionVal = v
                             preferences.putInt(PurePastePreferences.RETENTION_VALUE, v)
+                            runtime.onStoragePolicyChanged()
                         },
                     )
                 },
@@ -896,6 +962,7 @@ private fun StorageSettingsDetail(
             onSelectPreset = { v ->
                 maxCount = v
                 preferences.putInt(PurePastePreferences.MAX_COUNT, v)
+                runtime.onStoragePolicyChanged()
             },
             onOpenCustomDialog = {
                 numericDialog = NumericDialogRequest(
@@ -908,6 +975,7 @@ private fun StorageSettingsDetail(
                     onConfirm = { v ->
                         maxCount = v
                         preferences.putInt(PurePastePreferences.MAX_COUNT, v)
+                        runtime.onStoragePolicyChanged()
                     },
                 )
             },
@@ -930,6 +998,7 @@ private fun StorageSettingsDetail(
             onSelectPreset = { v ->
                 maxStorageMb = v
                 preferences.putInt(PurePastePreferences.MAX_STORAGE_MB, v)
+                runtime.onStoragePolicyChanged()
             },
             onOpenCustomDialog = {
                 numericDialog = NumericDialogRequest(
@@ -942,38 +1011,28 @@ private fun StorageSettingsDetail(
                     onConfirm = { v ->
                         maxStorageMb = v
                         preferences.putInt(PurePastePreferences.MAX_STORAGE_MB, v)
+                        runtime.onStoragePolicyChanged()
                     },
                 )
             },
         )
-        SectionDivider(colors.hairline)
-        ExpandableSectionHeader(
-            title = "高级清理策略",
-            summary = if (maxStorageMb > 0) "水位 $triggerPct% → $targetPct%" else "未设存储上限",
-            expanded = showAdvancedCleanup,
-            onToggle = { showAdvancedCleanup = !showAdvancedCleanup },
-        )
-        AnimatedVisibility(
-            visible = showAdvancedCleanup,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
-        ) {
-            Column {
-                SectionDivider(colors.hairline)
-                SettingsSliderRow("触发清理阈值", "$triggerPct%", triggerPct.toFloat(), 50f..100f, enabled = maxStorageMb > 0) {
-                    triggerPct = it.toInt().coerceIn(50, 100)
-                    preferences.putInt(PurePastePreferences.STORAGE_TRIGGER_PERCENT, triggerPct)
-                    if (targetPct > triggerPct) {
-                        targetPct = triggerPct
-                        preferences.putInt(PurePastePreferences.STORAGE_TARGET_PERCENT, targetPct)
-                    }
-                }
-                SectionDivider(colors.hairline)
-                SettingsSliderRow("清理目标水位", "$targetPct%", targetPct.toFloat(), 30f..triggerPct.toFloat(), enabled = maxStorageMb > 0) {
-                    targetPct = it.toInt().coerceIn(30, triggerPct)
-                    preferences.putInt(PurePastePreferences.STORAGE_TARGET_PERCENT, targetPct)
-                }
+    }
+
+    SettingsSectionCard("高级清理策略", colors) {
+        SettingsSliderRow("触发清理阈值", "$triggerPct%", triggerPct.toFloat(), 50f..100f, enabled = maxStorageMb > 0) {
+            triggerPct = it.toInt().coerceIn(50, 100)
+            preferences.putInt(PurePastePreferences.STORAGE_TRIGGER_PERCENT, triggerPct)
+            if (targetPct > triggerPct) {
+                targetPct = triggerPct
+                preferences.putInt(PurePastePreferences.STORAGE_TARGET_PERCENT, targetPct)
             }
+            runtime.onStoragePolicyChanged()
+        }
+        SectionDivider(colors.hairline)
+        SettingsSliderRow("清理目标水位", "$targetPct%", targetPct.toFloat(), 30f..triggerPct.toFloat(), enabled = maxStorageMb > 0) {
+            targetPct = it.toInt().coerceIn(30, triggerPct)
+            preferences.putInt(PurePastePreferences.STORAGE_TARGET_PERCENT, targetPct)
+            runtime.onStoragePolicyChanged()
         }
     }
 
@@ -990,48 +1049,12 @@ private fun AboutSettingsDetail(
     colors: PurePastePalette,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val updater = remember { AndroidUpdateClient(context) }
+    val updateManager = remember(context) { AndroidUpdateManager.get(context) }
+    val updateState by updateManager.state.collectAsState()
     val autoCheck = remember(prefGen) { preferences.boolean(PurePastePreferences.UPDATE_AUTO, true) }
+    val autoDownload = remember(prefGen) { preferences.boolean(PurePastePreferences.UPDATE_AUTO_DOWNLOAD, true) }
     val updateFrequency = remember(prefGen) { preferences.string(PurePastePreferences.UPDATE_FREQUENCY, "daily") }
-    val includeBeta = remember(prefGen) { preferences.boolean(PurePastePreferences.UPDATE_BETA, false) }
     val skippedVersion = remember(prefGen) { preferences.string(PurePastePreferences.SKIPPED_VERSION, "") }
-    val savedManifestUrl = remember(prefGen) { preferences.resolvedUpdateManifestUrl() }
-    var manifestDraft by remember(savedManifestUrl) { mutableStateOf(savedManifestUrl) }
-    var showAdvancedSource by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf("点击下方按钮检查是否有新版本") }
-    var foundRelease by remember { mutableStateOf<AndroidRelease?>(null) }
-    var progress by remember { mutableStateOf<Float?>(null) }
-
-    fun triggerCheckUpdate() {
-        scope.launch {
-            val effectiveUrl = manifestDraft.trim().ifBlank { PurePastePreferences.DEFAULT_UPDATE_MANIFEST_URL }
-            statusText = "正在检查更新…"
-            runCatching {
-                updater.checkResult(
-                    manifestUrl = effectiveUrl,
-                    acceptPrerelease = includeBeta,
-                    skippedVersion = skippedVersion,
-                    preferences = preferences,
-                )
-            }.onSuccess { result ->
-                when (result) {
-                    is UpdateCheckResult.Available -> {
-                        foundRelease = result.release
-                        statusText = "发现新版本 v${result.release.versionName}"
-                    }
-                    is UpdateCheckResult.Skipped -> {
-                        foundRelease = result.release
-                        statusText = "发现 v${result.release.versionName}（此前已跳过，仍可手动安装）"
-                    }
-                    is UpdateCheckResult.UpToDate -> {
-                        foundRelease = null
-                        statusText = "已是最新版本 (v${BuildConfig.VERSION_NAME})"
-                    }
-                }
-            }.onFailure { statusText = "检查失败：${it.message}" }
-        }
-    }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -1064,7 +1087,12 @@ private fun AboutSettingsDetail(
             )
         }
         SectionDivider(colors.hairline)
-        SettingsSwitchRow("接收测试版本", null, includeBeta) { preferences.putBoolean(PurePastePreferences.UPDATE_BETA, it) }
+        SettingsSwitchRow(
+            title = "Wi-Fi 下自动下载更新",
+            subtitle = "检测到新版本后在未计费 Wi-Fi 下静默预下载并校验",
+            checked = autoDownload,
+            enabled = autoCheck,
+        ) { preferences.putBoolean(PurePastePreferences.UPDATE_AUTO_DOWNLOAD, it) }
         if (skippedVersion.isNotBlank()) {
             SectionDivider(colors.hairline)
             Row(
@@ -1074,7 +1102,7 @@ private fun AboutSettingsDetail(
                 Text("已跳过版本：$skippedVersion", fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
                 TextButton(
                     onClick = {
-                        preferences.putString(PurePastePreferences.SKIPPED_VERSION, "")
+                        updateManager.clearSkippedVersion()
                         Toast.makeText(context, "已取消跳过 $skippedVersion", Toast.LENGTH_SHORT).show()
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
@@ -1082,85 +1110,35 @@ private fun AboutSettingsDetail(
             }
         }
         SectionDivider(colors.hairline)
-        ExpandableSectionHeader(
-            title = "高级更新源",
-            summary = if (savedManifestUrl == PurePastePreferences.DEFAULT_UPDATE_MANIFEST_URL) "默认官方源" else "自定义源",
-            expanded = showAdvancedSource,
-            onToggle = { showAdvancedSource = !showAdvancedSource },
-        )
-        AnimatedVisibility(
-            visible = showAdvancedSource,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
-        ) {
-            Column(modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                LabeledInputField(
-                    label = "更新清单地址（v3 JSON）",
-                    value = manifestDraft,
-                    onValueChange = { manifestDraft = it },
-                    placeholder = PurePastePreferences.DEFAULT_UPDATE_MANIFEST_URL,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val dirty = manifestDraft.trim() != savedManifestUrl
-                    if (dirty) {
-                        CompactPrimaryButton("保存地址") {
-                            val trimmed = manifestDraft.trim()
-                            if (!trimmed.startsWith("https://")) {
-                                Toast.makeText(context, "更新清单必须使用 https:// 地址", Toast.LENGTH_SHORT).show()
-                            } else {
-                                preferences.putString(PurePastePreferences.UPDATE_MANIFEST_URL, trimmed)
-                                Toast.makeText(context, "更新清单地址已保存", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                    if (savedManifestUrl != PurePastePreferences.DEFAULT_UPDATE_MANIFEST_URL || manifestDraft.trim() != PurePastePreferences.DEFAULT_UPDATE_MANIFEST_URL) {
-                        CompactOutlinedButton("恢复默认") {
-                            manifestDraft = PurePastePreferences.DEFAULT_UPDATE_MANIFEST_URL
-                            preferences.putString(PurePastePreferences.UPDATE_MANIFEST_URL, PurePastePreferences.DEFAULT_UPDATE_MANIFEST_URL)
-                            Toast.makeText(context, "已恢复默认更新源", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
-            }
-        }
-        SectionDivider(colors.hairline)
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            val release = foundRelease
+            val release = updateState.available
             if (release != null) {
                 Button(
-                    onClick = {
-                        scope.launch {
-                            progress = 0f
-                            statusText = "正在下载并校验 SHA-256…"
-                            runCatching { updater.download(release) { progress = it } }
-                                .onSuccess { apk ->
-                                    progress = null
-                                    statusText = when (updater.launchInstaller(apk)) {
-                                        InstallerLaunchResult.STARTED -> "已唤起系统安装器"
-                                        InstallerLaunchResult.PERMISSION_REQUIRED -> "请先授予安装未知应用权限"
-                                        InstallerLaunchResult.UNAVAILABLE -> "无法唤起系统安装器"
-                                    }
-                                }
-                                .onFailure { progress = null; statusText = "下载失败：${it.message}" }
-                        }
-                    },
-                    enabled = progress == null,
+                    onClick = { updateManager.downloadAndInstall() },
+                    enabled = !updateState.busy,
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
                     modifier = Modifier.fillMaxWidth().height(40.dp),
                 ) {
-                    Text(if (progress != null) "正在下载更新…" else "下载并安装 v${release.versionName}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = when {
+                            updateState.progress != null -> "正在下载更新… ${(updateState.progress!! * 100f).toInt()}%"
+                            updateState.isReadyToInstall -> "立即安装 v${release.versionName}"
+                            else -> "下载并安装 v${release.versionName}"
+                        },
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    CompactOutlinedButton("重新检查", enabled = progress == null) { triggerCheckUpdate() }
+                    CompactOutlinedButton("重新检查", enabled = !updateState.busy) { updateManager.checkNow() }
                     if (skippedVersion != release.versionName) {
-                        CompactOutlinedButton("跳过此版", enabled = progress == null) {
-                            preferences.putString(PurePastePreferences.SKIPPED_VERSION, release.versionName)
-                            statusText = "已跳过 v${release.versionName}"
+                        CompactOutlinedButton("跳过此版", enabled = !updateState.busy) {
+                            updateManager.skipAvailable()
                         }
                     }
                     Spacer(Modifier.weight(1f))
@@ -1177,7 +1155,7 @@ private fun AboutSettingsDetail(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    CompactPrimaryButton("检查更新", height = 36.dp) { triggerCheckUpdate() }
+                    CompactPrimaryButton("检查更新", enabled = !updateState.busy, height = 36.dp) { updateManager.checkNow() }
                     Spacer(Modifier.weight(1f))
                     TextButton(
                         onClick = {
@@ -1187,8 +1165,8 @@ private fun AboutSettingsDetail(
                     ) { Text("GitHub 仓库", fontSize = 12.sp) }
                 }
             }
-            progress?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth()) }
-            Text(statusText, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            updateState.progress?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth()) }
+            Text(updateState.statusText, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             release?.notes?.takeIf(String::isNotBlank)?.let {
                 Text(it, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurface)
             }

@@ -46,19 +46,9 @@ internal const val LIST_COLUMNS = """
     0 AS lan_pushed_up_to_date,
     0 AS lan_all_complete,
     NULL AS lan_last_error,
-    COALESCE((
-      SELECT t.confirmed_content FROM sync_item_targets t
-      WHERE t.sync_key = i.sync_key AND t.target_id = 'hub'
-    ), 'none') AS hub_confirmed_content,
-    COALESCE((
-      SELECT CASE WHEN t.pushed_local_seq >= COALESCE(si.local_seq, 0) THEN 1 ELSE 0 END
-      FROM sync_item_targets t
-      WHERE t.sync_key = i.sync_key AND t.target_id = 'hub'
-    ), 0) AS hub_pushed_up_to_date,
-    (
-      SELECT t.last_error FROM sync_item_targets t
-      WHERE t.sync_key = i.sync_key AND t.target_id = 'hub'
-    ) AS hub_last_error
+    COALESCE(th.confirmed_content, 'none') AS hub_confirmed_content,
+    CASE WHEN th.pushed_local_seq IS NOT NULL AND th.pushed_local_seq >= COALESCE(si.local_seq, 0) THEN 1 ELSE 0 END AS hub_pushed_up_to_date,
+    th.last_error AS hub_last_error
 """
 
 @Dao
@@ -67,6 +57,7 @@ interface ClipboardDao {
         "SELECT $LIST_COLUMNS FROM clipboard_items i " +
             "LEFT JOIN clipboard_apps a ON a.id = i.source_app_id " +
             "LEFT JOIN sync_items si ON si.sync_key = i.sync_key " +
+            "LEFT JOIN sync_item_targets th ON th.sync_key = i.sync_key AND th.target_id = 'hub' " +
             "ORDER BY i.is_pinned DESC, i.updated_at DESC, i.id DESC LIMIT :limit",
     )
     fun observeAll(limit: Int = 100): Flow<List<ClipboardListItem>>

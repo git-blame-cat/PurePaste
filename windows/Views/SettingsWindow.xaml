@@ -391,40 +391,6 @@
 
                     <Border Style="{StaticResource SectionCard}">
                         <StackPanel>
-                            <DockPanel Margin="0,0,0,8">
-                                <TextBlock Text="卡片快捷动作（最多启用 6 个，与卡片底部操作栏严格一致）" Style="{StaticResource GroupHeader}" Margin="0" VerticalAlignment="Center" />
-                                <TextBlock x:Name="CardActionsCountText" DockPanel.Dock="Right" HorizontalAlignment="Right"
-                                           FontSize="12" Opacity="0.75" VerticalAlignment="Center" />
-                            </DockPanel>
-                            <ItemsControl x:Name="CardActionsList">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
-                                        <Border CornerRadius="6" Padding="10,5" Margin="0,0,0,5"
-                                                Background="{DynamicResource SubtleFillColorSecondaryBrush}">
-                                            <DockPanel>
-                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                                    <Button Width="28" Height="26" Padding="0" ToolTip="上移"
-                                                            IsEnabled="{Binding CanMoveUp}" Tag="{Binding Name}" Click="CardActionUp_Click">
-                                                        <local:LucideIcon Glyph="ChevronUp" Size="13" />
-                                                    </Button>
-                                                    <Button Width="28" Height="26" Padding="0" Margin="4,0,0,0" ToolTip="下移"
-                                                            IsEnabled="{Binding CanMoveDown}" Tag="{Binding Name}" Click="CardActionDown_Click">
-                                                        <local:LucideIcon Glyph="ChevronDown" Size="13" />
-                                                    </Button>
-                                                </StackPanel>
-                                                <CheckBox Content="{Binding Name}" IsChecked="{Binding IsEnabled, Mode=OneWay}"
-                                                          IsEnabled="{Binding CanToggle}" Tag="{Binding Name}"
-                                                          Click="CardActionToggle_Click" VerticalAlignment="Center" />
-                                            </DockPanel>
-                                        </Border>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-                        </StackPanel>
-                    </Border>
-
-                    <Border Style="{StaticResource SectionCard}">
-                        <StackPanel>
                             <TextBlock Text="删除保护" Style="{StaticResource GroupHeader}" />
                             <CheckBox x:Name="ConfirmDelete" Content="删除普通条目前弹窗确认" Margin="0,5" Click="InstantToggle_Changed" />
                             <CheckBox x:Name="DeleteFavorites" Content="允许删除收藏条目" Margin="0,5" Click="InstantToggle_Changed" />
@@ -440,7 +406,14 @@
 
                     <Border Style="{StaticResource SectionCard}">
                         <StackPanel>
-                            <TextBlock Text="空间占用概览" Style="{StaticResource GroupHeader}" />
+                            <DockPanel Margin="0,0,0,8">
+                                <Border x:Name="StoragePercentBadge" DockPanel.Dock="Right" CornerRadius="10" Padding="8,2" VerticalAlignment="Center"
+                                        Background="{DynamicResource SubtleFillColorTertiaryBrush}">
+                                    <TextBlock x:Name="StoragePercentText" Text="不限上限" FontFamily="Consolas" FontSize="11.5" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                </Border>
+                                <TextBlock Text="空间占用概览" Style="{StaticResource GroupHeader}" Margin="0" VerticalAlignment="Center" />
+                            </DockPanel>
                             <ProgressBar x:Name="StorageBar" Height="8" Minimum="0" Maximum="100" Value="0" Margin="0,0,0,10" />
                             <TextBlock x:Name="StorageDetails" TextWrapping="Wrap" Margin="0,0,0,14" LineHeight="20" FontSize="12.5" />
                             <WrapPanel>
@@ -468,28 +441,23 @@
                                 <TextBlock Text="最大条数（0 不限）" Margin="20,0,8,0" VerticalAlignment="Center" />
                                 <TextBox x:Name="MaxCount" Width="88" TextChanged="DebouncedNumber_TextChanged" LostFocus="DebouncedNumber_LostFocus" />
                             </WrapPanel>
-                            <WrapPanel Margin="0,0,0,12">
+                            <WrapPanel Margin="0,0,0,4">
                                 <TextBlock Text="最大空间 MB（0 不限）" VerticalAlignment="Center" />
                                 <TextBox x:Name="QuotaMb" Width="92" Margin="8,0,0,0" TextChanged="DebouncedNumber_TextChanged" LostFocus="DebouncedNumber_LostFocus" />
                             </WrapPanel>
+                        </StackPanel>
+                    </Border>
 
-                            <Expander Header="高级清理策略" IsExpanded="False" Margin="0,4,0,0">
-                                <StackPanel Margin="4,10,4,4">
-                                    <WrapPanel Margin="0,0,0,10">
-                                        <TextBlock Text="配额触发阈值 %" VerticalAlignment="Center" />
-                                        <TextBox x:Name="TriggerPercent" Width="64" Margin="8,0,20,0" TextChanged="DebouncedNumber_TextChanged" LostFocus="DebouncedNumber_LostFocus" />
-                                        <TextBlock Text="清理至目标 %" VerticalAlignment="Center" />
-                                        <TextBox x:Name="TargetPercent" Width="64" Margin="8,0,0,0" TextChanged="DebouncedNumber_TextChanged" LostFocus="DebouncedNumber_LostFocus" />
-                                    </WrapPanel>
-                                    <WrapPanel>
-                                        <TextBlock Text="配额巡检间隔（分钟）" VerticalAlignment="Center" />
-                                        <TextBox x:Name="QuotaCheckMinutes" Width="64" Margin="8,0,20,0" TextChanged="DebouncedNumber_TextChanged" LostFocus="DebouncedNumber_LostFocus" />
-                                        <TextBlock Text="过期清理间隔（小时）" VerticalAlignment="Center" />
-                                        <TextBox x:Name="CleanupIntervalHours" Width="64" Margin="8,0,0,0" TextChanged="DebouncedNumber_TextChanged" LostFocus="DebouncedNumber_LostFocus" />
-                                    </WrapPanel>
-                                    <TextBlock x:Name="StorageValidationText" Foreground="#DC2626" FontSize="12" Margin="0,8,0,0" Visibility="Collapsed" />
-                                </StackPanel>
-                            </Expander>
+                    <Border Style="{StaticResource SectionCard}">
+                        <StackPanel>
+                            <TextBlock Text="高级清理策略" Style="{StaticResource GroupHeader}" />
+                            <WrapPanel>
+                                <TextBlock Text="配额触发阈值 %" VerticalAlignment="Center" />
+                                <TextBox x:Name="TriggerPercent" Width="64" Margin="8,0,20,0" TextChanged="DebouncedNumber_TextChanged" LostFocus="DebouncedNumber_LostFocus" />
+                                <TextBlock Text="清理至目标 %" VerticalAlignment="Center" />
+                                <TextBox x:Name="TargetPercent" Width="64" Margin="8,0,0,0" TextChanged="DebouncedNumber_TextChanged" LostFocus="DebouncedNumber_LostFocus" />
+                            </WrapPanel>
+                            <TextBlock x:Name="StorageValidationText" Foreground="#DC2626" FontSize="12" Margin="0,8,0,0" Visibility="Collapsed" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
@@ -653,28 +621,31 @@
                             <TextBlock Text="PurePaste" FontSize="24" FontWeight="Bold" />
                             <TextBlock x:Name="VersionText" Margin="0,4,0,14" Opacity="0.72" />
                             <CheckBox x:Name="AutoCheckUpdates" Content="自动检查更新" Margin="0,4" Click="InstantToggle_Changed" />
-                            <WrapPanel Margin="0,8,0,10">
+                            <WrapPanel Margin="0,8,0,8">
                                 <TextBlock Text="检查频率" VerticalAlignment="Center" />
                                 <ComboBox x:Name="UpdateFrequency" Width="116" Margin="8,0,18,0" SelectionChanged="InstantCombo_Changed">
                                     <ComboBoxItem Content="每日" />
                                     <ComboBoxItem Content="每周" />
                                     <ComboBoxItem Content="每月" />
                                 </ComboBox>
-                                <CheckBox x:Name="Prerelease" Content="接收测试版" VerticalAlignment="Center" Click="InstantToggle_Changed" />
                             </WrapPanel>
-                            <WrapPanel Margin="0,6,0,6">
-                                <Button x:Name="CheckUpdateBtn" Content="立即检查更新" Style="{DynamicResource AccentButtonStyle}" Click="CheckUpdate_Click" />
+                            <CheckBox x:Name="AutoDownloadUpdates" Content="后台自动下载更新" Margin="0,0,0,10" Click="InstantToggle_Changed" />
+                            <WrapPanel Margin="0,4,0,6">
+                                <Button x:Name="InstallUpdateBtn" Content="立即重启更新" Style="{DynamicResource AccentButtonStyle}" Click="InstallUpdate_Click" Visibility="Collapsed" Margin="0,0,8,0" />
+                                <Button x:Name="SkipUpdateBtn" Content="跳过此版本" Click="SkipUpdate_Click" Visibility="Collapsed" Margin="0,0,8,0" />
+                                <Button x:Name="CheckUpdateBtn" Content="检查更新" Click="CheckUpdate_Click" />
                                 <Button Content="打开 GitHub 仓库" Margin="8,0,0,0" Click="OpenGitHub_Click" />
                             </WrapPanel>
                             <ProgressBar x:Name="UpdateProgress" Height="6" Minimum="0" Maximum="100" Visibility="Collapsed" Margin="0,8,0,4" />
                             <TextBlock x:Name="UpdateStatus" TextWrapping="Wrap" Opacity="0.82" Margin="0,4,0,0" />
-
-                            <Expander Header="高级更新源" IsExpanded="False" Margin="0,14,0,0">
-                                <StackPanel Margin="4,10,4,4">
-                                    <TextBlock Text="Windows v3 更新清单 HTTPS 地址" FontSize="12" Opacity="0.75" Margin="0,0,0,4" />
-                                    <TextBox x:Name="ManifestUrl" TextChanged="DebouncedNumber_TextChanged" LostFocus="DebouncedNumber_LostFocus" />
-                                </StackPanel>
-                            </Expander>
+                            <Border x:Name="UpdateNotesCard" Visibility="Collapsed" CornerRadius="8" Padding="10,8" Margin="0,8,0,0"
+                                    Background="{DynamicResource SubtleFillColorSecondaryBrush}">
+                                <TextBlock x:Name="UpdateNotesText" TextWrapping="Wrap" FontSize="12" LineHeight="18" />
+                            </Border>
+                            <WrapPanel x:Name="SkippedVersionRow" Visibility="Collapsed" Margin="0,8,0,0">
+                                <TextBlock x:Name="SkippedVersionText" VerticalAlignment="Center" FontSize="12" Opacity="0.75" Margin="0,0,8,0" />
+                                <Button Content="取消跳过" Click="ClearSkippedVersion_Click" Padding="8,2" FontSize="12" />
+                            </WrapPanel>
                         </StackPanel>
                     </Border>
                 </StackPanel>

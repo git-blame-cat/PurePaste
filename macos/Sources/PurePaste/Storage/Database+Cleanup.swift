@@ -23,56 +23,85 @@ extension Database {
         let dbBytes = fileSize(databaseURL)
             + fileSize(URL(fileURLWithPath: databaseURL.path + "-wal"))
             + fileSize(URL(fileURLWithPath: databaseURL.path + "-shm"))
-        return StorageBreakdown(
+        let breakdown = StorageBreakdown(
             databaseBytes: dbBytes,
             imageBytes: dirSize("images"),
             thumbnailBytes: dirSize("thumbnails"),
             fileCacheBytes: dirSize("files") + dirSize("cloud-cache"),
             appIconBytes: dirSize("app-icons")
         )
+        cleanupGate.sync {
+            cachedStorageBytes = breakdown.totalBytes
+            pendingAddedBytes = 0
+        }
+        return breakdown
     }
 
-    public func scheduleCleanupIfNeeded(settings: AppSettings) {
-        let minInterval = TimeInterval(max(1, settings.storageCheckMinIntervalMinutes) * 60)
-        var shouldRun = false
+    /// 3 秒合并防抖：连续复制或远端同步落盘时合并为一次后台检查，避免 10 分钟空窗期，也避免每次写小文本都扫盘。
+    public func scheduleCleanupIfNeeded(
+        settings: AppSettings,
+        addedBytes: Int64 = 0,
+        forceMeasure: Bool = false,
+        onEvicted: (@Sendable () -> Void)? = nil
+    ) {
         cleanupGate.sync {
-            if Date().timeIntervalSince(lastAutomaticCleanupAt) >= minInterval {
-                lastAutomaticCleanupAt = Date()
-                shouldRun = true
+            pendingAddedBytes += max(0, addedBytes)
+            pendingForceMeasure = pendingForceMeasure || forceMeasure
+            pendingCleanupSettings = settings
+            if let onEvicted { pendingCleanupOnEvicted = onEvicted }
+            cleanupDebounceWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                var snapshot: AppSettings?
+                var shouldForce = false
+                var callback: (@Sendable () -> Void)?
+                self.cleanupGate.sync {
+                    snapshot = self.pendingCleanupSettings
+                    shouldForce = self.pendingForceMeasure
+                    callback = self.pendingCleanupOnEvicted
+                    self.pendingForceMeasure = false
+                    self.cleanupDebounceWorkItem = nil
+                }
+                guard let snapshot else { return }
+                let removed = self.runCleanup(settings: snapshot, includeOrphanScan: false, forceMeasure: shouldForce)
+                if removed > 0 { callback?() }
             }
-        }
-        guard shouldRun else { return }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            _ = self?.runCleanup(settings: settings)
+            cleanupDebounceWorkItem = work
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0, execute: work)
         }
     }
 
     @discardableResult
-    public func runCleanup(settings: AppSettings) -> Int {
-        writeQueue.sync {
-            var removed = 0
-            let now = Date()
-            let graceCutoff = Self.timestamp(now.addingTimeInterval(-24 * 3600))
+    public func runCleanup(
+        settings: AppSettings,
+        includeOrphanScan: Bool = true,
+        forceMeasure: Bool = true
+    ) -> Int {
+        let now = Date()
+        let graceCutoff = Self.timestamp(now.addingTimeInterval(-24 * 3600))
 
-            // 保护谓词：跳过准备中项（不含永久 failed 项）、跳过收藏/置顶、跳过 24h 内仍有未推送或待自动上传 Blob 的项
-            let unsyncedGraceGuard = """
-            i.is_favorite=0 AND i.is_pinned=0
-            AND NOT EXISTS (
-                SELECT 1 FROM sync_items si
-                WHERE si.sync_key=i.sync_key
-                  AND (
-                      si.prep_state IN ('pending_content', 'pending_state')
-                      OR (
-                          i.created_at >= '\(graceCutoff)'
-                          AND (
-                              (\(settings.cloudEnabled ? 1 : 0)=1 AND si.sync_eligible=1 AND si.local_seq > COALESCE((SELECT pushed_local_seq FROM sync_item_targets t WHERE t.sync_key=si.sync_key AND t.target_id='hub'), 0))
-                              OR EXISTS (SELECT 1 FROM sync_item_blobs b JOIN sync_blobs sb ON sb.blob_id=b.blob_id WHERE b.sync_key=si.sync_key AND b.optional=0 AND b.local_available=1 AND sb.cloud_available=0 AND si.cloud_blob_policy IN ('auto','requested'))
-                          )
+        // 保护谓词：跳过准备中项（不含永久 failed 项）、跳过收藏/置顶、跳过 24h 内仍有未推送或待自动上传 Blob 的项
+        let unsyncedGraceGuard = """
+        i.is_favorite=0 AND i.is_pinned=0
+        AND NOT EXISTS (
+            SELECT 1 FROM sync_items si
+            WHERE si.sync_key=i.sync_key
+              AND (
+                  si.prep_state IN ('pending_content', 'pending_state')
+                  OR (
+                      i.created_at >= '\(graceCutoff)'
+                      AND (
+                          (\(settings.cloudEnabled ? 1 : 0)=1 AND si.sync_eligible=1 AND si.local_seq > COALESCE((SELECT pushed_local_seq FROM sync_item_targets t WHERE t.sync_key=si.sync_key AND t.target_id='hub'), 0))
+                          OR EXISTS (SELECT 1 FROM sync_item_blobs b JOIN sync_blobs sb ON sb.blob_id=b.blob_id WHERE b.sync_key=si.sync_key AND b.optional=0 AND b.local_available=1 AND sb.cloud_available=0 AND si.cloud_blob_policy IN ('auto','requested'))
                       )
                   )
-            )
-            """
+              )
+        )
+        """
 
+        // 1. 过期时长与最大条数走毫秒级索引 SQL（不扫盘）
+        var removed = writeQueue.sync { () -> Int in
+            var count = 0
             try? transaction {
                 if let interval = settings.retention.interval {
                     let cutoff = Self.timestamp(now.addingTimeInterval(-interval))
@@ -83,7 +112,7 @@ extension Database {
                     }
                     for id in ids {
                         try evictLocalItemUnlocked(itemId: id)
-                        removed += 1
+                        count += 1
                     }
                 }
                 if settings.maxCount > 0 {
@@ -104,49 +133,78 @@ extension Database {
                         }
                         for id in ids {
                             try evictLocalItemUnlocked(itemId: id)
-                            removed += 1
+                            count += 1
                         }
                     }
                 }
             }
-
-            // 磁盘配额滞回淘汰（maxStorageMB > 0）：超过触发水位按最旧优先淘汰托管大项直至低于目标水位
-            if settings.maxStorageMB > 0 {
-                let limitBytes = Int64(settings.maxStorageMB) * 1_024 * 1_024
-                let triggerBytes = limitBytes * Int64(settings.storageCleanupTriggerPercent) / 100
-                let targetBytes = limitBytes * Int64(settings.storageCleanupTargetPercent) / 100
-                cleanupOrphanedManagedFilesUnlocked()
-                var currentBytes = storageBreakdown().totalBytes
-                if currentBytes > triggerBytes {
-                    var candidates: [(id: String, sizeBytes: Int64)] = []
-                    withStatement("""
-                    SELECT i.id, MAX(i.size_bytes, COALESCE((SELECT SUM(sb.plaintext_bytes) FROM sync_item_blobs b JOIN sync_blobs sb ON sb.blob_id=b.blob_id WHERE b.sync_key=i.sync_key AND b.optional=0 AND b.local_available=1), 0))
-                    FROM clipboard_items i
-                    LEFT JOIN sync_items si ON si.sync_key=i.sync_key
-                    WHERE \(unsyncedGraceGuard)
-                      AND COALESCE(si.local_state, 'managed') = 'managed'
-                    ORDER BY i.updated_at ASC, i.id ASC
-                    LIMIT 500;
-                    """, on: writeDB) { st in
-                        while sqlite3_step(st) == SQLITE_ROW {
-                            candidates.append((colText(st, 0), max(0, sqlite3_column_int64(st, 1))))
-                        }
-                    }
-                    try? transaction {
-                        for cand in candidates {
-                            guard currentBytes > targetBytes else { break }
-                            try evictLocalItemUnlocked(itemId: cand.id)
-                            removed += 1
-                            currentBytes = max(0, currentBytes - cand.sizeBytes)
-                        }
-                    }
-                }
-            }
-
-            try? transaction { try pruneUnreferencedBlobsUnlocked() }
-            cleanupOrphanedManagedFilesUnlocked()
-            return removed
+            return count
         }
+
+        // 2. 磁盘配额滞回淘汰：先用内存缓存 + 新增字节增量做 O(1) 判断，逼近触发水位(85%)才在写锁外扫盘校准
+        var updatedQuotaCache = false
+        if settings.maxStorageMB > 0 {
+            let limitBytes = Int64(settings.maxStorageMB) * 1_024 * 1_024
+            let triggerBytes = limitBytes * Int64(settings.storageCleanupTriggerPercent) / 100
+            let targetBytes = limitBytes * Int64(settings.storageCleanupTargetPercent) / 100
+            let shouldMeasure = cleanupGate.sync { () -> Bool in
+                if forceMeasure || includeOrphanScan { return true }
+                guard let cached = cachedStorageBytes else { return true }
+                return cached + pendingAddedBytes >= Int64(Double(triggerBytes) * 0.85)
+            }
+            if shouldMeasure {
+                if includeOrphanScan {
+                    cleanupOrphanedManagedFiles()
+                }
+                var currentBytes = storageBreakdown().totalBytes
+                updatedQuotaCache = true
+                if currentBytes > triggerBytes {
+                    let quotaRemoved = writeQueue.sync { () -> Int in
+                        var candidates: [(id: String, sizeBytes: Int64)] = []
+                        withStatement("""
+                        SELECT i.id, MAX(i.size_bytes, COALESCE((SELECT SUM(sb.plaintext_bytes) FROM sync_item_blobs b JOIN sync_blobs sb ON sb.blob_id=b.blob_id WHERE b.sync_key=i.sync_key AND b.optional=0 AND b.local_available=1), 0))
+                        FROM clipboard_items i
+                        LEFT JOIN sync_items si ON si.sync_key=i.sync_key
+                        WHERE \(unsyncedGraceGuard)
+                          AND COALESCE(si.local_state, 'managed') = 'managed'
+                        ORDER BY i.updated_at ASC, i.id ASC
+                        LIMIT 500;
+                        """, on: writeDB) { st in
+                            while sqlite3_step(st) == SQLITE_ROW {
+                                candidates.append((colText(st, 0), max(0, sqlite3_column_int64(st, 1))))
+                            }
+                        }
+                        var evicted = 0
+                        try? transaction {
+                            for cand in candidates {
+                                guard currentBytes > targetBytes else { break }
+                                try evictLocalItemUnlocked(itemId: cand.id)
+                                evicted += 1
+                                currentBytes = max(0, currentBytes - cand.sizeBytes)
+                            }
+                        }
+                        return evicted
+                    }
+                    removed += quotaRemoved
+                    cleanupGate.sync {
+                        cachedStorageBytes = currentBytes
+                        pendingAddedBytes = 0
+                    }
+                }
+            }
+        }
+
+        // 3. 仅在有淘汰发生或启动/唤醒对账时回收孤立文件（写锁内仅快照引用，删文件在写锁外执行）
+        if includeOrphanScan || removed > 0 {
+            writeQueue.sync {
+                try? transaction { try pruneUnreferencedBlobsUnlocked() }
+            }
+            cleanupOrphanedManagedFiles()
+            if removed > 0 && !updatedQuotaCache {
+                cleanupGate.sync { cachedStorageBytes = nil }
+            }
+        }
+        return removed
     }
 
     func evictLocalItemUnlocked(itemId: String) throws {
@@ -166,27 +224,44 @@ extension Database {
         }
     }
 
-    /// 清理孤立本地托管文件：仅删 images/、thumbnails/、files/zips/ 与不再被引用的 files/received/<syncKey> 整目录，绝不删 external 外部路径与活跃 app-icons！
+    /// 清理孤立本地托管文件（写锁外入口）：仅在写锁内快照活跃引用，删盘动作放锁外执行。
+    private func cleanupOrphanedManagedFiles() {
+        let (liveRefs, liveSyncKeys) = writeQueue.sync { snapshotLiveManagedRefsUnlocked() }
+        removeOrphanedManagedFiles(liveRefs: liveRefs, liveSyncKeys: liveSyncKeys)
+    }
+
+    /// 供已有写锁内删除路径复用，并顺手失效容量缓存避免删除后估值偏高。
     func cleanupOrphanedManagedFilesUnlocked() {
-        var liveRefs = Set<String>()
-        var liveSyncKeys = Set<String>()
-        withStatement("SELECT sync_key,content,thumbnail_file FROM clipboard_items;", on: readDB ?? writeDB) { st in
+        let (liveRefs, liveSyncKeys) = snapshotLiveManagedRefsUnlocked()
+        removeOrphanedManagedFiles(liveRefs: liveRefs, liveSyncKeys: liveSyncKeys)
+        cleanupGate.sync { cachedStorageBytes = nil }
+    }
+
+    private func snapshotLiveManagedRefsUnlocked() -> (Set<String>, Set<String>) {
+        var refs = Set<String>()
+        var keys = Set<String>()
+        withStatement("SELECT sync_key,content,thumbnail_file FROM clipboard_items;", on: writeDB) { st in
             while sqlite3_step(st) == SQLITE_ROW {
-                liveSyncKeys.insert(colText(st, 0))
-                liveRefs.insert(colText(st, 1))
-                if let th = colOptionalText(st, 2) { liveRefs.insert(th) }
+                keys.insert(colText(st, 0))
+                refs.insert(colText(st, 1))
+                if let th = colOptionalText(st, 2) { refs.insert(th) }
             }
         }
         withStatement("""
         SELECT b.sync_key, b.local_path FROM sync_item_blobs b
         JOIN sync_items si ON si.sync_key=b.sync_key
         WHERE si.is_present=1 AND b.local_path IS NOT NULL;
-        """, on: readDB ?? writeDB) { st in
+        """, on: writeDB) { st in
             while sqlite3_step(st) == SQLITE_ROW {
-                liveSyncKeys.insert(colText(st, 0))
-                liveRefs.insert(colText(st, 1))
+                keys.insert(colText(st, 0))
+                refs.insert(colText(st, 1))
             }
         }
+        return (refs, keys)
+    }
+
+    /// 仅删 images/、thumbnails/、files/zips/ 与不再被引用的 files/received/<syncKey> 整目录，绝不删 external 外部路径与活跃 app-icons！
+    private func removeOrphanedManagedFiles(liveRefs: Set<String>, liveSyncKeys: Set<String>) {
         let fm = FileManager.default
         for folder in ["images", "thumbnails", "files/zips"] {
             let dir = dataDir.appendingPathComponent(folder, isDirectory: true)

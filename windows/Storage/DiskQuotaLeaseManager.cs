@@ -18,6 +18,16 @@ public sealed class DiskQuotaLeaseManager
     private readonly string _leaseRoot;
     private readonly PurePasteDatabase _database;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SemaphoreSlim _evictGate = new(1, 1);
+    private readonly object _scheduleLock = new();
+
+    private CancellationToken _shutdownToken;
+    private Action? _onEvicted;
+    private CancellationTokenSource? _debounceCts;
+    private CancellationTokenSource? _retentionSweepCts;
+    private long? _cachedManagedBytes;
+    private long _pendingAddedBytes;
+    private bool _pendingForceMeasure;
 
     private long _quotaBytes;
     private double _triggerPercent;
@@ -44,6 +54,93 @@ public sealed class DiskQuotaLeaseManager
         _maxCount = Math.Max(0, settings.MaxCount);
         _retentionValue = Math.Max(0, settings.RetentionValue);
         _retentionUnit = settings.RetentionUnit;
+        ConfigureRetentionSweep();
+    }
+
+    /// <summary>绑定应用生命周期与淘汰后的列表刷新回调，并按保留策略启停内置低频过期巡检。</summary>
+    public void BindLifecycle(CancellationToken shutdownToken, Action onEvicted)
+    {
+        lock (_scheduleLock)
+        {
+            _shutdownToken = shutdownToken;
+            _onEvicted = onEvicted;
+        }
+        ConfigureRetentionSweep();
+    }
+
+    /// <summary>3 秒合并防抖：连续写入或远端同步落盘时合并为一次后台检查，避免高频小写入反复扫盘。</summary>
+    public void ScheduleCleanup(long addedBytes = 0, bool forceMeasure = false)
+    {
+        CancellationTokenSource nextCts;
+        CancellationToken shutdown;
+        lock (_scheduleLock)
+        {
+            if (_shutdownToken.IsCancellationRequested) return;
+            _pendingAddedBytes += Math.Max(0, addedBytes);
+            _pendingForceMeasure = _pendingForceMeasure || forceMeasure;
+            _debounceCts?.Cancel();
+            _debounceCts?.Dispose();
+            nextCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownToken);
+            _debounceCts = nextCts;
+            shutdown = _shutdownToken;
+        }
+        var token = nextCts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3), token);
+                bool shouldForce;
+                Action? callback;
+                lock (_scheduleLock)
+                {
+                    if (!ReferenceEquals(_debounceCts, nextCts)) return;
+                    shouldForce = _pendingForceMeasure;
+                    _pendingForceMeasure = false;
+                    callback = _onEvicted;
+                }
+                var evicted = await EvictOverQuotaAsync(shutdown, includeOrphanScan: false, forceMeasure: shouldForce);
+                if (evicted > 0) callback?.Invoke();
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, token);
+    }
+
+    private void ConfigureRetentionSweep()
+    {
+        CancellationTokenSource? nextCts = null;
+        Action? callback;
+        lock (_scheduleLock)
+        {
+            _retentionSweepCts?.Cancel();
+            _retentionSweepCts?.Dispose();
+            _retentionSweepCts = null;
+            callback = _onEvicted;
+            // 仅在设置了非永久保留时长且已绑定生命周期时运行内置 1 小时纯 SQL 过期检查；永久保留零空转
+            if (_onEvicted is null || _shutdownToken.IsCancellationRequested
+                || string.Equals(_retentionUnit, "永久", StringComparison.Ordinal) || _retentionValue <= 0)
+            {
+                return;
+            }
+            nextCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownToken);
+            _retentionSweepCts = nextCts;
+        }
+        var token = nextCts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    await Task.Delay(TimeSpan.FromHours(1), token);
+                    var evicted = await EvictOverQuotaAsync(token, includeOrphanScan: false, forceMeasure: false);
+                    if (evicted > 0) callback?.Invoke();
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, token);
     }
 
     public async Task<DiskQuotaLease> ReserveAsync(
@@ -133,61 +230,103 @@ public sealed class DiskQuotaLeaseManager
     public long ActualManagedBytes()
     {
         var leases = ReadAll();
-        return checked(MeasureManagedBytes(leases.SelectMany(x => x.OwnedPaths)) + leases.Sum(x => x.ReservedBytes));
+        var total = checked(MeasureManagedBytes(leases.SelectMany(x => x.OwnedPaths)) + leases.Sum(x => x.ReservedBytes));
+        lock (_scheduleLock)
+        {
+            _cachedManagedBytes = total;
+            _pendingAddedBytes = 0;
+        }
+        return total;
     }
 
-    public async Task<int> EvictOverQuotaAsync(CancellationToken ct)
+    public async Task<int> EvictOverQuotaAsync(CancellationToken ct, bool includeOrphanScan = true, bool forceMeasure = true)
     {
-        var evicted = 0;
-        await CleanupOrphansAsync(ct);
-
-        var cutoff = ComputeRetentionCutoff();
-        if (cutoff is not null)
+        await _evictGate.WaitAsync(ct);
+        try
         {
-            while (true)
+            var evicted = 0;
+            if (includeOrphanScan)
+                await CleanupOrphansAsync(ct);
+
+            var cutoff = ComputeRetentionCutoff();
+            if (cutoff is not null)
             {
-                ct.ThrowIfCancellationRequested();
-                var expired = await ReadEvictionCandidateAsync(cutoff, ct);
-                if (expired is null) break;
-                await EvictCandidateAsync(expired, ct);
-                evicted++;
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var expired = await ReadEvictionCandidateAsync(cutoff, ct);
+                    if (expired is null) break;
+                    await EvictCandidateAsync(expired, ct);
+                    evicted++;
+                }
             }
-        }
 
-        if (_maxCount > 0)
-        {
-            var activeCount = await CountActiveItemsAsync(ct);
-            while (activeCount > _maxCount)
+            if (_maxCount > 0)
             {
-                ct.ThrowIfCancellationRequested();
-                var candidate = await ReadEvictionCandidateAsync(null, ct);
-                if (candidate is null) break;
-                await EvictCandidateAsync(candidate, ct);
-                activeCount--;
-                evicted++;
-            }
-        }
-
-        if (_quotaBytes > 0)
-        {
-            var triggerBytes = (long)(_quotaBytes * (_triggerPercent / 100.0));
-            var targetBytes = (long)(_quotaBytes * (_targetPercent / 100.0));
-            var currentBytes = ActualManagedBytes();
-            if (currentBytes > triggerBytes)
-            {
-                while (currentBytes > targetBytes)
+                var activeCount = await CountActiveItemsAsync(ct);
+                while (activeCount > _maxCount)
                 {
                     ct.ThrowIfCancellationRequested();
                     var candidate = await ReadEvictionCandidateAsync(null, ct);
                     if (candidate is null) break;
-                    var freed = await EvictCandidateAsync(candidate, ct);
-                    currentBytes = Math.Max(0, currentBytes - freed);
+                    await EvictCandidateAsync(candidate, ct);
+                    activeCount--;
                     evicted++;
                 }
             }
-        }
 
-        return evicted;
+            var updatedQuotaCache = false;
+            if (_quotaBytes > 0)
+            {
+                var triggerBytes = (long)(_quotaBytes * (_triggerPercent / 100.0));
+                var targetBytes = (long)(_quotaBytes * (_targetPercent / 100.0));
+                bool shouldMeasure;
+                lock (_scheduleLock)
+                {
+                    shouldMeasure = forceMeasure || includeOrphanScan
+                        || _cachedManagedBytes is not { } cached
+                        || cached + _pendingAddedBytes >= (long)(triggerBytes * 0.85);
+                }
+                if (shouldMeasure)
+                {
+                    var currentBytes = ActualManagedBytes();
+                    updatedQuotaCache = true;
+                    if (currentBytes > triggerBytes)
+                    {
+                        while (currentBytes > targetBytes)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            var candidate = await ReadEvictionCandidateAsync(null, ct);
+                            if (candidate is null) break;
+                            var freed = await EvictCandidateAsync(candidate, ct);
+                            currentBytes = Math.Max(0, currentBytes - freed);
+                            evicted++;
+                        }
+                        lock (_scheduleLock)
+                        {
+                            _cachedManagedBytes = currentBytes;
+                            _pendingAddedBytes = 0;
+                        }
+                    }
+                }
+            }
+
+            if (evicted > 0)
+            {
+                if (!includeOrphanScan)
+                    await CleanupOrphansAsync(ct);
+                if (!updatedQuotaCache)
+                {
+                    lock (_scheduleLock) { _cachedManagedBytes = null; }
+                }
+            }
+
+            return evicted;
+        }
+        finally
+        {
+            _evictGate.Release();
+        }
     }
 
     private sealed record EvictionCandidate(string SyncKey, string Kind, string? Content, string? Thumbnail, IReadOnlyList<string> LocalPaths);

@@ -127,26 +127,61 @@ jobs:
           [[ -z "$unexpected_abis" ]] || { echo "::error::APK 包含非 arm64-v8a 原生库：$unexpected_abis"; exit 1; }
 
           sha256="$(sha256sum "$apk_path" | awk '{print $1}')"
+          size="$(stat -c '%s' "$apk_path")"
           printf '%s  %s\n' "$sha256" "$apk_name" > "${apk_path}.sha256"
           export PUREPASTE_VERSION_NAME="$version_name"
           export PUREPASTE_VERSION_CODE="$version_code"
           export PUREPASTE_APK_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/v${version_name}/${apk_name}"
           export PUREPASTE_SHA256="$sha256"
+          export PUREPASTE_SIZE="$size"
           if [[ "$APK_VARIANT" == "release" ]]; then
             python3 - <<'PY'
+          import datetime
           import json
           import os
+          import subprocess
           from pathlib import Path
 
+          def build_notes(version: str, scope_path: str) -> str:
+              try:
+                  prev_tag = subprocess.check_output(
+                      ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"],
+                      text=True, stderr=subprocess.DEVNULL
+                  ).strip()
+                  rev_range = f"{prev_tag}..HEAD"
+              except Exception:
+                  rev_range = "-n 5"
+              cmd = ["git", "log"] + (rev_range.split() if rev_range.startswith("-") else [rev_range]) + [
+                  "--no-merges", "--pretty=format:- %s", "--", scope_path, "spec"
+              ]
+              try:
+                  lines = [l.strip() for l in subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).splitlines() if l.strip()]
+                  if lines:
+                      return "\n".join(lines[:10])
+              except Exception:
+                  pass
+              return f"PurePaste {version} Android 更新"
+
           version_name = os.environ["PUREPASTE_VERSION_NAME"]
-          notes = f"PurePaste {version_name} Android 更新"
+          version_code = int(os.environ["PUREPASTE_VERSION_CODE"])
+          size = int(os.environ["PUREPASTE_SIZE"])
+          notes = build_notes(version_name, "android")
+          pub_date = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
           manifest = {
               "protocol_version": 3,
+              "version": version_name,
+              "version_code": version_code,
+              "url": os.environ["PUREPASTE_APK_URL"],
+              "sha256": os.environ["PUREPASTE_SHA256"],
+              "size": size,
+              "notes": notes,
+              "pub_date": pub_date,
               "android": {
                   "version_name": version_name,
-                  "version_code": int(os.environ["PUREPASTE_VERSION_CODE"]),
+                  "version_code": version_code,
                   "apk_url": os.environ["PUREPASTE_APK_URL"],
                   "sha256": os.environ["PUREPASTE_SHA256"],
+                  "size": size,
                   "release_notes_zh": notes,
                   "prerelease": False,
               },

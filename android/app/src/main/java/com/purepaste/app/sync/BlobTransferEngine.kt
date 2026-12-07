@@ -85,6 +85,8 @@ class BlobTransferEngine(
         var servedBytes: Long,
         val startedAtNs: Long,
         var lastPublishNs: Long = 0L,
+        var lastActivityNs: Long = startedAtNs,
+        var idleTimeoutMs: Long = 4_000L,
         var cleanupJob: Job? = null,
     )
 
@@ -153,7 +155,7 @@ class BlobTransferEngine(
         }
     }
 
-    /** LAN 服务端每真实写出 64 KiB 分片到 TLS Socket 时流式推进发送进度（120ms 节流，与接收端对齐）。 */
+    /** LAN 服务端流式推进发送进度（120ms 节流，每文件仅启动 1 个看门狗协程避免按 64 KiB 重复 cancel/launch）。 */
     fun recordLanBytesWritten(blob: SyncItemBlobDetail, chunkIndex: Int, plainDelta: Long, chunkFinished: Boolean) {
         if (blob.optional) return
         val nowNs = System.nanoTime()
@@ -166,7 +168,6 @@ class BlobTransferEngine(
             val tracker = lanServeTrackers.getOrPut(blob.syncKey) {
                 LanServeTracker(HashSet(), 0L, nowNs)
             }
-            tracker.cleanupJob?.cancel()
             if (plainDelta > 0L) {
                 tracker.servedBytes = minOf(blob.plaintextBytes, tracker.servedBytes + plainDelta)
             }
@@ -176,14 +177,29 @@ class BlobTransferEngine(
             doneCount = tracker.servedChunks.size
             servedBytes = tracker.servedBytes
             val isDone = doneCount >= blob.chunkCount || servedBytes >= blob.plaintextBytes
+            tracker.lastActivityNs = nowNs
+            tracker.idleTimeoutMs = if (isDone) 1_200L else 4_000L
             shouldPublish = isDone || chunkFinished || (nowNs - tracker.lastPublishNs >= 120_000_000L)
             if (shouldPublish) tracker.lastPublishNs = nowNs
             val elapsedSec = ((nowNs - tracker.startedAtNs) / 1_000_000_000.0).coerceAtLeast(0.05)
             bps = (servedBytes / elapsedSec).toLong()
-            val delayMs = if (isDone) 1_200L else 4_000L
-            tracker.cleanupJob = lanServeScope.launch {
-                delay(delayMs)
-                finishLanServe(blob.syncKey, transferId, blob.chunkCount, blob.plaintextBytes)
+            if (tracker.cleanupJob == null) {
+                val captured = tracker
+                tracker.cleanupJob = lanServeScope.launch {
+                    while (true) {
+                        val waitMs = synchronized(lanServeLock) {
+                            val current = lanServeTrackers[blob.syncKey]
+                            if (current !== captured) return@launch
+                            val elapsedMs = (System.nanoTime() - captured.lastActivityNs) / 1_000_000L
+                            captured.idleTimeoutMs - elapsedMs
+                        }
+                        if (waitMs <= 0L) {
+                            finishLanServe(blob.syncKey, transferId, blob.chunkCount, blob.plaintextBytes)
+                            return@launch
+                        }
+                        delay(maxOf(100L, waitMs))
+                    }
+                }
             }
         }
         if (shouldPublish) {

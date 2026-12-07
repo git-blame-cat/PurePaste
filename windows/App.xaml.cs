@@ -37,6 +37,8 @@ public partial class App : Application
     private WindowsUiStore? _uiStore;
     private SettingsWindow? _settingsWindow;
     private TrayIconService? _trayIcon;
+    private CancellationTokenSource? _updateLoopCts;
+    private readonly SemaphoreSlim _updateGate = new(1, 1);
     private string _localSpkiPin = string.Empty;
     private readonly ConcurrentDictionary<string, DiscoveredPeer> _nearby = new();
 
@@ -46,6 +48,12 @@ public partial class App : Application
     public WindowsUiStore UiStore => _uiStore ?? throw new InvalidOperationException("UI 数据存储尚未初始化");
     public RuntimeSettings CurrentSettings => _settings;
     public WindowsUpdateClient UpdateClient { get; private set; } = null!;
+    public WindowsUpdateInfo? AvailableUpdate { get; private set; }
+    public string? ReadyUpdateFilePath { get; private set; }
+    public bool IsUpdateReady => AvailableUpdate is not null && !string.IsNullOrEmpty(ReadyUpdateFilePath);
+    public bool IsUpdateBusy { get; private set; }
+    public double? UpdateDownloadPercent { get; private set; }
+    public string UpdateStatusMessage { get; private set; } = "尚未检查更新";
     public bool HubConfigured => _runtime?.HubConfigured == true;
     public bool IsHubConnected => _runtime?.IsHubConnected == true;
     public string? HubServerVersion => _runtime?.HubServerVersion;
@@ -55,6 +63,7 @@ public partial class App : Application
 
     public event Action? TransfersUpdated;
     public event Action? SyncStatusUpdated;
+    public event Action? UpdateStateChanged;
     public event Action<RuntimeSettings>? SettingsChanged;
 
     protected override async void OnStartup(StartupEventArgs e)
@@ -114,6 +123,7 @@ public partial class App : Application
                 TransfersUpdated?.Invoke();
                 SyncStatusUpdated?.Invoke();
             });
+            _quota.BindLifecycle(_shutdown.Token, NotifyDockChanged);
             void NotifyTransferProgress(string syncKey) => Dispatcher.BeginInvoke(() =>
             {
                 _dockWindow?.UpdateCardTransferProgress(syncKey);
@@ -258,7 +268,7 @@ public partial class App : Application
 
                 if (!draft.IsPendingContent) runtime.Signal();
                 NotifyDockChanged();
-                await _quota.EvictOverQuotaAsync(_shutdown.Token);
+                _quota.ScheduleCleanup(saved.SizeBytes);
             }
 
             async Task OnUpgradeDraftAsync(string draftSyncKey, ClipboardItemDraft finalDraft)
@@ -271,7 +281,7 @@ public partial class App : Application
                     _shutdown.Token);
                 runtime.Signal();
                 NotifyDockChanged();
-                await _quota.EvictOverQuotaAsync(_shutdown.Token);
+                _quota.ScheduleCleanup(finalDraft.SizeBytes);
             }
 
             async Task OnDraftFailedAsync(string draftSyncKey, string reason)
@@ -300,7 +310,7 @@ public partial class App : Application
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             _dockWindow = new DockWindow(UiStore, _capture, Mutations, _settings, DataRoot);
-            _trayIcon = new TrayIconService(_dockWindow.ShowDock, ShowSettings, ShowTransferCenter, ExitApplication)
+            _trayIcon = new TrayIconService(_dockWindow.ShowDock, () => ShowSettings(), ShowTransferCenter, ExitApplication)
             {
                 Visible = _settings.ShowTrayIcon
             };
@@ -309,8 +319,7 @@ public partial class App : Application
             if (!_settings.OnboardingCompleted) await ShowOnboardingAsync();
             if (!e.Args.Contains("--background", StringComparer.OrdinalIgnoreCase)) _dockWindow.ShowDock();
 
-            if (_settings.AutoCheckUpdates && !string.IsNullOrWhiteSpace(_settings.UpdateManifestUrl))
-                _ = Task.Run(() => RunStartupUpdateCheckAsync(_shutdown.Token));
+            ConfigureAutomaticUpdateChecks();
         }
         catch (Exception ex)
         {
@@ -521,6 +530,15 @@ public partial class App : Application
         RuntimeSettingsStore.Save(DataRoot, settings);
         StartupRegistrationService.Apply(settings.RunAtStartup);
         _quota?.UpdatePolicy(settings);
+        if (previous.LocalQuotaBytes != settings.LocalQuotaBytes
+            || previous.QuotaTriggerPercent != settings.QuotaTriggerPercent
+            || previous.QuotaTargetPercent != settings.QuotaTargetPercent
+            || previous.MaxCount != settings.MaxCount
+            || previous.RetentionValue != settings.RetentionValue
+            || previous.RetentionUnit != settings.RetentionUnit)
+        {
+            _quota?.ScheduleCleanup(forceMeasure: true);
+        }
         _capture?.UpdatePolicy(CreateClipboardPolicy(settings));
         _dockWindow?.ApplySettings(settings);
         if (_trayIcon is not null) _trayIcon.Visible = settings.ShowTrayIcon;
@@ -545,17 +563,29 @@ public partial class App : Application
                 _runtime.Signal();
             }
         }
+        if (previous.AutoCheckUpdates != settings.AutoCheckUpdates
+            || previous.AutoDownloadUpdates != settings.AutoDownloadUpdates
+            || !string.Equals(previous.UpdateFrequency, settings.UpdateFrequency, StringComparison.Ordinal)
+            || !string.Equals(previous.SkippedVersion, settings.SkippedVersion, StringComparison.OrdinalIgnoreCase))
+        {
+            ConfigureAutomaticUpdateChecks();
+            if (settings.AutoDownloadUpdates && AvailableUpdate is not null && !IsUpdateReady)
+                _ = Task.Run(() => DownloadAvailableUpdateAsync(_shutdown.Token));
+        }
         SyncStatusUpdated?.Invoke();
     }
 
-    public void ShowSettings()
+    public void ShowSettings() => ShowSettings(0);
+
+    public void ShowSettings(int initialPage)
     {
         if (_settingsWindow is { IsVisible: true })
         {
+            _settingsWindow.SelectPage(initialPage);
             _settingsWindow.Activate();
             return;
         }
-        _settingsWindow = new SettingsWindow(this, UiStore, _settings);
+        _settingsWindow = new SettingsWindow(this, UiStore, _settings, initialPage);
         _settingsWindow.Closed += (_, _) => _settingsWindow = null;
         _settingsWindow.Show();
     }
@@ -674,26 +704,210 @@ public partial class App : Application
     private SyncRuntimeCoordinator RequireRuntime() =>
         _runtime ?? throw new InvalidOperationException("同步引擎未初始化");
 
-    private async Task RunStartupUpdateCheckAsync(CancellationToken ct)
+    private void NotifyUpdateStateChanged()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            var version = AvailableUpdate?.VersionText;
+            var ready = IsUpdateReady;
+            _trayIcon?.SetUpdateState(version, ready, () =>
+            {
+                if (IsUpdateReady) _ = InstallAvailableUpdateAsync();
+                else ShowSettings(5);
+            });
+            UpdateStateChanged?.Invoke();
+        });
+    }
+
+    private void ConfigureAutomaticUpdateChecks()
+    {
+        _updateLoopCts?.Cancel();
+        _updateLoopCts?.Dispose();
+        _updateLoopCts = null;
+        if (!_settings.AutoCheckUpdates || _shutdown.IsCancellationRequested) return;
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
+        _updateLoopCts = cts;
+        _ = Task.Run(() => RunUpdateLoopAsync(cts.Token), cts.Token);
+    }
+
+    private async Task RunUpdateLoopAsync(CancellationToken ct)
     {
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(5), ct);
-            var url = _settings.UpdateManifestUrl;
-            if (!_settings.AutoCheckUpdates || string.IsNullOrWhiteSpace(url)) return;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var manifestUri) || manifestUri.Scheme != Uri.UriSchemeHttps) return;
-            var update = await UpdateClient.CheckAsync(manifestUri, _settings.ReceivePrerelease, ct);
-            if (update is null || string.Equals(update.VersionText, _settings.SkippedVersion, StringComparison.OrdinalIgnoreCase))
-                return;
-            await Dispatcher.InvokeAsync(() =>
+            while (!ct.IsCancellationRequested)
             {
-                var result = MessageBox.Show(
-                    $"发现 PurePaste 新版本 {update.VersionText}。\n\n{update.Notes}\n\n是否打开设置页面下载并安装？",
-                    "发现新版本", MessageBoxButton.YesNo, MessageBoxImage.Information);
-                if (result == MessageBoxResult.Yes) ShowSettings();
-            });
+                var current = _settings;
+                if (!current.AutoCheckUpdates) return;
+                var interval = current.UpdateFrequency switch
+                {
+                    "每周" => TimeSpan.FromDays(7),
+                    "每月" => TimeSpan.FromDays(30),
+                    _ => TimeSpan.FromDays(1)
+                };
+                var lastCheck = current.LastUpdateCheckUnixMs > 0
+                    ? DateTimeOffset.FromUnixTimeMilliseconds(current.LastUpdateCheckUnixMs)
+                    : DateTimeOffset.MinValue;
+                var remaining = lastCheck + interval - DateTimeOffset.UtcNow;
+                if (remaining > TimeSpan.Zero)
+                    await Task.Delay(remaining, ct);
+
+                var before = _settings.LastUpdateCheckUnixMs;
+                await CheckForUpdatesAsync(manual: false, ct);
+                if (_settings.LastUpdateCheckUnixMs == before)
+                    await Task.Delay(TimeSpan.FromHours(1), ct);
+            }
         }
+        catch (OperationCanceledException) { }
         catch { }
+    }
+
+    public async Task CheckForUpdatesAsync(bool manual, CancellationToken ct = default)
+    {
+        if (!await _updateGate.WaitAsync(0, ct)) return;
+        var triggerAutoDownload = false;
+        try
+        {
+            IsUpdateBusy = true;
+            UpdateDownloadPercent = null;
+            if (manual) UpdateStatusMessage = "正在检查更新…";
+            NotifyUpdateStateChanged();
+
+            var update = await UpdateClient.CheckAsync(new Uri(RuntimeSettings.DefaultUpdateManifestUrl), includePrerelease: false, ct);
+            _settings = _settings with { LastUpdateCheckUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+            RuntimeSettingsStore.Save(DataRoot, _settings);
+
+            if (update is null)
+            {
+                AvailableUpdate = null;
+                ReadyUpdateFilePath = null;
+                UpdateClient.CleanupOldPackages(null);
+                UpdateStatusMessage = "当前已是最新版本";
+            }
+            else if (!manual && string.Equals(update.VersionText, _settings.SkippedVersion, StringComparison.OrdinalIgnoreCase))
+            {
+                AvailableUpdate = null;
+                ReadyUpdateFilePath = null;
+                UpdateStatusMessage = $"版本 {update.VersionText} 已按设置跳过";
+            }
+            else
+            {
+                AvailableUpdate = update;
+                UpdateClient.CleanupOldPackages(update.VersionText);
+                var cached = UpdateClient.TryGetVerifiedCachedPackage(update);
+                if (cached is not null)
+                {
+                    ReadyUpdateFilePath = cached;
+                    UpdateStatusMessage = $"新版本 v{update.VersionText} 已就绪，点击即可重启更新";
+                }
+                else
+                {
+                    ReadyUpdateFilePath = null;
+                    UpdateStatusMessage = $"发现新版本 v{update.VersionText}";
+                    triggerAutoDownload = _settings.AutoDownloadUpdates;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            if (manual || AvailableUpdate is null)
+                UpdateStatusMessage = $"检查失败：{ex.Message}";
+        }
+        finally
+        {
+            IsUpdateBusy = false;
+            NotifyUpdateStateChanged();
+            _updateGate.Release();
+        }
+
+        if (triggerAutoDownload)
+            await DownloadAvailableUpdateAsync(ct);
+    }
+
+    public async Task<string?> DownloadAvailableUpdateAsync(CancellationToken ct = default)
+    {
+        var update = AvailableUpdate;
+        if (update is null) return null;
+        if (UpdateClient.TryGetVerifiedCachedPackage(update) is { } cached)
+        {
+            ReadyUpdateFilePath = cached;
+            UpdateStatusMessage = $"新版本 v{update.VersionText} 已就绪，点击即可重启更新";
+            NotifyUpdateStateChanged();
+            return cached;
+        }
+        if (!await _updateGate.WaitAsync(0, ct)) return ReadyUpdateFilePath;
+        try
+        {
+            IsUpdateBusy = true;
+            UpdateDownloadPercent = 0;
+            UpdateStatusMessage = $"正在后台下载 v{update.VersionText}…";
+            NotifyUpdateStateChanged();
+
+            var lastReport = DateTimeOffset.MinValue;
+            var progress = new Progress<UpdateDownloadProgress>(value =>
+            {
+                var now = DateTimeOffset.UtcNow;
+                if ((now - lastReport).TotalMilliseconds < 150) return;
+                lastReport = now;
+                UpdateDownloadPercent = value.Percent;
+                UpdateStatusMessage = value.Percent is { } pct
+                    ? $"正在下载 v{update.VersionText}… {pct:F0}%"
+                    : $"正在下载 v{update.VersionText}…";
+                NotifyUpdateStateChanged();
+            });
+            var file = await UpdateClient.DownloadAsync(update, progress, ct);
+            ReadyUpdateFilePath = file;
+            UpdateStatusMessage = $"新版本 v{update.VersionText} 已就绪，点击即可重启更新";
+            return file;
+        }
+        catch (Exception ex)
+        {
+            UpdateStatusMessage = $"下载失败：{ex.Message}";
+            return null;
+        }
+        finally
+        {
+            IsUpdateBusy = false;
+            UpdateDownloadPercent = null;
+            NotifyUpdateStateChanged();
+            _updateGate.Release();
+        }
+    }
+
+    public async Task InstallAvailableUpdateAsync()
+    {
+        var update = AvailableUpdate;
+        if (update is null) return;
+        var file = ReadyUpdateFilePath ?? await DownloadAvailableUpdateAsync(_shutdown.Token);
+        if (string.IsNullOrEmpty(file)) return;
+        try
+        {
+            if (UpdateClient.Launch(update, file))
+                ExitApplication();
+        }
+        catch (Exception ex)
+        {
+            UpdateStatusMessage = $"安装失败：{ex.Message}";
+            NotifyUpdateStateChanged();
+        }
+    }
+
+    public void SkipAvailableUpdate()
+    {
+        if (AvailableUpdate is not { } update) return;
+        _settings = _settings with { SkippedVersion = update.VersionText };
+        RuntimeSettingsStore.Save(DataRoot, _settings);
+        AvailableUpdate = null;
+        ReadyUpdateFilePath = null;
+        UpdateStatusMessage = $"版本 {update.VersionText} 已按设置跳过";
+        NotifyUpdateStateChanged();
+    }
+
+    public void ClearSkippedUpdateVersion()
+    {
+        _settings = _settings with { SkippedVersion = null };
+        RuntimeSettingsStore.Save(DataRoot, _settings);
+        NotifyUpdateStateChanged();
     }
 
     private static ClipboardPolicy CreateClipboardPolicy(RuntimeSettings settings) => new(

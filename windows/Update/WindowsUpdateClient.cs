@@ -68,8 +68,41 @@ public sealed class WindowsUpdateClient
         return new WindowsUpdateInfo(candidate.Version, versionText, uri, hash, notes ?? string.Empty, candidate.IsPrerelease, packageKind);
     }
 
+    public string? TryGetVerifiedCachedPackage(WindowsUpdateInfo update)
+    {
+        var target = Path.Combine(_downloadDirectory, $"PurePaste-{Sanitize(update.VersionText)}.exe");
+        if (!File.Exists(target)) return null;
+        try
+        {
+            using var stream = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, FileOptions.SequentialScan);
+            var actual = SHA256.HashData(stream);
+            if (CryptographicOperations.FixedTimeEquals(actual, Convert.FromHexString(update.Sha256)))
+                return target;
+        }
+        catch { }
+        try { File.Delete(target); } catch { }
+        return null;
+    }
+
+    public void CleanupOldPackages(string? keepVersion)
+    {
+        var keepName = string.IsNullOrWhiteSpace(keepVersion) ? null : $"PurePaste-{Sanitize(keepVersion)}.exe";
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(_downloadDirectory, "PurePaste-*.exe"))
+            {
+                if (keepName is not null && string.Equals(Path.GetFileName(file), keepName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                try { File.Delete(file); } catch { }
+            }
+        }
+        catch { }
+    }
+
     public async Task<string> DownloadAsync(WindowsUpdateInfo update, IProgress<UpdateDownloadProgress>? progress = null, CancellationToken ct = default)
     {
+        if (TryGetVerifiedCachedPackage(update) is { } cached)
+            return cached;
         var target = Path.Combine(_downloadDirectory, $"PurePaste-{Sanitize(update.VersionText)}.exe");
         var temporary = target + ".download";
         try
@@ -98,6 +131,7 @@ public sealed class WindowsUpdateClient
             }
 
             File.Move(temporary, target, true);
+            CleanupOldPackages(update.VersionText);
             return target;
         }
         catch

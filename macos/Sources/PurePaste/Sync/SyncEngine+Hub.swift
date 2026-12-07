@@ -114,7 +114,7 @@ extension SyncEngine {
                 let hasUnseenRevocation = frame.latestRemovedAtMs > self.lastObservedRemovedAtMs
                 self.onSyncStatusChanged?()
                 if hasUnseenRevocation {
-                    self.scheduleSyncPump()
+                    self.scheduleHubPump()
                 } else {
                     self.notifyLocalMutation()
                 }
@@ -158,7 +158,10 @@ extension SyncEngine {
                 }
                 self.onSyncStatusChanged?()
                 if needsPull || outcome?.needRepushAny == true || frame.latestRemovedAtMs > self.lastObservedRemovedAtMs {
-                    self.scheduleSyncPump()
+                    self.scheduleHubPump()
+                }
+                if outcome?.needRepushAny == true {
+                    self.scheduleLanPump()
                 }
                 self.scheduleBlobPump()
             }
@@ -192,142 +195,178 @@ extension SyncEngine {
         }
     }
 
+    private struct HubSyncContext: Sendable {
+        let hub: HubClient
+        let db: Database
+        let keys: DerivedKeys
+        let spaceId: String
+        let keyEpoch: Int
+        let deviceId: String
+        let deviceName: String
+        let identityPin: String
+        let appVersion: String
+        let syncSensitive: Bool
+        let autoDownloadMaxBytes: Int64
+    }
+
+    private enum HubSyncRoundResult: Sendable {
+        case stop
+        case spaceReset(latestSeq: Int64, appliedSeq: Int64)
+        case revokedSelf
+        case epochStale
+        case roundDone(
+            latestSeq: Int64,
+            appliedSeq: Int64,
+            maxRemovedAtMs: Int64,
+            updatedSpaceName: String?,
+            newestCommitted: ClipboardItem?,
+            needRepushAny: Bool,
+            continueLoop: Bool
+        )
+    }
+
+    /// 独立云端同步排空：全轮 DB 读写、加密/解密与 HTTP 通信在 nonisolated 后台执行，仅在每轮结束回写极轻量 UI 状态。
     func syncWithHub() async {
         guard let hub, !hubEpochStale else { return }
         let s = settingsProvider()
         let expectedSpaceId = activeSpaceId
-        let database = db
-        let currentKeys = keys
-        let spaceId = activeSpaceId
-        let keyEpoch = activeKeyEpoch
-        let devId = deviceId
-        let devName = deviceName
-        let pin = identityPin
-        let appVer = UpdateClient.currentAppVersion
-        let syncSensitive = s.syncSensitive
-        let autoDownloadMaxBytes = Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
+        let ctx = HubSyncContext(
+            hub: hub,
+            db: db,
+            keys: keys,
+            spaceId: activeSpaceId,
+            keyEpoch: activeKeyEpoch,
+            deviceId: deviceId,
+            deviceName: deviceName,
+            identityPin: identityPin,
+            appVersion: UpdateClient.currentAppVersion,
+            syncSensitive: s.syncSensitive,
+            autoDownloadMaxBytes: Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
+        )
 
         for _ in 0..<20 {
-            let prep = await Task.detached(priority: .userInitiated) { () -> (Int64, [PendingPushCandidate], HubSyncRequest) in
-                let localGen = (try? database.activeSyncState().spaceResetGeneration) ?? 0
-                let candidates = database.pendingPushCandidates(targetId: "hub", syncSensitive: syncSensitive, limit: 50)
-                let readCursor = database.targetCursor(targetId: "hub")
-                let pushItems = candidates.map { c in
-                    WirePushItem(
-                        itemKey: c.itemKey, entityKind: c.entityKind, keyEpoch: c.keyEpoch,
-                        expectedHubRev: c.hubRev, deleted: c.deleted, protected: c.protected,
-                        blobIds: c.blobIds, requiredBlobIds: c.requiredBlobIds,
-                        envelope: SyncCrypto.base64UrlEncode(c.envelope), envelopeSHA256: c.envelopeSHA256
-                    )
-                }
-                let pullWin = SyncPullWindow(afterSeq: readCursor.syncedSeq, beforeSeq: readCursor.catchupBefore, limit: 50)
-                let req = HubSyncRequest(
-                    spaceId: spaceId, keyEpoch: keyEpoch, deviceId: devId,
-                    deviceName: devName, platform: "macos", appVersion: appVer,
-                    tlsSpkiSha256: pin, spaceResetGeneration: localGen,
-                    pushItems: pushItems, pull: pullWin, removedDevices: database.listRemovedPeers()
-                )
-                return (localGen, candidates, req)
-            }.value
-            let (localGen, candidates, req) = prep
-
-            do {
-                let resp = try await hub.sync(req)
-                hubLatestSeq = max(hubLatestSeq, resp.latestSeq)
-                if resp.resetRequired || resp.spaceResetGeneration > localGen {
-                    let appliedSeq = await Task.detached(priority: .userInitiated) { () -> Int64 in
-                        try? database.applyCloudSpaceReset(
-                            newGeneration: resp.spaceResetGeneration,
-                            latestSeq: resp.latestSeq,
-                            prunedThroughSeq: resp.prunedThroughSeq
-                        )
-                        return database.hubCursor().applied
-                    }.value
-                    updateCachedHubAppliedSeq(appliedSeq)
-                    onSyncStatusChanged?()
-                    return
-                }
-
-                let applyResult = await Task.detached(priority: .userInitiated) { () -> (
-                    localRevoked: Bool,
-                    maxRemovedAtMs: Int64,
-                    outcome: InboundSyncApplyOutcome?,
-                    updatedCursor: SyncWindowCursor,
-                    hasMoreToPush: Bool
-                ) in
-                    var localRevoked = false
-                    var maxRem: Int64 = 0
-                    if !resp.removedDevices.isEmpty {
-                        localRevoked = (try? database.mergeRemovedDevices(resp.removedDevices, localDeviceId: devId)) == true
-                        if localRevoked {
-                            return (true, 0, nil, database.targetCursor(targetId: "hub"), false)
-                        }
-                        maxRem = resp.removedDevices.map { max($0.removedAtMs, $0.restoredAtMs ?? 0) }.max() ?? 0
-                    }
-                    let seqMap = Dictionary(uniqueKeysWithValues: candidates.map { ($0.itemKey, $0.localSeq) })
-                    let reqBlobMap = Dictionary(uniqueKeysWithValues: candidates.map { ($0.itemKey, $0.requiredBlobIds.count) })
-                    try? database.recordHubSyncAccepted(resp.accepted, pushedSeqByItemKey: seqMap, requiredBlobCountByItemKey: reqBlobMap)
-                    if !resp.rejected.isEmpty { database.recordHubSyncRejected(resp.rejected) }
-
-                    let allInbound = resp.conflicts.map(\.current) + resp.pullItems
-                    var outcome: InboundSyncApplyOutcome?
-                    if !allInbound.isEmpty {
-                        outcome = try? database.applyInboundWireItems(
-                            allInbound, sourceTargetId: "hub", keys: currentKeys,
-                            autoDownloadMaxBytes: autoDownloadMaxBytes
-                        )
-                    }
-                    let updatedCursor: SyncWindowCursor = database.updateTargetCursor(targetId: "hub") { cur in
-                        cur.applyPullResponse(
-                            preWriteLatestSeq: resp.preWriteLatestSeq,
-                            prunedThroughSeq: resp.prunedThroughSeq,
-                            hasMore: resp.hasMore,
-                            nextBeforeSeq: resp.nextBeforeSeq,
-                            latestSeq: resp.latestSeq
-                        )
-                        return cur
-                    }
-                    if !resp.conflicts.isEmpty || outcome?.needRepushAny == true {
-                        _ = try? database.preparePendingSnapshots(keys: currentKeys, limit: 32)
-                    }
-                    let hasMorePush = !database.pendingPushCandidates(targetId: "hub", syncSensitive: syncSensitive, limit: 1).isEmpty
-                    return (false, maxRem, outcome, updatedCursor, hasMorePush)
-                }.value
-
-                if applyResult.localRevoked {
-                    await leaveAfterRemoval(expectedSpaceId: expectedSpaceId)
-                    return
-                }
-                lastObservedRemovedAtMs = max(lastObservedRemovedAtMs, max(applyResult.maxRemovedAtMs, resp.latestRemovedAtMs))
-                updateCachedHubAppliedSeq(applyResult.updatedCursor.syncedSeq)
-                if let newSpaceName = applyResult.outcome?.updatedSpaceName {
-                    activeSpaceName = newSpaceName
-                }
-                if let newest = applyResult.outcome?.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt }) {
-                    onCommittedRemoteItem?(newest)
-                }
+            let result = await Self.executeHubSyncRoundOffMain(ctx: ctx)
+            switch result {
+            case .stop:
+                scheduleBlobPump()
+                return
+            case .spaceReset(let latestSeq, let appliedSeq):
+                hubLatestSeq = max(hubLatestSeq, latestSeq)
+                updateCachedHubAppliedSeq(appliedSeq)
                 onSyncStatusChanged?()
-
-                if !resp.conflicts.isEmpty || applyResult.outcome?.needRepushAny == true {
-                    if applyResult.outcome?.decryptionFailedAny == true { break }
-                    continue
-                }
-                if applyResult.updatedCursor.catchupBefore == nil &&
-                   applyResult.updatedCursor.syncedSeq >= resp.latestSeq &&
-                   !applyResult.hasMoreToPush {
-                    break
-                }
-            } catch HubClientError.http(403, "device_revoked") {
+                return
+            case .revokedSelf:
                 await leaveAfterRemoval(expectedSpaceId: expectedSpaceId)
                 return
-            } catch HubClientError.http(409, "key_epoch_mismatch") {
+            case .epochStale:
                 enterHubEpochStaleState()
                 return
-            } catch {
-                break
+            case .roundDone(let latestSeq, let appliedSeq, let maxRemovedAtMs, let newSpaceName, let newest, let needRepushAny, let continueLoop):
+                hubLatestSeq = max(hubLatestSeq, latestSeq)
+                lastObservedRemovedAtMs = max(lastObservedRemovedAtMs, maxRemovedAtMs)
+                updateCachedHubAppliedSeq(appliedSeq)
+                if let newSpaceName { activeSpaceName = newSpaceName }
+                if let newest { onCommittedRemoteItem?(newest) }
+                if needRepushAny { scheduleLanPump() }
+                onSyncStatusChanged?()
+                if !continueLoop {
+                    scheduleBlobPump()
+                    return
+                }
             }
         }
         scheduleBlobPump()
+    }
+
+    nonisolated private static func executeHubSyncRoundOffMain(ctx: HubSyncContext) async -> HubSyncRoundResult {
+        let localGen = (try? ctx.db.activeSyncState().spaceResetGeneration) ?? 0
+        let candidates = ctx.db.pendingPushCandidates(targetId: "hub", syncSensitive: ctx.syncSensitive, limit: 50)
+        let readCursor = ctx.db.targetCursor(targetId: "hub")
+        let pushItems = candidates.map { c in
+            WirePushItem(
+                itemKey: c.itemKey, entityKind: c.entityKind, keyEpoch: c.keyEpoch,
+                expectedHubRev: c.hubRev, deleted: c.deleted, protected: c.protected,
+                blobIds: c.blobIds, requiredBlobIds: c.requiredBlobIds,
+                envelope: SyncCrypto.base64UrlEncode(c.envelope), envelopeSHA256: c.envelopeSHA256
+            )
+        }
+        let pullWin = SyncPullWindow(afterSeq: readCursor.syncedSeq, beforeSeq: readCursor.catchupBefore, limit: 50)
+        let req = HubSyncRequest(
+            spaceId: ctx.spaceId, keyEpoch: ctx.keyEpoch, deviceId: ctx.deviceId,
+            deviceName: ctx.deviceName, platform: "macos", appVersion: ctx.appVersion,
+            tlsSpkiSha256: ctx.identityPin, spaceResetGeneration: localGen,
+            pushItems: pushItems, pull: pullWin, removedDevices: ctx.db.listRemovedPeers()
+        )
+
+        do {
+            let resp = try await ctx.hub.sync(req)
+            if resp.resetRequired || resp.spaceResetGeneration > localGen {
+                try? ctx.db.applyCloudSpaceReset(
+                    newGeneration: resp.spaceResetGeneration,
+                    latestSeq: resp.latestSeq,
+                    prunedThroughSeq: resp.prunedThroughSeq
+                )
+                return .spaceReset(latestSeq: resp.latestSeq, appliedSeq: ctx.db.hubCursor().applied)
+            }
+
+            var maxRem: Int64 = resp.latestRemovedAtMs
+            if !resp.removedDevices.isEmpty {
+                if (try? ctx.db.mergeRemovedDevices(resp.removedDevices, localDeviceId: ctx.deviceId)) == true {
+                    return .revokedSelf
+                }
+                let batchMax = resp.removedDevices.map { max($0.removedAtMs, $0.restoredAtMs ?? 0) }.max() ?? 0
+                maxRem = max(maxRem, batchMax)
+            }
+            let seqMap = Dictionary(uniqueKeysWithValues: candidates.map { ($0.itemKey, $0.localSeq) })
+            let reqBlobMap = Dictionary(uniqueKeysWithValues: candidates.map { ($0.itemKey, $0.requiredBlobIds.count) })
+            try? ctx.db.recordHubSyncAccepted(resp.accepted, pushedSeqByItemKey: seqMap, requiredBlobCountByItemKey: reqBlobMap)
+            if !resp.rejected.isEmpty { ctx.db.recordHubSyncRejected(resp.rejected) }
+
+            let allInbound = resp.conflicts.map(\.current) + resp.pullItems
+            var outcome: InboundSyncApplyOutcome?
+            if !allInbound.isEmpty {
+                outcome = try? ctx.db.applyInboundWireItems(
+                    allInbound, sourceTargetId: "hub", keys: ctx.keys,
+                    autoDownloadMaxBytes: ctx.autoDownloadMaxBytes
+                )
+            }
+            let updatedCursor: SyncWindowCursor = ctx.db.updateTargetCursor(targetId: "hub") { cur in
+                cur.applyPullResponse(
+                    preWriteLatestSeq: resp.preWriteLatestSeq,
+                    prunedThroughSeq: resp.prunedThroughSeq,
+                    hasMore: resp.hasMore,
+                    nextBeforeSeq: resp.nextBeforeSeq,
+                    latestSeq: resp.latestSeq
+                )
+                return cur
+            }
+            if !resp.conflicts.isEmpty || outcome?.needRepushAny == true {
+                _ = try? ctx.db.preparePendingSnapshots(keys: ctx.keys, limit: 32)
+            }
+            let hasMorePush = !ctx.db.pendingPushCandidates(targetId: "hub", syncSensitive: ctx.syncSensitive, limit: 1).isEmpty
+            let shouldContinue: Bool
+            if !resp.conflicts.isEmpty || outcome?.needRepushAny == true {
+                shouldContinue = outcome?.decryptionFailedAny != true
+            } else {
+                shouldContinue = !(updatedCursor.catchupBefore == nil && updatedCursor.syncedSeq >= resp.latestSeq && !hasMorePush)
+            }
+            let newest = outcome?.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt })
+            return .roundDone(
+                latestSeq: resp.latestSeq,
+                appliedSeq: updatedCursor.syncedSeq,
+                maxRemovedAtMs: maxRem,
+                updatedSpaceName: outcome?.updatedSpaceName,
+                newestCommitted: newest,
+                needRepushAny: outcome?.needRepushAny == true,
+                continueLoop: shouldContinue
+            )
+        } catch HubClientError.http(403, "device_revoked") {
+            return .revokedSelf
+        } catch HubClientError.http(409, "key_epoch_mismatch") {
+            return .epochStale
+        } catch {
+            return .stop
+        }
     }
 
     // MARK: - 云端只读端到端解密记录、配额、重置与测试连接

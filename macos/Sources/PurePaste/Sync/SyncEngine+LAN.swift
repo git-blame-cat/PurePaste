@@ -42,13 +42,150 @@ extension SyncEngine {
         } catch {
             lanStatusText = "TLS 监听失败：\(error.localizedDescription)"
         }
+        lastLanNetworkFingerprint = Self.lanNetworkFingerprint()
         startBrowser()
+        Task { [weak self] in
+            guard let self else { return }
+            await self.probeOfflinePairedPeers(generation: gen)
+        }
         peerSweepTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled, let self, self.lanGeneration == gen else { break }
                 await self.renewOrPruneInboundRoutes(generation: gen)
+                await self.probeOfflinePairedPeers(generation: gen)
             }
+        }
+    }
+
+    /// 本地有效 IPv4 或默认网关变化（例如切换 Wi-Fi / 连接手机热点）时刷新 mDNS 浏览并立即探测离线已配对设备。
+    func handleLANNetworkChanged() {
+        let s = settingsProvider()
+        guard s.syncEnabled, s.lanEnabled else { return }
+        startBrowser()
+        let gen = lanGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            await self.probeOfflinePairedPeers(generation: gen)
+        }
+    }
+
+    /// 针对当前离线的已配对设备，做确定性单播直连探测（默认 IPv4 网关 + 同子网历史 IP，2s 超时 + mTLS SPKI Pin + device_id 双重核验）。
+    /// 命中后立刻提升实测路由并唤醒同步泵，使热点主机也在 1 秒内通过入站 X-Lan-Port 双向在线。
+    func probeOfflinePairedPeers(generation: UInt64, targetPeerId: String? = nil) async {
+        let s = settingsProvider()
+        guard s.syncEnabled, s.lanEnabled, lanGeneration == generation else { return }
+        if targetPeerId == nil {
+            guard !isProbingOfflinePeers else { return }
+            isProbingOfflinePeers = true
+        }
+        defer {
+            if targetPeerId == nil { isProbingOfflinePeers = false }
+        }
+
+        let onlineIds = peerDirectory.onlinePeerIds
+        let lowerTarget = targetPeerId?.lowercased()
+        let offlinePeers = db.listSyncPeers(includeRevoked: false).filter { peer in
+            !onlineIds.contains(peer.deviceId) && (lowerTarget == nil || peer.deviceId == lowerTarget)
+        }
+        guard !offlinePeers.isEmpty else { return }
+
+        let subnets = Self.activeIPv4Subnets()
+        let gateways = Self.defaultIPv4Gateways()
+        let localIPs = Set(subnets.map(\.ip))
+        guard !gateways.isEmpty || !subnets.isEmpty else { return }
+
+        let client = lanClient
+        struct ProbeHit: Sendable {
+            let peer: StoredSyncPeer
+            let host: String
+            let port: Int
+            let deviceName: String?
+        }
+
+        let hits: [ProbeHit] = await withTaskGroup(of: ProbeHit?.self) { group in
+            for peer in offlinePeers {
+                var candidates: [(String, Int)] = []
+                var seen = Set<String>()
+                let stablePort = Int(SyncCrypto.stableLanPort(deviceId: peer.deviceId))
+                let primaryPort = peer.lanPort.flatMap { (1...65535).contains($0) ? $0 : nil } ?? stablePort
+                func addCandidate(_ host: String, _ port: Int) {
+                    guard !host.isEmpty, !localIPs.contains(host), (1...65535).contains(port) else { return }
+                    let key = "\(host):\(port)"
+                    if seen.insert(key).inserted { candidates.append((host, port)) }
+                }
+                // 1. 优先探测默认 IPv4 网关（手机热点 / Windows 热点 / USB 共享 1-RTT 必中）
+                for gw in gateways {
+                    addCandidate(gw, primaryPort)
+                    if stablePort != primaryPort { addCandidate(gw, stablePort) }
+                }
+                // 2. 再探测处于本机当前活跃子网内的历史 IP（解决企业/酒店 Wi-Fi 禁用 mDNS 组播）
+                if let saved = peer.lanHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !saved.isEmpty,
+                   Self.isIPv4InSubnets(saved, subnets: subnets) {
+                    addCandidate(saved, primaryPort)
+                }
+                guard !candidates.isEmpty else { continue }
+
+                group.addTask {
+                    for (host, port) in candidates {
+                        guard !Task.isCancelled,
+                              let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { continue }
+                        do {
+                            let resp = try await client.send(
+                                endpoint: .hostPort(host: .init(host), port: nwPort),
+                                peerId: peer.deviceId,
+                                pinnedSPKI: peer.tlsSPKISHA256,
+                                method: .GET,
+                                pathAndQuery: "/lan/v3/health",
+                                headers: [],
+                                body: Data(),
+                                timeoutSeconds: 2
+                            )
+                            guard resp.status == .ok,
+                                  let json = try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any],
+                                  let respDid = (json["device_id"] as? String)?.lowercased(),
+                                  respDid == peer.deviceId else { continue }
+                            let respName = (json["device_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProbeHit(peer: peer, host: host, port: port, deviceName: respName)
+                        } catch is CancellationError {
+                            return nil
+                        } catch {
+                            continue
+                        }
+                    }
+                    return nil
+                }
+            }
+            var found: [ProbeHit] = []
+            for await hit in group {
+                if let hit { found.append(hit) }
+            }
+            return found
+        }
+
+        guard lanGeneration == generation, !hits.isEmpty else { return }
+        var anyPromoted = false
+        for hit in hits {
+            guard !peerDirectory.onlinePeerIds.contains(hit.peer.deviceId) else { continue }
+            if let name = hit.deviceName, !name.isEmpty {
+                applyPeerDeviceNameIfChanged(deviceId: hit.peer.deviceId, name: name)
+            }
+            let transition = peerDirectory.refreshVerifiedInboundRoute(
+                peer: hit.peer,
+                spaceId: activeSpaceId,
+                host: NWEndpoint.Host(hit.host),
+                advertisedLanPort: hit.port
+            )
+            if transition.newlyOnline || transition.endpointChanged {
+                anyPromoted = true
+                lastPeerRoutePersistAt[hit.peer.deviceId] = Date()
+                try? db.refreshPeerRoute(deviceId: hit.peer.deviceId, host: hit.host, port: hit.port)
+            }
+        }
+        if anyPromoted {
+            publishPeerDirectoryState()
+            scheduleLanPump()
         }
     }
 
@@ -437,7 +574,9 @@ extension SyncEngine {
             return .json(status: .forbidden, body: ProtocolV3.protocolError(code: "device_revoked", message: "本机已被移除"))
         }
         let outcome = dbResult.outcome
-        let (inlineDescs, inlineRaw) = await buildInlineBundleBlobs(dbResult.pullInlineCandidates)
+        let (inlineDescs, inlineRaw) = await Self.buildInlineBundleBlobsOffMain(
+            dbResult.pullInlineCandidates, blobService: blobService, keys: keys
+        )
         let respObj = LANSyncResponse(
             spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, peerDeviceId: deviceId,
             peerDeviceName: deviceName,
@@ -445,9 +584,7 @@ extension SyncEngine {
             acks: outcome.acks, pullItems: dbResult.pullItems, inlineBlobs: inlineDescs,
             nextBeforeSeq: dbResult.nextBefore, hasMore: dbResult.hasMore, removedDevices: dbResult.removedDevices
         )
-        let jsonBytes = await Task.detached(priority: .userInitiated) {
-            (try? JSONEncoder.protocolV3.encode(respObj)) ?? Data()
-        }.value
+        let (respBody, isBundle) = await Self.encodeLANSyncResponseOffMain(respObj, inlineRaw: inlineRaw)
 
         let afterSend: @Sendable () -> Void = { [weak self] in
             Task { @MainActor in
@@ -468,11 +605,21 @@ extension SyncEngine {
             }
         }
 
-        if !inlineRaw.isEmpty {
-            let bundle = SyncBundleCodec.encode(jsonBytes: jsonBytes, blobs: inlineRaw)
-            return .binary(contentType: ProtocolV3.syncBundleContentType, body: bundle, afterSend: afterSend)
+        if isBundle {
+            return .binary(contentType: ProtocolV3.syncBundleContentType, body: respBody, afterSend: afterSend)
         }
-        return .json(body: jsonBytes, afterSend: afterSend)
+        return .json(body: respBody, afterSend: afterSend)
+    }
+
+    nonisolated private static func encodeLANSyncResponseOffMain(
+        _ respObj: LANSyncResponse,
+        inlineRaw: [Data]
+    ) async -> (Data, Bool) {
+        let jsonBytes = (try? JSONEncoder.protocolV3.encode(respObj)) ?? Data()
+        if !inlineRaw.isEmpty {
+            return (SyncBundleCodec.encode(jsonBytes: jsonBytes, blobs: inlineRaw), true)
+        }
+        return (jsonBytes, false)
     }
 
     func handleLANBlobRequest(method: HTTPMethod, path: String, peerId: String) async -> LANHTTPResponse {
@@ -507,26 +654,37 @@ extension SyncEngine {
                     private let lock = NSLock()
                     private var accountedPlain: Int64 = 0
                     private var writtenCipher: Int64 = 0
+                    private var pendingEmitPlain: Int64 = 0
+                    private var lastEmitUptime: TimeInterval = 0
                     let plainTotal: Int64
                     let cipherTotal: Int64
                     init(plainTotal: Int64, cipherTotal: Int64) {
                         self.plainTotal = plainTotal
                         self.cipherTotal = cipherTotal
                     }
+                    /// 120ms 合并节流后再返回增量，避免每写出 64 KiB 都向 Actor 派发独立 Task。
                     func onCipherWritten(_ delta: Int) -> Int64 {
                         lock.withLock {
                             writtenCipher = min(cipherTotal, writtenCipher + Int64(delta))
                             let targetPlain = (writtenCipher * plainTotal) / cipherTotal
                             let step = max(0, targetPlain - accountedPlain)
                             accountedPlain += step
-                            return step
+                            pendingEmitPlain += step
+                            let now = ProcessInfo.processInfo.systemUptime
+                            guard pendingEmitPlain > 0 && now - lastEmitUptime >= 0.12 else { return 0 }
+                            lastEmitUptime = now
+                            let out = pendingEmitPlain
+                            pendingEmitPlain = 0
+                            return out
                         }
                     }
                     func finishRemainder() -> Int64 {
                         lock.withLock {
                             let rem = max(0, plainTotal - accountedPlain)
                             accountedPlain = plainTotal
-                            return rem
+                            let out = pendingEmitPlain + rem
+                            pendingEmitPlain = 0
+                            return out
                         }
                     }
                 }
@@ -557,170 +715,85 @@ extension SyncEngine {
         return .json(status: .notFound, body: ProtocolV3.protocolError(code: "endpoint_not_found", message: "未知 Blob 端点"))
     }
 
-    /// 局域网双向排空：连续循环直至对端分页追齐且本机无剩余待推条目，失败时立刻将对端置离线。
+    private struct LANSyncContext: Sendable {
+        let db: Database
+        let blobService: BlobTransferService
+        let lanClient: LANHTTPClient
+        let keys: DerivedKeys
+        let spaceId: String
+        let keyEpoch: Int
+        let deviceId: String
+        let deviceName: String
+        let localLanPort: Int
+        let syncSensitive: Bool
+        let autoDownloadMaxBytes: Int64
+    }
+
+    private enum LANSyncPageResult: Sendable {
+        case stop
+        case revokedSelf
+        case markOffline
+        case conflictWaitingRotation
+        case cancelled
+        case pageDone(
+            peerName: String?,
+            updatedSpaceName: String?,
+            newestCommitted: ClipboardItem?,
+            continueLoop: Bool
+        )
+    }
+
+    /// 局域网双向排空：整页 DB 读、4 MiB 旁路小图加密、JSON/Bundle 编解码、TLS 传输与入库合并全程在 nonisolated 后台执行，零阻塞 @MainActor。
     func syncWithLANPeer(peerId: String) async {
         let lowerId = peerId.lowercased()
         let s = settingsProvider()
-        let targetId = "peer:\(lowerId)"
+        let expectedSpaceId = activeSpaceId
+        let ctx = LANSyncContext(
+            db: db,
+            blobService: blobService,
+            lanClient: lanClient,
+            keys: keys,
+            spaceId: activeSpaceId,
+            keyEpoch: activeKeyEpoch,
+            deviceId: deviceId,
+            deviceName: deviceName,
+            localLanPort: Int(localLanPort),
+            syncSensitive: s.syncSensitive,
+            autoDownloadMaxBytes: Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
+        )
         var anyProgress = false
 
         for _ in 0..<15 {
-            guard let route = peerDirectory.route(for: lowerId),
-                  let peer = db.listSyncPeers(includeRevoked: false).first(where: { $0.deviceId == lowerId }) else { break }
-
-            let candidates = db.pendingPushCandidates(targetId: targetId, syncSensitive: s.syncSensitive, limit: 50)
-            var cursor = db.targetCursor(targetId: targetId)
-            let pendingAcks = db.pendingCompleteAcks(targetId: targetId)
-
-            let wireItems = candidates.map { c in
-                WirePushItem(
-                    itemKey: c.itemKey, entityKind: c.entityKind, keyEpoch: c.keyEpoch,
-                    expectedHubRev: 0, deleted: c.deleted, protected: c.protected,
-                    blobIds: c.blobIds, requiredBlobIds: c.requiredBlobIds,
-                    availableBlobIds: c.availableBlobIds,
-                    envelope: SyncCrypto.base64UrlEncode(c.envelope), envelopeSHA256: c.envelopeSHA256
-                )
-            }
-            let allInlineCandidates = candidates.flatMap(\.inlineCandidates)
-            let (inlineDescs, inlineRaw) = await buildInlineBundleBlobs(allInlineCandidates)
-
-            let reqObj = LANSyncRequest(
-                spaceId: activeSpaceId, keyEpoch: activeKeyEpoch,
-                senderDeviceId: deviceId, senderDeviceName: deviceName,
-                senderPlatform: "macos", senderLanPort: Int(localLanPort),
-                items: wireItems, inlineBlobs: inlineDescs,
-                pull: SyncPullWindow(afterSeq: cursor.syncedSeq, beforeSeq: cursor.catchupBefore, limit: 50),
-                acks: pendingAcks, removedDevices: db.listRemovedPeers()
-            )
-            guard let jsonBytes = try? JSONEncoder.protocolV3.encode(reqObj) else { break }
-            let body: Data
-            let contentType: String
-            if !inlineRaw.isEmpty {
-                body = SyncBundleCodec.encode(jsonBytes: jsonBytes, blobs: inlineRaw)
-                contentType = ProtocolV3.syncBundleContentType
-            } else {
-                body = jsonBytes
-                contentType = "application/json"
-            }
-
-            let path = "/lan/v3/sync"
-            let ts = String(Int(Date().timeIntervalSince1970))
-            let sig = SyncCrypto.lanHmacSignature(
-                method: "POST", pathAndQuery: path, timestamp: ts,
-                deviceId: deviceId, spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, lanAuthKey: keys.lanAuthKey
-            )
-            do {
-                let resp = try await lanClient.send(
-                    endpoint: route.endpoint, peerId: lowerId, pinnedSPKI: peer.tlsSPKISHA256,
-                    method: .POST, pathAndQuery: path,
-                    headers: [
-                        ("Content-Type", contentType),
-                        ("X-Device-Id", deviceId),
-                        ("X-Space-Id", activeSpaceId),
-                        ("X-Key-Epoch", "\(activeKeyEpoch)"),
-                        ("X-Timestamp", ts),
-                        ("X-Lan-Signature", sig),
-                        ("X-Lan-Port", "\(localLanPort)")
-                    ],
-                    body: body, timeoutSeconds: 20
-                )
-                if resp.status == .forbidden {
-                    if let bodyStr = String(data: resp.body, encoding: .utf8), bodyStr.contains("device_revoked") {
-                        await leaveAfterRemoval(expectedSpaceId: activeSpaceId)
-                        return
-                    }
-                    peerDirectory.markPeerOffline(lowerId)
-                    publishPeerDirectoryState()
-                    onSyncStatusChanged?()
-                    return
-                }
-                if resp.status == .conflict {
-                    // 对端已切至新代次并正在异步补发 /lan/v3/key-rotate，保持路由在线等待入站推送而不强制下线
-                    return
-                }
-                guard resp.status == .ok else {
-                    Self.logger.warning("LAN sync with \(lowerId, privacy: .public) returned HTTP \(resp.status.code)")
-                    peerDirectory.markPeerOffline(lowerId)
-                    publishPeerDirectoryState()
-                    onSyncStatusChanged?()
-                    return
-                }
-                let respCT = resp.headers.first(name: "Content-Type")?.lowercased() ?? ""
-                let respBody = resp.body
-                let (syncResp, respInline) = try await Task.detached(priority: .userInitiated) { () throws -> (LANSyncResponse, [String: Data]) in
-                    if respCT.contains(ProtocolV3.syncBundleContentType) {
-                        let (jb, map) = try SyncBundleCodec.decode(body: respBody) { bytes in
-                            try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: bytes).inlineBlobs
-                        }
-                        return (try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: jb), map)
-                    } else {
-                        return (try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: respBody), [:])
-                    }
-                }.value
-
-                let db = self.db
-                let keys = self.keys
-                let devId = self.deviceId
-                let autoDownBytes = Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
-                let post = await Task.detached(priority: .userInitiated) { () -> (revokedSelf: Bool, outcome: InboundSyncApplyOutcome?) in
-                    if !pendingAcks.isEmpty {
-                        db.clearPendingCompleteAcks(targetId: targetId, itemKeys: pendingAcks.map(\.itemKey))
-                    }
-                    let seqMap = Dictionary(uniqueKeysWithValues: candidates.map { ($0.itemKey, $0.localSeq) })
-                    try? db.recordTargetAcks(targetId: targetId, acks: syncResp.acks, pushedSeqByItemKey: seqMap)
-                    if !syncResp.removedDevices.isEmpty {
-                        if (try? db.mergeRemovedDevices(syncResp.removedDevices, localDeviceId: devId)) == true {
-                            return (true, nil)
-                        }
-                    }
-                    guard !syncResp.pullItems.isEmpty else { return (false, nil) }
-                    let applied = try? db.applyInboundWireItems(
-                        syncResp.pullItems, sourceTargetId: targetId, keys: keys,
-                        inlineBlobPayloads: respInline, autoDownloadMaxBytes: autoDownBytes
-                    )
-                    return (false, applied)
-                }.value
-                if post.revokedSelf {
-                    await leaveAfterRemoval(expectedSpaceId: activeSpaceId)
-                    return
-                }
-                if let peerName = syncResp.peerDeviceName {
-                    applyPeerDeviceNameIfChanged(deviceId: lowerId, name: peerName)
-                }
-                if let outcome = post.outcome {
-                    if let newSpaceName = outcome.updatedSpaceName {
-                        activeSpaceName = newSpaceName
-                    }
-                    if outcome.needRepushAny {
-                        _ = try? db.preparePendingSnapshots(keys: keys, limit: 32)
-                    }
-                    if let newest = outcome.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt }) {
-                        onCommittedRemoteItem?(newest)
-                    }
-                }
-                cursor.applyPullResponse(
-                    preWriteLatestSeq: syncResp.preWriteLatestSeq, prunedThroughSeq: 0,
-                    hasMore: syncResp.hasMore, nextBeforeSeq: syncResp.nextBeforeSeq
-                )
-                db.saveTargetCursor(targetId: targetId, cursor: cursor)
-                try? db.refreshPeerRoute(deviceId: lowerId, host: PeerDirectory.hostString(from: route.endpoint), port: route.port)
-                anyProgress = true
-                onSyncStatusChanged?()
-
-                let moreToPush = !db.pendingPushCandidates(targetId: targetId, syncSensitive: s.syncSensitive, limit: 1).isEmpty
-                if !syncResp.hasMore && cursor.catchupBefore == nil && !moreToPush {
-                    break
-                }
-            } catch is CancellationError {
-                // 对端入站连接已接管同步，主动取消出站拨号不置离线
+            guard let route = peerDirectory.route(for: lowerId) else { break }
+            let result = await Self.executeLANSyncPageOffMain(peerId: lowerId, route: route, ctx: ctx)
+            switch result {
+            case .stop, .conflictWaitingRotation, .cancelled:
+                if anyProgress { scheduleBlobPump() }
                 return
-            } catch {
-                // 连接失败立刻将对端置离线，消除卡片图标虚绿
-                Self.logger.warning("LAN sync with \(lowerId, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            case .revokedSelf:
+                await leaveAfterRemoval(expectedSpaceId: expectedSpaceId)
+                return
+            case .markOffline:
                 peerDirectory.markPeerOffline(lowerId)
                 publishPeerDirectoryState()
                 onSyncStatusChanged?()
                 return
+            case .pageDone(let peerName, let newSpaceName, let newest, let continueLoop):
+                if let peerName {
+                    applyPeerDeviceNameIfChanged(deviceId: lowerId, name: peerName)
+                }
+                if let newSpaceName {
+                    activeSpaceName = newSpaceName
+                }
+                if let newest {
+                    onCommittedRemoteItem?(newest)
+                }
+                anyProgress = true
+                onSyncStatusChanged?()
+                if !continueLoop {
+                    scheduleBlobPump()
+                    return
+                }
             }
         }
         if anyProgress {
@@ -728,7 +801,150 @@ extension SyncEngine {
         }
     }
 
-    func buildInlineBundleBlobs(_ candidates: [StoredSyncBlob]) async -> ([LANInlineBlobDescriptor], [Data]) {
+    nonisolated private static func executeLANSyncPageOffMain(
+        peerId lowerId: String,
+        route: NearbyLanDevice,
+        ctx: LANSyncContext
+    ) async -> LANSyncPageResult {
+        guard let peer = ctx.db.listSyncPeers(includeRevoked: false).first(where: { $0.deviceId == lowerId }) else {
+            return .stop
+        }
+        let targetId = "peer:\(lowerId)"
+        let candidates = ctx.db.pendingPushCandidates(targetId: targetId, syncSensitive: ctx.syncSensitive, limit: 50)
+        var cursor = ctx.db.targetCursor(targetId: targetId)
+        let pendingAcks = ctx.db.pendingCompleteAcks(targetId: targetId)
+
+        let wireItems = candidates.map { c in
+            WirePushItem(
+                itemKey: c.itemKey, entityKind: c.entityKind, keyEpoch: c.keyEpoch,
+                expectedHubRev: 0, deleted: c.deleted, protected: c.protected,
+                blobIds: c.blobIds, requiredBlobIds: c.requiredBlobIds,
+                availableBlobIds: c.availableBlobIds,
+                envelope: SyncCrypto.base64UrlEncode(c.envelope), envelopeSHA256: c.envelopeSHA256
+            )
+        }
+        let allInlineCandidates = candidates.flatMap(\.inlineCandidates)
+        let (inlineDescs, inlineRaw) = await buildInlineBundleBlobsOffMain(
+            allInlineCandidates, blobService: ctx.blobService, keys: ctx.keys
+        )
+
+        let reqObj = LANSyncRequest(
+            spaceId: ctx.spaceId, keyEpoch: ctx.keyEpoch,
+            senderDeviceId: ctx.deviceId, senderDeviceName: ctx.deviceName,
+            senderPlatform: "macos", senderLanPort: ctx.localLanPort,
+            items: wireItems, inlineBlobs: inlineDescs,
+            pull: SyncPullWindow(afterSeq: cursor.syncedSeq, beforeSeq: cursor.catchupBefore, limit: 50),
+            acks: pendingAcks, removedDevices: ctx.db.listRemovedPeers()
+        )
+        guard let jsonBytes = try? JSONEncoder.protocolV3.encode(reqObj) else { return .stop }
+        let body: Data
+        let contentType: String
+        if !inlineRaw.isEmpty {
+            body = SyncBundleCodec.encode(jsonBytes: jsonBytes, blobs: inlineRaw)
+            contentType = ProtocolV3.syncBundleContentType
+        } else {
+            body = jsonBytes
+            contentType = "application/json"
+        }
+
+        let path = "/lan/v3/sync"
+        let ts = String(Int(Date().timeIntervalSince1970))
+        let sig = SyncCrypto.lanHmacSignature(
+            method: "POST", pathAndQuery: path, timestamp: ts,
+            deviceId: ctx.deviceId, spaceId: ctx.spaceId, keyEpoch: ctx.keyEpoch, lanAuthKey: ctx.keys.lanAuthKey
+        )
+        do {
+            let resp = try await ctx.lanClient.send(
+                endpoint: route.endpoint, peerId: lowerId, pinnedSPKI: peer.tlsSPKISHA256,
+                method: .POST, pathAndQuery: path,
+                headers: [
+                    ("Content-Type", contentType),
+                    ("X-Device-Id", ctx.deviceId),
+                    ("X-Space-Id", ctx.spaceId),
+                    ("X-Key-Epoch", "\(ctx.keyEpoch)"),
+                    ("X-Timestamp", ts),
+                    ("X-Lan-Signature", sig),
+                    ("X-Lan-Port", "\(ctx.localLanPort)")
+                ],
+                body: body, timeoutSeconds: 20
+            )
+            if resp.status == .forbidden {
+                if let bodyStr = String(data: resp.body, encoding: .utf8), bodyStr.contains("device_revoked") {
+                    return .revokedSelf
+                }
+                return .markOffline
+            }
+            if resp.status == .conflict {
+                return .conflictWaitingRotation
+            }
+            guard resp.status == .ok else {
+                Self.logger.warning("LAN sync with \(lowerId, privacy: .public) returned HTTP \(resp.status.code)")
+                return .markOffline
+            }
+
+            let respCT = resp.headers.first(name: "Content-Type")?.lowercased() ?? ""
+            let syncResp: LANSyncResponse
+            let respInline: [String: Data]
+            if respCT.contains(ProtocolV3.syncBundleContentType) {
+                let (jb, map) = try SyncBundleCodec.decode(body: resp.body) { bytes in
+                    try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: bytes).inlineBlobs
+                }
+                syncResp = try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: jb)
+                respInline = map
+            } else {
+                syncResp = try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: resp.body)
+                respInline = [:]
+            }
+
+            if !pendingAcks.isEmpty {
+                ctx.db.clearPendingCompleteAcks(targetId: targetId, itemKeys: pendingAcks.map(\.itemKey))
+            }
+            let seqMap = Dictionary(uniqueKeysWithValues: candidates.map { ($0.itemKey, $0.localSeq) })
+            _ = try? ctx.db.recordTargetAcks(targetId: targetId, acks: syncResp.acks, pushedSeqByItemKey: seqMap)
+            if !syncResp.removedDevices.isEmpty {
+                if (try? ctx.db.mergeRemovedDevices(syncResp.removedDevices, localDeviceId: ctx.deviceId)) == true {
+                    return .revokedSelf
+                }
+            }
+            var outcome: InboundSyncApplyOutcome?
+            if !syncResp.pullItems.isEmpty {
+                outcome = try? ctx.db.applyInboundWireItems(
+                    syncResp.pullItems, sourceTargetId: targetId, keys: ctx.keys,
+                    inlineBlobPayloads: respInline, autoDownloadMaxBytes: ctx.autoDownloadMaxBytes
+                )
+            }
+            if outcome?.needRepushAny == true {
+                _ = try? ctx.db.preparePendingSnapshots(keys: ctx.keys, limit: 32)
+            }
+            cursor.applyPullResponse(
+                preWriteLatestSeq: syncResp.preWriteLatestSeq, prunedThroughSeq: 0,
+                hasMore: syncResp.hasMore, nextBeforeSeq: syncResp.nextBeforeSeq
+            )
+            ctx.db.saveTargetCursor(targetId: targetId, cursor: cursor)
+            try? ctx.db.refreshPeerRoute(deviceId: lowerId, host: PeerDirectory.hostString(from: route.endpoint), port: route.port)
+
+            let moreToPush = !ctx.db.pendingPushCandidates(targetId: targetId, syncSensitive: ctx.syncSensitive, limit: 1).isEmpty
+            let continueLoop = syncResp.hasMore || cursor.catchupBefore != nil || moreToPush
+            let newest = outcome?.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt })
+            return .pageDone(
+                peerName: syncResp.peerDeviceName,
+                updatedSpaceName: outcome?.updatedSpaceName,
+                newestCommitted: newest,
+                continueLoop: continueLoop
+            )
+        } catch is CancellationError {
+            return .cancelled
+        } catch {
+            Self.logger.warning("LAN sync with \(lowerId, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            return .markOffline
+        }
+    }
+
+    nonisolated private static func buildInlineBundleBlobsOffMain(
+        _ candidates: [StoredSyncBlob],
+        blobService: BlobTransferService,
+        keys: DerivedKeys
+    ) async -> ([LANInlineBlobDescriptor], [Data]) {
         var descs: [LANInlineBlobDescriptor] = []
         var payloads: [Data] = []
         var total = 0

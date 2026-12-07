@@ -2,21 +2,25 @@ package com.purepaste.app.sync
 
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.TlsIdentityStore
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.security.cert.X509Certificate
-import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 
 /**
- * Protocol Suite v3 纯 HTTP/1.1 Keep-Alive mTLS LAN 服务端（零手搓 WebSocket）。
- * 单条 TLS 连接复用最多 256 个请求 / 60s 空闲超时，天然适配 OkHttp 连接池，零拷贝流式返回 4 MiB 分块。
+ * Protocol Suite v3 纯 HTTP/1.1 Keep-Alive mTLS LAN 服务端（零手搓 WebSocket、零 runBlocking）。
+ * 使用有界协程并发（Dispatchers.IO.limitedParallelism(32)）与 activeSockets 跟踪，stop() 瞬间断链无泄漏。
  */
 class LanTlsServer(
     private val identity: TlsIdentityStore,
@@ -25,7 +29,10 @@ class LanTlsServer(
     private val handler: suspend (LanHttpRequest, AuthenticatedPeer?) -> LanHttpResponse,
 ) {
     private val running = AtomicBoolean(false)
-    private val executor = Executors.newCachedThreadPool()
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val ioDispatcher = Dispatchers.IO.limitedParallelism(32)
+    private var serverScope: CoroutineScope? = null
     private var server: SSLServerSocket? = null
     @Volatile var boundPort: Int = 0; private set
 
@@ -41,10 +48,12 @@ class LanTlsServer(
                 candidate.wantClientAuth = true
                 candidate.reuseAddress = true
                 candidate.bind(InetSocketAddress(port))
+                val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
                 server = candidate
+                serverScope = scope
                 boundPort = port
                 running.set(true)
-                executor.execute { acceptLoop(candidate) }
+                scope.launch { acceptLoop(candidate, scope) }
                 return port
             } catch (error: Throwable) {
                 last = error
@@ -58,22 +67,32 @@ class LanTlsServer(
         runCatching { server?.close() }
         server = null
         boundPort = 0
+        val toClose = activeSockets.toList()
+        activeSockets.clear()
+        toClose.forEach { runCatching { it.close() } }
+        serverScope?.cancel()
+        serverScope = null
     }
 
-    private fun acceptLoop(listener: SSLServerSocket) {
+    private fun acceptLoop(listener: SSLServerSocket, scope: CoroutineScope) {
         while (running.get()) {
             val socket = runCatching { listener.accept() }.getOrNull() ?: break
-            executor.execute {
-                runCatching { socket.use(::serveKeepAlive) }.onFailure { error ->
-                    if (error !is SocketTimeoutException) {
+            activeSockets.add(socket)
+            scope.launch {
+                try {
+                    socket.use { serveKeepAlive(it) }
+                } catch (error: Throwable) {
+                    if (error !is SocketTimeoutException && running.get()) {
                         android.util.Log.w("PurePasteLan", "LAN serve error: ${error.javaClass.simpleName}: ${error.message}")
                     }
+                } finally {
+                    activeSockets.remove(socket)
                 }
             }
         }
     }
 
-    private fun serveKeepAlive(socket: Socket) {
+    private suspend fun serveKeepAlive(socket: Socket) {
         socket.soTimeout = 60_000
         socket.tcpNoDelay = true
         val sslSocket = socket as SSLSocket
@@ -142,7 +161,7 @@ class LanTlsServer(
             val peer = if (unauthenticatedRoute) {
                 null
             } else {
-                runCatching { runBlocking { authenticator.authenticate(request) } }.getOrElse {
+                runCatching { authenticator.authenticate(request) }.getOrElse {
                     writeResponse(
                         output,
                         ProtocolValidator.error(401, (it as? ProtocolFailure)?.code ?: "authentication_failed"),
@@ -154,7 +173,7 @@ class LanTlsServer(
             if (peer != null) {
                 val advertisedPort = request.header("X-Lan-Port")?.toIntOrNull()?.takeIf { it in 1..65535 }
                 normalizeIpv4Host(request.remoteHost)?.let { ipv4Host ->
-                    runBlocking { onAuthenticatedInbound(peer, ipv4Host, advertisedPort) }
+                    onAuthenticatedInbound(peer, ipv4Host, advertisedPort)
                 }
                 if (peer.isStaleEpochKnock) {
                     // 已验证离线旧代次对端敲门：路由已刷新并将由运行时异步补发 /lan/v3/key-rotate，普通数据接口仍返回 409
@@ -164,11 +183,11 @@ class LanTlsServer(
                 }
             }
 
-            val response = runCatching { runBlocking { handler(request, peer) } }.getOrElse {
+            val response = runCatching { handler(request, peer) }.getOrElse {
                 ProtocolValidator.error(400, (it as? ProtocolFailure)?.code ?: "invalid_request")
             }
             writeResponse(output, response, keepAlive = canKeepAlive, includeBody = request.method != "HEAD")
-            response.afterFlush?.let { runBlocking { it() } }
+            response.afterFlush?.invoke()
             if (!canKeepAlive) return
         }
     }

@@ -94,7 +94,17 @@ class PinnedLanClient(private val identity: TlsIdentityStore) {
     }
 
     /** 轻量级 2s 超时 /lan/v3/health 探活（复用 SPKI 强固定客户端与连接池），避免同网段存活对端因入站 TTL 过期误掉线。 */
-    fun probeHealth(host: String, port: Int, spkiBase64Url: String, timeoutMs: Long = 2_000L): Boolean {
+    fun probeHealth(host: String, port: Int, spkiBase64Url: String, timeoutMs: Long = 2_000L): Boolean =
+        probeHealthIdentity(host, port, spkiBase64Url, expectedDeviceId = null, timeoutMs = timeoutMs).first
+
+    /** 2s 超时单播探测 /lan/v3/health：除 mTLS SPKI Pin 外额外核验 JSON device_id，返回 (是否命中, 最新设备名)。 */
+    fun probeHealthIdentity(
+        host: String,
+        port: Int,
+        spkiBase64Url: String,
+        expectedDeviceId: String?,
+        timeoutMs: Long = 2_000L,
+    ): Pair<Boolean, String?> {
         val probeClient = client(host, spkiBase64Url).newBuilder()
             .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -107,8 +117,17 @@ class PinnedLanClient(private val identity: TlsIdentityStore) {
             .get()
             .build()
         return runCatching {
-            probeClient.newCall(request).execute().use { resp -> resp.code == 200 }
-        }.getOrDefault(false)
+            probeClient.newCall(request).execute().use { resp ->
+                if (resp.code != 200) return@use false to null
+                val body = resp.body?.string().orEmpty()
+                if (expectedDeviceId == null) return@use true to null
+                val json = org.json.JSONObject(body)
+                val did = json.optString("device_id", "")
+                if (!did.equals(expectedDeviceId, ignoreCase = true)) return@use false to null
+                val name = json.optString("device_name", "").trim().take(80).takeIf(String::isNotEmpty)
+                true to name
+            }
+        }.getOrDefault(false to null)
     }
 
     fun request(

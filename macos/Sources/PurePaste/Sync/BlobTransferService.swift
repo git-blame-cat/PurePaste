@@ -59,6 +59,8 @@ public actor BlobTransferService {
         var servedBytes: Int64
         var startedAt: Date
         var lastPublishAt: Date
+        var lastActivityAt: Date
+        var idleTimeoutSeconds: TimeInterval
         var cleanupTask: Task<Void, Never>?
     }
 
@@ -138,19 +140,27 @@ public actor BlobTransferService {
         let now = Date()
         if chunkIndex == 0, let existing = lanServeTrackers[key], existing.servedBytes > 0 {
             existing.cleanupTask?.cancel()
-            lanServeTrackers[key] = LanServeTracker(servedChunks: [], servedBytes: 0, startedAt: now, lastPublishAt: .distantPast, cleanupTask: nil)
+            lanServeTrackers[key] = LanServeTracker(
+                servedChunks: [], servedBytes: 0, startedAt: now, lastPublishAt: .distantPast,
+                lastActivityAt: now, idleTimeoutSeconds: 4.0, cleanupTask: nil
+            )
         } else if lanServeTrackers[key] == nil {
-            lanServeTrackers[key] = LanServeTracker(servedChunks: [], servedBytes: 0, startedAt: now, lastPublishAt: .distantPast, cleanupTask: nil)
+            lanServeTrackers[key] = LanServeTracker(
+                servedChunks: [], servedBytes: 0, startedAt: now, lastPublishAt: .distantPast,
+                lastActivityAt: now, idleTimeoutSeconds: 4.0, cleanupTask: nil
+            )
         }
     }
 
-    /// LAN 服务端每真实写出 64 KiB 分片到 TCP Socket 时流式推进发送进度（120ms 节流，与接收端颗粒度完全对齐）。
+    /// LAN 服务端流式推进发送进度（120ms 节流，每文件仅启动 1 个看门狗循环避免按 64 KiB 重复重建定时器）。
     public func recordLanBytesWritten(blob: StoredSyncBlob, chunkIndex: Int, plainDelta: Int64, chunkFinished: Bool) async {
         guard !blob.optional else { return }
         let now = Date()
         let key = blob.syncKey
-        var tracker = lanServeTrackers[key] ?? LanServeTracker(servedChunks: [], servedBytes: 0, startedAt: now, lastPublishAt: .distantPast, cleanupTask: nil)
-        tracker.cleanupTask?.cancel()
+        var tracker = lanServeTrackers[key] ?? LanServeTracker(
+            servedChunks: [], servedBytes: 0, startedAt: now, lastPublishAt: .distantPast,
+            lastActivityAt: now, idleTimeoutSeconds: 4.0, cleanupTask: nil
+        )
         if plainDelta > 0 {
             tracker.servedBytes = min(blob.plaintextBytes, tracker.servedBytes + plainDelta)
         }
@@ -158,6 +168,8 @@ public actor BlobTransferService {
             tracker.servedChunks.insert(chunkIndex)
         }
         let isDone = tracker.servedChunks.count >= blob.chunkCount || tracker.servedBytes >= blob.plaintextBytes
+        tracker.lastActivityAt = now
+        tracker.idleTimeoutSeconds = isDone ? 1.2 : 4.0
         let shouldPublish = isDone || chunkFinished || now.timeIntervalSince(tracker.lastPublishAt) >= 0.12
         if shouldPublish {
             tracker.lastPublishAt = now
@@ -170,14 +182,26 @@ public actor BlobTransferService {
                 bytesPerSecond: bps, state: "running", lastError: nil
             ))
         }
-        // 正常由对端 POST /lan/v3/acks(complete) 立即收尾，此处仅留 1.2s / 4s 兜底清理避免早退或残留
-        let delayMs: UInt64 = isDone ? 1_200 : 4_000
-        tracker.cleanupTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(delayMs))
-            guard !Task.isCancelled else { return }
-            await self?.finishLanServeTracker(syncKey: key)
+        // 正常由对端 POST /lan/v3/acks(complete) 立即收尾，单看门狗循环仅在静默超时后兜底清理
+        if tracker.cleanupTask == nil {
+            tracker.cleanupTask = Task { [weak self] in
+                await self?.runLanServeWatchdog(syncKey: key)
+            }
         }
         lanServeTrackers[key] = tracker
+    }
+
+    private func runLanServeWatchdog(syncKey: String) async {
+        while !Task.isCancelled {
+            guard let tracker = lanServeTrackers[syncKey] else { return }
+            let remaining = tracker.idleTimeoutSeconds - Date().timeIntervalSince(tracker.lastActivityAt)
+            if remaining <= 0 {
+                await finishLanServeTracker(syncKey: syncKey)
+                return
+            }
+            let sleepMs = max(100, Int64((remaining * 1000.0).rounded(.up)))
+            try? await Task.sleep(for: .milliseconds(sleepMs))
+        }
     }
 
     /// 收到对端 complete ACK 后立刻收起发送进度条，与对端亮绿标精确同步。

@@ -31,13 +31,20 @@ class LanNetworkMonitor(private val context: Context, private val onChanged: () 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = onChanged()
         override fun onLost(network: Network) = onChanged()
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) = onChanged()
     }
 
     fun start() {
         ContextCompat.registerReceiver(context, receiver, IntentFilter().apply {
             addAction(WIFI_AP_STATE_CHANGED); addAction(TETHER_STATE_CHANGED)
         }, ContextCompat.RECEIVER_EXPORTED)
-        connectivity.registerNetworkCallback(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), networkCallback)
+        connectivity.registerNetworkCallback(
+            NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .build(),
+            networkCallback,
+        )
         if (Build.VERSION.SDK_INT >= 36) tetheringCallback = TetheringMonitorApi36.register(context) { boundedRefresh() }
         boundedRefresh()
     }

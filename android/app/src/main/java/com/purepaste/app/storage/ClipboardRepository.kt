@@ -53,6 +53,7 @@ class ClipboardRepository(
                 "SELECT $LIST_COLUMNS FROM clipboard_items i " +
                     "LEFT JOIN clipboard_apps a ON a.id = i.source_app_id " +
                     "LEFT JOIN sync_items si ON si.sync_key = i.sync_key " +
+                    "LEFT JOIN sync_item_targets th ON th.sync_key = i.sync_key AND th.target_id = 'hub' " +
                     "WHERE ${where.joinToString(" AND ")} ORDER BY $order LIMIT 200",
             ) { statement -> args.forEachIndexed { index, value -> statement.bindText(index + 1, value) } },
         )

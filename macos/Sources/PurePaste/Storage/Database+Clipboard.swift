@@ -437,6 +437,25 @@ extension Database {
             try transaction {
                 let now = Self.timestamp(Date())
                 try upsertSyncBlobUnlocked(blob, syncKey: syncKey, authoritativeCloud: false, now: now)
+                // 防撕裂守卫：若条目已提前密封为 ready，挂接新 Blob 后同事务推进 local_seq 并置回 pending_state 重封
+                var wasReady = false
+                withStatement("SELECT 1 FROM sync_items WHERE sync_key=? AND prep_state='ready' LIMIT 1;", on: writeDB) { st in
+                    bindText(st, 1, syncKey)
+                    if sqlite3_step(st) == SQLITE_ROW { wasReady = true }
+                }
+                if wasReady {
+                    let nextSeq = try nextLocalSeqUnlocked()
+                    try withThrowingStatement(
+                        "UPDATE sync_items SET local_seq=?, payload_updated_at_ms=?, prep_state='pending_state', prep_error=NULL, updated_at=? WHERE sync_key=?;",
+                        on: writeDB
+                    ) { st in
+                        sqlite3_bind_int64(st, 1, nextSeq)
+                        sqlite3_bind_int64(st, 2, Self.nowMs())
+                        bindText(st, 3, now)
+                        bindText(st, 4, syncKey)
+                        try requireDone(st)
+                    }
+                }
             }
         }
     }
@@ -501,7 +520,7 @@ extension Database {
               COALESCE((SELECT 1 FROM sync_item_blobs b WHERE b.sync_key=i.sync_key AND b.optional=0 LIMIT 1), 0),
               COALESCE((SELECT MIN(b.local_available) FROM sync_item_blobs b WHERE b.sync_key=i.sync_key AND b.optional=0), 1),
               COALESCE((SELECT MIN(sb.cloud_available) FROM sync_item_blobs b JOIN sync_blobs sb ON sb.blob_id=b.blob_id WHERE b.sync_key=i.sync_key AND b.optional=0), 0),
-              COALESCE(th.confirmed_content,'none'), COALESCE(th.pushed_local_seq,0), th.last_error
+              COALESCE(th.confirmed_content,'none'), th.pushed_local_seq, th.last_error
             FROM clipboard_items i
             LEFT JOIN clipboard_apps a ON a.id=i.source_app_id
             LEFT JOIN sync_items si ON si.sync_key=i.sync_key
@@ -518,7 +537,8 @@ extension Database {
                 while sqlite3_step(st) == SQLITE_ROW {
                     let syncKey = colText(st, 1)
                     let localSeq = sqlite3_column_int64(st, 40)
-                    let hubPushedSeq = sqlite3_column_int64(st, 45)
+                    let hubHasTargetRow = sqlite3_column_type(st, 45) != SQLITE_NULL
+                    let hubPushedSeq = hubHasTargetRow ? sqlite3_column_int64(st, 45) : -1
                     localSeqBySyncKey[syncKey] = localSeq
                     items.append(ClipboardItem(
                         id: colText(st, 0), syncKey: syncKey,
@@ -557,7 +577,7 @@ extension Database {
                             lanAllOnlineComplete: false,
                             lanLastError: nil,
                             hubConfirmedContent: colText(st, 44),
-                            hubPushedUpToDate: localSeq > 0 && hubPushedSeq >= localSeq,
+                            hubPushedUpToDate: hubHasTargetRow && hubPushedSeq >= localSeq,
                             hubLastError: colOptionalText(st, 46)
                         )
                     ))
@@ -617,16 +637,17 @@ extension Database {
             let localSeq = localSeqBySyncKey[sk] ?? 0
             if onlinePeerIds.isEmpty {
                 let best = rows.max(by: { rank($0.confirmed) < rank($1.confirmed) })?.confirmed ?? "none"
-                let pushed = rows.contains { localSeq > 0 && $0.pushedSeq >= localSeq }
+                let pushed = rows.contains { $0.confirmed == "complete" && $0.pushedSeq >= localSeq }
                 out[sk] = (best, pushed, false, nil)
             } else {
-                let onlineRows = rows.filter { onlinePeerIds.contains($0.peerId) }
+                let normalizedOnline = Set(onlinePeerIds.map { $0.lowercased() })
+                let onlineRows = rows.filter { normalizedOnline.contains($0.peerId.lowercased()) }
                 let best = onlineRows.max(by: { rank($0.confirmed) < rank($1.confirmed) })?.confirmed ?? "none"
-                let allPushed = onlinePeerIds.allSatisfy { pid in
-                    onlineRows.first(where: { $0.peerId == pid }).map { localSeq > 0 && $0.pushedSeq >= localSeq } ?? false
+                let allPushed = normalizedOnline.allSatisfy { pid in
+                    onlineRows.first(where: { $0.peerId.lowercased() == pid }).map { $0.pushedSeq >= localSeq } ?? false
                 }
-                let allComplete = onlinePeerIds.allSatisfy { pid in
-                    onlineRows.first(where: { $0.peerId == pid })?.confirmed == "complete"
+                let allComplete = normalizedOnline.allSatisfy { pid in
+                    onlineRows.first(where: { $0.peerId.lowercased() == pid })?.confirmed == "complete"
                 }
                 let err = onlineRows.compactMap(\.err).first
                 out[sk] = (best, allPushed, allComplete, err)

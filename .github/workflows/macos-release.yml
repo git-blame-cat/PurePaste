@@ -71,17 +71,39 @@ jobs:
           import datetime
           import json
           import os
+          import subprocess
           from pathlib import Path
 
+          def build_notes(version: str, scope_path: str) -> str:
+              try:
+                  prev_tag = subprocess.check_output(
+                      ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"],
+                      text=True, stderr=subprocess.DEVNULL
+                  ).strip()
+                  rev_range = f"{prev_tag}..HEAD"
+              except Exception:
+                  rev_range = "-n 5"
+              cmd = ["git", "log"] + (rev_range.split() if rev_range.startswith("-") else [rev_range]) + [
+                  "--no-merges", "--pretty=format:- %s", "--", scope_path, "spec"
+              ]
+              try:
+                  lines = [l.strip() for l in subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).splitlines() if l.strip()]
+                  if lines:
+                      return "\n".join(lines[:10])
+              except Exception:
+                  pass
+              return f"PurePaste {version} macOS 更新"
+
+          version = os.environ["PUREPASTE_VERSION"]
           manifest = {
               "protocol_version": 3,
-              "version": os.environ["PUREPASTE_VERSION"],
+              "version": version,
               "url": os.environ["PUREPASTE_DOWNLOAD_URL"],
               "sha256": os.environ["PUREPASTE_SHA256"],
               "size": int(os.environ["PUREPASTE_SIZE"]),
               "arch": "arm64",
-              "channel": "beta" if "-" in os.environ["PUREPASTE_VERSION"].split("+", 1)[0] else "stable",
-              "notes": f"PurePaste {os.environ['PUREPASTE_VERSION']} macOS 更新",
+              "channel": "beta" if "-" in version.split("+", 1)[0] else "stable",
+              "notes": build_notes(version, "macos"),
               "pub_date": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
           }
           Path("artifacts/macos/macos-update.json").write_text(

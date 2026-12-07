@@ -631,8 +631,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var updateOnReuse: Bool = false
     public var defaultSort: ClipboardSort = .updatedAtDesc
     public var alwaysShowItemActions: Bool = false
-    public var enabledItemActions: [ItemActionKind] = [.copy, .star, .pinItem, .delete]
-    public var itemActionOrder: [ItemActionKind] = ItemActionKind.allCases
     public var fileMaxCount: Int = 3
     public var copySound: Bool = false
 
@@ -653,8 +651,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var maxStorageMB: Int = 0 // 0 = 不限
     public var storageCleanupTriggerPercent: Int = 90
     public var storageCleanupTargetPercent: Int = 70
-    public var storageCheckMinIntervalMinutes: Int = 10
-    public var storageFallbackIntervalMinutes: Int = 60
 
     // 多端同步
     public var syncEnabled: Bool = false
@@ -673,10 +669,9 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public static let githubRepositoryURL = "https://github.com/git-blame-cat/PurePaste"
 
     public var autoCheckUpdate: Bool = true
+    public var autoDownloadUpdate: Bool = true
     public var updateFrequency: UpdateFrequency = .daily
-    public var includeBeta: Bool = false
     public var skippedVersion: String = ""
-    public var updateManifestURL: String = AppSettings.defaultUpdateManifestURL
 
     public var onboardingCompleted: Bool = false
 
