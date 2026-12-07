@@ -1,14 +1,16 @@
 package com.purepaste.app.sync
 
-import com.purepaste.app.storage.inImmediateTransaction
+import android.util.AtomicFile
+import com.purepaste.app.crypto.EncryptedAtomicStore
 import com.purepaste.app.crypto.KeystoreSecretStore
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.ProtocolTime
 import com.purepaste.app.crypto.SecretPurpose
+import com.purepaste.app.crypto.UuidV7
 import com.purepaste.app.storage.PurePasteDatabase
+import com.purepaste.app.storage.inImmediateTransaction
 import org.json.JSONObject
 import java.io.File
-import android.util.AtomicFile
 
 data class RotationPlan(
     val rotationId: String, val spaceId: String, val fromEpoch: Long, val toEpoch: Long,
@@ -20,7 +22,6 @@ class KeyRotationEngine(
     private val syncRepository: SyncRepository,
     private val secrets: KeystoreSecretStore,
     private val idempotencyDir: File,
-    private val isHubConfigured: () -> Boolean,
     private val updateHubConfiguration: (String?, String?, String?) -> Unit,
 ) {
     init { idempotencyDir.mkdirs() }
@@ -67,18 +68,7 @@ class KeyRotationEngine(
         val hubPin = if (payload.has("hub_tls_spki_sha256") && !payload.isNull("hub_tls_spki_sha256")) payload.getString("hub_tls_spki_sha256").trim().takeIf(String::isNotEmpty) else null
         val oldHubToken = secrets.get(spaceId, from, SecretPurpose.HUB_TOKEN)?.decodeToString()
         writeMarker(marker, markerValue(request.body, rotationId, from, to, encryptedPayload, "prepared"))
-        val effectiveToken = hubToken ?: oldHubToken
-        secrets.putEpochSecrets(spaceId, to, groupKey, effectiveToken)
-        val newKeys = ProtocolCrypto.deriveKeys(groupKey, spaceId, to)
-        db.inImmediateTransaction {
-            val state = db.syncDao().state() ?: throw ProtocolFailure("space_not_initialized")
-            val now = ProtocolTime.now()
-            if (state.keyEpoch != to) {
-                check(db.syncDao().rotateKeyEpoch(spaceId, from, to, now) == 1) { "key_epoch_conflict" }
-                db.syncDao().rotatePeerEpochs(from, to)
-                syncRepository.rebuildSpaceIndexInTx(newKeys, clearPeers = false, now = now)
-            }
-        }
+        commitEpochCutoverInTx(spaceId, from, to, groupKey, hubToken ?: oldHubToken)
         updateHubConfiguration(hubUrl, hubToken, hubPin)
         writeMarker(marker, markerValue(request.body, rotationId, from, to, encryptedPayload, "committed"))
         return response("committed", to)
@@ -90,7 +80,7 @@ class KeyRotationEngine(
     ): RotationPlan {
         readPlan()?.let { return it }
         require(ProtocolValidation.canonicalUuid(spaceId) && ProtocolValidation.canonicalUuid(sender) && to > from)
-        val rotationId = com.purepaste.app.crypto.UuidV7.create()
+        val rotationId = UuidV7.create()
         val createdAt = ProtocolTime.now()
         val groupKey = ProtocolCrypto.generateGroupKey()
         val envelope = create(spaceId, from, to, sender, rotationId, createdAt, groupKey, hubUrl, hubToken, hubPin)
@@ -157,7 +147,20 @@ class KeyRotationEngine(
             if (previous.optString("state") == "committed") return
         }
         writeMarker(marker, JSONObject().put("request_hash", requestHash).put("to_epoch", to).put("state", "prepared"))
-        secrets.putEpochSecrets(spaceId, to, newGroupKey, hubToken)
+        commitEpochCutoverInTx(spaceId, from, to, newGroupKey, hubToken)
+        updateHubConfiguration(hubUrl, hubToken, hubPin)
+        writeMarker(marker, JSONObject().put("request_hash", requestHash).put("to_epoch", to).put("state", "committed"))
+    }
+
+    /** 将新 epoch 密钥落入 Keystore 并在单事务内推进空间/对端代次与重建同步索引（接收端与发起端共用）。 */
+    private suspend fun commitEpochCutoverInTx(
+        spaceId: String,
+        from: Long,
+        to: Long,
+        newGroupKey: ByteArray,
+        effectiveHubToken: String?,
+    ) {
+        secrets.putEpochSecrets(spaceId, to, newGroupKey, effectiveHubToken)
         val newKeys = ProtocolCrypto.deriveKeys(newGroupKey, spaceId, to)
         db.inImmediateTransaction {
             val state = db.syncDao().state() ?: throw ProtocolFailure("space_not_initialized")
@@ -168,8 +171,6 @@ class KeyRotationEngine(
                 syncRepository.rebuildSpaceIndexInTx(newKeys, clearPeers = false, now = now)
             }
         }
-        updateHubConfiguration(hubUrl, hubToken, hubPin)
-        writeMarker(marker, JSONObject().put("request_hash", requestHash).put("to_epoch", to).put("state", "committed"))
     }
 
     private fun response(status: String, epoch: Long) = LanHttpResponse(200, "{\"protocol_version\":3,\"status\":\"$status\",\"to_key_epoch\":$epoch}".toByteArray())
@@ -182,12 +183,8 @@ class KeyRotationEngine(
             marker.optLong("from_epoch", -1) == from && marker.optLong("to_epoch", -1) == to &&
             marker.optString("ciphertext_sha256") == ProtocolCrypto.sha256Hex(ProtocolCrypto.decodeBase64Url(encryptedPayload))
     private fun readMarker(file: File): JSONObject? = if (!file.exists()) null else JSONObject(AtomicFile(file).readFully().decodeToString())
-    private fun writeMarker(file: File, value: JSONObject) {
-        file.parentFile?.mkdirs()
-        val atomic = AtomicFile(file); val stream = atomic.startWrite()
-        try { stream.write(value.toString().toByteArray()); stream.fd.sync(); atomic.finishWrite(stream) }
-        catch (error: Throwable) { atomic.failWrite(stream); throw error }
-    }
+    private fun writeMarker(file: File, value: JSONObject) =
+        EncryptedAtomicStore.writeAtomic(file, value.toString().toByteArray())
 
     private fun readPlan(): RotationPlan? {
         if (!activePlanFile.isFile) return null

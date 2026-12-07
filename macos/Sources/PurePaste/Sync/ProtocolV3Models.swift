@@ -1,12 +1,12 @@
 import Foundation
 
-public enum ProtocolV3Error: LocalizedError, Sendable {
+enum ProtocolV3Error: LocalizedError, Sendable {
     case unsupportedProtocol
     case invalidRecord(String)
     case payloadTooLarge
     case protocolFailure(code: String, message: String)
 
-    public var errorDescription: String? {
+    var errorDescription: String? {
         switch self {
         case .unsupportedProtocol: "对端或服务端协议版本不兼容，请全部升级到 Protocol Suite v3"
         case .invalidRecord(let field): "协议字段无效：\(field)"
@@ -16,19 +16,19 @@ public enum ProtocolV3Error: LocalizedError, Sendable {
     }
 }
 
-public enum ProtocolV3 {
-    public static let protocolVersion = 3
-    public static let cryptoProfile = 1
-    public static let envelopeVersion = 1
-    public static let snapshotPlaintextLimit = 1_048_576
-    public static let maxTextFieldBytes = 524_288
-    public static let inlineBlobLimit = 512 * 1024
-    public static let lanBundleMaxBlobBytes = 2 * 1024 * 1024
-    public static let blobChunkBytes = 4 * 1024 * 1024
-    public static let syncBatchCount = 100
-    public static let syncBundleContentType = "application/vnd.purepaste.sync-bundle-v3"
+enum ProtocolV3 {
+    static let protocolVersion = 3
+    static let cryptoProfile = 1
+    static let envelopeVersion = 1
+    static let snapshotPlaintextLimit = 1_048_576
+    static let maxTextFieldBytes = 524_288
+    static let inlineBlobLimit = 512 * 1024
+    static let lanBundleMaxBlobBytes = 2 * 1024 * 1024
+    static let blobChunkBytes = 4 * 1024 * 1024
+    static let syncBatchCount = 100
+    static let syncBundleContentType = "application/vnd.purepaste.sync-bundle-v3"
 
-    public static func protocolError(code: String, message: String) -> Data {
+    static func protocolError(code: String, message: String) -> Data {
         let obj: [String: Any] = [
             "protocol_version": protocolVersion,
             "error": ["code": code, "message": message]
@@ -36,26 +36,7 @@ public enum ProtocolV3 {
         return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
     }
 
-    public static func compressRanges(_ indices: [Int]) -> String {
-        guard !indices.isEmpty else { return "" }
-        let sorted = Set(indices).sorted()
-        var parts: [String] = []
-        var start = sorted[0]
-        var prev = sorted[0]
-        for idx in sorted.dropFirst() {
-            if idx == prev + 1 {
-                prev = idx
-                continue
-            }
-            parts.append(start == prev ? "\(start)" : "\(start)-\(prev)")
-            start = idx
-            prev = idx
-        }
-        parts.append(start == prev ? "\(start)" : "\(start)-\(prev)")
-        return parts.joined(separator: ",")
-    }
-
-    public static func parseRanges(_ header: String) -> Set<Int> {
+    static func parseRanges(_ header: String) -> Set<Int> {
         var result = Set<Int>()
         for token in header.split(separator: ",") {
             let trimmed = token.trimmingCharacters(in: .whitespaces)
@@ -72,7 +53,7 @@ public enum ProtocolV3 {
     }
 }
 
-public extension JSONEncoder {
+extension JSONEncoder {
     static var protocolV3: JSONEncoder {
         let enc = JSONEncoder()
         enc.outputFormatting = [.withoutEscapingSlashes]
@@ -80,42 +61,37 @@ public extension JSONEncoder {
     }
 }
 
-public extension JSONDecoder {
+extension JSONDecoder {
     static var protocolV3: JSONDecoder { JSONDecoder() }
 }
 
 // MARK: - 7 字段 CRDT 向量与纯函数合并引擎
 
-public struct CRDTVersion: Codable, Sendable, Equatable, Hashable, Comparable {
-    public var seq: Int64
-    public var deviceId: String
-
-    public init(seq: Int64 = 0, deviceId: String = "") {
-        self.seq = seq
-        self.deviceId = deviceId
-    }
+struct CRDTVersion: Codable, Sendable, Equatable, Hashable, Comparable {
+    var seq: Int64 = 0
+    var deviceId: String = ""
 
     enum CodingKeys: String, CodingKey {
         case seq
         case deviceId = "device_id"
     }
 
-    public static func < (lhs: CRDTVersion, rhs: CRDTVersion) -> Bool {
+    static func < (lhs: CRDTVersion, rhs: CRDTVersion) -> Bool {
         if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
         return lhs.deviceId.utf8.lexicographicallyPrecedes(rhs.deviceId.utf8)
     }
 }
 
-public struct CRDTItemVersions: Codable, Sendable, Equatable {
-    public var content: CRDTVersion
-    public var presence: CRDTVersion
-    public var favorite: CRDTVersion
-    public var pinned: CRDTVersion
-    public var note: CRDTVersion
-    public var groupRef: CRDTVersion
-    public var sensitive: CRDTVersion
+struct CRDTItemVersions: Codable, Sendable, Equatable {
+    var content: CRDTVersion = .init()
+    var presence: CRDTVersion = .init()
+    var favorite: CRDTVersion = .init()
+    var pinned: CRDTVersion = .init()
+    var note: CRDTVersion = .init()
+    var groupRef: CRDTVersion = .init()
+    var sensitive: CRDTVersion = .init()
 
-    public init(
+    init(
         content: CRDTVersion = .init(),
         presence: CRDTVersion = .init(),
         favorite: CRDTVersion = .init(),
@@ -133,7 +109,7 @@ public struct CRDTItemVersions: Codable, Sendable, Equatable {
         self.sensitive = sensitive
     }
 
-    public init(all version: CRDTVersion) {
+    init(all version: CRDTVersion) {
         self.content = version
         self.presence = version
         self.favorite = version
@@ -143,7 +119,7 @@ public struct CRDTItemVersions: Codable, Sendable, Equatable {
         self.sensitive = version
     }
 
-    public var maxSeq: Int64 {
+    var maxSeq: Int64 {
         max(content.seq, max(presence.seq, max(favorite.seq, max(pinned.seq, max(note.seq, max(groupRef.seq, sensitive.seq))))))
     }
 
@@ -154,27 +130,22 @@ public struct CRDTItemVersions: Codable, Sendable, Equatable {
     }
 }
 
-public struct CRDTGroupVersions: Codable, Sendable, Equatable {
-    public var content: CRDTVersion
-    public var presence: CRDTVersion
+struct CRDTGroupVersions: Codable, Sendable, Equatable {
+    var content: CRDTVersion = .init()
+    var presence: CRDTVersion = .init()
 
-    public init(content: CRDTVersion = .init(), presence: CRDTVersion = .init()) {
-        self.content = content
-        self.presence = presence
-    }
-
-    public var maxSeq: Int64 { max(content.seq, presence.seq) }
+    var maxSeq: Int64 { max(content.seq, presence.seq) }
 }
 
 // MARK: - 明文快照载荷（payload_version = 3）
 
-public struct SnapshotSourceApp: Codable, Sendable, Equatable {
-    public var id: String
-    public var name: String
-    public var platform: String
-    public var iconHash: String?
-    public var accentStart: String
-    public var accentEnd: String
+struct SnapshotSourceApp: Codable, Sendable, Equatable {
+    var id: String
+    var name: String
+    var platform: String
+    var iconHash: String?
+    var accentStart: String
+    var accentEnd: String
 
     enum CodingKeys: String, CodingKey {
         case id, name, platform
@@ -184,17 +155,17 @@ public struct SnapshotSourceApp: Codable, Sendable, Equatable {
     }
 }
 
-public struct SnapshotBlobDescriptor: Codable, Sendable, Equatable, Hashable {
-    public var blobId: String
-    public var role: String // "image" | "file" | "source_icon"
-    public var optional: Bool
-    public var plaintextSHA256: String
-    public var plaintextBytes: Int64
-    public var ciphertextBytes: Int64
-    public var chunkSize: Int
-    public var chunkCount: Int
-    public var isZip: Bool
-    public var fileName: String?
+struct SnapshotBlobDescriptor: Codable, Sendable, Equatable, Hashable {
+    var blobId: String
+    var role: String // "image" | "file" | "source_icon"
+    var optional: Bool
+    var plaintextSHA256: String
+    var plaintextBytes: Int64
+    var ciphertextBytes: Int64
+    var chunkSize: Int
+    var chunkCount: Int
+    var isZip: Bool
+    var fileName: String?
 
     enum CodingKeys: String, CodingKey {
         case blobId = "blob_id"
@@ -209,33 +180,33 @@ public struct SnapshotBlobDescriptor: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-public struct SnapshotItemBody: Codable, Sendable, Equatable {
-    public var kind: String
-    public var subKind: String?
-    public var groupId: String?
-    public var sourceApp: SnapshotSourceApp?
-    public var contentDeviceId: String
-    public var contentDeviceName: String
-    public var updatedByDeviceId: String
-    public var content: String
-    public var searchText: String?
-    public var richContent: String?
-    public var contentHash: String
-    public var summary: String
-    public var textCharCount: Int
-    public var fileTypes: String?
-    public var sizeBytes: Int64
-    public var width: Int?
-    public var height: Int?
-    public var useCount: Int
-    public var isFavorite: Bool
-    public var isPinned: Bool
-    public var isSensitive: Bool
-    public var note: String?
-    public var platform: String
-    public var createdAt: String
-    public var updatedAt: String
-    public var metaUpdatedAt: String
+struct SnapshotItemBody: Codable, Sendable, Equatable {
+    var kind: String
+    var subKind: String?
+    var groupId: String?
+    var sourceApp: SnapshotSourceApp?
+    var contentDeviceId: String
+    var contentDeviceName: String
+    var updatedByDeviceId: String
+    var content: String
+    var searchText: String?
+    var richContent: String?
+    var contentHash: String
+    var summary: String
+    var textCharCount: Int
+    var fileTypes: String?
+    var sizeBytes: Int64
+    var width: Int?
+    var height: Int?
+    var useCount: Int
+    var isFavorite: Bool
+    var isPinned: Bool
+    var isSensitive: Bool
+    var note: String?
+    var platform: String
+    var createdAt: String
+    var updatedAt: String
+    var metaUpdatedAt: String
 
     enum CodingKeys: String, CodingKey {
         case kind
@@ -265,14 +236,14 @@ public struct SnapshotItemBody: Codable, Sendable, Equatable {
     }
 }
 
-public struct SnapshotGroupBody: Codable, Sendable, Equatable {
-    public var id: String
-    public var name: String
-    public var icon: String
-    public var isHidden: Bool
-    public var sortOrder: Int
-    public var createdAt: String
-    public var updatedAt: String
+struct SnapshotGroupBody: Codable, Sendable, Equatable {
+    var id: String
+    var name: String
+    var icon: String
+    var isHidden: Bool
+    var sortOrder: Int
+    var createdAt: String
+    var updatedAt: String
 
     enum CodingKeys: String, CodingKey {
         case id, name, icon
@@ -283,14 +254,14 @@ public struct SnapshotGroupBody: Codable, Sendable, Equatable {
     }
 }
 
-public struct ItemSnapshotPayload: Codable, Sendable, Equatable {
-    public var payloadVersion: Int = 3
-    public var entityKind: String = "item"
-    public var syncKey: String
-    public var isPresent: Bool
-    public var versions: CRDTItemVersions
-    public var item: SnapshotItemBody?
-    public var blobs: [SnapshotBlobDescriptor]
+struct ItemSnapshotPayload: Codable, Sendable, Equatable {
+    var payloadVersion: Int = 3
+    var entityKind: String = "item"
+    var syncKey: String
+    var isPresent: Bool
+    var versions: CRDTItemVersions
+    var item: SnapshotItemBody?
+    var blobs: [SnapshotBlobDescriptor]
 
     enum CodingKeys: String, CodingKey {
         case payloadVersion = "payload_version"
@@ -301,13 +272,13 @@ public struct ItemSnapshotPayload: Codable, Sendable, Equatable {
     }
 }
 
-public struct GroupSnapshotPayload: Codable, Sendable, Equatable {
-    public var payloadVersion: Int = 3
-    public var entityKind: String = "group"
-    public var syncKey: String
-    public var isPresent: Bool
-    public var versions: CRDTGroupVersions
-    public var group: SnapshotGroupBody?
+struct GroupSnapshotPayload: Codable, Sendable, Equatable {
+    var payloadVersion: Int = 3
+    var entityKind: String = "group"
+    var syncKey: String
+    var isPresent: Bool
+    var versions: CRDTGroupVersions
+    var group: SnapshotGroupBody?
 
     enum CodingKeys: String, CodingKey {
         case payloadVersion = "payload_version"
@@ -318,10 +289,10 @@ public struct GroupSnapshotPayload: Codable, Sendable, Equatable {
     }
 }
 
-public struct SnapshotSpaceBody: Codable, Sendable, Equatable {
-    public var spaceId: String
-    public var name: String
-    public var updatedAt: String
+struct SnapshotSpaceBody: Codable, Sendable, Equatable {
+    var spaceId: String
+    var name: String
+    var updatedAt: String
 
     enum CodingKeys: String, CodingKey {
         case spaceId = "space_id"
@@ -330,14 +301,14 @@ public struct SnapshotSpaceBody: Codable, Sendable, Equatable {
     }
 }
 
-public struct SpaceSnapshotPayload: Codable, Sendable, Equatable {
-    public var payloadVersion: Int = 3
-    public var entityKind: String = "space"
-    public var syncKey: String
-    public var isPresent: Bool = true
-    public var versions: CRDTGroupVersions
-    public var space: SnapshotSpaceBody
-    public var blobs: [SnapshotBlobDescriptor] = []
+struct SpaceSnapshotPayload: Codable, Sendable, Equatable {
+    var payloadVersion: Int = 3
+    var entityKind: String = "space"
+    var syncKey: String
+    var isPresent: Bool = true
+    var versions: CRDTGroupVersions
+    var space: SnapshotSpaceBody
+    var blobs: [SnapshotBlobDescriptor] = []
 
     enum CodingKeys: String, CodingKey {
         case payloadVersion = "payload_version"
@@ -350,8 +321,8 @@ public struct SpaceSnapshotPayload: Codable, Sendable, Equatable {
 
 // MARK: - 7 字段 CRDT 纯函数合并
 
-public enum CRDTMerge {
-    public static func mergeBool(
+enum CRDTMerge {
+    static func mergeBool(
         localValue: Bool, localVer: CRDTVersion,
         remoteValue: Bool, remoteVer: CRDTVersion
     ) -> (Bool, CRDTVersion) {
@@ -360,7 +331,7 @@ public enum CRDTMerge {
         return (localValue || remoteValue, localVer)
     }
 
-    public static func mergePresence(
+    static func mergePresence(
         localPresent: Bool, localVer: CRDTVersion,
         remotePresent: Bool, remoteVer: CRDTVersion
     ) -> (Bool, CRDTVersion) {
@@ -370,7 +341,7 @@ public enum CRDTMerge {
         return (localPresent && remotePresent, localVer)
     }
 
-    public static func mergeOptionalString(
+    static func mergeOptionalString(
         localValue: String?, localVer: CRDTVersion,
         remoteValue: String?, remoteVer: CRDTVersion
     ) -> (String?, CRDTVersion) {
@@ -385,7 +356,7 @@ public enum CRDTMerge {
         }
     }
 
-    public static func mergeItemSnapshots(local: ItemSnapshotPayload, remote: ItemSnapshotPayload) -> ItemSnapshotPayload {
+    static func mergeItemSnapshots(local: ItemSnapshotPayload, remote: ItemSnapshotPayload) -> ItemSnapshotPayload {
         let (present, presenceVer) = mergePresence(
             localPresent: local.isPresent, localVer: local.versions.presence,
             remotePresent: remote.isPresent, remoteVer: remote.versions.presence
@@ -501,44 +472,16 @@ public enum CRDTMerge {
             blobs: Array(blobMap.values).sorted { $0.blobId < $1.blobId }
         )
     }
-
-    public static func resurrectTombstone(
-        syncKey: String,
-        newItem: SnapshotItemBody,
-        newBlobs: [SnapshotBlobDescriptor],
-        nextLamportSeq: Int64,
-        localDeviceId: String
-    ) -> ItemSnapshotPayload {
-        let ver = CRDTVersion(seq: nextLamportSeq, deviceId: localDeviceId)
-        var cleanItem = newItem
-        cleanItem.isFavorite = false
-        cleanItem.isPinned = false
-        cleanItem.note = nil
-        cleanItem.groupId = nil
-        return ItemSnapshotPayload(
-            syncKey: syncKey,
-            isPresent: true,
-            versions: CRDTItemVersions(all: ver),
-            item: cleanItem,
-            blobs: newBlobs
-        )
-    }
 }
 
 // MARK: - 三元滑动拉取窗口状态机
 
-public struct SyncWindowCursor: Sendable, Equatable {
-    public var syncedSeq: Int64
-    public var windowHigh: Int64
-    public var catchupBefore: Int64?
+struct SyncWindowCursor: Sendable, Equatable {
+    var syncedSeq: Int64 = 0
+    var windowHigh: Int64 = 0
+    var catchupBefore: Int64? = nil
 
-    public init(syncedSeq: Int64 = 0, windowHigh: Int64 = 0, catchupBefore: Int64? = nil) {
-        self.syncedSeq = syncedSeq
-        self.windowHigh = windowHigh
-        self.catchupBefore = catchupBefore
-    }
-
-    public mutating func applyPullResponse(
+    mutating func applyPullResponse(
         preWriteLatestSeq: Int64,
         prunedThroughSeq: Int64,
         hasMore: Bool,
@@ -566,7 +509,7 @@ public struct SyncWindowCursor: Sendable, Equatable {
 
     /// 返回是否需要立刻发 POST /v3/sync 补洞。
     @discardableResult
-    public mutating func applyWSInlineChange(
+    mutating func applyWSInlineChange(
         cursorFromSeq: Int64,
         latestSeq: Int64,
         prunedThroughSeq: Int64,
@@ -589,80 +532,42 @@ public struct SyncWindowCursor: Sendable, Equatable {
 
 // MARK: - 两段纯函数卡片状态投影（四端强一致）
 
-public struct CardStatusInput: Sendable, Equatable {
-    public var channelEnabled: Bool
-    public var isEligible: Bool
-    public var hasOnlinePeer: Bool
-    public var prepState: String
-    public var prepError: String?
-    public var origin: String
-    public var hasRequiredBlob: Bool
-    public var localAvailable: Bool
-    public var localState: String
-    public var cloudBlobPolicy: String
-    public var cloudBlobAvailable: Bool
-    public var pushedUpToDate: Bool
-    public var confirmedContent: String // none | metadata | complete
-    public var allOnlinePeersComplete: Bool
-    public var anyPeerError: String?
-    public var activeTransferDirection: String? // nil | "upload" | "download"
-    public var activeTransferProgress: Double?
-
-    public init(
-        channelEnabled: Bool,
-        isEligible: Bool,
-        hasOnlinePeer: Bool,
-        prepState: String = "ready",
-        prepError: String? = nil,
-        origin: String = "local",
-        hasRequiredBlob: Bool = false,
-        localAvailable: Bool = true,
-        localState: String = "managed",
-        cloudBlobPolicy: String = "auto",
-        cloudBlobAvailable: Bool = false,
-        pushedUpToDate: Bool = true,
-        confirmedContent: String = "none",
-        allOnlinePeersComplete: Bool = true,
-        anyPeerError: String? = nil,
-        activeTransferDirection: String? = nil,
-        activeTransferProgress: Double? = nil
-    ) {
-        self.channelEnabled = channelEnabled
-        self.isEligible = isEligible
-        self.hasOnlinePeer = hasOnlinePeer
-        self.prepState = prepState
-        self.prepError = prepError
-        self.origin = origin
-        self.hasRequiredBlob = hasRequiredBlob
-        self.localAvailable = localAvailable
-        self.localState = localState
-        self.cloudBlobPolicy = cloudBlobPolicy
-        self.cloudBlobAvailable = cloudBlobAvailable
-        self.pushedUpToDate = pushedUpToDate
-        self.confirmedContent = confirmedContent
-        self.allOnlinePeersComplete = allOnlinePeersComplete
-        self.anyPeerError = anyPeerError
-        self.activeTransferDirection = activeTransferDirection
-        self.activeTransferProgress = activeTransferProgress
-    }
+struct CardStatusInput: Sendable, Equatable {
+    var channelEnabled: Bool
+    var isEligible: Bool
+    var hasOnlinePeer: Bool
+    var prepState: String = "ready"
+    var prepError: String? = nil
+    var origin: String = "local"
+    var hasRequiredBlob: Bool = false
+    var localAvailable: Bool = true
+    var localState: String = "managed"
+    var cloudBlobPolicy: String = "auto"
+    var cloudBlobAvailable: Bool = false
+    var pushedUpToDate: Bool = true
+    var confirmedContent: String = "none" // none | metadata | complete
+    var allOnlinePeersComplete: Bool = true
+    var anyPeerError: String? = nil
+    var activeTransferDirection: String? = nil // nil | "upload" | "download"
+    var activeTransferProgress: Double? = nil
 }
 
-public enum CardSyncStatus: String, Sendable, Equatable {
+enum CardSyncStatus: String, Sendable, Equatable {
     case idle, queued, metadata, partial, complete, syncing, error
 }
 
-public enum CardSyncAction: String, Sendable, Equatable {
+enum CardSyncAction: String, Sendable, Equatable {
     case none, upload, download, retry
 }
 
-public struct CardStatusOutput: Sendable, Equatable {
-    public let status: CardSyncStatus
-    public let action: CardSyncAction
-    public let tooltip: String
+struct CardStatusOutput: Sendable, Equatable {
+    let status: CardSyncStatus
+    let action: CardSyncAction
+    let tooltip: String
 }
 
-public enum CardStatusProjection {
-    public static func projectLAN(_ input: CardStatusInput) -> CardStatusOutput {
+enum CardStatusProjection {
+    static func projectLAN(_ input: CardStatusInput) -> CardStatusOutput {
         guard input.channelEnabled, input.isEligible else {
             return .init(status: .idle, action: .none, tooltip: input.channelEnabled ? "局域网：不参与同步" : "局域网：未开启")
         }
@@ -718,7 +623,7 @@ public enum CardStatusProjection {
         return .init(status: .queued, action: .none, tooltip: "局域网：等待同步")
     }
 
-    public static func projectHub(_ input: CardStatusInput) -> CardStatusOutput {
+    static func projectHub(_ input: CardStatusInput) -> CardStatusOutput {
         guard input.channelEnabled, input.isEligible else {
             return .init(status: .idle, action: .none, tooltip: input.channelEnabled ? "云端：不参与同步" : "云端：未开启")
         }
@@ -765,44 +670,18 @@ public enum CardStatusProjection {
 
 // MARK: - 网络线格式（Hub /v3/* & LAN /lan/v3/*）
 
-public struct WirePushItem: Codable, Sendable {
-    public var itemKey: String
-    public var entityKind: String
-    public var keyEpoch: Int
-    public var expectedHubRev: Int64
-    public var deleted: Bool
-    public var protected: Bool
-    public var blobIds: [String]
-    public var requiredBlobIds: [String]
-    public var availableBlobIds: [String]?
-    public var envelope: String
-    public var envelopeSHA256: String
-
-    public init(
-        itemKey: String,
-        entityKind: String,
-        keyEpoch: Int,
-        expectedHubRev: Int64,
-        deleted: Bool,
-        protected: Bool,
-        blobIds: [String],
-        requiredBlobIds: [String],
-        availableBlobIds: [String]? = nil,
-        envelope: String,
-        envelopeSHA256: String
-    ) {
-        self.itemKey = itemKey
-        self.entityKind = entityKind
-        self.keyEpoch = keyEpoch
-        self.expectedHubRev = expectedHubRev
-        self.deleted = deleted
-        self.protected = protected
-        self.blobIds = blobIds
-        self.requiredBlobIds = requiredBlobIds
-        self.availableBlobIds = availableBlobIds
-        self.envelope = envelope
-        self.envelopeSHA256 = envelopeSHA256
-    }
+struct WirePushItem: Codable, Sendable {
+    var itemKey: String
+    var entityKind: String
+    var keyEpoch: Int
+    var expectedHubRev: Int64
+    var deleted: Bool
+    var protected: Bool
+    var blobIds: [String]
+    var requiredBlobIds: [String]
+    var availableBlobIds: [String]? = nil
+    var envelope: String
+    var envelopeSHA256: String
 
     enum CodingKeys: String, CodingKey {
         case itemKey = "item_key"
@@ -818,21 +697,21 @@ public struct WirePushItem: Codable, Sendable {
     }
 }
 
-public struct WireSyncItem: Codable, Sendable, Identifiable, Hashable {
-    public var id: String { "\(itemKey)#\(seq)" }
-    public var seq: Int64
-    public var itemKey: String
-    public var entityKind: String
-    public var keyEpoch: Int
-    public var hubRev: Int64
-    public var deleted: Bool
-    public var protected: Bool
-    public var blobIds: [String]
-    public var requiredBlobIds: [String]
-    public var availableBlobIds: [String]
-    public var envelope: String
-    public var envelopeSHA256: String
-    public var updatedAt: String
+struct WireSyncItem: Codable, Sendable, Identifiable, Hashable {
+    var id: String { "\(itemKey)#\(seq)" }
+    var seq: Int64
+    var itemKey: String
+    var entityKind: String
+    var keyEpoch: Int
+    var hubRev: Int64
+    var deleted: Bool
+    var protected: Bool
+    var blobIds: [String]
+    var requiredBlobIds: [String]
+    var availableBlobIds: [String]
+    var envelope: String
+    var envelopeSHA256: String
+    var updatedAt: String
 
     enum CodingKeys: String, CodingKey {
         case seq
@@ -850,13 +729,13 @@ public struct WireSyncItem: Codable, Sendable, Identifiable, Hashable {
     }
 }
 
-public struct RemovedDeviceRecord: Codable, Sendable, Equatable, Hashable {
-    public var deviceId: String
-    public var tlsSpkiSha256: String?
-    public var removedAtMs: Int64
-    public var restoredAtMs: Int64?
+struct RemovedDeviceRecord: Codable, Sendable, Equatable, Hashable {
+    var deviceId: String
+    var tlsSpkiSha256: String?
+    var removedAtMs: Int64
+    var restoredAtMs: Int64?
 
-    public var isActivelyRevoked: Bool {
+    var isActivelyRevoked: Bool {
         guard removedAtMs > 0 else { return false }
         guard let restored = restoredAtMs else { return true }
         return removedAtMs > restored
@@ -870,10 +749,10 @@ public struct RemovedDeviceRecord: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-public struct SyncPullWindow: Codable, Sendable {
-    public var afterSeq: Int64
-    public var beforeSeq: Int64?
-    public var limit: Int
+struct SyncPullWindow: Codable, Sendable {
+    var afterSeq: Int64
+    var beforeSeq: Int64?
+    var limit: Int
 
     enum CodingKeys: String, CodingKey {
         case afterSeq = "after_seq"
@@ -882,11 +761,11 @@ public struct SyncPullWindow: Codable, Sendable {
     }
 }
 
-public struct SyncAcceptedItem: Codable, Sendable {
-    public var itemKey: String
-    public var hubRev: Int64
-    public var seq: Int64
-    public var availableBlobIds: [String]
+struct SyncAcceptedItem: Codable, Sendable {
+    var itemKey: String
+    var hubRev: Int64
+    var seq: Int64
+    var availableBlobIds: [String]
 
     enum CodingKeys: String, CodingKey {
         case itemKey = "item_key"
@@ -896,9 +775,9 @@ public struct SyncAcceptedItem: Codable, Sendable {
     }
 }
 
-public struct SyncConflictItem: Codable, Sendable {
-    public var itemKey: String
-    public var current: WireSyncItem
+struct SyncConflictItem: Codable, Sendable {
+    var itemKey: String
+    var current: WireSyncItem
 
     enum CodingKeys: String, CodingKey {
         case itemKey = "item_key"
@@ -906,10 +785,10 @@ public struct SyncConflictItem: Codable, Sendable {
     }
 }
 
-public struct SyncRejectedItem: Codable, Sendable {
-    public var itemKey: String
-    public var code: String
-    public var message: String
+struct SyncRejectedItem: Codable, Sendable {
+    var itemKey: String
+    var code: String
+    var message: String
 
     enum CodingKeys: String, CodingKey {
         case itemKey = "item_key"
@@ -917,20 +796,20 @@ public struct SyncRejectedItem: Codable, Sendable {
     }
 }
 
-public struct HubSyncRequest: Codable, Sendable {
-    public var protocolVersion: Int = 3
-    public var cryptoProfile: Int = 1
-    public var spaceId: String
-    public var keyEpoch: Int
-    public var deviceId: String
-    public var deviceName: String
-    public var platform: String
-    public var appVersion: String
-    public var tlsSpkiSha256: String
-    public var spaceResetGeneration: Int64
-    public var pushItems: [WirePushItem]
-    public var pull: SyncPullWindow
-    public var removedDevices: [RemovedDeviceRecord]
+struct HubSyncRequest: Codable, Sendable {
+    var protocolVersion: Int = 3
+    var cryptoProfile: Int = 1
+    var spaceId: String
+    var keyEpoch: Int
+    var deviceId: String
+    var deviceName: String
+    var platform: String
+    var appVersion: String
+    var tlsSpkiSha256: String
+    var spaceResetGeneration: Int64
+    var pushItems: [WirePushItem]
+    var pull: SyncPullWindow
+    var removedDevices: [RemovedDeviceRecord]
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -949,25 +828,25 @@ public struct HubSyncRequest: Codable, Sendable {
     }
 }
 
-public struct HubSyncResponse: Codable, Sendable {
-    public var protocolVersion: Int
-    public var cryptoProfile: Int
-    public var spaceId: String
-    public var keyEpoch: Int
-    public var resetRequired: Bool
-    public var spaceResetGeneration: Int64
-    public var preWriteLatestSeq: Int64
-    public var latestSeq: Int64
-    public var prunedThroughSeq: Int64
-    public var latestRemovedAtMs: Int64
-    public var accepted: [SyncAcceptedItem]
-    public var conflicts: [SyncConflictItem]
-    public var rejected: [SyncRejectedItem]
-    public var pullItems: [WireSyncItem]
-    public var nextBeforeSeq: Int64?
-    public var hasMore: Bool
-    public var removedDevices: [RemovedDeviceRecord]
-    public var serverTime: String
+struct HubSyncResponse: Codable, Sendable {
+    var protocolVersion: Int
+    var cryptoProfile: Int
+    var spaceId: String
+    var keyEpoch: Int
+    var resetRequired: Bool
+    var spaceResetGeneration: Int64
+    var preWriteLatestSeq: Int64
+    var latestSeq: Int64
+    var prunedThroughSeq: Int64
+    var latestRemovedAtMs: Int64
+    var accepted: [SyncAcceptedItem]
+    var conflicts: [SyncConflictItem]
+    var rejected: [SyncRejectedItem]
+    var pullItems: [WireSyncItem]
+    var nextBeforeSeq: Int64?
+    var hasMore: Bool
+    var removedDevices: [RemovedDeviceRecord]
+    var serverTime: String
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -991,9 +870,9 @@ public struct HubSyncResponse: Codable, Sendable {
 
 // MARK: - LAN v3 1-RTT 双向同步与零 Base64 sync-bundle-v3 编解码
 
-public struct LANAckEntry: Codable, Sendable {
-    public var itemKey: String
-    public var confirmedContent: String // "metadata" | "complete"
+struct LANAckEntry: Codable, Sendable {
+    var itemKey: String
+    var confirmedContent: String // "metadata" | "complete"
 
     enum CodingKeys: String, CodingKey {
         case itemKey = "item_key"
@@ -1001,11 +880,11 @@ public struct LANAckEntry: Codable, Sendable {
     }
 }
 
-public struct LANInlineBlobDescriptor: Codable, Sendable {
-    public var blobId: String
-    public var chunkCount: Int
-    public var ciphertextBytes: Int
-    public var chunkSHA256: String
+struct LANInlineBlobDescriptor: Codable, Sendable {
+    var blobId: String
+    var chunkCount: Int
+    var ciphertextBytes: Int
+    var chunkSHA256: String
 
     enum CodingKeys: String, CodingKey {
         case blobId = "blob_id"
@@ -1015,20 +894,20 @@ public struct LANInlineBlobDescriptor: Codable, Sendable {
     }
 }
 
-public struct LANSyncRequest: Codable, Sendable {
-    public var protocolVersion: Int = 3
-    public var cryptoProfile: Int = 1
-    public var spaceId: String
-    public var keyEpoch: Int
-    public var senderDeviceId: String
-    public var senderDeviceName: String
-    public var senderPlatform: String
-    public var senderLanPort: Int
-    public var items: [WirePushItem]
-    public var inlineBlobs: [LANInlineBlobDescriptor]
-    public var pull: SyncPullWindow
-    public var acks: [LANAckEntry]
-    public var removedDevices: [RemovedDeviceRecord]
+struct LANSyncRequest: Codable, Sendable {
+    var protocolVersion: Int = 3
+    var cryptoProfile: Int = 1
+    var spaceId: String
+    var keyEpoch: Int
+    var senderDeviceId: String
+    var senderDeviceName: String
+    var senderPlatform: String
+    var senderLanPort: Int
+    var items: [WirePushItem]
+    var inlineBlobs: [LANInlineBlobDescriptor]
+    var pull: SyncPullWindow
+    var acks: [LANAckEntry]
+    var removedDevices: [RemovedDeviceRecord]
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1046,21 +925,21 @@ public struct LANSyncRequest: Codable, Sendable {
     }
 }
 
-public struct LANSyncResponse: Codable, Sendable {
-    public var protocolVersion: Int = 3
-    public var cryptoProfile: Int = 1
-    public var spaceId: String
-    public var keyEpoch: Int
-    public var peerDeviceId: String
-    public var peerDeviceName: String?
-    public var preWriteLatestSeq: Int64
-    public var latestSeq: Int64
-    public var acks: [LANAckEntry]
-    public var pullItems: [WireSyncItem]
-    public var inlineBlobs: [LANInlineBlobDescriptor]
-    public var nextBeforeSeq: Int64?
-    public var hasMore: Bool
-    public var removedDevices: [RemovedDeviceRecord]
+struct LANSyncResponse: Codable, Sendable {
+    var protocolVersion: Int = 3
+    var cryptoProfile: Int = 1
+    var spaceId: String
+    var keyEpoch: Int
+    var peerDeviceId: String
+    var peerDeviceName: String?
+    var preWriteLatestSeq: Int64
+    var latestSeq: Int64
+    var acks: [LANAckEntry]
+    var pullItems: [WireSyncItem]
+    var inlineBlobs: [LANInlineBlobDescriptor]
+    var nextBeforeSeq: Int64?
+    var hasMore: Bool
+    var removedDevices: [RemovedDeviceRecord]
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1080,11 +959,11 @@ public struct LANSyncResponse: Codable, Sendable {
     }
 }
 
-public struct LANAcksRequest: Codable, Sendable {
-    public var protocolVersion: Int = 3
-    public var spaceId: String
-    public var keyEpoch: Int
-    public var acks: [LANAckEntry]
+struct LANAcksRequest: Codable, Sendable {
+    var protocolVersion: Int = 3
+    var spaceId: String
+    var keyEpoch: Int
+    var acks: [LANAckEntry]
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1094,8 +973,8 @@ public struct LANAcksRequest: Codable, Sendable {
     }
 }
 
-public enum SyncBundleCodec {
-    public static func encode(jsonBytes: Data, blobs: [Data]) -> Data {
+enum SyncBundleCodec {
+    static func encode(jsonBytes: Data, blobs: [Data]) -> Data {
         var out = Data(capacity: 4 + jsonBytes.count + blobs.reduce(0) { $0 + $1.count })
         var lenBE = UInt32(jsonBytes.count).bigEndian
         withUnsafeBytes(of: &lenBE) { out.append(contentsOf: $0) }
@@ -1106,7 +985,7 @@ public enum SyncBundleCodec {
         return out
     }
 
-    public static func decode(body: Data, descriptors: (Data) throws -> [LANInlineBlobDescriptor]) throws -> (jsonBytes: Data, blobs: [String: Data]) {
+    static func decode(body: Data, descriptors: (Data) throws -> [LANInlineBlobDescriptor]) throws -> (jsonBytes: Data, blobs: [String: Data]) {
         guard body.count >= 4 else { throw ProtocolV3Error.invalidRecord("sync_bundle_header") }
         let jsonLen = Int(UInt32(body[0]) << 24 | UInt32(body[1]) << 16 | UInt32(body[2]) << 8 | UInt32(body[3]))
         guard jsonLen > 0, 4 + jsonLen <= body.count else { throw ProtocolV3Error.invalidRecord("sync_bundle_len") }
@@ -1127,21 +1006,40 @@ public enum SyncBundleCodec {
         }
         return (jsonBytes, map)
     }
+
+    static func decodePayload<T: Decodable>(
+        _ type: T.Type,
+        body: Data,
+        contentType: String?,
+        inlineBlobs: (T) -> [LANInlineBlobDescriptor]
+    ) throws -> (T, [String: Data]) {
+        if (contentType?.lowercased() ?? "").contains(ProtocolV3.syncBundleContentType) {
+            var cached: T?
+            let (jsonBytes, blobMap) = try decode(body: body) { jb in
+                let decoded = try JSONDecoder.protocolV3.decode(T.self, from: jb)
+                cached = decoded
+                return inlineBlobs(decoded)
+            }
+            let payload = try cached ?? JSONDecoder.protocolV3.decode(T.self, from: jsonBytes)
+            return (payload, blobMap)
+        }
+        return (try JSONDecoder.protocolV3.decode(T.self, from: body), [:])
+    }
 }
 
 // MARK: - 配对与密钥轮换（Protocol Suite v3，透传 hub_tls_spki_sha256）
 
-public struct PairingQRCode: Codable, Sendable {
-    public var protocolVersion: Int = 3
-    public var requestId: String
-    public var targetDeviceId: String
-    public var targetDeviceName: String?
-    public var targetTLSSPKISHA256: String
-    public var spaceId: String?
-    public var host: String
-    public var port: Int
-    public var hubURL: String?
-    public var hubTLSSPKISHA256: String?
+struct PairingQRCode: Codable, Sendable {
+    var protocolVersion: Int = 3
+    var requestId: String
+    var targetDeviceId: String
+    var targetDeviceName: String?
+    var targetTLSSPKISHA256: String
+    var spaceId: String?
+    var host: String
+    var port: Int
+    var hubURL: String?
+    var hubTLSSPKISHA256: String?
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1156,17 +1054,17 @@ public struct PairingQRCode: Codable, Sendable {
     }
 }
 
-public struct PairRequestBody: Codable, Sendable {
-    public var protocolVersion: Int = 3
-    public var requestId: String
-    public var deviceId: String
-    public var deviceName: String
-    public var platform: String
-    public var appVersion: String
-    public var ephemeralPublicKey: String
-    public var nonceCommitment: String
-    public var tlsSPKISHA256: String
-    public var replaceExistingSpace: Bool
+struct PairRequestBody: Codable, Sendable {
+    var protocolVersion: Int = 3
+    var requestId: String
+    var deviceId: String
+    var deviceName: String
+    var platform: String
+    var appVersion: String
+    var ephemeralPublicKey: String
+    var nonceCommitment: String
+    var tlsSPKISHA256: String
+    var replaceExistingSpace: Bool
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1182,17 +1080,17 @@ public struct PairRequestBody: Codable, Sendable {
     }
 }
 
-public struct PairRequestResponse: Codable, Sendable {
-    public var protocolVersion: Int
-    public var requestId: String
-    public var deviceId: String
-    public var deviceName: String
-    public var platform: String
-    public var ephemeralPublicKey: String
-    public var approverNonceCommitment: String
-    public var tlsSPKISHA256: String
-    public var expiresAt: String
-    public var pollAfterMs: Int
+struct PairRequestResponse: Codable, Sendable {
+    var protocolVersion: Int
+    var requestId: String
+    var deviceId: String
+    var deviceName: String
+    var platform: String
+    var ephemeralPublicKey: String
+    var approverNonceCommitment: String
+    var tlsSPKISHA256: String
+    var expiresAt: String
+    var pollAfterMs: Int
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1208,10 +1106,10 @@ public struct PairRequestResponse: Codable, Sendable {
     }
 }
 
-public struct PairRevealBody: Codable, Sendable {
-    public var protocolVersion: Int = 3
-    public var requestId: String
-    public var applicantNonce: String
+struct PairRevealBody: Codable, Sendable {
+    var protocolVersion: Int = 3
+    var requestId: String
+    var applicantNonce: String
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1220,11 +1118,11 @@ public struct PairRevealBody: Codable, Sendable {
     }
 }
 
-public struct PairRevealResponse: Codable, Sendable {
-    public var protocolVersion: Int
-    public var requestId: String
-    public var approverNonce: String
-    public var approverProof: String
+struct PairRevealResponse: Codable, Sendable {
+    var protocolVersion: Int
+    var requestId: String
+    var approverNonce: String
+    var approverProof: String
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1234,11 +1132,11 @@ public struct PairRevealResponse: Codable, Sendable {
     }
 }
 
-public struct PairApproveBody: Codable, Sendable {
-    public var protocolVersion: Int = 3
-    public var requestId: String
-    public var sasConfirmed: Bool
-    public var applicantProof: String
+struct PairApproveBody: Codable, Sendable {
+    var protocolVersion: Int = 3
+    var requestId: String
+    var sasConfirmed: Bool
+    var applicantProof: String
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1248,13 +1146,13 @@ public struct PairApproveBody: Codable, Sendable {
     }
 }
 
-public struct PairApproveResponse: Codable, Sendable {
-    public var protocolVersion: Int
-    public var requestId: String
-    public var state: String
-    public var transcriptHash: String?
-    public var encryptedBootstrap: String?
-    public var commitExpiresAt: String?
+struct PairApproveResponse: Codable, Sendable {
+    var protocolVersion: Int
+    var requestId: String
+    var state: String
+    var transcriptHash: String?
+    var encryptedBootstrap: String?
+    var commitExpiresAt: String?
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1266,18 +1164,18 @@ public struct PairApproveResponse: Codable, Sendable {
     }
 }
 
-public struct PairBootstrapPayload: Codable, Sendable {
-    public var spaceId: String
-    public var spaceName: String
-    public var keyEpoch: Int
-    public var groupKey: String
-    public var hubURL: String?
-    public var hubToken: String?
-    public var hubTLSSPKISHA256: String?
-    public var approverDeviceId: String
-    public var approverDeviceName: String
-    public var approverPlatform: String
-    public var approverTLSSPKISHA256: String
+struct PairBootstrapPayload: Codable, Sendable {
+    var spaceId: String
+    var spaceName: String
+    var keyEpoch: Int
+    var groupKey: String
+    var hubURL: String?
+    var hubToken: String?
+    var hubTLSSPKISHA256: String?
+    var approverDeviceId: String
+    var approverDeviceName: String
+    var approverPlatform: String
+    var approverTLSSPKISHA256: String
 
     enum CodingKeys: String, CodingKey {
         case spaceId = "space_id"
@@ -1294,12 +1192,12 @@ public struct PairBootstrapPayload: Codable, Sendable {
     }
 }
 
-public struct PairConfirmBody: Codable, Sendable {
-    public var protocolVersion: Int = 3
-    public var requestId: String
-    public var accepted: Bool
-    public var confirmProof: String
-    public var errorCode: String?
+struct PairConfirmBody: Codable, Sendable {
+    var protocolVersion: Int = 3
+    var requestId: String
+    var accepted: Bool
+    var confirmProof: String
+    var errorCode: String?
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1310,16 +1208,16 @@ public struct PairConfirmBody: Codable, Sendable {
     }
 }
 
-public struct KeyRotateRequestBody: Codable, Sendable {
-    public var protocolVersion: Int = 3
-    public var cryptoProfile: Int = 1
-    public var spaceId: String
-    public var fromKeyEpoch: Int
-    public var toKeyEpoch: Int
-    public var senderDeviceId: String
-    public var rotationId: String
-    public var createdAt: String
-    public var encryptedPayload: String
+struct KeyRotateRequestBody: Codable, Sendable {
+    var protocolVersion: Int = 3
+    var cryptoProfile: Int = 1
+    var spaceId: String
+    var fromKeyEpoch: Int
+    var toKeyEpoch: Int
+    var senderDeviceId: String
+    var rotationId: String
+    var createdAt: String
+    var encryptedPayload: String
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -1334,14 +1232,14 @@ public struct KeyRotateRequestBody: Codable, Sendable {
     }
 }
 
-public struct KeyRotatePlaintext: Codable, Sendable {
-    public var spaceId: String
-    public var toKeyEpoch: Int
-    public var groupKey: String
-    public var hubURL: String?
-    public var hubToken: String?
-    public var hubTLSSPKISHA256: String?
-    public var rotatedByDeviceId: String
+struct KeyRotatePlaintext: Codable, Sendable {
+    var spaceId: String
+    var toKeyEpoch: Int
+    var groupKey: String
+    var hubURL: String?
+    var hubToken: String?
+    var hubTLSSPKISHA256: String?
+    var rotatedByDeviceId: String
 
     enum CodingKeys: String, CodingKey {
         case spaceId = "space_id"

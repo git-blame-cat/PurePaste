@@ -3,51 +3,12 @@ import Darwin
 import Foundation
 import Network
 
-public struct ActiveTransferSnapshot: Sendable, Hashable {
-    public let syncKey: String
-    public let channel: String // "lan" | "hub"
-    public let direction: String // "upload" | "download"
-    public let title: String
-    public let completedBytes: Int64
-    public let totalBytes: Int64
-    public let bytesPerSecond: Double
-    public let state: String // "running" | "completed" | "failed"
-    public let lastError: String?
-
-    public init(
-        syncKey: String,
-        channel: String,
-        direction: String,
-        title: String,
-        completedBytes: Int64,
-        totalBytes: Int64,
-        bytesPerSecond: Double = 0,
-        state: String,
-        lastError: String?
-    ) {
-        self.syncKey = syncKey
-        self.channel = channel
-        self.direction = direction
-        self.title = title
-        self.completedBytes = completedBytes
-        self.totalBytes = totalBytes
-        self.bytesPerSecond = bytesPerSecond
-        self.state = state
-        self.lastError = lastError
-    }
-
-    public var progress: Double {
-        guard totalBytes > 0 else { return 0 }
-        return min(1.0, Double(completedBytes) / Double(totalBytes))
-    }
-}
-
 /// Protocol Suite v3 零副本流式分块 Blob 引擎：
 /// - 准备阶段逐 4 MiB 块计算明文 SHA-256（防流式直传脏块毒丸）；
 /// - 使用确定性 Chunk Nonce，按块 FileHandle.seek 零密文副本直传（Hub 2 路 / LAN 4 路）；
 /// - 跳过已压缩后缀与 is_zip=true 的 Zstd 压缩；
 /// - 上传前调用 POST /v3/blobs/check 秒传去重，遇 409 chunk_conflict 自动退避重查 HEAD。
-public actor BlobTransferService {
+actor BlobTransferService {
     private static let incompressibleExts: Set<String> = [
         "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "avif",
         "mp4", "mov", "mkv", "avi", "mp3", "aac", "m4a", "flac", "ogg",
@@ -65,25 +26,25 @@ public actor BlobTransferService {
     }
 
     private let db: Database
-    private var active: [String: ActiveTransferSnapshot] = [:]
+    private var active: [String: TransferTask] = [:]
     private var activeCancelers: [String: [UUID: @Sendable () -> Void]] = [:]
     private var lanServeTrackers: [String: LanServeTracker] = [:]
-    private var onProgress: (@Sendable ([ActiveTransferSnapshot]) async -> Void)?
+    private var onProgress: (@Sendable ([TransferTask]) async -> Void)?
 
-    public init(database: Database) {
+    init(database: Database) {
         self.db = database
     }
 
-    public func setProgressHandler(_ handler: @escaping @Sendable ([ActiveTransferSnapshot]) async -> Void) {
+    func setProgressHandler(_ handler: @escaping @Sendable ([TransferTask]) async -> Void) {
         onProgress = handler
     }
 
-    public func currentSnapshots() -> [ActiveTransferSnapshot] {
+    func currentSnapshots() -> [TransferTask] {
         Array(active.values).sorted { $0.syncKey < $1.syncKey }
     }
 
     /// 按 syncKey 精确取消在途上传或下载，不影响其它条目队列，并立刻清空该条目活跃快照。
-    public func cancel(syncKey: String, channel: String? = nil) async {
+    func cancel(syncKey: String, channel: String? = nil) async {
         let cancelers = activeCancelers.removeValue(forKey: syncKey) ?? [:]
         for cb in cancelers.values { cb() }
         if let channel {
@@ -123,8 +84,8 @@ public actor BlobTransferService {
         }
     }
 
-    private func publish(_ snapshot: ActiveTransferSnapshot) async {
-        active["\(snapshot.syncKey):\(snapshot.channel)"] = snapshot
+    private func publish(_ snapshot: TransferTask) async {
+        active[snapshot.id] = snapshot
         await onProgress?(currentSnapshots())
     }
 
@@ -134,7 +95,7 @@ public actor BlobTransferService {
     }
 
     /// 对端开始拉取分块时调用：若检测到重头拉取 chunk 0 且已有旧账，立即清零重新计时，避免取消后重下进度错位。
-    public func beginLanChunkServe(blob: StoredSyncBlob, chunkIndex: Int) async {
+    func beginLanChunkServe(blob: StoredSyncBlob, chunkIndex: Int) async {
         guard !blob.optional else { return }
         let key = blob.syncKey
         let now = Date()
@@ -153,7 +114,7 @@ public actor BlobTransferService {
     }
 
     /// LAN 服务端流式推进发送进度（120ms 节流，每文件仅启动 1 个看门狗循环避免按 64 KiB 重复重建定时器）。
-    public func recordLanBytesWritten(blob: StoredSyncBlob, chunkIndex: Int, plainDelta: Int64, chunkFinished: Bool) async {
+    func recordLanBytesWritten(blob: StoredSyncBlob, chunkIndex: Int, plainDelta: Int64, chunkFinished: Bool) async {
         guard !blob.optional else { return }
         let now = Date()
         let key = blob.syncKey
@@ -205,7 +166,7 @@ public actor BlobTransferService {
     }
 
     /// 收到对端 complete ACK 后立刻收起发送进度条，与对端亮绿标精确同步。
-    public func completeLanServe(syncKey: String) async {
+    func completeLanServe(syncKey: String) async {
         lanServeTrackers[syncKey]?.cleanupTask?.cancel()
         await finishLanServeTracker(syncKey: syncKey)
     }
@@ -217,7 +178,7 @@ public actor BlobTransferService {
         }
     }
 
-    public static func shouldCompressBlob(fileName: String?, isZip: Bool) -> Bool {
+    static func shouldCompressBlob(fileName: String?, isZip: Bool) -> Bool {
         if isZip { return false }
         guard let ext = fileName.map({ URL(fileURLWithPath: $0).pathExtension.lowercased() }), !ext.isEmpty else {
             return true
@@ -227,7 +188,15 @@ public actor BlobTransferService {
 
     // MARK: - 准备本地 Blob（图片 / 单文件 / 多文件目录单 ZIP + 每块明文 SHA-256）
 
-    private func scanFileChunks(fileURL: URL) throws -> (plainSHA: String, chunkHashes: [String], totalBytes: Int64, chunkSize: Int, chunkCount: Int) {
+    private struct FileChunkScan {
+        let plainSHA: String
+        let chunkHashes: [String]
+        let totalBytes: Int64
+        let chunkSize: Int
+        let chunkCount: Int
+    }
+
+    private func scanFileChunks(fileURL: URL) throws -> FileChunkScan {
         let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
         let totalBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         let chunkSize = ProtocolV3.blobChunkBytes
@@ -245,11 +214,28 @@ public actor BlobTransferService {
             chunkHashes.append(SyncCrypto.sha256Hex(chunk))
             if idx == 0 && totalBytes == 0 { break }
         }
-        let plainSHA = SyncCrypto.hex(Data(wholeHasher.finalize()))
-        return (plainSHA, chunkHashes, totalBytes, chunkSize, chunkCount)
+        return FileChunkScan(
+            plainSHA: SyncCrypto.hex(Data(wholeHasher.finalize())),
+            chunkHashes: chunkHashes, totalBytes: totalBytes,
+            chunkSize: chunkSize, chunkCount: chunkCount
+        )
     }
 
-    public func prepareLocalFileBlob(
+    private func makeStoredBlob(
+        syncKey: String, scan: FileChunkScan, role: String, optional: Bool,
+        isZip: Bool, fileName: String, localPath: String, keys: DerivedKeys
+    ) throws -> StoredSyncBlob {
+        let blobId = try SyncCrypto.blobId(plaintextSHA256Hex: scan.plainSHA, blobIdKey: keys.blobIdKey)
+        return StoredSyncBlob(
+            syncKey: syncKey, blobId: blobId, role: role, optional: optional,
+            plaintextSHA256: scan.plainSHA, chunkHashes: scan.chunkHashes,
+            plaintextBytes: scan.totalBytes, ciphertextBytes: scan.totalBytes + Int64(scan.chunkCount * 30),
+            chunkSize: scan.chunkSize, chunkCount: scan.chunkCount, isZip: isZip,
+            fileName: fileName, localPath: localPath, cloudAvailable: false, localAvailable: true
+        )
+    }
+
+    func prepareLocalFileBlob(
         syncKey: String,
         fileURL: URL,
         role: String,
@@ -259,19 +245,15 @@ public actor BlobTransferService {
         keys: DerivedKeys
     ) throws -> StoredSyncBlob {
         let scan = try scanFileChunks(fileURL: fileURL)
-        let blobId = try SyncCrypto.blobId(plaintextSHA256Hex: scan.plainSHA, blobIdKey: keys.blobIdKey)
-        return StoredSyncBlob(
-            syncKey: syncKey, blobId: blobId, role: role, optional: optional,
-            plaintextSHA256: scan.plainSHA, chunkHashes: scan.chunkHashes,
-            plaintextBytes: scan.totalBytes, ciphertextBytes: scan.totalBytes + Int64(scan.chunkCount * 30),
-            chunkSize: scan.chunkSize, chunkCount: scan.chunkCount, isZip: isZip,
-            fileName: fileName ?? fileURL.lastPathComponent,
-            localPath: fileURL.path, cloudAvailable: false, localAvailable: true
+        return try makeStoredBlob(
+            syncKey: syncKey, scan: scan, role: role, optional: optional,
+            isZip: isZip, fileName: fileName ?? fileURL.lastPathComponent,
+            localPath: fileURL.path, keys: keys
         )
     }
 
     /// 后台两阶段定型文件/目录：单文件一次扫描同时产出整文件与分块 SHA-256；多文件/目录打包单 ZIP 后定型。
-    public func finalizeFilesItem(item: ClipboardItem, keys: DerivedKeys) throws -> String {
+    func finalizeFilesItem(item: ClipboardItem, keys: DerivedKeys) throws -> String {
         let entries = item.verifiedFileEntries
         guard !entries.isEmpty else { throw ProtocolV3Error.invalidRecord("empty_files") }
         let existingURLs = entries.filter(\.exists).map { URL(fileURLWithPath: $0.path) }
@@ -283,19 +265,13 @@ public actor BlobTransferService {
         let blob: StoredSyncBlob
 
         if singleRegularFile {
-            // 单文件一次顺序扫盘同时算出整文件 SHA-256 与每块明文 SHA-256，消除 2 遍全盘读取
             let url = existingURLs[0]
             let scan = try scanFileChunks(fileURL: url)
             treeHash = scan.plainSHA
             finalSyncKey = SyncCrypto.filesSyncKey(contentHash: treeHash)
-            let blobId = try SyncCrypto.blobId(plaintextSHA256Hex: scan.plainSHA, blobIdKey: keys.blobIdKey)
-            blob = StoredSyncBlob(
-                syncKey: finalSyncKey, blobId: blobId, role: "file", optional: false,
-                plaintextSHA256: scan.plainSHA, chunkHashes: scan.chunkHashes,
-                plaintextBytes: scan.totalBytes, ciphertextBytes: scan.totalBytes + Int64(scan.chunkCount * 30),
-                chunkSize: scan.chunkSize, chunkCount: scan.chunkCount, isZip: false,
-                fileName: url.lastPathComponent, localPath: url.path,
-                cloudAvailable: false, localAvailable: true
+            blob = try makeStoredBlob(
+                syncKey: finalSyncKey, scan: scan, role: "file", optional: false,
+                isZip: false, fileName: url.lastPathComponent, localPath: url.path, keys: keys
             )
         } else {
             // 枚举规范化条目树计算 tree_sha256
@@ -354,7 +330,7 @@ public actor BlobTransferService {
 
     // MARK: - 零副本按块加密读取（nonisolated 支持 4 路真并发供块，不阻塞 Actor / MainActor）
 
-    public nonisolated func readEncryptedChunk(blob: StoredSyncBlob, index: Int, keys: DerivedKeys) throws -> (ciphertext: Data, sha256Hex: String) {
+    nonisolated func readEncryptedChunk(blob: StoredSyncBlob, index: Int, keys: DerivedKeys) throws -> (ciphertext: Data, sha256Hex: String) {
         guard let path = blob.localPath, FileManager.default.fileExists(atPath: path) else {
             throw ProtocolV3Error.invalidRecord("local_blob_missing")
         }
@@ -398,7 +374,7 @@ public actor BlobTransferService {
     // MARK: - Hub 上传（秒传检测 + 2 路并发流式直传 + 409 重试）
 
     @discardableResult
-    public func uploadBlobToHub(work: PendingBlobWork, hub: HubClient, keys: DerivedKeys) async throws -> Int64 {
+    func uploadBlobToHub(work: PendingBlobWork, hub: HubClient, keys: DerivedKeys) async throws -> Int64 {
         let blob = work.blob
         let title = blob.fileName ?? (blob.role == "image" ? "图片" : "文件")
         await publish(.init(syncKey: blob.syncKey, channel: "hub", direction: "upload", title: title, completedBytes: 0, totalBytes: blob.plaintextBytes, state: "running", lastError: nil))
@@ -512,7 +488,7 @@ public actor BlobTransferService {
 
     // MARK: - 下载（LAN 优先，失败回退 Hub，遇 404 立即原子降级）
 
-    public func downloadBlob(
+    func downloadBlob(
         blob: StoredSyncBlob,
         keys: DerivedKeys,
         lanPeer: (deviceId: String, endpoint: NWEndpoint, spkiPin: String, localDeviceId: String, client: LANHTTPClient)?,
@@ -560,22 +536,15 @@ public actor BlobTransferService {
                             var chunkPeerId: String? = nil
                             if let peer = lanPeer {
                                 let path = "/lan/v3/blobs/\(blob.blobId)/chunks/\(idx)"
-                                let ts = String(Int(Date().timeIntervalSince1970))
-                                let sig = SyncCrypto.lanHmacSignature(
-                                    method: "GET", pathAndQuery: path, timestamp: ts,
+                                let headers = SyncCrypto.signedLANHeaders(
+                                    method: "GET", pathAndQuery: path,
                                     deviceId: peer.localDeviceId, spaceId: keys.spaceId,
                                     keyEpoch: keys.keyEpoch, lanAuthKey: keys.lanAuthKey
                                 )
                                 let resp = try await peer.client.send(
                                     endpoint: peer.endpoint, peerId: peer.deviceId, pinnedSPKI: peer.spkiPin,
                                     method: .GET, pathAndQuery: path,
-                                    headers: [
-                                        ("X-Device-Id", peer.localDeviceId),
-                                        ("X-Space-Id", keys.spaceId),
-                                        ("X-Key-Epoch", "\(keys.keyEpoch)"),
-                                        ("X-Timestamp", ts),
-                                        ("X-Lan-Signature", sig)
-                                    ],
+                                    headers: headers,
                                     timeoutSeconds: 30
                                 )
                                 if resp.status == .notFound {

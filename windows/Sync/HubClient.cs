@@ -2,9 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.WebSockets;
-using System.Text;
 using System.Text.Json;
-using PurePaste.Crypto;
 using PurePaste.Storage;
 
 namespace PurePaste.Sync;
@@ -56,9 +54,7 @@ public sealed class HubClient : IAsyncDisposable
     private void SetConnectionState(HubConnectionState next)
     {
         if (Interlocked.Exchange(ref _connectionState, (int)next) != (int)next)
-        {
             _onConnectionStateChanged?.Invoke();
-        }
     }
 
     public HubClient(
@@ -108,21 +104,13 @@ public sealed class HubClient : IAsyncDisposable
         var health = await response.Content.ReadFromJsonAsync<HubHealthResponse>(ProtocolV3Constants.JsonOptions, ct)
             ?? throw new InvalidDataException("invalid_health");
         if (health.ProtocolVersion != 3) throw new InvalidDataException("unsupported_protocol_version");
-        var ver = string.IsNullOrWhiteSpace(health.ServerVersion) ? null : health.ServerVersion.Trim();
-        Volatile.Write(ref _lastServerVersion, ver);
+        Volatile.Write(ref _lastServerVersion, string.IsNullOrWhiteSpace(health.ServerVersion) ? null : health.ServerVersion.Trim());
         return health;
     }
 
     public async Task<HubSyncResponse> SyncAsync(HubSyncRequest payload, CancellationToken ct = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/v3/sync")
-        {
-            Content = JsonContent.Create(payload, options: ProtocolV3Constants.JsonOptions)
-        };
-        await AddHeadersAsync(request, ct);
-        using var response = await _http.SendAsync(request, ct);
-        await EnsureSuccessOrThrowAsync(response, ct);
-        var parsed = await response.Content.ReadFromJsonAsync<HubSyncResponse>(ProtocolV3Constants.JsonOptions, ct)
+        var parsed = await SendJsonAsync<HubSyncResponse>(HttpMethod.Post, "/v3/sync", payload, ct)
             ?? throw new InvalidDataException("invalid_sync_response");
         if (parsed.ProtocolVersion != 3) throw new InvalidDataException("unsupported_protocol_version");
         return parsed;
@@ -131,26 +119,16 @@ public sealed class HubClient : IAsyncDisposable
     public async Task<(HashSet<string> Present, HashSet<string> Missing)> CheckBlobsAsync(IReadOnlyList<string> blobIds, CancellationToken ct = default)
     {
         if (blobIds.Count == 0) return ([], []);
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/v3/blobs/check")
-        {
-            Content = JsonContent.Create(new { protocol_version = 3, blob_ids = blobIds })
-        };
-        await AddHeadersAsync(request, ct);
-        using var response = await _http.SendAsync(request, ct);
-        await EnsureSuccessOrThrowAsync(response, ct);
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
+        using var doc = await SendJsonDocAsync(HttpMethod.Post, "/v3/blobs/check", new { protocol_version = 3, blob_ids = blobIds }, ct);
         var present = doc.RootElement.TryGetProperty("available_blob_ids", out var p)
             ? p.EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.Ordinal)
             : new HashSet<string>(StringComparer.Ordinal);
-        var missing = blobIds.Where(id => !present.Contains(id)).ToHashSet(StringComparer.Ordinal);
-        return (present, missing);
+        return (present, blobIds.Where(id => !present.Contains(id)).ToHashSet(StringComparer.Ordinal));
     }
 
     public async Task<(bool Complete, HashSet<int> Uploaded)> HeadBlobAsync(string blobId, int chunkCount, CancellationToken ct = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Head, $"/v3/blobs/{blobId}");
-        await AddHeadersAsync(request, ct);
-        using var response = await _http.SendAsync(request, ct);
+        using var response = await SendRawAsync(HttpMethod.Head, $"/v3/blobs/{blobId}", null, ct);
         if (response.StatusCode == HttpStatusCode.OK) return (true, []);
         if (response.StatusCode == HttpStatusCode.PartialContent)
         {
@@ -194,18 +172,8 @@ public sealed class HubClient : IAsyncDisposable
         request.Headers.Add("X-Chunk-Length", bytes.Length.ToString());
         request.Headers.Add("X-Chunk-Count", chunkCount.ToString());
         using var response = await _http.SendAsync(request, ct);
-        if (response.StatusCode == HttpStatusCode.Conflict)
-        {
-            var errCode = TryGetErrorHeader(response);
-            var body = string.Empty;
-            try { body = await response.Content.ReadAsStringAsync(ct); } catch { }
-            if (string.Equals(errCode, "blob_frozen", StringComparison.OrdinalIgnoreCase)
-                || body.Contains("\"blob_frozen\"", StringComparison.OrdinalIgnoreCase))
-            {
-                // 并发上传已被其他设备冻结：幂等成功
-                return;
-            }
-        }
+        if (response.StatusCode == HttpStatusCode.Conflict && await MatchesErrorCodeAsync(response, "blob_frozen", ct))
+            return; // 并发上传已被其他设备冻结：幂等成功
         await EnsureSuccessOrThrowAsync(response, ct);
     }
 
@@ -216,33 +184,21 @@ public sealed class HubClient : IAsyncDisposable
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         if (response.StatusCode == HttpStatusCode.NotFound) throw new KeyNotFoundException("blob_not_found");
         await EnsureSuccessOrThrowAsync(response, ct);
-        var declaredLen = response.Headers.TryGetValues("X-Chunk-Length", out var lVals) && int.TryParse(lVals.FirstOrDefault(), out var parsedLen)
-            ? parsedLen : -1;
-        await using var stream = await response.Content.ReadAsStreamAsync(ct);
-        var bytes = await BlobTransferRuntime.ReadStreamWithProgressAsync(stream, declaredLen, onBytesRead, ct);
-        var len = declaredLen >= 0 ? declaredLen : bytes.Length;
-        var sha = response.Headers.TryGetValues("X-Chunk-Sha256", out var sVals) ? (sVals.FirstOrDefault() ?? "").ToLowerInvariant() : "";
-        return new DownloadedBlobChunk(bytes, len, sha);
+        return await SyncTransportHelpers.ReadDownloadedChunkAsync(response, onBytesRead, ct);
     }
 
     public async Task<long> CompleteBlobAsync(string blobId, IReadOnlyList<BlobChunkManifest> chunks, long ciphertextTotalBytes, CancellationToken ct = default)
     {
         var state = await _database.GetSyncStateAsync(ct);
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"/v3/blobs/{blobId}/complete")
+        using var response = await SendAsync(HttpMethod.Post, $"/v3/blobs/{blobId}/complete", new
         {
-            Content = JsonContent.Create(new
-            {
-                protocol_version = 3,
-                space_id = state.SpaceId,
-                key_epoch = state.KeyEpoch,
-                chunk_count = chunks.Count,
-                ciphertext_total_bytes = ciphertextTotalBytes,
-                chunks = chunks.Select(c => new { index = c.Index, length = c.Length, sha256 = c.Sha256 }).ToArray()
-            })
-        };
-        await AddHeadersAsync(request, ct);
-        using var response = await _http.SendAsync(request, ct);
-        await EnsureSuccessOrThrowAsync(response, ct);
+            protocol_version = 3,
+            space_id = state.SpaceId,
+            key_epoch = state.KeyEpoch,
+            chunk_count = chunks.Count,
+            ciphertext_total_bytes = ciphertextTotalBytes,
+            chunks = chunks.Select(c => new { index = c.Index, length = c.Length, sha256 = c.Sha256 }).ToArray()
+        }, ct);
         try
         {
             using var doc = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
@@ -254,32 +210,20 @@ public sealed class HubClient : IAsyncDisposable
     public async Task CutoverEpochAsync(long fromEpoch, long toEpoch, string rotationId, CancellationToken ct = default)
     {
         var state = await _database.GetSyncStateAsync(ct);
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/v3/space/cutover")
+        using var _ = await SendAsync(HttpMethod.Post, "/v3/space/cutover", new
         {
-            Content = JsonContent.Create(new
-            {
-                protocol_version = 3,
-                space_id = state.SpaceId,
-                from_key_epoch = fromEpoch,
-                to_key_epoch = toEpoch,
-                rotation_id = rotationId.ToLowerInvariant()
-            })
-        };
-        await AddHeadersAsync(request, ct);
-        using var response = await _http.SendAsync(request, ct);
-        await EnsureSuccessOrThrowAsync(response, ct);
+            protocol_version = 3,
+            space_id = state.SpaceId,
+            from_key_epoch = fromEpoch,
+            to_key_epoch = toEpoch,
+            rotation_id = rotationId.ToLowerInvariant()
+        }, ct);
     }
 
     public async Task<HubSpaceResetInfo> ResetSpaceAsync(string confirmSpaceId, CancellationToken ct = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/v3/space/reset")
-        {
-            Content = JsonContent.Create(new { protocol_version = 3, confirm_space_id = confirmSpaceId })
-        };
-        await AddHeadersAsync(request, ct);
-        using var response = await _http.SendAsync(request, ct);
-        await EnsureSuccessOrThrowAsync(response, ct);
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
+        using var doc = await SendJsonDocAsync(HttpMethod.Post, "/v3/space/reset",
+            new { protocol_version = 3, confirm_space_id = confirmSpaceId }, ct);
         var root = doc.RootElement;
         return new HubSpaceResetInfo(
             root.TryGetProperty("space_reset_generation", out var g) ? g.GetInt64() : 1,
@@ -289,48 +233,65 @@ public sealed class HubClient : IAsyncDisposable
 
     public async Task RegisterCurrentDeviceAsync(string appVersion, CancellationToken ct = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Put, "/v3/devices/current")
+        using var _ = await SendAsync(HttpMethod.Put, "/v3/devices/current", new
         {
-            Content = JsonContent.Create(new
-            {
-                protocol_version = 3,
-                device_name = _identity.DeviceName,
-                platform = "windows",
-                app_version = appVersion
-            })
-        };
-        await AddHeadersAsync(request, ct);
-        using var response = await _http.SendAsync(request, ct);
-        await EnsureSuccessOrThrowAsync(response, ct);
+            protocol_version = 3,
+            device_name = _identity.DeviceName,
+            platform = "windows",
+            app_version = appVersion
+        }, ct);
     }
 
-    public async Task<HubDevicesResponse> ListDevicesAsync(CancellationToken ct = default)
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Get, "/v3/devices");
-        await AddHeadersAsync(request, ct);
-        using var response = await _http.SendAsync(request, ct);
-        await EnsureSuccessOrThrowAsync(response, ct);
-        return await response.Content.ReadFromJsonAsync<HubDevicesResponse>(ProtocolV3Constants.JsonOptions, ct)
+    public async Task<HubDevicesResponse> ListDevicesAsync(CancellationToken ct = default) =>
+        await SendJsonAsync<HubDevicesResponse>(HttpMethod.Get, "/v3/devices", null, ct)
             ?? new HubDevicesResponse(3, [], null);
-    }
 
     public async Task RevokeDeviceAsync(string deviceId, CancellationToken ct = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Delete, $"/v3/devices/{deviceId}");
-        await AddHeadersAsync(request, ct);
-        using var response = await _http.SendAsync(request, ct);
-        await EnsureSuccessOrThrowAsync(response, ct);
+        using var _ = await SendAsync(HttpMethod.Delete, $"/v3/devices/{deviceId}", null, ct);
     }
 
     public async Task<HubRecordsResponse> ListRecordsAsync(long? before = null, int limit = 30, CancellationToken ct = default)
     {
         var query = before is > 0 ? $"before={before}&limit={Math.Clamp(limit, 1, 100)}" : $"limit={Math.Clamp(limit, 1, 100)}";
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"/v3/records?{query}");
-        await AddHeadersAsync(request, ct);
-        using var response = await _http.SendAsync(request, ct);
-        await EnsureSuccessOrThrowAsync(response, ct);
-        return await response.Content.ReadFromJsonAsync<HubRecordsResponse>(ProtocolV3Constants.JsonOptions, ct)
+        return await SendJsonAsync<HubRecordsResponse>(HttpMethod.Get, $"/v3/records?{query}", null, ct)
             ?? new HubRecordsResponse(3, [], 0, false, null, null);
+    }
+
+    private async Task<HttpResponseMessage> SendRawAsync(HttpMethod method, string path, object? jsonBody, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(method, path);
+        if (jsonBody is not null)
+            request.Content = JsonContent.Create(jsonBody, options: ProtocolV3Constants.JsonOptions);
+        await AddHeadersAsync(request, ct);
+        return await _http.SendAsync(request, ct);
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, object? jsonBody, CancellationToken ct)
+    {
+        var response = await SendRawAsync(method, path, jsonBody, ct);
+        try
+        {
+            await EnsureSuccessOrThrowAsync(response, ct);
+            return response;
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
+    }
+
+    private async Task<T?> SendJsonAsync<T>(HttpMethod method, string path, object? jsonBody, CancellationToken ct)
+    {
+        using var response = await SendAsync(method, path, jsonBody, ct);
+        return await response.Content.ReadFromJsonAsync<T>(ProtocolV3Constants.JsonOptions, ct);
+    }
+
+    private async Task<JsonDocument> SendJsonDocAsync(HttpMethod method, string path, object? jsonBody, CancellationToken ct)
+    {
+        using var response = await SendAsync(method, path, jsonBody, ct);
+        return JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
     }
 
     private async Task ConnectionLoopAsync(CancellationToken ct)
@@ -347,27 +308,14 @@ public sealed class HubClient : IAsyncDisposable
                 attempt = 0;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
-            catch (DeviceRevokedException)
-            {
-                SetConnectionState(HubConnectionState.Disconnected);
-                break;
-            }
-            catch (KeyEpochStaleException)
-            {
-                // 本机处于旧密钥代次：暂停 WS 重连，避免无限 409 轰炸，等待局域网新密钥推送后重建
-                SetConnectionState(HubConnectionState.Disconnected);
-                break;
-            }
-            catch (HubUnauthorizedException)
-            {
-                // Hub Token 凭证错误：绝不自动退群，也不做无意义高频重连
-                SetConnectionState(HubConnectionState.Disconnected);
-                break;
-            }
+            catch (DeviceRevokedException) { break; }
+            catch (KeyEpochStaleException) { break; } // 旧密钥代次暂停 WS 重连，等待 LAN 推送新密钥
+            catch (HubUnauthorizedException) { break; } // Hub Token 凭证错误不自动退群也不高频重试
             catch
             {
                 SetConnectionState(HubConnectionState.Disconnected);
-                if (await WaitRetryAsync(TimeSpan.FromSeconds(schedule[Math.Min(attempt, schedule.Length - 1)]), ct))
+                var delay = TimeSpan.FromSeconds(schedule[Math.Min(attempt, schedule.Length - 1)]);
+                if (await SyncTransportHelpers.WaitSignalOrDelayAsync(_reconnect, delay, ct))
                 {
                     attempt = 0;
                     SetConnectionState(HubConnectionState.Connecting);
@@ -404,7 +352,6 @@ public sealed class HubClient : IAsyncDisposable
         }
         catch (WebSocketException) when (ws.HttpStatusCode == HttpStatusCode.Unauthorized)
         {
-            // Token 输错返回 401：绝不误判为 device_revoked
             throw new HubUnauthorizedException();
         }
         catch (WebSocketException) when (ws.HttpStatusCode == HttpStatusCode.Conflict)
@@ -481,48 +428,35 @@ public sealed class HubClient : IAsyncDisposable
     private static string? TryGetErrorHeader(HttpResponseMessage response) =>
         response.Headers.TryGetValues("X-PurePaste-Error", out var vals) ? vals.FirstOrDefault() : null;
 
+    private static async Task<bool> MatchesErrorCodeAsync(HttpResponseMessage response, string code, CancellationToken ct)
+    {
+        if (string.Equals(TryGetErrorHeader(response), code, StringComparison.OrdinalIgnoreCase))
+            return true;
+        try
+        {
+            var body = await response.Content.ReadAsStringAsync(ct);
+            return body.Contains($"\"{code}\"", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
     private async Task EnsureSuccessOrThrowAsync(HttpResponseMessage response, CancellationToken ct)
     {
         if (response.StatusCode == HttpStatusCode.UpgradeRequired)
             throw new InvalidDataException("unsupported_protocol_version");
-        var headerCode = TryGetErrorHeader(response);
         if (response.StatusCode == HttpStatusCode.Unauthorized)
-            throw new HubUnauthorizedException(headerCode ?? "invalid_hub_token");
-        if (response.StatusCode == HttpStatusCode.Conflict)
+            throw new HubUnauthorizedException(TryGetErrorHeader(response) ?? "invalid_hub_token");
+        if (response.StatusCode == HttpStatusCode.Conflict && await MatchesErrorCodeAsync(response, "key_epoch_mismatch", ct))
         {
-            var body = string.Empty;
-            try { body = await response.Content.ReadAsStringAsync(ct); } catch { }
-            if (string.Equals(headerCode, "key_epoch_mismatch", StringComparison.OrdinalIgnoreCase)
-                || body.Contains("\"key_epoch_mismatch\"", StringComparison.OrdinalIgnoreCase))
-            {
-                _onEpochCutover(0);
-                throw new KeyEpochStaleException();
-            }
+            _onEpochCutover(0);
+            throw new KeyEpochStaleException();
         }
-        if (response.StatusCode == HttpStatusCode.Forbidden)
+        if (response.StatusCode == HttpStatusCode.Forbidden && await MatchesErrorCodeAsync(response, "device_revoked", ct))
         {
-            var body = string.Empty;
-            try { body = await response.Content.ReadAsStringAsync(ct); } catch { }
-            if (string.Equals(headerCode, "device_revoked", StringComparison.OrdinalIgnoreCase)
-                || body.Contains("\"device_revoked\"", StringComparison.OrdinalIgnoreCase))
-            {
-                _onDeviceRevoked?.Invoke();
-                throw new DeviceRevokedException();
-            }
+            _onDeviceRevoked?.Invoke();
+            throw new DeviceRevokedException();
         }
         response.EnsureSuccessStatusCode();
-    }
-
-    private async Task<bool> WaitRetryAsync(TimeSpan delay, CancellationToken ct)
-    {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var timer = Task.Delay(delay, linked.Token);
-        var signal = _reconnect.WaitAsync(linked.Token);
-        var winner = await Task.WhenAny(timer, signal);
-        linked.Cancel();
-        try { await winner; }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        return winner == signal;
     }
 
     private async Task AddHeadersAsync(HttpRequestMessage request, CancellationToken ct)

@@ -100,33 +100,6 @@ struct DesktopSyncToolbarCluster: View {
     }
 }
 
-private func dockPlatformSymbol(_ platform: String) -> String {
-    let lower = platform.lowercased()
-    if lower.contains("mac") { return "laptopcomputer" }
-    if lower.contains("win") { return "desktopcomputer" }
-    if lower.contains("android") { return "smartphone" }
-    return "display"
-}
-
-private func dockPlatformTitle(_ platform: String) -> String {
-    let lower = platform.lowercased()
-    if lower.contains("mac") { return "macOS" }
-    if lower.contains("win") { return "Windows" }
-    if lower.contains("android") { return "Android" }
-    return platform.isEmpty ? "未知系统" : platform
-}
-
-private func dockCompactTime(_ date: Date?) -> String? {
-    guard let date else { return nil }
-    let sec = Int(Date().timeIntervalSince(date))
-    if sec < 60 { return "刚刚" }
-    if sec < 3600 { return "\(sec / 60)分钟前" }
-    if sec < 86400 { return "\(sec / 3600)小时前" }
-    let fmt = DateFormatter()
-    fmt.dateFormat = "MM-dd HH:mm"
-    return fmt.string(from: date)
-}
-
 @MainActor
 private func dockCopyChip(_ value: String, vm: AppViewModel, ui: DockUIState) {
     vm.clipboard.copyIgnoringCapture(value)
@@ -284,7 +257,7 @@ struct DockLanPopoverView: View {
                                     ZStack {
                                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                                             .fill((peer.isOnline ? Color(hex: "#22C55E") : Color.secondary).opacity(0.14))
-                                        Image(systemName: dockPlatformSymbol(peer.platform))
+                                        Image(systemName: platformSymbol(peer.platform))
                                             .font(.system(size: 12.5))
                                             .foregroundStyle(peer.isOnline ? Color(hex: "#16A34A") : .secondary)
                                     }
@@ -295,8 +268,8 @@ struct DockLanPopoverView: View {
                                             .font(.system(size: 12.5, weight: .medium))
                                             .lineLimit(1)
                                         HStack(spacing: 4) {
-                                            Text(dockPlatformTitle(peer.platform))
-                                            if let seen = dockCompactTime(peer.lastSeenAt) {
+                                            Text(SyncEngine.formatPlatformName(peer.platform))
+                                            if let seen = compactRelativeTime(peer.lastSeenAt) {
                                                 Text("· \(seen)")
                                             }
                                         }
@@ -394,30 +367,21 @@ struct DockCloudPopoverView: View {
     @ObservedObject var vm: AppViewModel
     @ObservedObject var sync: SyncEngine
     @ObservedObject var ui: DockUIState
+    @ObservedObject var inspector: CloudInspectorModel
+
+    init(vm: AppViewModel, sync: SyncEngine, ui: DockUIState) {
+        self.vm = vm
+        self.sync = sync
+        self.ui = ui
+        self.inspector = ui.cloudInspector
+    }
 
     private func refreshHubSnapshot(resetRecords: Bool) async {
         guard vm.settings.syncEnabled, vm.settings.cloudEnabled, !vm.settings.hubUrl.isEmpty else {
-            ui.cloudErrorMessage = nil
+            inspector.errorMessage = nil
             return
         }
-        guard !ui.cloudRefreshing else { return }
-        ui.cloudRefreshing = true
-        ui.cloudErrorMessage = nil
-        defer { ui.cloudRefreshing = false }
-        do {
-            let before = resetRecords ? nil : ui.hubRecordsNextBefore
-            async let devices = sync.hubDeviceSnapshot()
-            async let records = sync.fetchDecryptedCloudRecords(before: before, limit: 30)
-            let (deviceValue, recordValue) = try await (devices, records)
-            ui.hubDevices = deviceValue.devices
-            ui.hubStatus = deviceValue.hubStatus
-            ui.hubRecordsTotal = recordValue.total
-            ui.hubRecords = resetRecords ? recordValue.records : ui.hubRecords + recordValue.records
-            ui.hubRecordsNextBefore = recordValue.nextBeforeSequence
-            ui.hubRecordsHasMore = recordValue.hasMore
-        } catch {
-            ui.cloudErrorMessage = "刷新云端状态失败：\(error.localizedDescription)"
-        }
+        await inspector.reload(sync: sync, reset: resetRecords, errorPrefix: "刷新云端状态失败")
     }
 
     var body: some View {
@@ -473,7 +437,7 @@ struct DockCloudPopoverView: View {
                     .buttonStyle(.plain)
                     .hoverTooltip("重新连接云端", alignment: .bottomTrailing)
 
-                    if ui.cloudRefreshing {
+                    if inspector.loading {
                         ProgressView()
                             .controlSize(.small)
                             .scaleEffect(0.75)
@@ -508,8 +472,8 @@ struct DockCloudPopoverView: View {
             if cloudConfigured {
                 Picker("视图", selection: $ui.cloudTab) {
                     Text("概览").tag(0)
-                    Text("设备 (\(ui.hubDevices.count))").tag(1)
-                    Text("记录 (\(ui.hubRecordsTotal > 0 ? Int(ui.hubRecordsTotal) : ui.hubRecords.count))").tag(2)
+                    Text("设备 (\(inspector.devices.count))").tag(1)
+                    Text("记录 (\(inspector.totalRecords > 0 ? Int(inspector.totalRecords) : inspector.records.count))").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -588,27 +552,9 @@ struct DockCloudPopoverView: View {
                 .padding(10)
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                if let status = ui.hubStatus {
-                    let formatter = ByteCountFormatter()
-                    let ratio = status.maxBytes > 0 ? min(1.0, Double(status.usedBytes) / Double(status.maxBytes)) : 0
-                    let percent = Int((ratio * 100).rounded())
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text("云端存储").font(.system(size: 12, weight: .medium))
-                            Spacer()
-                            Text("\(percent)%")
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        ProgressView(value: ratio)
-                        let retentionText = status.retentionDays > 0 ? "保留 \(status.retentionDays) 天" : "永久保留"
-                        Text("已用 \(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · 记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · \(retentionText)")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(10)
-                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                } else if cloudConfigured && ui.cloudRefreshing {
+                if let status = inspector.status {
+                    CloudQuotaCardView(status: status, compact: true)
+                } else if cloudConfigured && inspector.loading {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text("正在读取云端空间配额…")
@@ -618,90 +564,20 @@ struct DockCloudPopoverView: View {
                     .padding(10)
                 }
 
-                if let err = ui.cloudErrorMessage {
+                if let err = inspector.errorMessage {
                     Label(err, systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(.red)
                 }
             } else if ui.cloudTab == 1 {
-                if ui.cloudRefreshing && ui.hubDevices.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("正在加载云端设备列表…").font(.caption).foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 12)
-                } else if ui.hubDevices.isEmpty {
-                    Text("云端暂未登记设备").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 6) {
-                            ForEach(ui.hubDevices) { device in
-                                HStack(spacing: 8) {
-                                    Image(systemName: dockPlatformSymbol(device.platform))
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(device.online ? Color(hex: "#16A34A") : .secondary)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        HStack(spacing: 5) {
-                                            Text(device.deviceName).font(.system(size: 12, weight: .medium))
-                                            if device.current {
-                                                Text("本机")
-                                                    .font(.system(size: 9.5, weight: .medium))
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1)
-                                                    .background(Color(hex: "#007AFF").opacity(0.14), in: Capsule())
-                                                    .foregroundStyle(Color(hex: "#007AFF"))
-                                            }
-                                        }
-                                        let verText = device.appVersion.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        Text(verText.isEmpty ? dockPlatformTitle(device.platform) : "\(dockPlatformTitle(device.platform)) · v\(verText)")
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Text(device.online ? "在线" : "离线")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background((device.online ? Color(hex: "#22C55E") : Color.secondary).opacity(0.12), in: Capsule())
-                                        .foregroundStyle(device.online ? Color(hex: "#16A34A") : .secondary)
-                                }
-                                .padding(8)
-                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            }
-                        }
-                    }
-                    .frame(maxHeight: 220)
-                }
+                CloudDeviceListView(devices: inspector.devices, loading: inspector.loading, compact: true, maxHeight: 220)
             } else {
-                Text("共 \(ui.hubRecordsTotal) 条云端记录（端到端加密只读视图）")
+                Text("共 \(inspector.totalRecords) 条云端记录（端到端加密只读视图）")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                if ui.cloudRefreshing && ui.hubRecords.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("正在端到端解密云端记录…").font(.caption).foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 12)
-                } else if ui.hubRecords.isEmpty {
-                    Text("当前无云端剪贴板记录").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 6) {
-                            ForEach(ui.hubRecords) { record in
-                                CloudRecordRowView(record: record, redactSecrets: vm.settings.redactSecrets, sync: sync)
-                            }
-                        }
-                    }
-                    .frame(maxHeight: 240)
-                    if ui.hubRecordsHasMore {
-                        HStack(spacing: 8) {
-                            Button("加载更多") { Task { await refreshHubSnapshot(resetRecords: false) } }
-                                .font(.caption)
-                                .disabled(ui.cloudRefreshing)
-                            if ui.cloudRefreshing { ProgressView().controlSize(.mini) }
-                        }
-                    }
+                CloudRecordsListView(model: inspector, redactSecrets: vm.settings.redactSecrets, sync: sync, compact: true, maxHeight: 240) {
+                    Task { await refreshHubSnapshot(resetRecords: false) }
                 }
             }
         }
@@ -748,7 +624,7 @@ struct DockTransferPopoverView: View {
                 if !failedTasks.isEmpty {
                     Button("全部重试") {
                         for task in failedTasks {
-                            sync.retryTransfer(task.transferId, syncKey: task.syncKey)
+                            sync.retryTransfer(task.id, syncKey: task.syncKey)
                         }
                     }
                     .buttonStyle(.plain)
@@ -848,7 +724,7 @@ struct DockTransferPopoverView: View {
     private func transferTaskRow(_ task: TransferTask) -> some View {
         let isActive = task.state == "running" || task.state == "pending"
         let isFailed = task.state == "failed"
-        let routeLabel = task.sourceKind == "lan" ? "局域网" : "云端"
+        let routeLabel = task.channel == "lan" ? "局域网" : "云端"
         let dirLabel = task.direction == "upload" ? "上传" : "下载"
         let totalText = ByteCountFormatter.string(fromByteCount: task.totalBytes, countStyle: .file)
         let doneText = ByteCountFormatter.string(fromByteCount: task.completedBytes, countStyle: .file)
@@ -893,12 +769,12 @@ struct DockTransferPopoverView: View {
                 Spacer(minLength: 4)
 
                 if isActive {
-                    Button("取消") { sync.cancelTransfer(task.transferId) }
+                    Button("取消") { sync.cancelTransfer(task.id) }
                         .buttonStyle(.plain)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 } else if isFailed {
-                    Button("重试") { sync.retryTransfer(task.transferId, syncKey: task.syncKey) }
+                    Button("重试") { sync.retryTransfer(task.id, syncKey: task.syncKey) }
                         .buttonStyle(.plain)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color(hex: "#1677FF"))
@@ -1231,16 +1107,8 @@ struct CloudRecordRowView: View {
     }
 
     private var timeText: String {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let date = iso.date(from: record.createdAt) else { return String(record.createdAt.prefix(16)) }
-        let sec = Int(Date().timeIntervalSince(date))
-        if sec < 60 { return "刚刚" }
-        if sec < 3600 { return "\(sec / 60)分钟前" }
-        if sec < 86400 { return "\(sec / 3600)小时前" }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MM-dd HH:mm"
-        return fmt.string(from: date)
+        guard let date = Database.parseTimestamp(record.createdAt) else { return String(record.createdAt.prefix(16)) }
+        return compactRelativeTime(date)
     }
 
     var body: some View {

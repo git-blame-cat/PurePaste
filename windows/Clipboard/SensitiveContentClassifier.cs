@@ -5,10 +5,6 @@ namespace PurePaste.Clipboard;
 public sealed record ClipboardPolicy(
     bool IgnorePasswordManagers = true,
     bool IgnoreSystemSensitiveMarkers = true,
-    bool MaskSensitiveItems = true,
-    bool SyncSensitiveItems = false,
-    bool DeleteFavoriteItems = false,
-    bool DeleteFavoriteItemsOnlyInFavoriteGroup = true,
     bool CaptureText = true,
     bool CaptureHtml = true,
     bool CaptureRtf = true,

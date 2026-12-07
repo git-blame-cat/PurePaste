@@ -80,7 +80,7 @@ public sealed partial class SyncRuntimeCoordinator
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch { }
 
-            await WaitSignalOrDelayAsync(_lanWake, TimeSpan.FromSeconds(15), ct);
+            await SyncTransportHelpers.WaitSignalOrDelayAsync(_lanWake, TimeSpan.FromSeconds(15), ct);
         }
     }
 
@@ -225,22 +225,8 @@ public sealed partial class SyncRuntimeCoordinator
             resp.EnsureSuccessStatusCode();
 
             var rawResp = await resp.Content.ReadAsByteArrayAsync(ct);
-            var respCt = resp.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? "";
-            LanSyncResponse parsed;
-            List<byte[]> respSidecars;
-            if (respCt == ProtocolV3Constants.SyncBundleContentType)
-            {
-                var jsonPrefix = SyncBundleCodec.ExtractJsonPrefix(rawResp);
-                parsed = JsonSerializer.Deserialize<LanSyncResponse>(jsonPrefix, ProtocolV3Constants.JsonOptions)
-                    ?? throw new InvalidDataException("invalid_lan_sync_response");
-                (_, respSidecars) = SyncBundleCodec.Decode(rawResp, parsed.InlineBlobs.Select(s => s.CiphertextBytes).ToArray());
-            }
-            else
-            {
-                parsed = JsonSerializer.Deserialize<LanSyncResponse>(rawResp, ProtocolV3Constants.JsonOptions)
-                    ?? throw new InvalidDataException("invalid_lan_sync_response");
-                respSidecars = [];
-            }
+            var (parsed, respSidecars) = SyncTransportHelpers.DecodeSyncBundle<LanSyncResponse>(
+                rawResp, resp.Content.Headers.ContentType?.MediaType, r => r.InlineBlobs, "invalid_lan_sync_response");
 
             if (parsed.ProtocolVersion != 3) throw new InvalidDataException("unsupported_protocol_version");
             var now = Rfc3339Milliseconds.Now();
@@ -292,23 +278,8 @@ public sealed partial class SyncRuntimeCoordinator
                 catch { }
             }
 
-            var readySidecarKeys = new HashSet<string>(StringComparer.Ordinal);
-            for (var i = 0; i < Math.Min(parsed.InlineBlobs.Count, respSidecars.Count); i++)
-            {
-                var meta = parsed.InlineBlobs[i];
-                var cipher = respSidecars[i];
-                try
-                {
-                    if (SyncCrypto.Sha256Hex(cipher) != meta.ChunkSha256.ToLowerInvariant()) continue;
-                    foreach (var blob in await _store.BlobsByBlobIdAsync(meta.BlobId, ct))
-                    {
-                        await _blobs.IngestSidecarBlobAsync(blob, cipher, state.SpaceId, state.KeyEpoch, keys, ct);
-                        // 仅主内容 Blob（optional == false）触发就绪与自动写回，隔离 source_icon
-                        if (!blob.Optional) readySidecarKeys.Add(blob.SyncKey);
-                    }
-                }
-                catch { }
-            }
+            var readySidecarKeys = await SyncTransportHelpers.IngestSidecarBlobsAsync(
+                _store, _blobs, parsed.InlineBlobs, respSidecars, state.SpaceId, state.KeyEpoch, keys, ct);
             foreach (var sk in readySidecarKeys)
             {
                 await OnItemBlobsReadyAsync(sk, autoWriteEligible: true);
@@ -472,16 +443,6 @@ public sealed partial class SyncRuntimeCoordinator
         return client;
     }
 
-    private void AddLanHeaders(HttpRequestMessage request, string method, string rawTarget, string spaceId, long keyEpoch, byte[] lanAuthKey)
-    {
-        var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-        request.Headers.Add("X-PurePaste-Protocol", "3");
-        request.Headers.Add("X-Device-Id", _identity.DeviceId);
-        request.Headers.Add("X-Space-Id", spaceId);
-        request.Headers.Add("X-Key-Epoch", keyEpoch.ToString());
-        request.Headers.Add("X-Timestamp", ts);
-        request.Headers.Add("X-Lan-Port", LocalPort.ToString());
-        request.Headers.Add("X-Lan-Signature", SyncCrypto.LanHmacSignature(
-            method, rawTarget, ts, _identity.DeviceId, spaceId, keyEpoch, lanAuthKey));
-    }
+    private void AddLanHeaders(HttpRequestMessage request, string method, string rawTarget, string spaceId, long keyEpoch, byte[] lanAuthKey) =>
+        SyncTransportHelpers.AddLanAuthHeaders(request, method, rawTarget, _identity.DeviceId, spaceId, keyEpoch, LocalPort, lanAuthKey);
 }

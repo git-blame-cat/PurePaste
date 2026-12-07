@@ -1,6 +1,5 @@
 package com.purepaste.app.sync
 
-import com.purepaste.app.crypto.ProtocolCrypto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,12 +29,7 @@ import okhttp3.WebSocketListener
 import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONObject
-import java.security.SecureRandom
-import java.security.cert.CertificateException
-import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLContext
-import javax.net.ssl.X509TrustManager
 
 data class HubConfig(
     val baseUrl: String,
@@ -84,22 +78,12 @@ class HubClient(
         fun pinnedHttpClient(base: OkHttpClient, tlsSpkiPin: String?): OkHttpClient {
             val cleanPin = tlsSpkiPin?.trim().orEmpty()
             if (cleanPin.isEmpty()) return base
-            val expectedDigest = runCatching { ProtocolCrypto.decodeBase64Url(cleanPin) }.getOrNull()
-            require(expectedDigest != null && expectedDigest.size == 32) { "Hub 证书指纹格式无效（需 32 字节 Base64URL SPKI 指纹）" }
-            val pinningTrustManager = object : X509TrustManager {
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                    val leaf = chain?.firstOrNull() ?: throw CertificateException("hub_certificate_missing")
-                    val actualDigest = ProtocolCrypto.sha256(leaf.publicKey.encoded)
-                    if (!ProtocolCrypto.constantTimeEquals(actualDigest, expectedDigest)) {
-                        throw CertificateException("hub_tls_spki_pin_mismatch")
-                    }
-                }
-            }
-            val sslFactory = SSLContext.getInstance("TLS").apply {
-                init(null, arrayOf(pinningTrustManager), SecureRandom())
-            }.socketFactory
+            val (sslFactory, pinningTrustManager) = createSpkiPinnedSsl(
+                spkiBase64Url = cleanPin,
+                invalidPinMessage = "Hub 证书指纹格式无效（需 32 字节 Base64URL SPKI 指纹）",
+                missingCertMessage = "hub_certificate_missing",
+                mismatchMessage = "hub_tls_spki_pin_mismatch",
+            )
             return base.newBuilder()
                 .sslSocketFactory(sslFactory, pinningTrustManager)
                 .hostnameVerifier { _, _ -> true }
@@ -131,12 +115,9 @@ class HubClient(
     @Volatile private var stopped = true
     private val connectionStateMutable = MutableStateFlow(HubConnectionState.CONNECTING)
     val connectionState: StateFlow<HubConnectionState> = connectionStateMutable.asStateFlow()
-    private val connectedMutable = MutableStateFlow(false)
-    val connected: StateFlow<Boolean> = connectedMutable.asStateFlow()
 
     private fun setConnectionState(next: HubConnectionState) {
         connectionStateMutable.value = next
-        connectedMutable.value = next == HubConnectionState.CONNECTED
     }
 
     fun currentHttpClient(): OkHttpClient = httpClient

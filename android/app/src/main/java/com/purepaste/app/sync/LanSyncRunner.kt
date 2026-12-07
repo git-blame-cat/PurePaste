@@ -180,19 +180,7 @@ internal class LanSyncRunner(
         val autoDownLimit = autoDownloadLimitBytesProvider()
         for (push in req.items) {
             runCatching {
-                val env = ProtocolCrypto.decodeBase64Url(push.envelope)
-                val outcome = syncRepository.mergeRemoteEnvelope(
-                    entityKind = push.entityKind,
-                    itemKey = push.itemKey,
-                    isDeleted = push.deleted,
-                    isProtected = push.protected,
-                    envelope = env,
-                    sourceTargetId = targetId,
-                    remoteSeq = 0L,
-                    hubRev = null,
-                    availableBlobs = push.availableBlobIds.toSet(),
-                    autoDownloadLimitBytes = autoDownLimit,
-                )
+                val outcome = syncRepository.mergePushWire(push, targetId, autoDownLimit)
                 if (outcome != null) {
                     mergedOutcomes += outcome
                     mergedSyncKeysByItemKey[push.itemKey] = outcome.syncKey
@@ -202,21 +190,7 @@ internal class LanSyncRunner(
             }
         }
 
-        val readySidecarSyncKeys = mutableSetOf<String>()
-        req.inlineBlobs.zip(sidecarRawBlobs).forEach { (meta, cipherBytes) ->
-            runCatching {
-                require(ProtocolCrypto.sha256Hex(cipherBytes) == meta.chunkSha256.lowercase()) { "sidecar_chunk_sha_mismatch" }
-                val matchingBlobs = database.syncDao().blobsByBlobId(meta.blobId)
-                for (blob in matchingBlobs) {
-                    blobEngine.ingestSidecarBlob(blob, cipherBytes, keys)
-                    // 仅主内容 Blob（optional == false）就绪时才允许进入自动写回出口，隔离 source_icon 防止覆写剪贴板
-                    if (!blob.optional) readySidecarSyncKeys += blob.syncKey
-                }
-            }
-        }
-        for (sk in readySidecarSyncKeys) {
-            finalizeDownloadedItemIfReady(sk, true)
-        }
+        val readySidecarSyncKeys = ingestSidecarBlobs(req.inlineBlobs, sidecarRawBlobs, keys)
 
         for (push in req.items) {
             val syncKey = mergedSyncKeysByItemKey[push.itemKey] ?: database.syncDao().syncItemByItemKey(push.itemKey)?.syncKey ?: continue
@@ -283,7 +257,7 @@ internal class LanSyncRunner(
         val keys = syncRepository.currentKeys() ?: return@runCatching false
         val peer = database.syncDao().activePeer(peerId) ?: return@runCatching false
         val endpoint = peerDirectory.endpointFor(peerId)
-        val host = endpoint?.first ?: sanitizeIpv4Host(peer.lanHost) ?: return@runCatching false
+        val host = endpoint?.first ?: LanInterfaceClassifier.normalizeIpv4Host(peer.lanHost) ?: return@runCatching false
         val port = endpoint?.second ?: peer.lanPort ?: return@runCatching false
         if (port !in 1..65535) return@runCatching false
         val itemKey = database.syncDao().syncItem(syncKey)?.itemKey ?: ProtocolCrypto.itemKey(syncKey, keys.itemKeySecret)
@@ -323,7 +297,7 @@ internal class LanSyncRunner(
         val lock = peerSyncLocks.computeIfAbsent(peer.deviceId) { Mutex() }
         lock.withLock {
             val activeEndpoint = peerDirectory.endpointFor(peer.deviceId)
-            val host = activeEndpoint?.first ?: if (allowFallbackDbHint) sanitizeIpv4Host(peer.lanHost) else null
+            val host = activeEndpoint?.first ?: if (allowFallbackDbHint) LanInterfaceClassifier.normalizeIpv4Host(peer.lanHost) else null
             val port = activeEndpoint?.second ?: if (allowFallbackDbHint) peer.lanPort else null
             if (host == null || port == null || port !in 1..65535) return
             val state = syncRepository.activeState()
@@ -457,33 +431,11 @@ internal class LanSyncRunner(
                 val merged = mutableListOf<RemoteMergeOutcome>()
                 for (pulled in resp.pullItems) {
                     runCatching {
-                        val env = ProtocolCrypto.decodeBase64Url(pulled.envelope)
-                        val outcome = syncRepository.mergeRemoteEnvelope(
-                            entityKind = pulled.entityKind,
-                            itemKey = pulled.itemKey,
-                            isDeleted = pulled.deleted,
-                            isProtected = pulled.protected,
-                            envelope = env,
-                            sourceTargetId = targetId,
-                            remoteSeq = pulled.seq,
-                            hubRev = null,
-                            availableBlobs = pulled.availableBlobIds.toSet(),
-                            autoDownloadLimitBytes = autoDownLimit,
-                        )
-                        if (outcome != null) merged += outcome
+                        syncRepository.mergePulledWire(pulled, targetId, includeHubRev = false, autoDownloadLimitBytes = autoDownLimit)
+                            ?.let { merged += it }
                     }
                 }
-                val sidecarReady = mutableSetOf<String>()
-                resp.inlineBlobs.zip(respSidecars).forEach { (meta, cipherBytes) ->
-                    runCatching {
-                        require(ProtocolCrypto.sha256Hex(cipherBytes) == meta.chunkSha256.lowercase())
-                        for (blob in database.syncDao().blobsByBlobId(meta.blobId)) {
-                            blobEngine.ingestSidecarBlob(blob, cipherBytes, keys)
-                            if (!blob.optional) sidecarReady += blob.syncKey
-                        }
-                    }
-                }
-                for (sk in sidecarReady) finalizeDownloadedItemIfReady(sk, true)
+                ingestSidecarBlobs(resp.inlineBlobs, respSidecars, keys)
                 merged.forEach { onRemoteItemMerged(it) }
                 if (resp.removedDevices.isNotEmpty() && syncRepository.mergeRemovedPeers(resp.removedDevices)) {
                     onLocalDeviceRevoked()
@@ -589,13 +541,23 @@ internal class LanSyncRunner(
         return Triple(wires, sidecarMeta, sidecarBytes)
     }
 
-    companion object {
-        fun sanitizeIpv4Host(raw: String?): String? {
-            if (raw.isNullOrBlank()) return null
-            val stripped = raw.trim().removePrefix("::ffff:").substringBefore('%')
-            val parts = stripped.split('.')
-            if (parts.size != 4) return null
-            return if (parts.all { it.toIntOrNull() in 0..255 }) stripped else null
+    /** 统一消费 sync-bundle-v3 旁路密文块并触发主内容自动写回出口（隔离 source_icon 防止覆写剪贴板）。 */
+    private suspend fun ingestSidecarBlobs(
+        metas: List<LanSidecarBlobMeta>,
+        rawBlobs: List<ByteArray>,
+        keys: DerivedKeys,
+    ): Set<String> {
+        val readySyncKeys = mutableSetOf<String>()
+        metas.zip(rawBlobs).forEach { (meta, cipherBytes) ->
+            runCatching {
+                require(ProtocolCrypto.sha256Hex(cipherBytes) == meta.chunkSha256.lowercase()) { "sidecar_chunk_sha_mismatch" }
+                for (blob in database.syncDao().blobsByBlobId(meta.blobId)) {
+                    blobEngine.ingestSidecarBlob(blob, cipherBytes, keys)
+                    if (!blob.optional) readySyncKeys += blob.syncKey
+                }
+            }
         }
+        for (sk in readySyncKeys) finalizeDownloadedItemIfReady(sk, true)
+        return readySyncKeys
     }
 }

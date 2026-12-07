@@ -10,7 +10,6 @@ import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.purepaste.app.PurePasteApplication
 import com.purepaste.app.service.PurePasteAccessibilityService
@@ -52,7 +51,6 @@ data class AndroidPermissionSnapshot(
     val foregroundCaptureRunning: Boolean = false,
 ) {
     val rootAuthorized: Boolean get() = rootStatus == RootAuthStatus.AUTHORIZED
-    val fullModeReady: Boolean get() = modeSelected && mode == AndroidRunMode.FULL && overlayGranted && clipboardMonitorRunning
 }
 
 /** 统一管理 Android 完整/基础双模式、Root 授权与全部系统权限的实时认证状态。 */
@@ -84,9 +82,6 @@ object AndroidModeManager {
         val prefs = PurePastePreferences.get(context)
         return AndroidRunMode.from(prefs.string(PurePastePreferences.ANDROID_MODE, "basic"))
     }
-
-    fun isModeSelected(context: Context): Boolean =
-        PurePastePreferences.get(context).boolean(PurePastePreferences.ANDROID_MODE_SELECTED, false)
 
     /** 实时重新认证全部系统权限状态（严禁在此自动执行 su）。 */
     fun refreshStatus(context: Context): AndroidPermissionSnapshot {
@@ -266,10 +261,6 @@ object AndroidModeManager {
             Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")),
         )
-    }
-
-    fun requestNotificationPermission(context: Context) {
-        openNotificationSettings(context)
     }
 
     private fun launchSettingsIntent(context: Context, vararg intents: Intent) {

@@ -54,7 +54,6 @@ public partial class App : Application
     public bool IsUpdateBusy { get; private set; }
     public double? UpdateDownloadPercent { get; private set; }
     public string UpdateStatusMessage { get; private set; } = "尚未检查更新";
-    public bool HubConfigured => _runtime?.HubConfigured == true;
     public HubConnectionState HubConnectionState => _runtime?.HubConnectionState ?? HubConnectionState.Disconnected;
     public bool IsHubConnected => _runtime?.IsHubConnected == true;
     public string? HubServerVersion => _runtime?.HubServerVersion;
@@ -143,6 +142,23 @@ public partial class App : Application
             var loopGuard = new ClipboardLoopGuard();
             ClipboardCaptureService? capture = null;
 
+            bool IsFreshRemoteForAutoWrite(ClipboardItemRow? row) =>
+                _settings.AutoWriteClipboard
+                && capture is not null
+                && row is not null
+                && !string.Equals(row.ContentDeviceId, Identity.DeviceId, StringComparison.OrdinalIgnoreCase)
+                && DateTimeOffset.TryParse(row.UpdatedAt, out var updatedAt)
+                && Math.Abs((DateTimeOffset.UtcNow - updatedAt).TotalSeconds) <= 60;
+
+            async Task AutoWriteImageAsync(string path, bool isSensitive)
+            {
+                using var stream = File.OpenRead(path);
+                var image = BitmapFrame.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                image.Freeze();
+                capture!.RegisterInboundCandidate(null, image);
+                await capture.WriteImageAsync(image, _shutdown.Token, isSensitive);
+            }
+
             async Task OnAutoWriteItemAsync(ClipboardItemRow item)
             {
                 if (item.Kind == "image" && item.RemoteFileState is null)
@@ -152,13 +168,11 @@ public partial class App : Application
                         _thumbnails.Queue(new ThumbnailWork(item.SyncKey, item.SourceRevision, imgPath));
                 }
 
-                if (!_settings.AutoWriteClipboard || capture is null) return;
-                if (string.Equals(item.ContentDeviceId, Identity.DeviceId, StringComparison.OrdinalIgnoreCase)) return;
-                if (!DateTimeOffset.TryParse(item.UpdatedAt, out var updatedAt) || Math.Abs((DateTimeOffset.UtcNow - updatedAt).TotalSeconds) > 60) return;
+                if (!IsFreshRemoteForAutoWrite(item)) return;
                 switch (item.Kind)
                 {
                     case "text":
-                        capture.RegisterInboundCandidate(item.Content, null);
+                        capture!.RegisterInboundCandidate(item.Content, null);
                         if (item.SubKind is "html" or "rtf" && !string.IsNullOrWhiteSpace(item.RichContent))
                             await capture.WriteRichTextAsync(item.Content, item.RichContent, item.SubKind, _shutdown.Token, item.IsSensitive);
                         else
@@ -166,19 +180,12 @@ public partial class App : Application
                         break;
                     case "image" when item.RemoteFileState is null:
                         var path = ResolveDataPath(item.Content);
-                        if (File.Exists(path))
-                        {
-                            using var stream = File.OpenRead(path);
-                            var image = BitmapFrame.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-                            image.Freeze();
-                            capture.RegisterInboundCandidate(null, image);
-                            await capture.WriteImageAsync(image, _shutdown.Token, item.IsSensitive);
-                        }
+                        if (File.Exists(path)) await AutoWriteImageAsync(path, item.IsSensitive);
                         break;
                     case "files" when item.RemoteFileState is null:
                         var files = JsonSerializer.Deserialize<string[]>(item.Content);
                         if (files is not null && files.All(p => File.Exists(p) || Directory.Exists(p)))
-                            await capture.WriteFilesAsync(files, _shutdown.Token, item.ContentHash);
+                            await capture!.WriteFilesAsync(files, _shutdown.Token, item.ContentHash);
                         break;
                 }
             }
@@ -187,13 +194,7 @@ public partial class App : Application
             {
                 var itemRow = _store is not null ? await _store.GetItemBySyncKeyAsync(syncKey, _shutdown.Token) : null;
                 // 仅 60 秒内由远端设备产生的新内容才允许自动写回系统剪贴板，防止历史回填覆盖当前剪贴板
-                var canAutoWrite = autoWriteEligible
-                    && _settings.AutoWriteClipboard
-                    && capture is not null
-                    && itemRow is not null
-                    && !string.Equals(itemRow.ContentDeviceId, Identity.DeviceId, StringComparison.OrdinalIgnoreCase)
-                    && DateTimeOffset.TryParse(itemRow.UpdatedAt, out var updatedAt)
-                    && Math.Abs((DateTimeOffset.UtcNow - updatedAt).TotalSeconds) <= 60;
+                var canAutoWrite = autoWriteEligible && IsFreshRemoteForAutoWrite(itemRow);
 
                 if (kind == "image")
                 {
@@ -203,13 +204,7 @@ public partial class App : Application
                         if (itemRow is not null)
                             _thumbnails.Queue(new ThumbnailWork(syncKey, itemRow.SourceRevision, path));
                         if (canAutoWrite)
-                        {
-                            using var stream = File.OpenRead(path);
-                            var image = BitmapFrame.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-                            image.Freeze();
-                            capture!.RegisterInboundCandidate(null, image);
-                            await capture.WriteImageAsync(image, _shutdown.Token, itemRow?.IsSensitive == true);
-                        }
+                            await AutoWriteImageAsync(path, itemRow?.IsSensitive == true);
                     }
                 }
                 else if (kind == "files" && canAutoWrite)
@@ -358,14 +353,6 @@ public partial class App : Application
         };
         RuntimeSettingsStore.Save(DataRoot, _settings);
         if (_runtime is not null) await _runtime.RebuildAsync(_settings, ct);
-    }
-
-    public async Task SetLanEnabledAsync(bool enabled, CancellationToken ct = default)
-    {
-        if (_runtime is null) throw new InvalidOperationException("同步引擎未初始化");
-        _settings = _settings with { LanEnabled = enabled };
-        RuntimeSettingsStore.Save(DataRoot, _settings);
-        await _runtime.SetLanEnabledAsync(enabled, ct);
     }
 
     public void ConfirmIncomingPair(string requestId, bool accepted) => _pairing?.ConfirmLocally(requestId, accepted);
@@ -643,7 +630,7 @@ public partial class App : Application
         return "purepaste://pair?data=" + SyncCrypto.Base64Url(payload);
     }
 
-    public PairTarget ParsePairTarget(string value)
+    internal static string DecodePairPayloadJson(string value)
     {
         if (string.IsNullOrWhiteSpace(value)) throw new InvalidDataException("配对载荷为空。");
         var text = value.Trim();
@@ -652,14 +639,14 @@ public partial class App : Application
         {
             var query = System.Web.HttpUtility.ParseQueryString(link.Query);
             var encoded = query["data"] ?? throw new InvalidDataException("配对链接缺少 data。");
-            text = Encoding.UTF8.GetString(SyncCrypto.FromBase64Url(encoded));
+            return Encoding.UTF8.GetString(SyncCrypto.FromBase64Url(encoded));
         }
-        else if (!text.StartsWith('{'))
-        {
-            text = Encoding.UTF8.GetString(SyncCrypto.FromBase64Url(text));
-        }
+        return text.StartsWith('{') ? text : Encoding.UTF8.GetString(SyncCrypto.FromBase64Url(text));
+    }
 
-        using var document = JsonDocument.Parse(text);
+    public PairTarget ParsePairTarget(string value)
+    {
+        using var document = JsonDocument.Parse(DecodePairPayloadJson(value));
         var root = document.RootElement;
         if (root.GetProperty("protocol_version").GetInt32() != 3)
             throw new InvalidDataException("仅支持 protocol_version=3 的配对载荷。");
@@ -914,10 +901,6 @@ public partial class App : Application
     private static ClipboardPolicy CreateClipboardPolicy(RuntimeSettings settings) => new(
         IgnorePasswordManagers: settings.IgnorePasswordManagers,
         IgnoreSystemSensitiveMarkers: !settings.CollectSecrets,
-        MaskSensitiveItems: settings.RedactSecrets,
-        SyncSensitiveItems: settings.SyncSensitive,
-        DeleteFavoriteItems: settings.DeleteFavoriteItems,
-        DeleteFavoriteItemsOnlyInFavoriteGroup: settings.DeleteFavoriteItemsOnlyInFavoriteGroup,
         CaptureText: settings.CaptureText,
         CaptureHtml: settings.CaptureHtml,
         CaptureRtf: settings.CaptureRtf,

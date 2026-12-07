@@ -41,7 +41,7 @@ public sealed partial class SyncRuntimeCoordinator
             catch (HubUnauthorizedException) { break; }
             catch { }
 
-            await WaitSignalOrDelayAsync(_hubWake, TimeSpan.FromSeconds(15), ct);
+            await SyncTransportHelpers.WaitSignalOrDelayAsync(_hubWake, TimeSpan.FromSeconds(15), ct);
         }
     }
 
@@ -123,21 +123,10 @@ public sealed partial class SyncRuntimeCoordinator
 
                 foreach (var conf in resp.Conflicts ?? [])
                 {
-                    var srv = conf.Current;
-                    try
-                    {
-                        var env = SyncCrypto.FromBase64Url(srv.Envelope);
-                        var presentSet = new HashSet<string>(srv.AvailableBlobIds ?? [], StringComparer.Ordinal);
-                        var outcome = await _store.MergeRemoteEnvelopeAsync(
-                            srv.EntityKind, srv.ItemKey, srv.Deleted, srv.Protected, env, "hub", srv.Seq, srv.HubRev, presentSet, autoDlLimit, ct);
-                        if (outcome is not null)
-                        {
-                            if (outcome.NeedRepush) needRepushAny = true;
-                            await OnRemoteMergedAsync(outcome);
-                            anyChanged = true;
-                        }
-                    }
-                    catch { decodeFailedAny = true; }
+                    var (merged, repush, failed) = await MergeHubPulledItemAsync(conf.Current, autoDlLimit, ct);
+                    if (failed) decodeFailedAny = true;
+                    if (merged) anyChanged = true;
+                    if (repush) needRepushAny = true;
                 }
 
                 foreach (var rej in resp.Rejected ?? [])
@@ -166,20 +155,9 @@ public sealed partial class SyncRuntimeCoordinator
 
                 foreach (var pull in resp.PullItems ?? [])
                 {
-                    try
-                    {
-                        var env = SyncCrypto.FromBase64Url(pull.Envelope);
-                        var presentSet = new HashSet<string>(pull.AvailableBlobIds ?? [], StringComparer.Ordinal);
-                        var outcome = await _store.MergeRemoteEnvelopeAsync(
-                            pull.EntityKind, pull.ItemKey, pull.Deleted, pull.Protected, env, "hub", pull.Seq, pull.HubRev, presentSet, autoDlLimit, ct);
-                        if (outcome is not null)
-                        {
-                            if (outcome.NeedRepush) needRepushAny = true;
-                            await OnRemoteMergedAsync(outcome);
-                            anyChanged = true;
-                        }
-                    }
-                    catch { }
+                    var (merged, repush, _) = await MergeHubPulledItemAsync(pull, autoDlLimit, ct);
+                    if (merged) anyChanged = true;
+                    if (repush) needRepushAny = true;
                 }
 
                 long maxRemovedMs = resp.LatestRemovedAtMs;
@@ -385,20 +363,9 @@ public sealed partial class SyncRuntimeCoordinator
 
             foreach (var item in change.InlineItems)
             {
-                try
-                {
-                    var env = SyncCrypto.FromBase64Url(item.Envelope);
-                    var presentSet = new HashSet<string>(item.AvailableBlobIds ?? [], StringComparer.Ordinal);
-                    var outcome = await _store.MergeRemoteEnvelopeAsync(
-                        item.EntityKind, item.ItemKey, item.Deleted, item.Protected, env, "hub", item.Seq, item.HubRev, presentSet, autoDlLimit);
-                    if (outcome is not null)
-                    {
-                        if (outcome.NeedRepush) needRepushAny = true;
-                        await OnRemoteMergedAsync(outcome);
-                    }
-                    if (maxInline is null || item.Seq > maxInline.Value) maxInline = item.Seq;
-                }
-                catch { }
+                var (_, repush, failed) = await MergeHubPulledItemAsync(item, autoDlLimit, CancellationToken.None);
+                if (repush) needRepushAny = true;
+                if (!failed && (maxInline is null || item.Seq > maxInline.Value)) maxInline = item.Seq;
             }
 
             if (needRepushAny)
@@ -414,6 +381,25 @@ public sealed partial class SyncRuntimeCoordinator
         finally
         {
             _hubSyncGate.Release();
+        }
+    }
+
+    private async Task<(bool Merged, bool NeedRepush, bool Failed)> MergeHubPulledItemAsync(
+        HubSyncPulledItem item, long autoDlLimit, CancellationToken ct)
+    {
+        try
+        {
+            var env = SyncCrypto.FromBase64Url(item.Envelope);
+            var presentSet = new HashSet<string>(item.AvailableBlobIds ?? [], StringComparer.Ordinal);
+            var outcome = await _store.MergeRemoteEnvelopeAsync(
+                item.EntityKind, item.ItemKey, item.Deleted, item.Protected, env, "hub", item.Seq, item.HubRev, presentSet, autoDlLimit, ct);
+            if (outcome is null) return (false, false, false);
+            await OnRemoteMergedAsync(outcome);
+            return (true, outcome.NeedRepush, false);
+        }
+        catch
+        {
+            return (false, false, true);
         }
     }
 

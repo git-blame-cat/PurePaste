@@ -116,8 +116,8 @@ public sealed class WindowsUiStore
             var tokens = Tokenize(query.Text);
             var useFts = tokens.Count > 0 && tokens.All(token => token.EnumerateRunes().Count() >= 3);
             var filters = new List<string> { "1=1" };
+            var parameters = new List<(string Name, object? Value)>();
 
-            await using var command = connection.CreateCommand();
             if (query.Scope == "文本") filters.Add("i.kind = 'text'");
             else if (query.Scope == "图片") filters.Add("i.kind = 'image'");
             else if (query.Scope == "文件") filters.Add("i.kind = 'files'");
@@ -126,12 +126,12 @@ public sealed class WindowsUiStore
             if (!string.IsNullOrWhiteSpace(query.SourceAppId))
             {
                 filters.Add("i.source_app_id = $source");
-                command.Parameters.AddWithValue("$source", query.SourceAppId);
+                parameters.Add(("$source", query.SourceAppId));
             }
             if (!string.IsNullOrWhiteSpace(query.GroupId))
             {
                 filters.Add("i.group_id = $group");
-                command.Parameters.AddWithValue("$group", query.GroupId);
+                parameters.Add(("$group", query.GroupId));
             }
 
             var joinFts = string.Empty;
@@ -139,9 +139,7 @@ public sealed class WindowsUiStore
             {
                 joinFts = " JOIN clipboard_items_fts ON clipboard_items_fts.sync_key = i.sync_key";
                 filters.Add("clipboard_items_fts MATCH $query");
-                command.Parameters.AddWithValue(
-                    "$query",
-                    string.Join(" AND ", tokens.Select(t => $"\"{t.Replace("\"", "\"\"")}\"")));
+                parameters.Add(("$query", string.Join(" AND ", tokens.Select(t => $"\"{t.Replace("\"", "\"\"")}\""))));
             }
             else if (tokens.Count > 0)
             {
@@ -149,7 +147,7 @@ public sealed class WindowsUiStore
                 {
                     var param = $"$tok{idx}";
                     filters.Add($"(COALESCE(i.search_text,'') LIKE {param} ESCAPE '\\' OR COALESCE(i.note,'') LIKE {param} ESCAPE '\\' OR COALESCE(i.summary,'') LIKE {param} ESCAPE '\\')");
-                    command.Parameters.AddWithValue(param, "%" + EscapeLike(tokens[idx]) + "%");
+                    parameters.Add((param, "%" + EscapeLike(tokens[idx]) + "%"));
                 }
             }
 
@@ -159,8 +157,9 @@ public sealed class WindowsUiStore
                 "使用次数" => "i.is_pinned DESC, i.use_count DESC, i.updated_at DESC, i.id DESC",
                 _ => "i.is_pinned DESC, i.updated_at DESC, i.id DESC"
             };
+            parameters.Add(("$limit", Math.Clamp(query.Limit, 1, 500)));
 
-            command.CommandText = $"""
+            var sql = $"""
                 SELECT i.id, i.sync_key, i.kind, i.sub_kind, COALESCE(i.summary,''), i.note, i.source_app_id,
                        COALESCE(a.name,'未知来源'), a.icon_hash, i.content_device_name,
                        i.size_bytes, i.width, i.height, i.thumbnail_file,
@@ -189,60 +188,49 @@ public sealed class WindowsUiStore
                  ORDER BY {order}
                  LIMIT $limit
                 """;
-            command.Parameters.AddWithValue("$limit", Math.Clamp(query.Limit, 1, 500));
 
-            var rawRows = new List<(ClipboardCardRow BaseRow, long LocalSeq)>();
-            await using (var r = await command.ExecuteReaderAsync(ct))
-            {
-                while (await r.ReadAsync(ct))
-                {
-                    var localSeq = r.GetInt64(29);
-                    rawRows.Add((new ClipboardCardRow(
-                        r.GetString(0), r.GetString(1), r.GetString(2), NullableText(r, 3), r.GetString(4),
-                        NullableText(r, 5), NullableText(r, 6), r.GetString(7), NullableText(r, 8),
-                        r.GetString(9), NullableLong(r, 10), NullableInt(r, 11), NullableInt(r, 12),
-                        NullableText(r, 13), r.GetInt32(14), r.GetBoolean(15), r.GetBoolean(16),
-                        r.GetBoolean(17), NullableText(r, 18), NullableText(r, 19), r.GetString(20),
-                        NullableText(r, 21), NullableText(r, 22),
-                        r.GetString(23), r.GetString(24), NullableText(r, 25), r.GetString(26),
-                        r.GetString(27), r.GetBoolean(28), r.GetBoolean(30), r.GetBoolean(31), r.GetBoolean(32),
-                        "none", false, false, null,
-                        r.GetString(33), r.GetBoolean(34), NullableText(r, 35)), localSeq));
-                }
-            }
+            var rawRows = await PurePasteDatabase.QueryListAsync(connection, null, sql, r => (
+                BaseRow: new ClipboardCardRow(
+                    r.GetString(0), r.GetString(1), r.GetString(2), PurePasteDatabase.NullableStr(r, 3), r.GetString(4),
+                    PurePasteDatabase.NullableStr(r, 5), PurePasteDatabase.NullableStr(r, 6), r.GetString(7), PurePasteDatabase.NullableStr(r, 8),
+                    r.GetString(9), PurePasteDatabase.NullableLong(r, 10), PurePasteDatabase.NullableInt(r, 11), PurePasteDatabase.NullableInt(r, 12),
+                    PurePasteDatabase.NullableStr(r, 13), r.GetInt32(14), r.GetBoolean(15), r.GetBoolean(16),
+                    r.GetBoolean(17), PurePasteDatabase.NullableStr(r, 18), PurePasteDatabase.NullableStr(r, 19), r.GetString(20),
+                    PurePasteDatabase.NullableStr(r, 21), PurePasteDatabase.NullableStr(r, 22),
+                    r.GetString(23), r.GetString(24), PurePasteDatabase.NullableStr(r, 25), r.GetString(26),
+                    r.GetString(27), r.GetBoolean(28), r.GetBoolean(30), r.GetBoolean(31), r.GetBoolean(32),
+                    "none", false, false, null,
+                    r.GetString(33), r.GetBoolean(34), PurePasteDatabase.NullableStr(r, 35)),
+                LocalSeq: r.GetInt64(29)), ct, parameters.ToArray());
 
             if (rawRows.Count == 0) return [];
 
             // 单次批量读取未撤销 peer:* 目标并在内存中严格按 onlinePeerIds 投影 LAN 状态
-            var peerTargetsByKey = new Dictionary<string, List<(string PeerId, string Confirmed, long PushedSeq, string? LastError, string UpdatedAt)>>(StringComparer.Ordinal);
-            await using (var tCmd = connection.CreateCommand())
+            var placeholders = new string[rawRows.Count];
+            var targetParams = new (string Name, object? Value)[rawRows.Count];
+            for (var i = 0; i < rawRows.Count; i++)
             {
-                var placeholders = new string[rawRows.Count];
-                for (var i = 0; i < rawRows.Count; i++)
-                {
-                    var pName = $"$sk{i}";
-                    placeholders[i] = pName;
-                    tCmd.Parameters.AddWithValue(pName, rawRows[i].BaseRow.SyncKey);
-                }
-                tCmd.CommandText = $"""
-                    SELECT t.sync_key, substr(t.target_id, 6) AS peer_id, t.confirmed_content, t.pushed_local_seq, t.last_error, t.updated_at
-                    FROM sync_item_targets t
-                    LEFT JOIN sync_removed_peers r ON r.device_id = substr(t.target_id, 6)
-                    WHERE t.target_id LIKE 'peer:%'
-                      AND t.sync_key IN ({string.Join(',', placeholders)})
-                      AND (r.device_id IS NULL OR (r.restored_at_ms IS NOT NULL AND r.restored_at_ms >= r.removed_at_ms))
-                    """;
-                await using var tr = await tCmd.ExecuteReaderAsync(ct);
-                while (await tr.ReadAsync(ct))
-                {
-                    var sk = tr.GetString(0);
-                    if (!peerTargetsByKey.TryGetValue(sk, out var list))
-                    {
-                        list = [];
-                        peerTargetsByKey[sk] = list;
-                    }
-                    list.Add((tr.GetString(1), tr.GetString(2), tr.GetInt64(3), NullableText(tr, 4), tr.GetString(5)));
-                }
+                placeholders[i] = $"$sk{i}";
+                targetParams[i] = (placeholders[i], rawRows[i].BaseRow.SyncKey);
+            }
+            var targetRows = await PurePasteDatabase.QueryListAsync(connection, null, $"""
+                SELECT t.sync_key, substr(t.target_id, 6) AS peer_id, t.confirmed_content, t.pushed_local_seq, t.last_error, t.updated_at
+                FROM sync_item_targets t
+                LEFT JOIN sync_removed_peers r ON r.device_id = substr(t.target_id, 6)
+                WHERE t.target_id LIKE 'peer:%'
+                  AND t.sync_key IN ({string.Join(',', placeholders)})
+                  AND (r.device_id IS NULL OR (r.restored_at_ms IS NOT NULL AND r.restored_at_ms >= r.removed_at_ms))
+                """,
+                tr => (SyncKey: tr.GetString(0), PeerId: tr.GetString(1), Confirmed: tr.GetString(2),
+                    PushedSeq: tr.GetInt64(3), LastError: PurePasteDatabase.NullableStr(tr, 4), UpdatedAt: tr.GetString(5)),
+                ct, targetParams);
+
+            var peerTargetsByKey = new Dictionary<string, List<(string PeerId, string Confirmed, long PushedSeq, string? LastError, string UpdatedAt)>>(StringComparer.Ordinal);
+            foreach (var tr in targetRows)
+            {
+                if (!peerTargetsByKey.TryGetValue(tr.SyncKey, out var list))
+                    peerTargetsByKey[tr.SyncKey] = list = [];
+                list.Add((tr.PeerId, tr.Confirmed, tr.PushedSeq, tr.LastError, tr.UpdatedAt));
             }
 
             var online = onlinePeerIds ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -317,20 +305,14 @@ public sealed class WindowsUiStore
         }, ct);
 
     public Task<ClipboardDetailRow?> GetDetailAsync(string id, CancellationToken ct = default) =>
-        _database.ReadAsync(async connection =>
-        {
-            await using var command = connection.CreateCommand();
-            command.CommandText = """
-                SELECT id, sync_key, kind, sub_kind, content, rich_content, note, remote_file_state, is_sensitive
-                FROM clipboard_items WHERE id = $id
-                """;
-            command.Parameters.AddWithValue("$id", id);
-            await using var r = await command.ExecuteReaderAsync(ct);
-            if (!await r.ReadAsync(ct)) return null;
-            return new ClipboardDetailRow(
-                r.GetString(0), r.GetString(1), r.GetString(2), NullableText(r, 3), r.GetString(4),
-                NullableText(r, 5), NullableText(r, 6), NullableText(r, 7), r.GetBoolean(8));
-        }, ct);
+        _database.ReadAsync(c => PurePasteDatabase.QueryOneAsync(c, null, """
+            SELECT id, sync_key, kind, sub_kind, content, rich_content, note, remote_file_state, is_sensitive
+            FROM clipboard_items WHERE id = $id
+            """,
+            r => new ClipboardDetailRow(
+                r.GetString(0), r.GetString(1), r.GetString(2), PurePasteDatabase.NullableStr(r, 3), r.GetString(4),
+                PurePasteDatabase.NullableStr(r, 5), PurePasteDatabase.NullableStr(r, 6), PurePasteDatabase.NullableStr(r, 7), r.GetBoolean(8)),
+            ct, ("$id", id)), ct);
 
     public Task<IReadOnlyList<ClipboardGroupRow>> GetGroupsAsync(CancellationToken ct = default) => ReadListAsync(
         "SELECT id, name, icon, is_hidden, sort_order, created_at FROM clipboard_groups ORDER BY sort_order, name",
@@ -351,19 +333,14 @@ public sealed class WindowsUiStore
         ORDER BY is_revoked, p.last_seen_at DESC, p.device_name
         """,
         r => new PeerRow(
-            r.GetString(0), r.GetString(1), r.GetString(2), NullableText(r, 3),
-            NullableInt(r, 4), NullableText(r, 5), r.GetBoolean(6)),
+            r.GetString(0), r.GetString(1), r.GetString(2), PurePasteDatabase.NullableStr(r, 3),
+            PurePasteDatabase.NullableInt(r, 4), PurePasteDatabase.NullableStr(r, 5), r.GetBoolean(6)),
         ct);
-
-    public Task RecordReuseAsync(string id, bool refreshUpdatedAt, CancellationToken ct = default) =>
-        _database.RecordReuseAsync(id, refreshUpdatedAt, ct);
 
     public Task<StorageSnapshot> GetStorageSnapshotAsync(CancellationToken ct = default) =>
         _database.ReadAsync(async connection =>
         {
-            await using var count = connection.CreateCommand();
-            count.CommandText = "SELECT COUNT(*) FROM clipboard_items";
-            var itemCount = Convert.ToInt32(await count.ExecuteScalarAsync(ct));
+            var itemCount = await PurePasteDatabase.ScalarAsync<int>(connection, null, "SELECT COUNT(*) FROM clipboard_items", ct);
             var databasePath = new SqliteConnectionStringBuilder(_database.ConnectionString).DataSource;
             return new StorageSnapshot(
                 FileSize(databasePath) + FileSize(databasePath + "-wal") + FileSize(databasePath + "-shm"),
@@ -392,26 +369,13 @@ public sealed class WindowsUiStore
                 catch (IOException) { }
             }
         }
-        await _database.WriteAsync(async (connection, tx) =>
-        {
-            await using var command = connection.CreateCommand();
-            command.Transaction = tx;
-            command.CommandText = "UPDATE clipboard_items SET thumbnail_file = NULL WHERE thumbnail_file IS NOT NULL";
-            await command.ExecuteNonQueryAsync(ct);
-        }, ct);
+        await _database.WriteAsync((c, tx) => PurePasteDatabase.ExecAsync(
+            c, tx, "UPDATE clipboard_items SET thumbnail_file = NULL WHERE thumbnail_file IS NOT NULL", ct), ct);
         return removed;
     }
 
     private Task<IReadOnlyList<T>> ReadListAsync<T>(string sql, Func<SqliteDataReader, T> map, CancellationToken ct) =>
-        _database.ReadAsync<IReadOnlyList<T>>(async connection =>
-        {
-            await using var command = connection.CreateCommand();
-            command.CommandText = sql;
-            var result = new List<T>();
-            await using var reader = await command.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct)) result.Add(map(reader));
-            return result;
-        }, ct);
+        _database.ReadAsync<IReadOnlyList<T>>(async c => await PurePasteDatabase.QueryListAsync(c, null, sql, map, ct), ct);
 
     private static List<string> Tokenize(string? query) =>
         string.IsNullOrWhiteSpace(query)
@@ -420,10 +384,6 @@ public sealed class WindowsUiStore
 
     private static string EscapeLike(string value) =>
         value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
-
-    private static string? NullableText(SqliteDataReader r, int ordinal) => r.IsDBNull(ordinal) ? null : r.GetString(ordinal);
-    private static int? NullableInt(SqliteDataReader r, int ordinal) => r.IsDBNull(ordinal) ? null : r.GetInt32(ordinal);
-    private static long? NullableLong(SqliteDataReader r, int ordinal) => r.IsDBNull(ordinal) ? null : r.GetInt64(ordinal);
 
     private static long FileSize(string path)
     {

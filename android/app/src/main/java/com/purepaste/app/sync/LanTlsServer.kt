@@ -172,7 +172,7 @@ class LanTlsServer(
             }
             if (peer != null) {
                 val advertisedPort = request.header("X-Lan-Port")?.toIntOrNull()?.takeIf { it in 1..65535 }
-                normalizeIpv4Host(request.remoteHost)?.let { ipv4Host ->
+                LanInterfaceClassifier.normalizeIpv4Host(request.remoteHost)?.let { ipv4Host ->
                     onAuthenticatedInbound(peer, ipv4Host, advertisedPort)
                 }
                 if (peer.isStaleEpochKnock) {
@@ -190,13 +190,6 @@ class LanTlsServer(
             response.afterFlush?.invoke()
             if (!canKeepAlive) return
         }
-    }
-
-    private fun normalizeIpv4Host(raw: String): String? {
-        val stripped = raw.trim().removePrefix("::ffff:").substringBefore('%')
-        val parts = stripped.split('.')
-        if (parts.size != 4) return null
-        return if (parts.all { it.toIntOrNull() in 0..255 }) stripped else null
     }
 
     private fun readHeaders(input: BufferedInputStream): List<String>? {

@@ -2,16 +2,16 @@ import AppKit
 import CryptoKit
 import Foundation
 
-public struct UpdateManifest: Codable, Sendable, Equatable {
-    public let protocolVersion: Int
-    public let version: String
-    public let url: String
-    public let sha256: String
-    public let size: Int64?
-    public let arch: String?
-    public let channel: String?
-    public let notes: String?
-    public let publishedAt: String?
+struct UpdateManifest: Codable, Sendable, Equatable {
+    let protocolVersion: Int
+    let version: String
+    let url: String
+    let sha256: String
+    let size: Int64?
+    let arch: String?
+    let channel: String?
+    let notes: String?
+    let publishedAt: String?
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -21,8 +21,8 @@ public struct UpdateManifest: Codable, Sendable, Equatable {
 }
 
 @MainActor
-public final class UpdateClient: ObservableObject {
-    public static var currentAppVersion: String {
+final class UpdateClient: ObservableObject {
+    static var currentAppVersion: String {
         let raw = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         return Self.parseSemanticVersion(raw) != nil ? raw : "3.0.0"
     }
@@ -30,15 +30,15 @@ public final class UpdateClient: ObservableObject {
     nonisolated private static let expectedSigningAuthority = "Mac Development: PurePaste Self-Signed"
     nonisolated private static let expectedBundleId = "com.purepaste.app"
 
-    @Published public private(set) var status = "尚未检查更新"
-    @Published public private(set) var available: UpdateManifest?
-    @Published public private(set) var downloadedFileURL: URL?
-    @Published public private(set) var progress: Double?
-    @Published public private(set) var busy = false
-    @Published public private(set) var installing = false
+    @Published private(set) var status = "尚未检查更新"
+    @Published private(set) var available: UpdateManifest?
+    @Published private(set) var downloadedFileURL: URL?
+    @Published private(set) var progress: Double?
+    @Published private(set) var busy = false
+    @Published private(set) var installing = false
 
-    public var isReadyToInstall: Bool { available != nil && downloadedFileURL != nil }
-    public var onUpdateStateChanged: (() -> Void)?
+    var isReadyToInstall: Bool { available != nil && downloadedFileURL != nil }
+    var onUpdateStateChanged: (() -> Void)?
 
     private var automaticTask: Task<Void, Never>?
     private let lastCheckKey = "purepaste_update_last_check_v3"
@@ -51,7 +51,7 @@ public final class UpdateClient: ObservableObject {
         return dir
     }
 
-    public func check(
+    func check(
         currentVersion: String = UpdateClient.currentAppVersion,
         skippedVersion: String = "",
         autoDownload: Bool = false
@@ -110,7 +110,7 @@ public final class UpdateClient: ObservableObject {
         }
     }
 
-    public func configureAutomaticChecks(
+    func configureAutomaticChecks(
         settingsProvider: @escaping @MainActor () -> AppSettings,
         currentVersion: String
     ) {
@@ -154,7 +154,7 @@ public final class UpdateClient: ObservableObject {
         }
     }
 
-    public func applySkippedVersion(_ version: String) {
+    func applySkippedVersion(_ version: String) {
         guard available?.version == version else { return }
         available = nil
         downloadedFileURL = nil
@@ -164,7 +164,7 @@ public final class UpdateClient: ObservableObject {
 
     /// 后台下载并校验安装包到缓存目录；若缓存已就绪直接复用。
     @discardableResult
-    public func downloadIfNeeded() async -> URL? {
+    func downloadIfNeeded() async -> URL? {
         guard !busy, !installing, let manifest = available else { return downloadedFileURL }
         if let cached = await verifiedCachedDMG(for: manifest) {
             downloadedFileURL = cached
@@ -242,7 +242,7 @@ public final class UpdateClient: ObservableObject {
     }
 
     /// 一键原地更新：复用缓存 DMG → 静默只读挂载 → 校验固定证书签名 → 脱离脚本原子替换当前 .app 并重启；只读位置自动降级打开 DMG。
-    public func installAndRelaunch() async {
+    func installAndRelaunch() async {
         guard !installing, let manifest = available else { return }
         guard let dmgURL = await downloadIfNeeded() else { return }
 
@@ -547,7 +547,7 @@ public final class UpdateClient: ObservableObject {
         let prerelease: [String]?
     }
 
-    public enum UpdateError: LocalizedError {
+    enum UpdateError: LocalizedError {
         case invalidManifest
         case sizeMismatch
         case digestMismatch
@@ -555,7 +555,7 @@ public final class UpdateClient: ObservableObject {
         case invalidBundle
         case signatureMismatch
 
-        public var errorDescription: String? {
+        var errorDescription: String? {
             switch self {
             case .invalidManifest: "更新清单格式、协议版本、架构或渠道不合法"
             case .sizeMismatch: "安装包文件大小与清单声明不一致"

@@ -1,7 +1,6 @@
 package com.purepaste.app.sync
 
 import com.purepaste.app.crypto.ProtocolCrypto
-import com.purepaste.app.crypto.ProtocolTime
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -29,13 +28,8 @@ object ProtocolJson {
 
 object ProtocolValidation {
     private val uuidAny = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-    private val uuid4 = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-    private val uuid7 = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
     fun canonicalUuid(value: String) = uuidAny.matches(value.lowercase())
-    fun uuidV4(value: String) = uuid4.matches(value.lowercase())
-    fun uuidV7(value: String) = uuid7.matches(value.lowercase())
     fun lowerHex(value: String, bytes: Int) = value.length == bytes * 2 && value.all { it in '0'..'9' || it in 'a'..'f' }
-    fun hexColor(value: String) = Regex("^#[0-9A-Fa-f]{6}$").matches(value)
 }
 
 // --- 7 字段 CRDT 向量与纯函数合并 ---
@@ -63,10 +57,6 @@ data class CrdtItemVersions(
 ) {
     val maxSeq: Long
         get() = maxOf(content.seq, presence.seq, favorite.seq, pinned.seq, note.seq, groupRef.seq, sensitive.seq)
-
-    companion object {
-        fun all(v: CrdtVersion) = CrdtItemVersions(v, v, v, v, v, v, v)
-    }
 }
 
 @Serializable
@@ -289,18 +279,6 @@ object CrdtMerge {
             item = finalBody,
             blobs = blobMap.values.sortedBy { it.blobId },
         )
-    }
-
-    fun resurrectTombstone(
-        syncKey: String,
-        newItem: SnapshotItemBody,
-        newBlobs: List<SnapshotBlobDescriptor>,
-        nextLamportSeq: Long,
-        localDeviceId: String,
-    ): ItemSnapshotPayload {
-        val ver = CrdtVersion(nextLamportSeq, localDeviceId)
-        val clean = newItem.copy(isFavorite = false, isPinned = false, note = null, groupId = null)
-        return ItemSnapshotPayload(3, "item", syncKey, true, CrdtItemVersions.all(ver), clean, newBlobs)
     }
 }
 

@@ -9,7 +9,6 @@ namespace PurePaste.Platform;
 public static partial class Win32Native
 {
     public const int WM_CLIPBOARDUPDATE = 0x031D;
-    public const int WM_HOTKEY = 0x0312;
     public const int WM_SETTINGCHANGE = 0x001A;
     public const int WM_SYSKEYDOWN = 0x0104;
     public const int WM_SYSKEYUP = 0x0105;
@@ -34,11 +33,6 @@ public static partial class Win32Native
     public const int WH_KEYBOARD_LL = 13;
     public const int WH_MOUSE_LL = 14;
     public const uint LLKHF_ALTDOWN = 0x20;
-    public const uint MOD_ALT = 0x0001;
-    public const uint MOD_CONTROL = 0x0002;
-    public const uint MOD_SHIFT = 0x0004;
-    public const uint MOD_WIN = 0x0008;
-    public const uint MOD_NOREPEAT = 0x4000;
     public const ushort VK_SHIFT = 0x10;
     public const ushort VK_CONTROL = 0x11;
     public const ushort VK_MENU = 0x12;
@@ -48,8 +42,6 @@ public static partial class Win32Native
     public const ushort VK_RWIN = 0x5C;
     public const ushort VK_V = 0x56;
     public const uint KEYEVENTF_KEYUP = 0x0002;
-    public const uint SHGFI_ICON = 0x000000100;
-    public const uint SHGFI_LARGEICON = 0;
 
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -80,14 +72,6 @@ public static partial class Win32Native
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetCursorPos(out POINT point);
-
-    [LibraryImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint virtualKey);
-
-    [LibraryImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool UnregisterHotKey(IntPtr hWnd, int id);
 
     [LibraryImport("user32.dll", EntryPoint = "GetWindowLongW")]
     public static partial int GetWindowLong(IntPtr hWnd, int nIndex);
@@ -234,26 +218,6 @@ public static partial class Win32Native
 
     [StructLayout(LayoutKind.Sequential)]
     public struct TOKEN_ELEVATION { public int TokenIsElevated; }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    public struct SHFILEINFO
-    {
-        public IntPtr hIcon;
-        public int iIcon;
-        public uint dwAttributes;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
-        public string szDisplayName;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)]
-        public string szTypeName;
-    }
-
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    public static extern IntPtr SHGetFileInfo(
-        string path, uint attributes, ref SHFILEINFO info, uint size, uint flags);
-
-    [LibraryImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool DestroyIcon(IntPtr icon);
 
     public static string? TryGetForegroundProcessPath()
     {

@@ -2,7 +2,6 @@ package com.purepaste.app.clipboard
 
 import android.graphics.Bitmap
 import com.purepaste.app.crypto.ProtocolCrypto
-import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicLong
 

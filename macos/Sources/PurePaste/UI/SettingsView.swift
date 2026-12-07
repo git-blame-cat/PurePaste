@@ -213,7 +213,7 @@ struct NumericSettingField: View {
 }
 
 /// macOS 26 原生 System Settings 风格设置窗口（原生 grouped Form + Liquid Glass 工具栏 + 实时 SyncEngine 观察）。
-public struct SettingsView: View {
+struct SettingsView: View {
     @ObservedObject var vm: AppViewModel
     @ObservedObject var sync: SyncEngine
     @ObservedObject var router: SettingsWindowRouter
@@ -221,7 +221,7 @@ public struct SettingsView: View {
     @StateObject var ui = SettingsUIState()
     @StateObject private var localNetworkProbe = LocalNetworkPermissionProbe()
 
-    public enum SettingsSection: String, CaseIterable, Identifiable {
+    enum SettingsSection: String, CaseIterable, Identifiable {
         case general = "通用与快捷键"
         case capture = "采集与隐私"
         case content = "内容与交互"
@@ -229,7 +229,7 @@ public struct SettingsView: View {
         case sync = "多端同步"
         case update = "更新与关于"
 
-        public var id: String { rawValue }
+        var id: String { rawValue }
 
         var icon: String {
             switch self {
@@ -254,18 +254,14 @@ public struct SettingsView: View {
         }
     }
 
-    public init(vm: AppViewModel, router: SettingsWindowRouter) {
+    init(vm: AppViewModel, router: SettingsWindowRouter) {
         self.vm = vm
         self.sync = vm.sync
         self.router = router
         self.updater = vm.updater
     }
 
-    public init(vm: AppViewModel, initialSection: SettingsSection = .general) {
-        self.init(vm: vm, router: SettingsWindowRouter(section: initialSection))
-    }
-
-    public var body: some View {
+    var body: some View {
         NavigationSplitView {
             VStack(spacing: 0) {
                 List(SettingsSection.allCases, selection: $router.section) { s in
@@ -454,134 +450,69 @@ public struct SettingsView: View {
 
     @ViewBuilder private var generalSections: some View {
         Section("系统集成") {
-            Toggle(isOn: $vm.settings.autoStart) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("开机自动启动")
-                    Text("登录 macOS 后自动在后台运行 PurePaste")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            SettingToggleRow("开机自动启动", subtitle: "登录 macOS 后自动在后台运行 PurePaste", isOn: $vm.settings.autoStart)
             if let autoStartError = vm.autoStartError {
                 Text(autoStartError)
                     .font(.caption)
                     .foregroundStyle(.red)
             }
-            Toggle(isOn: $vm.settings.trayIcon) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("显示菜单栏托盘图标")
-                    Text("在顶部状态栏显示快捷入口")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Toggle(isOn: $vm.settings.dockIcon) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("显示 Dock 图标")
-                    Text("在程序坞显示应用图标，点击无窗口时可打开设置")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            SettingToggleRow("显示菜单栏托盘图标", subtitle: "在顶部状态栏显示快捷入口", isOn: $vm.settings.trayIcon)
+            SettingToggleRow("显示 Dock 图标", subtitle: "在程序坞显示应用图标，点击无窗口时可打开设置", isOn: $vm.settings.dockIcon)
         }
 
         Section("系统权限") {
-            LabeledContent {
+            SettingLabeledRow("辅助功能权限", subtitle: "用于将选中历史自动粘贴回当前活跃应用") {
                 HStack(spacing: 8) {
-                    StatusPill(
-                        text: ui.accessibilityTrusted ? "已授权" : "未授权",
-                        color: ui.accessibilityTrusted ? .green : .orange
-                    )
-                    Button("前往设置") { FloatingPanelController.openAccessibilitySettings() }
-                        .controlSize(.small)
+                    StatusPill(text: ui.accessibilityTrusted ? "已授权" : "未授权", color: ui.accessibilityTrusted ? .green : .orange)
+                    Button("前往设置") { FloatingPanelController.openAccessibilitySettings() }.controlSize(.small)
                     Button { ui.accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted() } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .controlSize(.small)
                     .help("刷新权限状态")
                 }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("辅助功能权限")
-                    Text("用于将选中历史自动粘贴回当前活跃应用")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
 
-            LabeledContent {
+            SettingLabeledRow("本地网络权限", subtitle: "用于局域网 mDNS 设备发现与满速加密直传") {
                 HStack(spacing: 8) {
                     localNetworkStatusView
-                    Button("前往设置") { localNetworkProbe.openSystemSettings() }
-                        .controlSize(.small)
+                    Button("前往设置") { localNetworkProbe.openSystemSettings() }.controlSize(.small)
                     Button { localNetworkProbe.refresh() } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .controlSize(.small)
                     .help("刷新权限状态")
                 }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("本地网络权限")
-                    Text("用于局域网 mDNS 设备发现与满速加密直传")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
 
-            LabeledContent {
+            SettingLabeledRow("完全磁盘访问权限（可选）", subtitle: "用于直接读取微信等沙盒容器或受保护目录中的复制文件") {
                 HStack(spacing: 8) {
-                    StatusPill(
-                        text: ui.fullDiskAccessGranted ? "已授权" : "未授权",
-                        color: ui.fullDiskAccessGranted ? .green : .secondary
-                    )
-                    Button("前往设置") { FloatingPanelController.openFullDiskAccessSettings() }
-                        .controlSize(.small)
+                    StatusPill(text: ui.fullDiskAccessGranted ? "已授权" : "未授权", color: ui.fullDiskAccessGranted ? .green : .secondary)
+                    Button("前往设置") { FloatingPanelController.openFullDiskAccessSettings() }.controlSize(.small)
                     Button { ui.fullDiskAccessGranted = FloatingPanelController.isFullDiskAccessGranted() } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .controlSize(.small)
                     .help("刷新权限状态")
                 }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("完全磁盘访问权限（可选）")
-                    Text("用于直接读取微信等沙盒容器或受保护目录中的复制文件")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
         }
 
         Section {
-            LabeledContent {
+            SettingLabeledRow("唤起剪贴板窗口", subtitle: "随时在屏幕底部唤出或收起剪贴板面板") {
                 ShortcutRecorderButton(shortcut: $vm.settings.openClipboardShortcut) { recording in
                     if recording { vm.panelController.suspendHotKeys() }
                     else { vm.resumeHotKeysAfterRecording() }
                 }
                 .frame(width: 176, height: 26)
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("唤起剪贴板窗口")
-                    Text("随时在屏幕底部唤出或收起剪贴板面板")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
 
-            LabeledContent {
+            SettingLabeledRow("打开设置", subtitle: "快速打开当前设置窗口") {
                 ShortcutRecorderButton(shortcut: $vm.settings.openPreferenceShortcut) { recording in
                     if recording { vm.panelController.suspendHotKeys() }
                     else { vm.resumeHotKeysAfterRecording() }
                 }
                 .frame(width: 176, height: 26)
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("打开设置")
-                    Text("快速打开当前设置窗口")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
 
             if let conflict = vm.hotKeyConflictMessage {
@@ -596,10 +527,9 @@ public struct SettingsView: View {
         }
 
         Section("数据、日志与维护") {
-            LabeledContent {
+            SettingLabeledRow("数据与日志目录", subtitle: vm.db.dataDir.path, subtitleLineLimit: 1, truncationMode: .middle) {
                 HStack(spacing: 8) {
-                    Button("打开数据目录") { NSWorkspace.shared.open(vm.db.dataDir) }
-                        .controlSize(.small)
+                    Button("打开数据目录") { NSWorkspace.shared.open(vm.db.dataDir) }.controlSize(.small)
                     Button("打开日志目录") {
                         let url = vm.db.dataDir.appendingPathComponent("logs", isDirectory: true)
                         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -607,18 +537,9 @@ public struct SettingsView: View {
                     }
                     .controlSize(.small)
                 }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("数据与日志目录")
-                    Text(vm.db.dataDir.path)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
             }
 
-            LabeledContent {
+            SettingLabeledRow("首次使用引导与重置", subtitle: "重温权限与快捷键引导，或将设置恢复为默认值") {
                 HStack(spacing: 8) {
                     Button("打开首次引导") {
                         vm.panelController.openOnboardingWindow(rootView: OnboardingView(vm: vm))
@@ -628,13 +549,6 @@ public struct SettingsView: View {
                         ui.showResetConfirmation = true
                     }
                     .controlSize(.small)
-                }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("首次使用引导与重置")
-                    Text("重温权限与快捷键引导，或将设置恢复为默认值")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -669,36 +583,12 @@ public struct SettingsView: View {
             Toggle("图片", isOn: $vm.settings.captureImage)
             Toggle("文件", isOn: $vm.settings.captureFiles)
 
-            LabeledContent {
-                NumericSettingField(
-                    value: $vm.settings.maxTextMB,
-                    range: 0...100,
-                    unit: "MB",
-                    zeroLabel: "不限"
-                )
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("文本最大收录体积")
-                    Text("设为 0 表示不限制单条文本大小")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            SettingLabeledRow("文本最大收录体积", subtitle: "设为 0 表示不限制单条文本大小") {
+                NumericSettingField(value: $vm.settings.maxTextMB, range: 0...100, unit: "MB", zeroLabel: "不限")
             }
 
-            LabeledContent {
-                NumericSettingField(
-                    value: $vm.settings.maxImageMB,
-                    range: 0...500,
-                    unit: "MB",
-                    zeroLabel: "不限"
-                )
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("图片最大收录体积")
-                    Text("设为 0 表示不限制单张图片大小")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            SettingLabeledRow("图片最大收录体积", subtitle: "设为 0 表示不限制单张图片大小") {
+                NumericSettingField(value: $vm.settings.maxImageMB, range: 0...500, unit: "MB", zeroLabel: "不限")
             }
         }
 
@@ -726,22 +616,8 @@ public struct SettingsView: View {
         }
 
         Section("隐私与敏感内容保护") {
-            Toggle(isOn: $vm.settings.collectSecrets) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("收录高置信密钥 / 敏感内容")
-                    Text("关闭后自动忽略系统隐秘标记与高置信密钥内容")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Toggle(isOn: $vm.settings.redactSecrets) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("敏感内容脱敏展示")
-                    Text("在卡片列表中默认遮罩密码、Token 等敏感文本")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            SettingToggleRow("收录高置信密钥 / 敏感内容", subtitle: "关闭后自动忽略系统隐秘标记与高置信密钥内容", isOn: $vm.settings.collectSecrets)
+            SettingToggleRow("敏感内容脱敏展示", subtitle: "在卡片列表中默认遮罩密码、Token 等敏感文本", isOn: $vm.settings.redactSecrets)
         }
 
         Section {
@@ -794,8 +670,10 @@ public struct SettingsView: View {
                 }
                 .controlSize(.small)
                 .disabled(ui.newExcludedAppId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button("选择应用…") { chooseExcludedApplications() }
-                    .controlSize(.small)
+                Button("选择应用…") {
+                    vm.settings.excludedAppIds.append(contentsOf: pickExcludedApplicationBundleIds(existing: vm.settings.excludedAppIds))
+                }
+                .controlSize(.small)
             }
 
             let recentApps = Array(
@@ -858,14 +736,7 @@ public struct SettingsView: View {
             Toggle("复制后自动隐藏窗口", isOn: $vm.settings.copyThenHideWindow)
             Toggle("粘贴时去除富文本格式", isOn: $vm.settings.pastePlain)
             Toggle("文件默认粘贴为路径", isOn: $vm.settings.pasteFilesAsPath)
-            Toggle(isOn: $vm.settings.autoFavorite) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("有备注时自动收藏")
-                    Text("保存非空备注后自动将该条目设为收藏")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            SettingToggleRow("有备注时自动收藏", subtitle: "保存非空备注后自动将该条目设为收藏", isOn: $vm.settings.autoFavorite)
             Toggle("复用历史时刷新时间与计数", isOn: $vm.settings.updateOnReuse)
             Toggle("复制音效", isOn: $vm.settings.copySound)
                 .onChange(of: vm.settings.copySound) { _, enabled in
@@ -883,14 +754,7 @@ public struct SettingsView: View {
             .disabled(!vm.settings.hoverPreview)
             Toggle("空格键快速预览", isOn: $vm.settings.spacePreview)
             Toggle("备注卡片悬停显示原文", isOn: $vm.settings.showOriginalPreview)
-            Toggle(isOn: $vm.settings.alwaysShowItemActions) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("卡片快捷动作常驻显示")
-                    Text("关闭时仅在鼠标悬停到底部状态栏时浮现")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            SettingToggleRow("卡片快捷动作常驻显示", subtitle: "关闭时仅在鼠标悬停到底部状态栏时浮现", isOn: $vm.settings.alwaysShowItemActions)
             LabeledContent("文件卡片展示条目上限") {
                 NumericSettingField(
                     value: $vm.settings.fileMaxCount,
@@ -914,20 +778,13 @@ public struct SettingsView: View {
         }
 
         Section("自定义分组") {
-            LabeledContent {
-                Button("管理分组…") { ui.showGroupManager = true }
-                    .controlSize(.small)
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("分组列表")
-                    Text(
-                        vm.groups.isEmpty
-                            ? "当前无自定义分组，可创建并按主题归类剪贴板内容"
-                            : "当前共 \(vm.groups.count) 个分组（\(vm.groups.filter { !$0.isHidden }.count) 个显示中）"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
+            SettingLabeledRow(
+                "分组列表",
+                subtitle: vm.groups.isEmpty
+                    ? "当前无自定义分组，可创建并按主题归类剪贴板内容"
+                    : "当前共 \(vm.groups.count) 个分组（\(vm.groups.filter { !$0.isHidden }.count) 个显示中）"
+            ) {
+                Button("管理分组…") { ui.showGroupManager = true }.controlSize(.small)
             }
         }
     }
@@ -972,7 +829,6 @@ public struct SettingsView: View {
             Picker("保留周期单位", selection: Binding(
                 get: { vm.settings.retention.unit },
                 set: { newUnit in
-                    vm.settings.retentionDays = 0
                     vm.settings.retention.unit = newUnit
                     if newUnit != .forever && vm.settings.retention.value <= 0 {
                         switch newUnit {
@@ -998,36 +854,12 @@ public struct SettingsView: View {
                 }
             }
 
-            LabeledContent {
-                NumericSettingField(
-                    value: $vm.settings.maxCount,
-                    range: 0...50_000,
-                    unit: "条",
-                    zeroLabel: "不限"
-                )
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("历史最大条数")
-                    Text("设为 0 表示不限制条数")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            SettingLabeledRow("历史最大条数", subtitle: "设为 0 表示不限制条数") {
+                NumericSettingField(value: $vm.settings.maxCount, range: 0...50_000, unit: "条", zeroLabel: "不限")
             }
 
-            LabeledContent {
-                NumericSettingField(
-                    value: $vm.settings.maxStorageMB,
-                    range: 0...102_400,
-                    unit: "MB",
-                    zeroLabel: "不限"
-                )
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("最大本地存储")
-                    Text("设为 0 表示不限制磁盘空间")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            SettingLabeledRow("最大本地存储", subtitle: "设为 0 表示不限制磁盘空间") {
+                NumericSettingField(value: $vm.settings.maxStorageMB, range: 0...102_400, unit: "MB", zeroLabel: "不限")
             }
         }
 
@@ -1295,44 +1127,18 @@ public struct SettingsView: View {
         }
 
         Section("项目与开源") {
-            LabeledContent {
+            SettingLabeledRow("GitHub 仓库", subtitle: AppSettings.githubRepositoryURL) {
                 Button("前往 GitHub") {
                     if let url = URL(string: AppSettings.githubRepositoryURL) {
                         NSWorkspace.shared.open(url)
                     }
                 }
                 .controlSize(.small)
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("GitHub 仓库")
-                    Text(AppSettings.githubRepositoryURL)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
         }
     }
 
     // MARK: - Helpers
-
-    func platformSymbol(_ platform: String) -> String {
-        let lower = platform.lowercased()
-        if lower.contains("mac") { return "laptopcomputer" }
-        if lower.contains("win") { return "desktopcomputer" }
-        if lower.contains("android") { return "smartphone" }
-        return "display"
-    }
-
-    private func excludedAppMeta(bundleId: String) -> (name: String, icon: NSImage?) {
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
-            let name = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-                ?? Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleName") as? String
-                ?? url.deletingPathExtension().lastPathComponent
-            let icon = NSWorkspace.shared.icon(forFile: url.path)
-            return (name, icon)
-        }
-        return (bundleId, nil)
-    }
 
     private func refreshStorage(_ breakdown: StorageBreakdown? = nil) {
         ui.storageDetail = breakdown ?? vm.db.storageBreakdown()
@@ -1343,18 +1149,5 @@ public struct SettingsView: View {
         guard vm.settings.captureOrder.indices.contains(index),
               vm.settings.captureOrder.indices.contains(target) else { return }
         vm.settings.captureOrder.swapAt(index, target)
-    }
-
-    private func chooseExcludedApplications() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.application]
-        panel.allowsMultipleSelection = true
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            guard let id = Bundle(url: url)?.bundleIdentifier,
-                  !vm.settings.excludedAppIds.contains(id) else { continue }
-            vm.settings.excludedAppIds.append(id)
-        }
     }
 }

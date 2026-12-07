@@ -53,8 +53,8 @@ import androidx.compose.ui.unit.sp
 import com.purepaste.app.R
 import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.storage.ClipboardListItem
-import com.purepaste.app.storage.SyncChannelAction
-import com.purepaste.app.storage.SyncChannelVisualState
+import com.purepaste.app.sync.CardSyncAction
+import com.purepaste.app.sync.CardSyncStatus
 import com.purepaste.app.sync.LiveTransferState
 import com.purepaste.app.sync.PurePasteRuntime
 import kotlinx.coroutines.Dispatchers
@@ -135,8 +135,7 @@ data class CardActionCallbacks(
     val onCopy: (ClipboardListItem) -> Unit,
     val onSaveOrDownload: (ClipboardListItem) -> Unit,
     val onDelete: (ClipboardListItem) -> Unit,
-    val onRetrySync: (ClipboardListItem) -> Unit = {},
-    val onSyncChannel: (ClipboardListItem, String, SyncChannelAction) -> Unit = { _, _, _ -> },
+    val onSyncChannel: (ClipboardListItem, String, CardSyncAction) -> Unit = { _, _, _ -> },
     val onCancelTransfer: (ClipboardListItem) -> Unit = {},
 )
 
@@ -144,7 +143,6 @@ data class CardActionCallbacks(
 @Composable
 fun PurePasteBrandMark(
     size: Dp = 32.dp,
-    cornerRadius: Dp = 0.dp,
     modifier: Modifier = Modifier,
 ) {
     Image(
@@ -216,7 +214,6 @@ fun SharedClipboardCard(
             value = withContext(Dispatchers.IO) { File(directLocalPath).exists() }
         }
     }
-    val resourceLoaded = true
     val thumbBitmap = rememberCachedBitmap(thumbPath, refreshKey = item.sourceRevision)
         ?: rememberCachedBitmap(directLocalPath?.takeIf { item.kind == "image" && item.remoteFileState == null }, refreshKey = item.sourceRevision)
 
@@ -500,7 +497,7 @@ fun SharedClipboardCard(
                                 } else {
                                     val limit = if (compact) 2 else fileItemLimit.coerceIn(1, 5)
                                     val shown = fileNames.take(limit)
-                                    val missingLocal = resourceLoaded && !item.isRemoteBlobUnready && !localResourceAvailable && fileNames.isNotEmpty()
+                                    val missingLocal = !item.isRemoteBlobUnready && !localResourceAvailable && fileNames.isNotEmpty()
                                     Column(
                                         modifier = Modifier.fillMaxSize(),
                                         verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 4.dp),
@@ -545,7 +542,7 @@ fun SharedClipboardCard(
                                             }
                                             liveTransfer != null && liveTransfer.state == "failed" -> {
                                                 RemoteFileStateChip("failed", liveTransfer.lastError) {
-                                                    val retryAction = if (liveTransfer.direction == "download") SyncChannelAction.DOWNLOAD else SyncChannelAction.UPLOAD
+                                                    val retryAction = if (liveTransfer.direction == "download") CardSyncAction.DOWNLOAD else CardSyncAction.UPLOAD
                                                     callbacks.onSyncChannel(item, liveTransfer.sourceKind, retryAction)
                                                 }
                                             }
@@ -634,10 +631,10 @@ fun SharedClipboardCard(
                         )
                         Spacer(Modifier.width(4.dp))
                         SyncStatusIconsInline(
-                            lanState = lanPres.state,
+                            lanState = lanPres.status,
                             lanAction = lanPres.action,
                             lanTooltip = lanPres.tooltip,
-                            cloudState = cloudPres.state,
+                            cloudState = cloudPres.status,
                             cloudAction = cloudPres.action,
                             cloudTooltip = cloudPres.tooltip,
                             onLanClick = { callbacks.onSyncChannel(item, "lan", lanPres.action) },
@@ -734,6 +731,37 @@ internal fun SleekTransferBar(
 
 @Composable
 private fun InlineTransferProgressRow(transfer: LiveTransferState, onCancel: () -> Unit) {
+    TransferProgressContent(
+        transfer = transfer,
+        onDark = false,
+        onCancel = onCancel,
+        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+    )
+}
+
+@Composable
+private fun ActiveTransferOverlayPill(transfer: LiveTransferState, onCancel: () -> Unit, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 6.dp),
+        shape = RoundedCornerShape(8.dp),
+        color = Color.Black.copy(alpha = 0.64f),
+    ) {
+        TransferProgressContent(
+            transfer = transfer,
+            onDark = true,
+            onCancel = onCancel,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+        )
+    }
+}
+
+@Composable
+private fun TransferProgressContent(
+    transfer: LiveTransferState,
+    onDark: Boolean,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val route = if (transfer.sourceKind == "lan") "局域网" else "云端"
     val action = when {
         transfer.direction == "download" -> "下载"
@@ -745,8 +773,8 @@ private fun InlineTransferProgressRow(transfer: LiveTransferState, onCancel: () 
     val rightText = if (speed != null) "$pct% · $speed" else "$pct%"
     val canCancel = !transfer.transferId.startsWith("lan-serve:")
     Column(
-        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(if (onDark) 3.5.dp else 4.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -756,101 +784,48 @@ private fun InlineTransferProgressRow(transfer: LiveTransferState, onCancel: () 
             Icon(
                 imageVector = if (transfer.direction == "upload") LucideIcons.ArrowUp else LucideIcons.ArrowDown,
                 contentDescription = null,
-                tint = Color(0xFF0A84FF),
-                modifier = Modifier.size(11.dp),
+                tint = if (onDark) Color(0xFF38BDF8) else Color(0xFF0A84FF),
+                modifier = Modifier.size(if (onDark) 10.dp else 11.dp),
             )
             Text(
                 text = "$route$action",
-                fontSize = 10.5.sp,
+                fontSize = if (onDark) 10.sp else 10.5.sp,
                 fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (onDark) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
             )
             Spacer(Modifier.weight(1f))
             Text(
                 text = rightText,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = Color(0xFF0A84FF),
+                fontSize = if (onDark) 10.sp else 10.5.sp,
+                fontWeight = if (onDark) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (onDark) Color.White else Color(0xFF0A84FF),
                 style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                 maxLines = 1,
             )
             if (canCancel) {
                 Box(
                     modifier = Modifier
-                        .size(28.dp)
+                        .size(if (onDark) 24.dp else 28.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onCancel),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(LucideIcons.X, contentDescription = "取消传输", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                    Icon(
+                        LucideIcons.X,
+                        contentDescription = "取消传输",
+                        tint = if (onDark) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp),
+                    )
                 }
             }
         }
-        SleekTransferBar(progress = transfer.progress, modifier = Modifier.fillMaxWidth())
-    }
-}
-
-@Composable
-private fun ActiveTransferOverlayPill(transfer: LiveTransferState, onCancel: () -> Unit, modifier: Modifier = Modifier) {
-    val route = if (transfer.sourceKind == "lan") "局域网" else "云端"
-    val action = when {
-        transfer.direction == "download" -> "下载"
-        transfer.sourceKind == "lan" -> "发送"
-        else -> "上传"
-    }
-    val pct = (transfer.progress * 100).toInt().coerceIn(0, 100)
-    val speed = transfer.formattedSpeed()
-    val rightText = if (speed != null) "$pct% · $speed" else "$pct%"
-    val canCancel = !transfer.transferId.startsWith("lan-serve:")
-    Surface(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 6.dp),
-        shape = RoundedCornerShape(8.dp),
-        color = Color.Black.copy(alpha = 0.64f),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalArrangement = Arrangement.spacedBy(3.5.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Icon(
-                    imageVector = if (transfer.direction == "upload") LucideIcons.ArrowUp else LucideIcons.ArrowDown,
-                    contentDescription = null,
-                    tint = Color(0xFF38BDF8),
-                    modifier = Modifier.size(10.dp),
-                )
-                Text("$route$action", fontSize = 10.sp, color = Color.White.copy(alpha = 0.9f), fontWeight = FontWeight.Medium)
-                Spacer(Modifier.weight(1f))
-                Text(
-                    text = rightText,
-                    fontSize = 10.sp,
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-                )
-                if (canCancel) {
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onCancel),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            LucideIcons.X,
-                            contentDescription = "取消",
-                            tint = Color.White.copy(alpha = 0.9f),
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-                }
-            }
-            SleekTransferBar(progress = transfer.progress, modifier = Modifier.fillMaxWidth(), height = 3.dp, onDark = true)
-        }
+        SleekTransferBar(
+            progress = transfer.progress,
+            modifier = Modifier.fillMaxWidth(),
+            height = if (onDark) 3.dp else 3.5.dp,
+            onDark = onDark,
+        )
     }
 }
 
@@ -874,16 +849,16 @@ private fun CompactRoundButton(
 
 @Composable
 private fun SyncStatusIconsInline(
-    lanState: SyncChannelVisualState,
-    lanAction: SyncChannelAction,
+    lanState: CardSyncStatus,
+    lanAction: CardSyncAction,
     lanTooltip: String,
-    cloudState: SyncChannelVisualState,
-    cloudAction: SyncChannelAction,
+    cloudState: CardSyncStatus,
+    cloudAction: CardSyncAction,
     cloudTooltip: String,
     onLanClick: () -> Unit,
     onCloudClick: () -> Unit,
 ) {
-    val isPulsing = lanState == SyncChannelVisualState.SYNCING || cloudState == SyncChannelVisualState.SYNCING
+    val isPulsing = lanState == CardSyncStatus.SYNCING || cloudState == CardSyncStatus.SYNCING
     val pulseAlpha = if (isPulsing) {
         val pulseTransition = rememberInfiniteTransition(label = "sync_pulse")
         pulseTransition.animateFloat(
@@ -896,12 +871,12 @@ private fun SyncStatusIconsInline(
         1f
     }
 
-    fun tintFor(state: SyncChannelVisualState): Color = when (state) {
-        SyncChannelVisualState.COMPLETE -> Color(0xFF52C41A)
-        SyncChannelVisualState.METADATA_ONLY, SyncChannelVisualState.MANUAL_UPLOAD, SyncChannelVisualState.SYNCING -> Color(0xFF1677FF)
-        SyncChannelVisualState.QUEUED -> Color(0xFF64748B)
-        SyncChannelVisualState.ERROR -> Color(0xFFFF4D4F)
-        SyncChannelVisualState.IDLE -> Color(0xFF94A3B8).copy(alpha = 0.55f)
+    fun tintFor(state: CardSyncStatus): Color = when (state) {
+        CardSyncStatus.COMPLETE -> Color(0xFF52C41A)
+        CardSyncStatus.METADATA, CardSyncStatus.PARTIAL, CardSyncStatus.SYNCING -> Color(0xFF1677FF)
+        CardSyncStatus.QUEUED -> Color(0xFF64748B)
+        CardSyncStatus.ERROR -> Color(0xFFFF4D4F)
+        CardSyncStatus.IDLE -> Color(0xFF94A3B8).copy(alpha = 0.55f)
     }
 
     Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -909,7 +884,7 @@ private fun SyncStatusIconsInline(
             modifier = Modifier
                 .size(20.dp)
                 .clip(RoundedCornerShape(6.dp))
-                .clickable(enabled = lanAction != SyncChannelAction.NONE, onClick = onLanClick),
+                .clickable(enabled = lanAction != CardSyncAction.NONE, onClick = onLanClick),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -918,14 +893,14 @@ private fun SyncStatusIconsInline(
                 tint = tintFor(lanState),
                 modifier = Modifier
                     .size(14.dp)
-                    .alpha(if (lanState == SyncChannelVisualState.SYNCING) pulseAlpha else 1f),
+                    .alpha(if (lanState == CardSyncStatus.SYNCING) pulseAlpha else 1f),
             )
         }
         Box(
             modifier = Modifier
                 .size(20.dp)
                 .clip(RoundedCornerShape(6.dp))
-                .clickable(enabled = cloudAction != SyncChannelAction.NONE, onClick = onCloudClick),
+                .clickable(enabled = cloudAction != CardSyncAction.NONE, onClick = onCloudClick),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -934,7 +909,7 @@ private fun SyncStatusIconsInline(
                 tint = tintFor(cloudState),
                 modifier = Modifier
                     .size(14.dp)
-                    .alpha(if (cloudState == SyncChannelVisualState.SYNCING) pulseAlpha else 1f),
+                    .alpha(if (cloudState == CardSyncStatus.SYNCING) pulseAlpha else 1f),
             )
         }
     }

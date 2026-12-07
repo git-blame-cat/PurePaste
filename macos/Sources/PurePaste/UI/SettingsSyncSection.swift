@@ -82,7 +82,7 @@ extension SettingsView {
             }
             .padding(.vertical, 2)
 
-            LabeledContent {
+            SettingLabeledRow("同步空间名称", subtitle: "用于识别当前同步空间，新设备配对时同步下发") {
                 HStack(spacing: 6) {
                     TextField("", text: $ui.spaceNameInput, prompt: Text("我的同步空间"))
                         .labelsHidden()
@@ -93,16 +93,9 @@ extension SettingsView {
                         .controlSize(.small)
                         .disabled(ui.spaceNameInput.trimmingCharacters(in: .whitespacesAndNewlines) == spaceTitle)
                 }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("同步空间名称")
-                    Text("用于识别当前同步空间，新设备配对时同步下发")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
 
-            LabeledContent {
+            SettingLabeledRow("本机设备名称", subtitle: "用于局域网发现、配对确认与条目来源展示") {
                 HStack(spacing: 6) {
                     TextField("", text: $ui.deviceNameInput, prompt: Text(Host.current().localizedName ?? "Mac"))
                         .labelsHidden()
@@ -112,13 +105,6 @@ extension SettingsView {
                     Button("保存") { commitDeviceName() }
                         .controlSize(.small)
                         .disabled(ui.deviceNameInput.trimmingCharacters(in: .whitespacesAndNewlines) == vm.settings.resolvedDeviceName)
-                }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("本机设备名称")
-                    Text("用于局域网发现、配对确认与条目来源展示")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -151,40 +137,21 @@ extension SettingsView {
 
         // Block 1: 同步总控与局域网设备
         Section("同步总控与局域网设备") {
-            Toggle(isOn: $vm.settings.syncEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("启用多端同步")
-                    Text("纯局域网模式下无需配置 Go Hub 即可完整使用")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            SettingToggleRow("启用多端同步", subtitle: "纯局域网模式下无需配置 Go Hub 即可完整使用", isOn: $vm.settings.syncEnabled)
 
-            Toggle(isOn: $vm.settings.lanEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("启用局域网直连")
-                    Text("同一 Wi‑Fi / 热点下通过 mTLS 满速直传大文件与图片")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .disabled(!vm.settings.syncEnabled)
+            SettingToggleRow("启用局域网直连", subtitle: "同一 Wi‑Fi / 热点下通过 mTLS 满速直传大文件与图片", isOn: $vm.settings.lanEnabled)
+                .disabled(!vm.settings.syncEnabled)
 
             Toggle("远端同步自动写入剪贴板", isOn: $vm.settings.autoWriteClipboard)
                 .disabled(!vm.settings.syncEnabled)
 
-            Toggle(isOn: $vm.settings.syncSensitive) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("允许同步敏感内容")
-                    Text(
-                        vm.settings.collectSecrets
-                            ? "默认关闭以保护密码、私钥等敏感文本不出本机；开启后不追溯历史敏感条目"
-                            : "当前已在「采集与隐私」中关闭收录敏感内容，仅在手动标记或开启收录后生效"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-            }
+            SettingToggleRow(
+                "允许同步敏感内容",
+                subtitle: vm.settings.collectSecrets
+                    ? "默认关闭以保护密码、私钥等敏感文本不出本机；开启后不追溯历史敏感条目"
+                    : "当前已在「采集与隐私」中关闭收录敏感内容，仅在手动标记或开启收录后生效",
+                isOn: $vm.settings.syncSensitive
+            )
             .disabled(!vm.settings.syncEnabled)
 
             // 配对操作栏
@@ -325,15 +292,8 @@ extension SettingsView {
 
         // Block 2: 自建 Go Hub（跨公网与离线中转）
         Section {
-            Toggle(isOn: $vm.settings.cloudEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("启用自建 Go Hub")
-                    Text("跨公网与离线中转，全部内容在离开本机前完成端到端加密")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .disabled(!vm.settings.syncEnabled)
+            SettingToggleRow("启用自建 Go Hub", subtitle: "跨公网与离线中转，全部内容在离开本机前完成端到端加密", isOn: $vm.settings.cloudEnabled)
+                .disabled(!vm.settings.syncEnabled)
 
             if vm.settings.cloudEnabled {
                 LabeledContent("Hub 地址") {
@@ -366,20 +326,13 @@ extension SettingsView {
                     }
                 }
 
-                LabeledContent {
+                SettingLabeledRow("证书指纹", subtitle: "正规域名证书留空") {
                     TextField("", text: $ui.hubCertPinInput, prompt: Text("可选：自签 Hub 的 SPKI 指纹（正规域名证书留空）"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
                         .frame(maxWidth: 340)
                         .onSubmit { commitHubConfigAndReconnect() }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("证书指纹")
-                        Text("正规域名证书留空")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
                 }
 
                 HStack(spacing: 8) {
@@ -440,37 +393,13 @@ extension SettingsView {
                 }
             }
 
-            LabeledContent {
-                NumericSettingField(
-                    value: $vm.settings.autoUploadMaxMB,
-                    range: 0...500,
-                    unit: "MB",
-                    zeroLabel: "不自动"
-                )
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("自动上传阈值")
-                    Text("超过阈值的大文件需手动点击上传")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            SettingLabeledRow("自动上传阈值", subtitle: "超过阈值的大文件需手动点击上传") {
+                NumericSettingField(value: $vm.settings.autoUploadMaxMB, range: 0...500, unit: "MB", zeroLabel: "不自动")
             }
             .disabled(!vm.settings.syncEnabled)
 
-            LabeledContent {
-                NumericSettingField(
-                    value: $vm.settings.autoDownloadMaxMB,
-                    range: 0...1000,
-                    unit: "MB",
-                    zeroLabel: "不自动"
-                )
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("自动下载阈值")
-                    Text("超过阈值的文件卡片点击后再按需下载")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            SettingLabeledRow("自动下载阈值", subtitle: "超过阈值的文件卡片点击后再按需下载") {
+                NumericSettingField(value: $vm.settings.autoDownloadMaxMB, range: 0...1000, unit: "MB", zeroLabel: "不自动")
             }
             .disabled(!vm.settings.syncEnabled)
         } header: {

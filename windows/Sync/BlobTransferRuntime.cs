@@ -357,12 +357,97 @@ public sealed class BlobTransferRuntime
         return (envelope, SyncCrypto.Sha256Hex(envelope));
     }
 
+    private sealed class TransferProgressTracker(
+        BlobTransferRuntime owner, string transferId, SyncItemBlobRecord blob,
+        string direction, string sourceKind, long initialBytes, bool emitUpdates)
+    {
+        private readonly HashSet<int> _done = [];
+        private readonly object _gate = new();
+        private readonly Stopwatch _watch = Stopwatch.StartNew();
+        private long _transferredRun;
+        private long _lastPublishMs;
+
+        public int DoneCount { get { lock (_gate) return _done.Count; } }
+
+        public void SeedDone(IEnumerable<int> indices)
+        {
+            lock (_gate)
+            {
+                foreach (var idx in indices) _done.Add(idx);
+            }
+        }
+
+        public bool IsDone(int idx) { lock (_gate) return _done.Contains(idx); }
+
+        public void PublishStart()
+        {
+            if (emitUpdates)
+                owner.Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, direction, sourceKind, "running", blob.PlaintextBytes, DoneCount, blob.ChunkCount, DoneBytes: initialBytes));
+        }
+
+        public void ReportBytes(int delta)
+        {
+            var runBytes = Interlocked.Add(ref _transferredRun, delta);
+            if (!emitUpdates) return;
+            var nowMs = _watch.ElapsedMilliseconds;
+            var prevMs = Interlocked.Read(ref _lastPublishMs);
+            if (nowMs - prevMs >= 120 && Interlocked.CompareExchange(ref _lastPublishMs, nowMs, prevMs) == prevMs)
+            {
+                var bps = (long)(runBytes / Math.Max(0.05, nowMs / 1000.0));
+                owner.Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, direction, sourceKind, "running", blob.PlaintextBytes, DoneCount, blob.ChunkCount, BytesPerSecond: bps, DoneBytes: Math.Min(blob.PlaintextBytes, initialBytes + runBytes)));
+            }
+        }
+
+        public void MarkChunkDone(int idx)
+        {
+            int countDone;
+            lock (_gate) { _done.Add(idx); countDone = _done.Count; }
+            if (!emitUpdates) return;
+            var curRun = Interlocked.Read(ref _transferredRun);
+            var bps = (long)(curRun / Math.Max(0.05, _watch.Elapsed.TotalSeconds));
+            owner.Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, direction, sourceKind, "running", blob.PlaintextBytes, countDone, blob.ChunkCount, BytesPerSecond: bps, DoneBytes: Math.Min(blob.PlaintextBytes, initialBytes + curRun)));
+        }
+
+        public void PublishCompleted()
+        {
+            if (emitUpdates)
+                owner.Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, direction, sourceKind, "completed", blob.PlaintextBytes, blob.ChunkCount, blob.ChunkCount, DoneBytes: blob.PlaintextBytes));
+        }
+
+        public void PublishFailed(string message)
+        {
+            if (emitUpdates)
+                owner.Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, direction, sourceKind, "failed", blob.PlaintextBytes, DoneCount, blob.ChunkCount, message));
+        }
+    }
+
+    private static async Task RunChunkWorkersAsync(int chunkCount, int maxConcurrency, Func<int, CancellationToken, Task> worker, CancellationToken ct)
+    {
+        using var sem = new SemaphoreSlim(maxConcurrency, maxConcurrency);
+        var tasks = Enumerable.Range(0, chunkCount).Select(async idx =>
+        {
+            await sem.WaitAsync(ct);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                await worker(idx, ct);
+            }
+            finally { sem.Release(); }
+        });
+        await Task.WhenAll(tasks);
+    }
+
+    private Task MarkBlobLocalAvailableAsync(SyncItemBlobRecord blob, string publishedPath, CancellationToken ct) =>
+        blob.Optional
+            ? _store.SetOptionalBlobLocalAvailableAsync(blob.BlobId, publishedPath, ct)
+            : _store.SetBlobLocalAvailableAsync(blob.SyncKey, blob.BlobId, publishedPath, ct);
+
     public async Task<long> UploadBlobToHubAsync(SyncItemBlobRecord blob, string spaceId, long keyEpoch, DerivedKeys keys, HubClient hub, CancellationToken ct)
     {
         var transferId = $"upload:{blob.BlobId}";
         var linked = LinkTransferCts(blob.SyncKey, ct);
         var token = linked.Token;
-        var done = new HashSet<int>();
+        TransferProgressTracker? tracker = null;
         try
         {
             var (alreadyComplete, uploadedSet) = await hub.HeadBlobAsync(blob.BlobId, blob.ChunkCount, token);
@@ -372,55 +457,26 @@ public sealed class BlobTransferRuntime
                 return 0;
             }
 
-            foreach (var idx in uploadedSet) done.Add(idx);
-            var initialBytes = Math.Min(blob.PlaintextBytes, (long)done.Count * blob.ChunkSize);
-            Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, "upload", "hub", "running", blob.PlaintextBytes, done.Count, blob.ChunkCount, DoneBytes: initialBytes));
-            var manifests = new BlobChunkManifest[blob.ChunkCount];
-            var gate = new object();
-            var watch = Stopwatch.StartNew();
-            long transferredRun = 0;
-            long lastPublishMs = 0;
-            using var sem = new SemaphoreSlim(2, 2);
+            var initialBytes = Math.Min(blob.PlaintextBytes, (long)uploadedSet.Count * blob.ChunkSize);
+            tracker = new TransferProgressTracker(this, transferId, blob, "upload", "hub", initialBytes, emitUpdates: true);
+            tracker.SeedDone(uploadedSet);
+            tracker.PublishStart();
 
-            var tasks = Enumerable.Range(0, blob.ChunkCount).Select(async idx =>
+            var manifests = new BlobChunkManifest[blob.ChunkCount];
+            await RunChunkWorkersAsync(blob.ChunkCount, maxConcurrency: 2, async (idx, workerCt) =>
             {
-                await sem.WaitAsync(token);
-                try
+                var (cipher, sha) = SealChunkZeroCopy(blob, idx, spaceId, keyEpoch, keys);
+                manifests[idx] = new BlobChunkManifest(idx, cipher.Length, sha);
+                if (!tracker.IsDone(idx))
                 {
-                    token.ThrowIfCancellationRequested();
-                    var (cipher, sha) = SealChunkZeroCopy(blob, idx, spaceId, keyEpoch, keys);
-                    manifests[idx] = new BlobChunkManifest(idx, cipher.Length, sha);
-                    bool already;
-                    lock (gate) already = done.Contains(idx);
-                    if (!already)
-                    {
-                        await hub.PutBlobChunkAsync(blob.BlobId, idx, blob.ChunkCount, cipher, sha, delta =>
-                        {
-                            var runBytes = Interlocked.Add(ref transferredRun, delta);
-                            var nowMs = watch.ElapsedMilliseconds;
-                            var prevMs = Interlocked.Read(ref lastPublishMs);
-                            if (nowMs - prevMs >= 120 && Interlocked.CompareExchange(ref lastPublishMs, nowMs, prevMs) == prevMs)
-                            {
-                                var bps = (long)(runBytes / Math.Max(0.05, nowMs / 1000.0));
-                                int curDone;
-                                lock (gate) curDone = done.Count;
-                                Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, "upload", "hub", "running", blob.PlaintextBytes, curDone, blob.ChunkCount, BytesPerSecond: bps, DoneBytes: Math.Min(blob.PlaintextBytes, initialBytes + runBytes)));
-                            }
-                        }, token);
-                        int countDone;
-                        lock (gate) { done.Add(idx); countDone = done.Count; }
-                        var curRun = Interlocked.Read(ref transferredRun);
-                        var curBps = (long)(curRun / Math.Max(0.05, watch.Elapsed.TotalSeconds));
-                        Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, "upload", "hub", "running", blob.PlaintextBytes, countDone, blob.ChunkCount, BytesPerSecond: curBps, DoneBytes: Math.Min(blob.PlaintextBytes, initialBytes + curRun)));
-                    }
+                    await hub.PutBlobChunkAsync(blob.BlobId, idx, blob.ChunkCount, cipher, sha, tracker.ReportBytes, workerCt);
+                    tracker.MarkChunkDone(idx);
                 }
-                finally { sem.Release(); }
-            });
-            await Task.WhenAll(tasks);
-            var totalCipher = manifests.Sum(m => (long)m.Length);
-            var bumpedSeq = await hub.CompleteBlobAsync(blob.BlobId, manifests, totalCipher, token);
+            }, token);
+
+            var bumpedSeq = await hub.CompleteBlobAsync(blob.BlobId, manifests, manifests.Sum(m => (long)m.Length), token);
             await _store.SetBlobCloudAvailableAsync(blob.BlobId, true, token);
-            Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, "upload", "hub", "completed", blob.PlaintextBytes, blob.ChunkCount, blob.ChunkCount, DoneBytes: blob.PlaintextBytes));
+            tracker.PublishCompleted();
             return bumpedSeq;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -430,7 +486,8 @@ public sealed class BlobTransferRuntime
         }
         catch (Exception ex)
         {
-            Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, "upload", "hub", "failed", blob.PlaintextBytes, done.Count, blob.ChunkCount, ex.Message));
+            if (tracker is not null) tracker.PublishFailed(ex.Message);
+            else Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, "upload", "hub", "failed", blob.PlaintextBytes, 0, blob.ChunkCount, ex.Message));
             throw;
         }
         finally
@@ -446,23 +503,15 @@ public sealed class BlobTransferRuntime
         var transferId = $"download:{blob.BlobId}";
         var linked = LinkTransferCts(blob.SyncKey, ct);
         var token = linked.Token;
-        var done = new HashSet<int>();
-        var gate = new object();
-        var watch = Stopwatch.StartNew();
-        long streamedBytes = 0;
-        long lastPublishMs = 0;
-        if (!blob.Optional)
-            Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, "download", sourceKind, "running", blob.PlaintextBytes, 0, blob.ChunkCount, DoneBytes: 0));
+        var tracker = new TransferProgressTracker(this, transferId, blob, "download", sourceKind, 0, emitUpdates: !blob.Optional);
+        tracker.PublishStart();
 
         var stagingDir = Path.Combine(_dataRoot, "downloads");
         Directory.CreateDirectory(stagingDir);
         var tempFile = Path.Combine(stagingDir, $".{blob.BlobId}-{Guid.NewGuid():N}.part");
-        var maxConc = sourceKind == "lan" ? 4 : 2;
-        using var sem = new SemaphoreSlim(maxConc, maxConc);
 
         try
         {
-            string actualSha;
             using var fullHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var pendingChunks = new SortedDictionary<int, byte[]>();
             var nextWriteIdx = 0;
@@ -471,79 +520,46 @@ public sealed class BlobTransferRuntime
             await using (var fs = new FileStream(tempFile, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.SequentialScan))
             {
                 var writeLock = new object();
-                var tasks = Enumerable.Range(0, blob.ChunkCount).Select(async idx =>
+                await RunChunkWorkersAsync(blob.ChunkCount, maxConcurrency: sourceKind == "lan" ? 4 : 2, async (idx, workerCt) =>
                 {
-                    await sem.WaitAsync(token);
-                    try
+                    var expectedPlainLen = (int)Math.Max(0, Math.Min(blob.ChunkSize, blob.PlaintextBytes - (long)idx * blob.ChunkSize));
+                    var chunk = await fetchChunk(idx, tracker.ReportBytes, workerCt);
+                    if (chunk.Bytes.Length != chunk.DeclaredLength) throw new InvalidDataException("chunk_length_mismatch");
+                    if (chunk.DeclaredSha256.Length == 64 && SyncCrypto.Sha256Hex(chunk.Bytes) != chunk.DeclaredSha256)
+                        throw new InvalidDataException("chunk_sha256_mismatch");
+                    var (plain, flags) = SyncCrypto.OpenEnvelope(
+                        chunk.Bytes, keys.EncKey,
+                        f => SyncCrypto.BlobAadBytes(spaceId, keyEpoch, blob.BlobId, idx, blob.ChunkCount, f),
+                        expectedPlainLen + 64);
+                    if (blob.IsZip && flags != 0) throw new InvalidDataException("zip_outer_must_not_be_zstd");
+                    if (plain.Length != expectedPlainLen) throw new InvalidDataException("chunk_plaintext_length_mismatch");
+                    // 严格按块序 0,1,2... 顺序落盘并边写边算整文件 SHA-256，省去结尾整文件二次全盘重读
+                    lock (writeLock)
                     {
-                        token.ThrowIfCancellationRequested();
-                        var expectedPlainLen = (int)Math.Max(0, Math.Min(blob.ChunkSize, blob.PlaintextBytes - (long)idx * blob.ChunkSize));
-                        var chunk = await fetchChunk(idx, delta =>
+                        pendingChunks[idx] = plain;
+                        while (pendingChunks.TryGetValue(nextWriteIdx, out var ordered))
                         {
-                            var curBytes = Interlocked.Add(ref streamedBytes, delta);
-                            if (!blob.Optional)
-                            {
-                                var nowMs = watch.ElapsedMilliseconds;
-                                var prevMs = Interlocked.Read(ref lastPublishMs);
-                                if (nowMs - prevMs >= 120 && Interlocked.CompareExchange(ref lastPublishMs, nowMs, prevMs) == prevMs)
-                                {
-                                    var bps = (long)(curBytes / Math.Max(0.05, nowMs / 1000.0));
-                                    int curDone;
-                                    lock (gate) curDone = done.Count;
-                                    Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, "download", sourceKind, "running", blob.PlaintextBytes, curDone, blob.ChunkCount, BytesPerSecond: bps, DoneBytes: Math.Min(blob.PlaintextBytes, curBytes)));
-                                }
-                            }
-                        }, token);
-                        if (chunk.Bytes.Length != chunk.DeclaredLength) throw new InvalidDataException("chunk_length_mismatch");
-                        if (chunk.DeclaredSha256.Length == 64 && SyncCrypto.Sha256Hex(chunk.Bytes) != chunk.DeclaredSha256)
-                            throw new InvalidDataException("chunk_sha256_mismatch");
-                        var (plain, flags) = SyncCrypto.OpenEnvelope(
-                            chunk.Bytes, keys.EncKey,
-                            f => SyncCrypto.BlobAadBytes(spaceId, keyEpoch, blob.BlobId, idx, blob.ChunkCount, f),
-                            expectedPlainLen + 64);
-                        if (blob.IsZip && flags != 0) throw new InvalidDataException("zip_outer_must_not_be_zstd");
-                        if (plain.Length != expectedPlainLen) throw new InvalidDataException("chunk_plaintext_length_mismatch");
-                        // 严格按块序 0,1,2... 顺序落盘并边写边算整文件 SHA-256，省去结尾整文件二次全盘重读
-                        lock (writeLock)
-                        {
-                            pendingChunks[idx] = plain;
-                            while (pendingChunks.TryGetValue(nextWriteIdx, out var ordered))
-                            {
-                                pendingChunks.Remove(nextWriteIdx);
-                                fs.Write(ordered, 0, ordered.Length);
-                                fullHash.AppendData(ordered);
-                                writtenTotal += ordered.Length;
-                                nextWriteIdx++;
-                            }
-                        }
-                        int countDone;
-                        lock (gate) { done.Add(idx); countDone = done.Count; }
-                        if (!blob.Optional)
-                        {
-                            var curBytes = Interlocked.Read(ref streamedBytes);
-                            var bps = (long)(curBytes / Math.Max(0.05, watch.Elapsed.TotalSeconds));
-                            Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, "download", sourceKind, "running", blob.PlaintextBytes, countDone, blob.ChunkCount, BytesPerSecond: bps, DoneBytes: Math.Min(blob.PlaintextBytes, curBytes)));
+                            pendingChunks.Remove(nextWriteIdx);
+                            fs.Write(ordered, 0, ordered.Length);
+                            fullHash.AppendData(ordered);
+                            writtenTotal += ordered.Length;
+                            nextWriteIdx++;
                         }
                     }
-                    finally { sem.Release(); }
-                });
-                await Task.WhenAll(tasks);
+                    tracker.MarkChunkDone(idx);
+                }, token);
                 await fs.FlushAsync(token);
             }
 
             if (writtenTotal != blob.PlaintextBytes || pendingChunks.Count != 0)
                 throw new InvalidDataException("blob_size_mismatch");
-            actualSha = Convert.ToHexStringLower(fullHash.GetHashAndReset());
+            var actualSha = Convert.ToHexStringLower(fullHash.GetHashAndReset());
             if (actualSha != blob.PlaintextSha256.ToLowerInvariant()) throw new InvalidDataException("blob_sha256_mismatch");
             if (SyncCrypto.BlobId(keys.BlobIdKey, actualSha) != blob.BlobId) throw new InvalidDataException("blob_id_mismatch");
 
             var published = PublishVerifiedBlob(blob, tempFile, actualSha);
-            if (blob.Optional)
-                await _store.SetOptionalBlobLocalAvailableAsync(blob.BlobId, published, token);
-            else
-                await _store.SetBlobLocalAvailableAsync(blob.SyncKey, blob.BlobId, published, token);
-            if (!blob.Optional)
-                Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, "download", sourceKind, "completed", blob.PlaintextBytes, blob.ChunkCount, blob.ChunkCount, DoneBytes: blob.PlaintextBytes));
+            await MarkBlobLocalAvailableAsync(blob, published, token);
+            tracker.PublishCompleted();
             return published;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -555,8 +571,7 @@ public sealed class BlobTransferRuntime
         catch (Exception ex)
         {
             try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
-            if (!blob.Optional)
-                Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, "download", sourceKind, "failed", blob.PlaintextBytes, done.Count, blob.ChunkCount, ex.Message));
+            tracker.PublishFailed(ex.Message);
             throw;
         }
         finally
@@ -580,10 +595,7 @@ public sealed class BlobTransferRuntime
         var tempFile = Path.Combine(stagingDir, $".sidecar-{blob.BlobId[..12]}.tmp");
         await File.WriteAllBytesAsync(tempFile, plain, ct);
         var published = PublishVerifiedBlob(blob, tempFile, actualSha);
-        if (blob.Optional)
-            await _store.SetOptionalBlobLocalAvailableAsync(blob.BlobId, published, ct);
-        else
-            await _store.SetBlobLocalAvailableAsync(blob.SyncKey, blob.BlobId, published, ct);
+        await MarkBlobLocalAvailableAsync(blob, published, ct);
         return published;
     }
 

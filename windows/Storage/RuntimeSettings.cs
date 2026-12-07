@@ -19,7 +19,6 @@ public sealed record RuntimeSettings
     public bool DeleteFavoriteItemsOnlyInFavoriteGroup { get; init; } = true;
     public bool ConfirmDelete { get; init; } = true;
     public bool DeletePinnedItems { get; init; }
-    public bool ConfirmDeletePinned { get; init; } = true;
     public long LocalQuotaBytes { get; init; } = 2L * 1024 * 1024 * 1024;
     public double QuotaTriggerPercent { get; init; } = 90;
     public double QuotaTargetPercent { get; init; } = 80;
@@ -37,8 +36,6 @@ public sealed record RuntimeSettings
     public string WindowPosition { get; init; } = "跟随鼠标";
     public bool FocusSearchOnOpen { get; init; } = true;
     public bool ClearSearchOnHide { get; init; } = true;
-    public string OpenScope { get; init; } = "保持上次";
-    public string OpenCategory { get; init; } = "保持上次";
     public bool CaptureText { get; init; } = true;
     public bool CaptureHtml { get; init; } = true;
     public bool CaptureRtf { get; init; } = true;

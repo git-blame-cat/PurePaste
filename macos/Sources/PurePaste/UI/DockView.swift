@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class DockUIState: ObservableObject {
     @Published var showTransferPopover = false
     @Published var showLanPopover = false
@@ -10,15 +11,40 @@ final class DockUIState: ObservableObject {
     @Published var newGroupName = ""
     @Published var newGroupColor = "#007AFF"
     @Published var cloudTab = 0
-    @Published var cloudRefreshing = false
-    @Published var cloudErrorMessage: String? = nil
-    @Published var hubRecordsTotal: Int64 = 0
-    @Published var hubDevices: [HubDeviceSnapshot] = []
-    @Published var hubRecords: [DecryptedCloudRecord] = []
-    @Published var hubStatus: HubStatusSnapshot?
-    @Published var hubRecordsNextBefore: Int64?
-    @Published var hubRecordsHasMore = false
     @Published var copiedChipValue: String?
+    let cloudInspector = CloudInspectorModel()
+}
+
+private struct DockCapsuleTabButton<Icon: View>: View {
+    let title: String
+    let isActive: Bool
+    let colorScheme: ColorScheme
+    let action: () -> Void
+    @ViewBuilder let icon: () -> Icon
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                icon()
+                Text(title).font(.system(size: 13, weight: .medium))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .background(
+                isActive
+                    ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color(hex: "#E5E7EB"))
+                    : Color.clear,
+                in: Capsule()
+            )
+            .hoverHighlight(enabled: !isActive, shape: Capsule(), opacity: 0.04)
+            .foregroundStyle(
+                isActive
+                    ? (colorScheme == .dark ? Color.white : Color(hex: "#111827"))
+                    : (colorScheme == .dark ? Color.white.opacity(0.82) : Color(hex: "#404040"))
+            )
+        }
+        .buttonStyle(.plain)
+    }
 }
 
 /// 原生常驻 NSTextField（面板唤出即持有 firstResponder，零拦截零重放直通 macOS 中文 IME 首键组合输入）。
@@ -119,18 +145,18 @@ struct FocusableSearchField: NSViewRepresentable {
 }
 
 /// 1:1 复刻原 EcoPaste 桌面端 Paste 风格横向毛玻璃底栏。
-public struct DockView: View {
+struct DockView: View {
     @ObservedObject var vm: AppViewModel
     @ObservedObject private var updater: UpdateClient
     @StateObject private var ui = DockUIState()
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(vm: AppViewModel) {
+    init(vm: AppViewModel) {
         self.vm = vm
         self.updater = vm.updater
     }
 
-    public var body: some View {
+    var body: some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
                 headerDesktopBar
@@ -275,104 +301,50 @@ public struct DockView: View {
                     .hoverTooltip("搜索 (⌘F 或直接输入文字)", alignment: .bottom)
 
                     let isAllActive = vm.selectedTab != .favorite && vm.selectedGroupId == nil
-                    Button {
+                    DockCapsuleTabButton(title: "剪贴板", isActive: isAllActive, colorScheme: colorScheme) {
                         vm.selectedTab = .all
                         vm.selectedGroupId = nil
                         vm.reloadItems(refreshFilters: false)
-                    } label: {
-                        HStack(spacing: 6) {
-                            LucideIcon(.history, size: 14, strokeWidth: 1.75)
-                                .foregroundStyle(
-                                    isAllActive
-                                        ? (colorScheme == .dark ? Color.white.opacity(0.80) : Color(hex: "#4B5563"))
-                                        : (colorScheme == .dark ? Color.white.opacity(0.60) : Color(hex: "#A3A3A3"))
-                                )
-                            Text("剪贴板").font(.system(size: 13, weight: .medium))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 4)
-                        .background(
-                            isAllActive
-                                ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color(hex: "#E5E7EB"))
-                                : Color.clear,
-                            in: Capsule()
-                        )
-                        .hoverHighlight(enabled: !isAllActive, shape: Capsule(), opacity: 0.04)
-                        .foregroundStyle(
-                            isAllActive
-                                ? (colorScheme == .dark ? Color.white : Color(hex: "#111827"))
-                                : (colorScheme == .dark ? Color.white.opacity(0.82) : Color(hex: "#404040"))
-                        )
+                    } icon: {
+                        LucideIcon(.history, size: 14, strokeWidth: 1.75)
+                            .foregroundStyle(
+                                isAllActive
+                                    ? (colorScheme == .dark ? Color.white.opacity(0.80) : Color(hex: "#4B5563"))
+                                    : (colorScheme == .dark ? Color.white.opacity(0.60) : Color(hex: "#A3A3A3"))
+                            )
                     }
-                    .buttonStyle(.plain)
                     .contextMenu {
                         Button("清空历史记录...", role: .destructive) { vm.clearCurrentHistory() }
                     }
 
                     let isFavActive = vm.selectedTab == .favorite && vm.selectedGroupId == nil
-                    Button {
+                    DockCapsuleTabButton(title: "收藏", isActive: isFavActive, colorScheme: colorScheme) {
                         vm.selectedTab = .favorite
                         vm.selectedGroupId = nil
                         vm.reloadItems(refreshFilters: false)
-                    } label: {
-                        HStack(spacing: 6) {
-                            LucideIcon(.star, size: 14, strokeWidth: 1.75, filled: isFavActive)
-                                .foregroundStyle(
-                                    isFavActive
-                                        ? Color(hex: "#F59E0B")
-                                        : (colorScheme == .dark ? Color.white.opacity(0.60) : Color(hex: "#A3A3A3"))
-                                )
-                            Text("收藏").font(.system(size: 13, weight: .medium))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 4)
-                        .background(
-                            isFavActive
-                                ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color(hex: "#E5E7EB"))
-                                : Color.clear,
-                            in: Capsule()
-                        )
-                        .hoverHighlight(enabled: !isFavActive, shape: Capsule(), opacity: 0.04)
-                        .foregroundStyle(
-                            isFavActive
-                                ? (colorScheme == .dark ? Color.white : Color(hex: "#111827"))
-                                : (colorScheme == .dark ? Color.white.opacity(0.82) : Color(hex: "#404040"))
-                        )
+                    } icon: {
+                        LucideIcon(.star, size: 14, strokeWidth: 1.75, filled: isFavActive)
+                            .foregroundStyle(
+                                isFavActive
+                                    ? Color(hex: "#F59E0B")
+                                    : (colorScheme == .dark ? Color.white.opacity(0.60) : Color(hex: "#A3A3A3"))
+                            )
                     }
-                    .buttonStyle(.plain)
                     .contextMenu {
                         Button("清空历史记录...", role: .destructive) { vm.clearCurrentHistory() }
                     }
 
                     ForEach(vm.groups.filter { !$0.isHidden }) { grp in
                         let isCur = vm.selectedGroupId == grp.id
-                        Button {
+                        DockCapsuleTabButton(title: grp.name, isActive: isCur, colorScheme: colorScheme) {
                             vm.selectedTab = .all
                             vm.selectedGroupId = grp.id
                             vm.reloadItems(refreshFilters: false)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(Color(hex: grp.icon.hasPrefix("#") ? grp.icon : "#007AFF"))
-                                    .frame(width: 10, height: 10)
-                                Text(grp.name).font(.system(size: 13, weight: .medium))
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 4)
-                            .background(
-                                isCur
-                                    ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color(hex: "#E5E7EB"))
-                                    : Color.clear,
-                                in: Capsule()
-                            )
-                            .hoverHighlight(enabled: !isCur, shape: Capsule(), opacity: 0.04)
-                            .foregroundStyle(
-                                isCur
-                                    ? (colorScheme == .dark ? Color.white : Color(hex: "#111827"))
-                                    : (colorScheme == .dark ? Color.white.opacity(0.82) : Color(hex: "#404040"))
-                            )
+                        } icon: {
+                            Circle()
+                                .fill(Color(hex: grp.icon.hasPrefix("#") ? grp.icon : "#007AFF"))
+                                .frame(width: 10, height: 10)
                         }
-                        .buttonStyle(.plain)
                         .contextMenu {
                             Button("管理分组...") { ui.showGroupManager = true }
                             Button("删除分组「\(grp.name)」", role: .destructive) { vm.deleteGroupCandidate = grp }
@@ -580,7 +552,6 @@ public struct DockView: View {
                             lanEnabled: vm.settings.syncEnabled && vm.settings.lanEnabled,
                             hubConfigured: vm.settings.syncEnabled && vm.settings.cloudEnabled && !vm.settings.hubUrl.isEmpty,
                             hubConnected: vm.sync.hubConnected,
-                            autoUploadMaxMB: vm.settings.autoUploadMaxMB,
                             syncSensitive: vm.settings.syncSensitive,
                             keyword: vm.keyword,
                             showOriginalPreview: vm.settings.showOriginalPreview,

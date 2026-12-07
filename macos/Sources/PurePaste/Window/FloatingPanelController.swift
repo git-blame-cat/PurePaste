@@ -5,10 +5,10 @@ import SwiftUI
 
 /// 单例设置窗口的持久化路由状态，避免重复打开设置窗口时重建视图树或丢失未保存表单输入。
 @MainActor
-public final class SettingsWindowRouter: ObservableObject {
-    @Published public var section: SettingsView.SettingsSection
+final class SettingsWindowRouter: ObservableObject {
+    @Published var section: SettingsView.SettingsSection
 
-    public init(section: SettingsView.SettingsSection = .general) {
+    init(section: SettingsView.SettingsSection = .general) {
         self.section = section
     }
 }
@@ -19,7 +19,7 @@ public final class SettingsWindowRouter: ObservableObject {
 /// - 动态注册/注销「唤起剪贴板」与「打开偏好设置」双全局快捷键 + LatencyCritical 防休眠保活；
 /// - SMAppService 真开机自启 + 辅助功能权限实时检测。
 @MainActor
-public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelegate {
+final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelegate {
     private static let rememberedFrameKey = "purepaste_remembered_dock_frame_v1"
 
     private var panel: NSPanel?
@@ -41,7 +41,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
     private var hostedPopoverId: String?
     private var hostedPopoverOnDismiss: (() -> Void)?
     private var isDismissingPopovers: Bool = false
-    public let settingsRouter = SettingsWindowRouter()
+    let settingsRouter = SettingsWindowRouter()
     private var pasteTargetPID: pid_t?
     private var latencyActivity: NSObjectProtocol?
     private var currentPositionMode: WindowPositionMode = .followCursor
@@ -49,23 +49,23 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
     private var resizeStartMouseY: CGFloat?
     private var resizeStartHeight: CGFloat?
 
-    public var isPinned: Bool = false
-    public var hasActiveModal: Bool = false
-    public var onDismissPopovers: (() -> Void)?
-    public var isClipboardPaused: Bool = false
-    public var onTogglePanel: (() -> Void)?
-    public var onPanelOpening: (() -> Void)?
-    public var onOpenSettings: (() -> Void)?
-    public var onTogglePauseClipboard: (() -> Void)?
-    public var onCheckUpdate: (() -> Void)?
-    public var onQuit: (() -> Void)?
-    public var onWakeFromSleep: (() -> Void)?
-    public var onPanelKeyDown: ((NSEvent) -> Bool)?
-    public var onModifierFlagsChanged: ((NSEvent.ModifierFlags) -> Void)?
-    public var onPanelHidden: (() -> Void)?
-    public var onPanelHeightChanged: ((Double) -> Void)?
+    var isPinned: Bool = false
+    var hasActiveModal: Bool = false
+    var onDismissPopovers: (() -> Void)?
+    var isClipboardPaused: Bool = false
+    var onTogglePanel: (() -> Void)?
+    var onPanelOpening: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
+    var onTogglePauseClipboard: (() -> Void)?
+    var onCheckUpdate: (() -> Void)?
+    var onQuit: (() -> Void)?
+    var onWakeFromSleep: (() -> Void)?
+    var onPanelKeyDown: ((NSEvent) -> Bool)?
+    var onModifierFlagsChanged: ((NSEvent.ModifierFlags) -> Void)?
+    var onPanelHidden: (() -> Void)?
+    var onPanelHeightChanged: ((Double) -> Void)?
 
-    public func setupPanel<Content: View>(rootView: Content, initialHeight: Double = 340) {
+    func setupPanel<Content: View>(rootView: Content, initialHeight: Double = 340) {
         if latencyActivity == nil {
             latencyActivity = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
@@ -216,7 +216,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
     }
 
     /// 显式托管原生 NSPopover（保留原生指向箭头、Liquid Glass 与自动贴边翻转，同时 0ms 无动画关闭且零全局通知拦截）。
-    public func showNativePopover<Content: View>(
+    func showNativePopover<Content: View>(
         id: String,
         from anchorView: NSView,
         preferredEdge: NSRectEdge = .maxY,
@@ -247,7 +247,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         popover.contentViewController?.view.window?.animationBehavior = .none
     }
 
-    public func dismissNativePopover(id: String? = nil, notifyDismiss: Bool = false) {
+    func dismissNativePopover(id: String? = nil, notifyDismiss: Bool = false) {
         if let id, hostedPopoverId != id { return }
         guard let popover = hostedPopover else { return }
         let dismissCallback = hostedPopoverOnDismiss
@@ -268,7 +268,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         }
     }
 
-    public func popoverWillClose(_ notification: Notification) {
+    func popoverWillClose(_ notification: Notification) {
         guard let popover = notification.object as? NSPopover, popover === hostedPopover else { return }
         popover.animates = false
         popover.contentViewController?.view.window?.animationBehavior = .none
@@ -329,7 +329,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         return false
     }
 
-    public func windowDidResignKey(_ notification: Notification) {
+    func windowDidResignKey(_ notification: Notification) {
         guard autoHideSuspendCount == 0, !hasActiveModal else { return }
         if let keyWin = NSApp.keyWindow, let panel, isWindowPanelOrChildPopover(keyWin, panel: panel) {
             return
@@ -340,7 +340,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         hidePanelIfUnpinned()
     }
 
-    public func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? {
+    func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? {
         guard sender === panel, let tf = client as? NSTextField, tf === searchTextField else {
             return nil
         }
@@ -354,18 +354,18 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         return searchFieldEditor
     }
 
-    public func windowDidMove(_ notification: Notification) {
+    func windowDidMove(_ notification: Notification) {
         guard currentPositionMode == .remember, let frame = panel?.frame else { return }
         UserDefaults.standard.set(NSStringFromRect(frame), forKey: Self.rememberedFrameKey)
     }
 
-    public func withAutoHideSuspended<T>(_ body: () -> T) -> T {
+    func withAutoHideSuspended<T>(_ body: () -> T) -> T {
         autoHideSuspendCount += 1
         defer { autoHideSuspendCount = max(0, autoHideSuspendCount - 1) }
         return body()
     }
 
-    public func setupTray(
+    func setupTray(
         visible: Bool,
         clipboardShortcut: String = "Alt+C",
         preferenceShortcut: String = "Alt+X",
@@ -447,13 +447,13 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         onDismissPopovers?()
     }
 
-    public func registerSearchField(_ field: NSTextField, onTextOrMarkedChange: @escaping (String, Bool) -> Void) {
+    func registerSearchField(_ field: NSTextField, onTextOrMarkedChange: @escaping (String, Bool) -> Void) {
         searchTextField = field
         onSearchEditorChange = onTextOrMarkedChange
         searchFieldEditor?.onTextOrMarkedChange = onTextOrMarkedChange
     }
 
-    public func focusSearchField(selectEnd: Bool = true) {
+    func focusSearchField(selectEnd: Bool = true) {
         guard let panel, panel.isVisible, let tf = searchTextField, tf.window === panel else { return }
         if panel.firstResponder !== tf.currentEditor() {
             panel.makeFirstResponder(tf)
@@ -464,7 +464,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         }
     }
 
-    public func togglePanel(positionMode: WindowPositionMode) {
+    func togglePanel(positionMode: WindowPositionMode) {
         guard let panel else { return }
         if panel.isVisible {
             hidePreview()
@@ -488,7 +488,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         }
     }
 
-    public func hidePanelIfUnpinned() {
+    func hidePanelIfUnpinned() {
         guard !isPinned else { return }
         hidePreview()
         if let panel, panel.isVisible {
@@ -497,7 +497,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         }
     }
 
-    public func forceHidePanel() {
+    func forceHidePanel() {
         hidePreview()
         if let panel, panel.isVisible {
             dismissPopoversAndOrderOut(panel)
@@ -506,7 +506,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
     }
 
     /// Dock 顶边拖拽（采用全局屏幕纵坐标，彻底消除视图随窗体缩放引发的抖动）：底边固定，只改变顶边与高度。
-    public func updateTopEdgeResize() {
+    func updateTopEdgeResize() {
         guard let panel else { return }
         if previewPanel?.isVisible == true { hidePreview() }
         let mouseY = NSEvent.mouseLocation.y
@@ -527,7 +527,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         }
     }
 
-    public func finishPanelResize() {
+    func finishPanelResize() {
         resizeStartMouseY = nil
         resizeStartHeight = nil
         guard let panel else { return }
@@ -537,7 +537,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         onPanelHeightChanged?(Double(panel.frame.height))
     }
 
-    public func resetPanelLayout(defaultHeight: Double = 340) {
+    func resetPanelLayout(defaultHeight: Double = 340) {
         UserDefaults.standard.removeObject(forKey: Self.rememberedFrameKey)
         guard let panel else { return }
         let clamped = min(panel.maxSize.height, max(panel.minSize.height, CGFloat(defaultHeight)))
@@ -547,7 +547,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
     }
 
     /// 将焦点归还原目标应用并等待其真正成为前台应用后再执行粘贴；置顶模式粘贴后恢复面板键盘焦点。
-    public func pasteIntoTarget(isPinnedWindow: Bool, simulate: @escaping @MainActor () -> Void) {
+    func pasteIntoTarget(isPinnedWindow: Bool, simulate: @escaping @MainActor () -> Void) {
         if !Self.isAccessibilityTrusted() {
             Self.openAccessibilitySettings()
             return
@@ -621,18 +621,16 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         }
     }
 
-    public var panelFrame: NSRect? { panel?.frame }
-
     // MARK: - 独立无焦点系统级预览浮窗（对齐 EcoPaste PreviewPanel：按内容自适应尺寸 + 指针锚定当前卡片）
 
     /// 预览透明窗四周留白，避免 SwiftUI 柔和阴影与底部下指箭头被裁切。
-    public static let previewShadowInsetX: CGFloat = 28
-    public static let previewShadowInsetTop: CGFloat = 22
-    public static let previewShadowInsetBottom: CGFloat = 32
-    public static let previewPanelGap: CGFloat = 14
-    public static let previewHorizontalMargin: CGFloat = 32
+    static let previewShadowInsetX: CGFloat = 28
+    static let previewShadowInsetTop: CGFloat = 22
+    static let previewShadowInsetBottom: CGFloat = 32
+    static let previewPanelGap: CGFloat = 14
+    static let previewHorizontalMargin: CGFloat = 32
 
-    public func computePreviewPlacement(cardSize: NSSize, anchorCenterXInPanel: CGFloat?) -> (windowFrame: NSRect, cardWidth: CGFloat, cardHeight: CGFloat, arrowOffsetX: CGFloat)? {
+    func computePreviewPlacement(cardSize: NSSize, anchorCenterXInPanel: CGFloat?) -> (windowFrame: NSRect, cardWidth: CGFloat, cardHeight: CGFloat, arrowOffsetX: CGFloat)? {
         guard let parentPanel = panel, parentPanel.isVisible else { return nil }
         let screenFrame = parentPanel.screen?.frame ?? NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let maxAvailW = max(320, screenFrame.width - Self.previewHorizontalMargin * 2)
@@ -669,7 +667,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         return (windowFrame, cardW, cardH, arrowOffsetX)
     }
 
-    public func showPreview<Content: View>(rootView: Content, windowFrame: NSRect) {
+    func showPreview<Content: View>(rootView: Content, windowFrame: NSRect) {
         guard let parentPanel = panel, parentPanel.isVisible else { return }
         let preview: NSPanel
         if let existing = previewPanel {
@@ -703,21 +701,21 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         preview.orderFrontRegardless()
     }
 
-    public func movePreviewWindow(to windowFrame: NSRect) {
+    func movePreviewWindow(to windowFrame: NSRect) {
         guard let preview = previewPanel, preview.isVisible else { return }
         preview.setFrame(windowFrame, display: true)
     }
 
-    public func hidePreview() {
+    func hidePreview() {
         previewPanel?.orderOut(nil)
     }
 
-    public var isSettingsWindowOnSyncSection: Bool {
+    var isSettingsWindowOnSyncSection: Bool {
         guard let w = settingsWindow, w.isVisible else { return false }
         return settingsRouter.section == .sync && (w.isKeyWindow || NSApp.isActive)
     }
 
-    public func openSettingsWindow(vm: AppViewModel, initialSection: SettingsView.SettingsSection? = nil) {
+    func openSettingsWindow(vm: AppViewModel, initialSection: SettingsView.SettingsSection? = nil) {
         if let initialSection {
             settingsRouter.section = initialSection
         }
@@ -741,7 +739,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         self.settingsWindow = w
     }
 
-    public func openOnboardingWindow<Content: View>(rootView: Content) {
+    func openOnboardingWindow<Content: View>(rootView: Content) {
         if let existing = onboardingWindow { existing.makeKeyAndOrderFront(nil); return }
         let hosting = NSHostingController(rootView: rootView)
         let window = NSWindow(contentViewController: hosting)
@@ -755,20 +753,20 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         onboardingWindow = window
     }
 
-    public func closeOnboardingWindow() {
+    func closeOnboardingWindow() {
         onboardingWindow?.close()
         onboardingWindow = nil
     }
 
     // MARK: - 动态全局热键注册（支持随时在设置页录制并立即生效）
 
-    public func suspendHotKeys() {
+    func suspendHotKeys() {
         if let ref = clipboardHotKeyRef { UnregisterEventHotKey(ref); clipboardHotKeyRef = nil }
         if let ref = preferenceHotKeyRef { UnregisterEventHotKey(ref); preferenceHotKeyRef = nil }
     }
 
     @discardableResult
-    public func registerHotKeys(clipboard: String, preference: String) -> String? {
+    func registerHotKeys(clipboard: String, preference: String) -> String? {
         suspendHotKeys()
 
         if eventHandlerRef == nil {
@@ -824,11 +822,11 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
 
     // MARK: - 真开机自启与辅助功能权限
 
-    public static var isAutoStartEnabled: Bool {
+    static var isAutoStartEnabled: Bool {
         SMAppService.mainApp.status == .enabled
     }
 
-    public static func applyAutoStart(_ enabled: Bool) throws {
+    static func applyAutoStart(_ enabled: Bool) throws {
         if enabled {
             if SMAppService.mainApp.status != .enabled {
                 try SMAppService.mainApp.register()
@@ -840,11 +838,11 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         }
     }
 
-    public static func isAccessibilityTrusted() -> Bool {
+    static func isAccessibilityTrusted() -> Bool {
         AXIsProcessTrusted()
     }
 
-    public static func openAccessibilitySettings() {
+    static func openAccessibilitySettings() {
         let promptOptions = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(promptOptions)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
@@ -853,7 +851,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
     }
 
     /// 通过读取系统受完全磁盘访问保护的个人数据目录判断授权状态（静默探测，不会触发权限弹窗）。
-    public static func isFullDiskAccessGranted() -> Bool {
+    static func isFullDiskAccessGranted() -> Bool {
         let home = NSHomeDirectory()
         let protectedDirs = [
             "\(home)/Library/Safari",
@@ -869,7 +867,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopove
         return false
     }
 
-    public static func openFullDiskAccessSettings() {
+    static func openFullDiskAccessSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
             NSWorkspace.shared.open(url)
         }
@@ -921,8 +919,8 @@ private final class SearchFieldEditor: NSTextView {
 /// 避免 SwiftUI `.overlay` 被下方 NSScrollView 卡片遮挡或被 Popover 边界裁切，
 /// 并以 650ms 悬停延迟对齐原生 macOS 提示手感。
 @MainActor
-public final class FloatingTooltipPresenter {
-    public static let shared = FloatingTooltipPresenter()
+final class FloatingTooltipPresenter {
+    static let shared = FloatingTooltipPresenter()
 
     private static let hoverDelayMs: Int64 = 650
     private static let shadowInsetHorizontal: CGFloat = 10
@@ -937,7 +935,7 @@ public final class FloatingTooltipPresenter {
 
     private init() {}
 
-    public func scheduleShow(
+    func scheduleShow(
         ownerID: UUID,
         text: String,
         alignment: Alignment,
@@ -982,7 +980,7 @@ public final class FloatingTooltipPresenter {
         }
     }
 
-    public func hide(ownerID: UUID? = nil) {
+    func hide(ownerID: UUID? = nil) {
         if let ownerID, activeOwnerID != ownerID {
             return
         }
@@ -1120,7 +1118,7 @@ public final class FloatingTooltipPresenter {
 }
 
 /// 全局快捷键编解码器：统一转换 NSEvent ↔ 规范串（如 "Alt+C" / "Cmd+Shift+V"）↔ 展示符号（"⌥C" / "⌘⇧V"）↔ Carbon 键码。
-public enum ShortcutCodec {
+enum ShortcutCodec {
     private static let keyNameToCode: [String: UInt32] = [
         "A": 0x00, "S": 0x01, "D": 0x02, "F": 0x03, "H": 0x04, "G": 0x05, "Z": 0x06, "X": 0x07,
         "C": 0x08, "V": 0x09, "B": 0x0B, "Q": 0x0C, "W": 0x0D, "E": 0x0E, "R": 0x0F, "Y": 0x10,
@@ -1138,7 +1136,7 @@ public enum ShortcutCodec {
         return map
     }()
 
-    public static func encode(event: NSEvent) -> String? {
+    static func encode(event: NSEvent) -> String? {
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         guard !mods.isEmpty else { return nil }
         guard let keyName = codeToKeyName[event.keyCode] else { return nil }
@@ -1151,7 +1149,7 @@ public enum ShortcutCodec {
         return parts.joined(separator: "+")
     }
 
-    public static func displayLabel(_ raw: String) -> String {
+    static func displayLabel(_ raw: String) -> String {
         if raw.trimmingCharacters(in: .whitespaces).isEmpty { return "未设置" }
         let parts = raw.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
         var out = ""
@@ -1168,7 +1166,7 @@ public enum ShortcutCodec {
         return out
     }
 
-    public static func parseCarbon(_ raw: String) -> (keyCode: UInt32, modifiers: UInt32)? {
+    static func parseCarbon(_ raw: String) -> (keyCode: UInt32, modifiers: UInt32)? {
         let parts = raw.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces).uppercased() }
         guard let last = parts.last, let code = keyNameToCode[last] else { return nil }
         var mods: UInt32 = 0

@@ -71,18 +71,18 @@ extension SyncEngine {
         }
     }
 
-    public func approveIncomingPairRequest() {
+    func approveIncomingPairRequest() {
         guard let req = incomingPairRequest else { return }
         Task { await pairing.setUserDecision(requestId: req.requestId, approved: true) }
     }
 
-    public func rejectIncomingPairRequest() {
+    func rejectIncomingPairRequest() {
         guard let req = incomingPairRequest else { return }
         incomingPairRequest = nil
         Task { await pairing.setUserDecision(requestId: req.requestId, approved: false) }
     }
 
-    public func importPairingPayload(_ raw: String) async throws {
+    func importPairingPayload(_ raw: String) async throws {
         let qr = try await pairing.parseQRPayload(raw)
         guard let port = NWEndpoint.Port(rawValue: UInt16(qr.port)) else { throw ProtocolV3Error.invalidRecord("port") }
         let dev = NearbyLanDevice(
@@ -99,7 +99,7 @@ extension SyncEngine {
         )
     }
 
-    public func requestJoinNearbyDevice(_ device: NearbyLanDevice, replaceExistingSpace: Bool) {
+    func requestJoinNearbyDevice(_ device: NearbyLanDevice, replaceExistingSpace: Bool) {
         if !replaceExistingSpace {
             pendingJoinDevice = device
             joinAttempt = NearbyJoinAttempt(
@@ -112,14 +112,14 @@ extension SyncEngine {
         Task { await beginApplicantPairing(device: device, requestId: UUID().uuidString.lowercased()) }
     }
 
-    public func confirmPendingSpaceSwitch() {
+    func confirmPendingSpaceSwitch() {
         guard let dev = pendingJoinDevice else { return }
         let reqId = joinAttempt?.requestId ?? UUID().uuidString.lowercased()
         pendingJoinDevice = nil
         Task { await beginApplicantPairing(device: dev, requestId: reqId) }
     }
 
-    public func cancelPendingSpaceSwitch() {
+    func cancelPendingSpaceSwitch() {
         pendingJoinDevice = nil
         joinAttempt = nil
     }
@@ -197,7 +197,7 @@ extension SyncEngine {
         }
     }
 
-    public func confirmJoinAttempt(_ confirmed: Bool) {
+    func confirmJoinAttempt(_ confirmed: Bool) {
         guard let device = pendingJoinDevice, let sessionKeys = activeJoinSessionKeys,
               let targetPin = activeJoinTargetPin, let requestId = activeJoinRequestId else {
             joinAttempt = nil; pendingJoinDevice = nil; activeJoinEphemeral = nil; activeJoinSessionKeys = nil
@@ -368,11 +368,11 @@ extension SyncEngine {
 
     // MARK: - 设备管理、Hub-First 密钥轮换（Epoch Cutover）与离开空间
 
-    public func pairedDevices(includeRevoked: Bool) -> [StoredSyncPeer] {
+    func pairedDevices(includeRevoked: Bool) -> [StoredSyncPeer] {
         db.listSyncPeers(includeRevoked: includeRevoked)
     }
 
-    public func revokePeer(_ peerId: String) throws {
+    func revokePeer(_ peerId: String) throws {
         let lower = peerId.lowercased()
         let spki = db.listSyncPeers(includeRevoked: true).first(where: { $0.deviceId == lower })?.tlsSPKISHA256
         try db.setPeerRevoked(deviceId: lower, spki: spki, revoked: true)
@@ -386,7 +386,7 @@ extension SyncEngine {
         scheduleSyncPump()
     }
 
-    public func restorePeer(_ peerId: String) throws {
+    func restorePeer(_ peerId: String) throws {
         try db.setPeerRevoked(deviceId: peerId.lowercased(), spki: nil, revoked: false)
         refreshCachedPairedPeers()
         onSyncStatusChanged?()
@@ -394,7 +394,7 @@ extension SyncEngine {
     }
 
     /// Hub-First Epoch Cutover：先持久化待下发计划（保留旧 epoch 密钥）→ 优先切换 Hub（失败立即中止零脑裂）→ 提交本机新代次 → 推送在线 LAN 对端并将离线设备保留待上线自动补发。
-    public func prepareKeyRotation() async throws -> KeyRotationPlan {
+    func prepareKeyRotation() async throws -> KeyRotationPlan {
         let fromEpoch = activeKeyEpoch
         let toEpoch = fromEpoch + 1
         let oldKeys = keys
@@ -516,20 +516,15 @@ extension SyncEngine {
     private func sendKeyRotateBody(_ reqBody: Data, fromEpoch: Int, oldLanAuthKey: SymmetricKey, to peer: StoredSyncPeer) async -> Bool {
         guard let route = peerDirectory.route(for: peer.deviceId) else { return false }
         let path = "/lan/v3/key-rotate"
-        let ts = String(Int(Date().timeIntervalSince1970))
-        let sig = SyncCrypto.lanHmacSignature(
-            method: "POST", pathAndQuery: path, timestamp: ts,
-            deviceId: deviceId, spaceId: activeSpaceId, keyEpoch: fromEpoch, lanAuthKey: oldLanAuthKey
+        let headers = SyncCrypto.signedLANHeaders(
+            method: "POST", pathAndQuery: path,
+            deviceId: deviceId, spaceId: activeSpaceId, keyEpoch: fromEpoch, lanAuthKey: oldLanAuthKey,
+            contentType: "application/json", lanPort: Int(localLanPort)
         )
         if let resp = try? await lanClient.send(
             endpoint: route.endpoint, peerId: peer.deviceId, pinnedSPKI: peer.tlsSPKISHA256,
             method: .POST, pathAndQuery: path,
-            headers: [
-                ("Content-Type", "application/json"),
-                ("X-Device-Id", deviceId), ("X-Space-Id", activeSpaceId),
-                ("X-Key-Epoch", "\(fromEpoch)"), ("X-Timestamp", ts), ("X-Lan-Signature", sig),
-                ("X-Lan-Port", "\(localLanPort)")
-            ],
+            headers: headers,
             body: reqBody, timeoutSeconds: 10
         ), resp.status == HTTPResponseStatus.ok {
             return true
@@ -598,7 +593,7 @@ extension SyncEngine {
         }
     }
 
-    public func leaveCurrentSpace() async throws {
+    func leaveCurrentSpace() async throws {
         stop()
         db.clearPendingRotationPlan()
         db.clearPendingPairConfirm()
@@ -629,7 +624,7 @@ extension SyncEngine {
     }
 
     /// 被撤销后自动退出空间（串行防重入 + expectedSpaceId 守卫，先关开关再切空空间，100% 保留本地历史）。
-    public func leaveAfterRemoval(expectedSpaceId: String? = nil) async {
+    func leaveAfterRemoval(expectedSpaceId: String? = nil) async {
         guard !isLeavingAfterRemoval else { return }
         if let expectedSpaceId, expectedSpaceId.lowercased() != activeSpaceId.lowercased() { return }
         isLeavingAfterRemoval = true

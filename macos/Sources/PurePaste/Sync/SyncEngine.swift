@@ -5,19 +5,49 @@ import Network
 import OSLog
 import SystemConfiguration
 
-public struct NearbyLanDevice: Identifiable, @unchecked Sendable {
-    public var id: String { deviceId }
-    public let deviceId: String
-    public let deviceName: String
-    public let platform: String
-    public let spaceId: String
-    public let port: Int
-    public let isSameSpace: Bool
-    public let endpoint: NWEndpoint
-    public let tlsSPKIPin: String?
+/// 合并型异步调度泵：多次触发合并为串行重跑，绝不并发重入。
+@MainActor
+final class CoalescingPump {
+    private var pending = false
+    private var task: Task<Void, Never>?
+    private let work: @MainActor () async -> Void
+
+    init(_ work: @escaping @MainActor () async -> Void) {
+        self.work = work
+    }
+
+    func trigger() {
+        pending = true
+        guard task == nil else { return }
+        task = Task { [weak self] in
+            defer { self?.task = nil }
+            while let self, self.pending {
+                self.pending = false
+                await self.work()
+            }
+        }
+    }
+
+    func cancel() {
+        pending = false
+        task?.cancel()
+        task = nil
+    }
 }
 
-public enum PairingJoinState: String, Sendable, Equatable {
+struct NearbyLanDevice: Identifiable, @unchecked Sendable {
+    var id: String { deviceId }
+    let deviceId: String
+    let deviceName: String
+    let platform: String
+    let spaceId: String
+    let port: Int
+    let isSameSpace: Bool
+    let endpoint: NWEndpoint
+    let tlsSPKIPin: String?
+}
+
+enum PairingJoinState: String, Sendable, Equatable {
     case spaceConflict = "space_conflict"
     case pending = "pending"
     case sasVerify = "sas_verify"
@@ -25,35 +55,35 @@ public enum PairingJoinState: String, Sendable, Equatable {
     case failed = "failed"
 }
 
-public struct NearbyJoinAttempt: Identifiable, Sendable {
-    public var id: String { requestId }
-    public let requestId: String
-    public let targetDeviceId: String
-    public let targetDeviceName: String
-    public var comparisonCode: String
-    public var state: PairingJoinState
-    public var lastError: String?
+struct NearbyJoinAttempt: Identifiable, Sendable {
+    var id: String { requestId }
+    let requestId: String
+    let targetDeviceId: String
+    let targetDeviceName: String
+    var comparisonCode: String
+    var state: PairingJoinState
+    var lastError: String?
 }
 
-public struct IncomingPairRequest: Identifiable, Sendable {
-    public var id: String { requestId }
-    public let requestId: String
-    public let deviceId: String
-    public let deviceName: String
-    public let platform: String
-    public var comparisonCode: String
-    public let tlsSPKIPin: String
+struct IncomingPairRequest: Identifiable, Sendable {
+    var id: String { requestId }
+    let requestId: String
+    let deviceId: String
+    let deviceName: String
+    let platform: String
+    var comparisonCode: String
+    let tlsSPKIPin: String
 }
 
-public struct KeyRotationPlan: Sendable {
-    public let spaceId: String
-    public let fromEpoch: Int
-    public let toEpoch: Int
-    public let deliveredDeviceNames: [String]
-    public let missedDeviceNames: [String]
-    public let hubCutoverDone: Bool
+struct KeyRotationPlan: Sendable {
+    let spaceId: String
+    let fromEpoch: Int
+    let toEpoch: Int
+    let deliveredDeviceNames: [String]
+    let missedDeviceNames: [String]
+    let hubCutoverDone: Bool
 
-    public var summary: String {
+    var summary: String {
         var parts = ["密钥已轮换至 epoch \(toEpoch)（Epoch Cutover）"]
         if !deliveredDeviceNames.isEmpty { parts.append("已送达：\(deliveredDeviceNames.joined(separator: "、"))") }
         if !missedDeviceNames.isEmpty { parts.append("待离线设备上线后自动下发：\(missedDeviceNames.joined(separator: "、"))") }
@@ -62,61 +92,60 @@ public struct KeyRotationPlan: Sendable {
     }
 }
 
-public struct HubCredentialCheckResult: Sendable {
-    public let health: HubHealth
-    public let devices: HubDevicesResponse
+struct HubCredentialCheckResult: Sendable {
+    let health: HubHealth
+    let devices: HubDevicesResponse
 }
 
-public struct DecryptedCloudRecordsPage: Sendable {
-    public let records: [DecryptedCloudRecord]
-    public let nextBeforeSequence: Int64?
-    public let hasMore: Bool
-    public let total: Int64
+struct DecryptedCloudRecordsPage: Sendable {
+    let records: [DecryptedCloudRecord]
+    let nextBeforeSequence: Int64?
+    let hasMore: Bool
+    let total: Int64
 }
 
 /// 同步引擎核心（状态管理、生命周期与泵调度；Hub / LAN / 配对轮换分别拆至 SyncEngine+*.swift）。
 @MainActor
-public final class SyncEngine: ObservableObject {
+final class SyncEngine: ObservableObject {
     nonisolated static let logger = Logger(subsystem: "com.purepaste.app", category: "sync-v3")
 
-    @Published public var lanPeers: [SyncPeer] = []
-    @Published public private(set) var pairedPeers: [StoredSyncPeer] = []
-    @Published public var nearbyDevices: [NearbyLanDevice] = []
-    @Published public var lanScanning = false
-    @Published public var lanStatusText = "局域网同步未启用"
-    @Published public var joinAttempt: NearbyJoinAttempt?
-    @Published public var incomingPairRequest: IncomingPairRequest?
-    @Published public var transfers: [TransferTask] = []
-    @Published public var activeTransfers: [ActiveTransferSnapshot] = []
-    public enum HubConnectionState: Sendable, Equatable {
+    @Published var lanPeers: [SyncPeer] = []
+    @Published private(set) var pairedPeers: [StoredSyncPeer] = []
+    @Published var nearbyDevices: [NearbyLanDevice] = []
+    @Published var lanScanning = false
+    @Published var lanStatusText = "局域网同步未启用"
+    @Published var joinAttempt: NearbyJoinAttempt?
+    @Published var incomingPairRequest: IncomingPairRequest?
+    @Published var transfers: [TransferTask] = []
+    enum HubConnectionState: Sendable, Equatable {
         case connecting
         case connected
         case disconnected
     }
 
-    @Published public var hubConnectionState: HubConnectionState = .connecting
-    @Published public var hubConnected = false
+    @Published var hubConnectionState: HubConnectionState = .connecting
+    @Published var hubConnected = false
 
     func setHubConnectionState(_ next: HubConnectionState) {
         hubConnectionState = next
         hubConnected = (next == .connected)
     }
-    @Published public var hubLatestSeq: Int64 = 0
-    @Published public private(set) var hubAppliedSeq: Int64 = 0
-    @Published public var hubServerVersion: String? = nil
-    @Published public var localLanPort: UInt16 = 0
-    @Published public var lanNetworkDetails = "正在读取网络接口…"
-    @Published public internal(set) var activeSpaceId: String
-    @Published public internal(set) var activeSpaceName: String
-    @Published public internal(set) var activeKeyEpoch: Int
+    @Published var hubLatestSeq: Int64 = 0
+    @Published private(set) var hubAppliedSeq: Int64 = 0
+    @Published var hubServerVersion: String? = nil
+    @Published var localLanPort: UInt16 = 0
+    @Published var lanNetworkDetails = "正在读取网络接口…"
+    @Published var activeSpaceId: String
+    @Published var activeSpaceName: String
+    @Published var activeKeyEpoch: Int
 
     let db: Database
     let deviceId: String
-    public var localDeviceId: String { deviceId }
-    public var deviceName: String { settingsProvider().resolvedDeviceName }
+    var localDeviceId: String { deviceId }
+    var deviceName: String { settingsProvider().resolvedDeviceName }
     let identity: DeviceIdentity
     let identityPin: String
-    public var localTLSSPKIPin: String { identityPin }
+    var localTLSSPKIPin: String { identityPin }
     let lanClient: LANHTTPClient
     let blobService: BlobTransferService
     let pairing: PairingCoordinator
@@ -146,14 +175,10 @@ public final class SyncEngine: ObservableObject {
     var manualDownloadSyncKeys: Set<String> = []
     var hubReconnectTask: Task<Void, Never>?
     var peerSweepTask: Task<Void, Never>?
-    var prepPumpTask: Task<Void, Never>?
-    var lanPumpTask: Task<Void, Never>?
-    var hubPumpTask: Task<Void, Never>?
-    var blobPumpTask: Task<Void, Never>?
-    var prepPumpPending = false
-    var lanPumpPending = false
-    var hubPumpPending = false
-    var blobPumpPending = false
+    private lazy var prepPump = CoalescingPump { [weak self] in await self?.runPrepPass() }
+    private lazy var lanPump = CoalescingPump { [weak self] in await self?.runLanPass() }
+    private lazy var hubPump = CoalescingPump { [weak self] in await self?.runHubPass() }
+    private lazy var blobPump = CoalescingPump { [weak self] in await self?.runBlobPump() }
     var reconnectDelayIndex = 0
     let backoffSeconds = [2, 5, 15, 30, 60, 300]
     let pathMonitor = NWPathMonitor()
@@ -169,18 +194,18 @@ public final class SyncEngine: ObservableObject {
     }
     var lastConfig: TransportConfigKey?
 
-    public var settingsProvider: () -> AppSettings {
+    var settingsProvider: () -> AppSettings {
         didSet { configurePolicy() }
     }
 
-    public var onCommittedRemoteItem: ((ClipboardItem) -> Void)?
-    public var onSyncStatusChanged: (() -> Void)?
-    public var onTransferProgressChanged: (() -> Void)?
-    public var onPairingConfigApplied: ((String?, String?) -> Void)?
-    public var onRotationHubConfigReceived: ((String?, String?) -> Void)?
-    public var onLocalDeviceRevoked: (() -> Void)?
+    var onCommittedRemoteItem: ((ClipboardItem) -> Void)?
+    var onSyncStatusChanged: (() -> Void)?
+    var onTransferProgressChanged: (() -> Void)?
+    var onPairingConfigApplied: ((String?, String?) -> Void)?
+    var onRotationHubConfigReceived: ((String?, String?) -> Void)?
+    var onLocalDeviceRevoked: (() -> Void)?
 
-    public init(db: Database, deviceId: String, settingsProvider: @escaping () -> AppSettings) throws {
+    init(db: Database, deviceId: String, settingsProvider: @escaping () -> AppSettings) throws {
         self.db = db
         self.deviceId = deviceId.lowercased()
         self.settingsProvider = settingsProvider
@@ -241,16 +266,8 @@ public final class SyncEngine: ObservableObject {
             await blobService.setProgressHandler { [weak self] snapshots in
                 await MainActor.run {
                     guard let self else { return }
-                    self.activeTransfers = snapshots
-                    self.transfers = snapshots.map {
-                        TransferTask(
-                            transferId: "\($0.syncKey):\($0.channel)", syncKey: $0.syncKey,
-                            title: $0.title, direction: $0.direction, sourceKind: $0.channel,
-                            completedBytes: $0.completedBytes, totalBytes: $0.totalBytes,
-                            state: $0.state, bytesPerSecond: $0.bytesPerSecond, lastError: $0.lastError
-                        )
-                    }
-                    let nextRunningKeys = Set(snapshots.filter { $0.state == "running" }.map { "\($0.syncKey):\($0.channel)" })
+                    self.transfers = snapshots
+                    let nextRunningKeys = Set(snapshots.filter { $0.state == "running" }.map(\.id))
                     let hadCompletedTransfer = !self.lastRunningTransferKeys.subtracting(nextRunningKeys).isEmpty
                     self.lastRunningTransferKeys = nextRunningKeys
                     // 进行中仅刷新内存卡片进度与速率（零 SQLite 读）；传输结束收起时补一次状态重载对齐最新库态
@@ -299,15 +316,15 @@ public final class SyncEngine: ObservableObject {
         }
     }
 
-    public var onlinePeerIds: Set<String> {
+    var onlinePeerIds: Set<String> {
         peerDirectory.onlinePeerIds
     }
 
-    public func currentSpaceIdShort() -> String { String(activeSpaceId.prefix(8)) }
-    public func currentHubToken() -> String { SyncCrypto.loadHubToken(spaceId: activeSpaceId, keyEpoch: activeKeyEpoch) ?? "" }
-    public func updateHubToken(_ token: String) { try? SyncCrypto.saveHubToken(token, spaceId: activeSpaceId, keyEpoch: activeKeyEpoch) }
+    func currentSpaceIdShort() -> String { String(activeSpaceId.prefix(8)) }
+    func currentHubToken() -> String { SyncCrypto.loadHubToken(spaceId: activeSpaceId, keyEpoch: activeKeyEpoch) ?? "" }
+    func updateHubToken(_ token: String) { try? SyncCrypto.saveHubToken(token, spaceId: activeSpaceId, keyEpoch: activeKeyEpoch) }
 
-    public func updateSpaceName(_ rawName: String) {
+    func updateSpaceName(_ rawName: String) {
         let trimmed = String(rawName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
         let effective = trimmed.isEmpty ? "我的同步空间" : trimmed
         if let updated = try? db.updateSpaceName(effective, deviceId: deviceId, keys: keys) {
@@ -334,13 +351,13 @@ public final class SyncEngine: ObservableObject {
         }
     }
 
-    public static func formatSASCode(_ raw: String) -> String {
+    static func formatSASCode(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count == 6 else { return trimmed }
         return "\(trimmed.prefix(3)) \(trimmed.suffix(3))"
     }
 
-    public static func formatPlatformName(_ platform: String) -> String {
+    static func formatPlatformName(_ platform: String) -> String {
         let lower = platform.lowercased()
         if lower.contains("mac") { return "macOS" }
         if lower.contains("win") { return "Windows" }
@@ -348,7 +365,7 @@ public final class SyncEngine: ObservableObject {
         return platform.isEmpty ? "未知设备" : platform
     }
 
-    public func pairingQrPayload() -> String {
+    func pairingQrPayload() -> String {
         let s = settingsProvider()
         let host = Self.primaryLocalIPv4() ?? ProcessInfo.processInfo.hostName
         let payload = PairingQRCode(
@@ -368,12 +385,12 @@ public final class SyncEngine: ObservableObject {
 
     // MARK: - 生命周期与配置变更
 
-    public func start() {
+    func start() {
         lastConfig = nil
         applySettings()
     }
 
-    public func applySettings() {
+    func applySettings() {
         configurePolicy()
         let s = settingsProvider()
         let name = s.resolvedDeviceName
@@ -400,16 +417,16 @@ public final class SyncEngine: ObservableObject {
         notifyLocalMutation()
     }
 
-    public func stop() {
+    func stop() {
         stopLAN()
         disconnectHub(scheduleReconnect: false)
-        prepPumpTask?.cancel(); prepPumpTask = nil
-        lanPumpTask?.cancel(); lanPumpTask = nil
-        hubPumpTask?.cancel(); hubPumpTask = nil
-        blobPumpTask?.cancel(); blobPumpTask = nil
+        prepPump.cancel()
+        lanPump.cancel()
+        hubPump.cancel()
+        blobPump.cancel()
     }
 
-    public func reconnectNow() {
+    func reconnectNow() {
         hubEpochStale = false
         reconnectDelayIndex = 0
         hubReconnectTask?.cancel(); hubReconnectTask = nil
@@ -418,7 +435,7 @@ public final class SyncEngine: ObservableObject {
     }
 
     /// 仅重连自建 Go Hub，不中断局域网监听与 mDNS 发现。
-    public func reconnectHubOnly() {
+    func reconnectHubOnly() {
         hubEpochStale = false
         reconnectDelayIndex = 0
         hubReconnectTask?.cancel(); hubReconnectTask = nil
@@ -431,7 +448,7 @@ public final class SyncEngine: ObservableObject {
         onSyncStatusChanged?()
     }
 
-    public func reconnectAllLANPeers() {
+    func reconnectAllLANPeers() {
         for peerId in peerDirectory.routedPeerIds {
             lanClient.cancelOutstandingRequests(for: peerId)
         }
@@ -439,7 +456,7 @@ public final class SyncEngine: ObservableObject {
         notifyLocalMutation()
     }
 
-    public func reconnectPeer(_ peerId: String) {
+    func reconnectPeer(_ peerId: String) {
         let lower = peerId.lowercased()
         lanClient.cancelOutstandingRequests(for: lower)
         let gen = lanGeneration
@@ -452,7 +469,7 @@ public final class SyncEngine: ObservableObject {
         }
     }
 
-    public func refreshNearbyDevices() {
+    func refreshNearbyDevices() {
         guard settingsProvider().syncEnabled, settingsProvider().lanEnabled else {
             stopLAN(); lanStatusText = "局域网直连已关闭"; return
         }
@@ -469,57 +486,54 @@ public final class SyncEngine: ObservableObject {
         if settingsProvider().syncEnabled { reconnectNow() }
     }
 
-    public func notifyLocalMutation() {
+    func notifyLocalMutation() {
         guard settingsProvider().syncEnabled else { return }
         scheduleSyncPump()
         scheduleBlobPump()
     }
 
-    public func kickDispatch() {
+    func kickDispatch() {
         notifyLocalMutation()
     }
 
-    public func downloadRemoteBlob(syncKey: String, userInitiated: Bool = false) async throws {
+    func downloadRemoteBlob(syncKey: String, userInitiated: Bool = false) async throws {
         if userInitiated { manualDownloadSyncKeys.insert(syncKey) }
         db.requestManualAction(syncKey: syncKey, channel: "lan", action: .download)
         onSyncStatusChanged?()
         await runBlobPump()
     }
 
-    public func syncSingleItemNow(item: ClipboardItem, targetChannel: String) {
-        let action: SyncChannelAction
+    func syncSingleItemNow(item: ClipboardItem, targetChannel: String) {
+        let s = settingsProvider()
+        let action: CardSyncAction
         if targetChannel == "hub" {
             action = item.cloudPresentation(
-                localDeviceId: deviceId,
-                hubConfigured: settingsProvider().cloudEnabled && !settingsProvider().hubUrl.isEmpty,
+                hubConfigured: s.cloudEnabled && !s.hubUrl.isEmpty,
                 hubConnected: hubConnected,
-                autoUploadMaxMB: settingsProvider().autoUploadMaxMB,
-                syncSensitive: settingsProvider().syncSensitive
+                syncSensitive: s.syncSensitive
             ).action
         } else {
             action = item.lanPresentation(
-                localDeviceId: deviceId,
                 onlinePeerCount: onlinePeerIds.count,
-                lanEnabled: settingsProvider().lanEnabled,
-                autoUploadMaxMB: settingsProvider().autoUploadMaxMB,
-                syncSensitive: settingsProvider().syncSensitive
+                lanEnabled: s.lanEnabled,
+                syncSensitive: s.syncSensitive
             ).action
         }
         handleCardSyncAction(item: item, channel: targetChannel, action: action == .none ? .upload : action)
     }
 
-    public func retryTransfer(_ transferId: String, syncKey: String) {
+    func retryTransfer(_ transferId: String, syncKey: String) {
         let channel = transferId.hasSuffix(":hub") ? "hub" : "lan"
         db.requestManualAction(syncKey: syncKey, channel: channel, action: .retry)
         notifyLocalMutation()
     }
 
-    public func cancelTransfer(_ transferId: String) {
+    func cancelTransfer(_ transferId: String) {
         let parts = transferId.split(separator: ":", maxSplits: 1).map(String.init)
         let syncKey = parts.first
         let channel = parts.count > 1 ? parts[1] : nil
         if let syncKey {
-            let matchingActive = activeTransfers.first { "\($0.syncKey):\($0.channel)" == transferId }
+            let matchingActive = transfers.first { $0.id == transferId }
             if matchingActive?.direction == "upload" && (channel == "hub" || matchingActive?.channel == "hub") {
                 db.markCloudUploadCanceled(syncKey: syncKey)
             } else {
@@ -530,18 +544,17 @@ public final class SyncEngine: ObservableObject {
                 await blobService.cancel(syncKey: syncKey, channel: channel)
             }
         }
-        transfers.removeAll { $0.transferId == transferId }
-        activeTransfers.removeAll { "\($0.syncKey):\($0.channel)" == transferId }
+        transfers.removeAll { $0.id == transferId }
         onTransferProgressChanged?()
         onSyncStatusChanged?()
     }
 
-    public func clearFinishedTransfers() {
+    func clearFinishedTransfers() {
         transfers.removeAll { $0.state == "completed" || $0.state == "failed" }
         onSyncStatusChanged?()
     }
 
-    public func clearRegenerableCaches() async -> (removedFiles: Int, reclaimedBytes: Int64) {
+    func clearRegenerableCaches() async -> (removedFiles: Int, reclaimedBytes: Int64) {
         let fm = FileManager.default
         var count = 0
         var bytes: Int64 = 0
@@ -556,7 +569,7 @@ public final class SyncEngine: ObservableObject {
         return (count, bytes)
     }
 
-    public func handleCardSyncAction(item: ClipboardItem, channel: String, action: SyncChannelAction) {
+    func handleCardSyncAction(item: ClipboardItem, channel: String, action: CardSyncAction) {
         guard action != .none else { return }
         if action == .download { manualDownloadSyncKeys.insert(item.syncKey) }
         db.requestManualAction(syncKey: item.syncKey, channel: channel, action: action)
@@ -572,44 +585,9 @@ public final class SyncEngine: ObservableObject {
         scheduleHubPump()
     }
 
-    func schedulePrepPump() {
-        prepPumpPending = true
-        guard prepPumpTask == nil else { return }
-        prepPumpTask = Task { [weak self] in
-            defer { self?.prepPumpTask = nil }
-            guard let self else { return }
-            while self.prepPumpPending {
-                self.prepPumpPending = false
-                await self.runPrepPass()
-            }
-        }
-    }
-
-    func scheduleLanPump() {
-        lanPumpPending = true
-        guard lanPumpTask == nil else { return }
-        lanPumpTask = Task { [weak self] in
-            defer { self?.lanPumpTask = nil }
-            guard let self else { return }
-            while self.lanPumpPending {
-                self.lanPumpPending = false
-                await self.runLanPass()
-            }
-        }
-    }
-
-    func scheduleHubPump() {
-        hubPumpPending = true
-        guard hubPumpTask == nil else { return }
-        hubPumpTask = Task { [weak self] in
-            defer { self?.hubPumpTask = nil }
-            guard let self else { return }
-            while self.hubPumpPending {
-                self.hubPumpPending = false
-                await self.runHubPass()
-            }
-        }
-    }
+    func schedulePrepPump() { prepPump.trigger() }
+    func scheduleLanPump() { lanPump.trigger() }
+    func scheduleHubPump() { hubPump.trigger() }
 
     /// 后台准备泵：先登记轻量本机图片/应用图标 Blob 并一次密封（杜绝先推空壳再补挂二次重推），再异步定型大文件草稿 ZIP。
     private func runPrepPass() async {
@@ -721,18 +699,7 @@ public final class SyncEngine: ObservableObject {
         await syncWithHub()
     }
 
-    func scheduleBlobPump() {
-        blobPumpPending = true
-        guard blobPumpTask == nil else { return }
-        blobPumpTask = Task { [weak self] in
-            defer { self?.blobPumpTask = nil }
-            guard let self else { return }
-            while self.blobPumpPending {
-                self.blobPumpPending = false
-                await self.runBlobPump()
-            }
-        }
-    }
+    func scheduleBlobPump() { blobPump.trigger() }
 
     func runBlobPump() async {
         let s = settingsProvider()

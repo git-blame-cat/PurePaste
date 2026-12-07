@@ -128,10 +128,7 @@ public sealed record SyncRemovedPeerRecord(
     string? TlsSpkiSha256,
     long RemovedAtMs,
     long? RestoredAtMs,
-    string UpdatedAt)
-{
-    public bool IsActivelyRevoked => RestoredAtMs is null || RemovedAtMs > RestoredAtMs.Value;
-}
+    string UpdatedAt);
 
 public sealed record ClipboardItemRow(
     string Id,

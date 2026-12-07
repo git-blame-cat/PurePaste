@@ -3,7 +3,7 @@ import Network
 
 /// 局域网设备与路由单一真相源（严禁把数据库里的历史 lan_host/lan_port 误当在线态）。
 @MainActor
-public final class PeerDirectory {
+final class PeerDirectory {
     private enum RouteSource {
         case mdns
         case inboundVerified(Date)
@@ -15,27 +15,27 @@ public final class PeerDirectory {
     }
 
     private var entries: [String: RouteEntry] = [:]
-    public private(set) var lanPeers: [SyncPeer] = []
-    public private(set) var nearbyDevices: [NearbyLanDevice] = []
+    private(set) var lanPeers: [SyncPeer] = []
+    private(set) var nearbyDevices: [NearbyLanDevice] = []
 
-    public var onlinePeerIds: Set<String> {
+    var onlinePeerIds: Set<String> {
         Set(entries.keys)
     }
 
-    public var routedPeerIds: [String] {
+    var routedPeerIds: [String] {
         Array(entries.keys)
     }
 
-    public var allRoutes: [NearbyLanDevice] {
+    var allRoutes: [NearbyLanDevice] {
         entries.values.map(\.device)
     }
 
-    public func route(for peerId: String) -> NearbyLanDevice? {
+    func route(for peerId: String) -> NearbyLanDevice? {
         entries[peerId.lowercased()]?.device
     }
 
     /// 以最新 mDNS 扫描结果收敛在线路由表：下线设备立即逐出，仅保留近期经入站实测验证的直连路由。
-    public func applyBrowseResults(
+    func applyBrowseResults(
         _ results: Set<NWBrowser.Result>,
         localDeviceId: String,
         activeSpaceId: String,
@@ -108,7 +108,7 @@ public final class PeerDirectory {
     /// 收到对端经 mTLS+HMAC 认证且携带 `X-Lan-Port` 监听端口的入站请求时，刷新其实测路由并标为在线。
     /// 返回 `(newlyOnline, endpointChanged)`，调用方仅在路由变更或离线恢复时取消旧拨号/触发同步泵，避免打断同路由健康连接。
     @discardableResult
-    public func refreshVerifiedInboundRoute(
+    func refreshVerifiedInboundRoute(
         peer: StoredSyncPeer,
         spaceId: String,
         host: NWEndpoint.Host,
@@ -147,7 +147,7 @@ public final class PeerDirectory {
     }
 
     /// 当已有有效 mDNS 或入站路由时刷新在线保活时间，不伪造未验证端口。
-    public func touchOnlinePeer(_ peer: StoredSyncPeer) {
+    func touchOnlinePeer(_ peer: StoredSyncPeer) {
         if var entry = entries[peer.deviceId] {
             if case .inboundVerified = entry.source {
                 entry.source = .inboundVerified(Date())
@@ -162,7 +162,7 @@ public final class PeerDirectory {
     }
 
     /// 返回尚未从 `.service(...)` 解析为 `.hostPort(...)` 的同空间已配对设备，供后台异步直解并晋升。
-    public func unresolvedMDNSPeers() -> [NearbyLanDevice] {
+    func unresolvedMDNSPeers() -> [NearbyLanDevice] {
         entries.values.compactMap { entry in
             guard case .service = entry.device.endpoint else { return nil }
             return entry.device
@@ -171,7 +171,7 @@ public final class PeerDirectory {
 
     /// 将 `.service(...)` 端点升级为已解析的直连 `.hostPort(...)`，保留 `.mdns` 退网感知来源并刷新在线展示列表。
     @discardableResult
-    public func promoteResolvedEndpoint(
+    func promoteResolvedEndpoint(
         peerId: String,
         host: NWEndpoint.Host,
         port: Int,
@@ -207,7 +207,7 @@ public final class PeerDirectory {
     }
 
     /// 返回接近或超过 TTL（默认 90s 起即进入探活续期窗口）的非 mDNS 入站实测路由，避免 120s 时误驱逐在线跨子网/热点设备。
-    public func inboundRoutesNeedingRenewal(renewAfterSeconds: TimeInterval = 90) -> [NearbyLanDevice] {
+    func inboundRoutesNeedingRenewal(renewAfterSeconds: TimeInterval = 90) -> [NearbyLanDevice] {
         let now = Date()
         return entries.values.compactMap { entry in
             guard case .inboundVerified(let verifiedAt) = entry.source,
@@ -217,7 +217,7 @@ public final class PeerDirectory {
     }
 
     /// 对通过 `/lan/v3/health` 探活的入站实测路由续期 `verifiedAt = Date()`。
-    public func renewInboundRoute(_ peerId: String) {
+    func renewInboundRoute(_ peerId: String) {
         let lower = peerId.lowercased()
         guard var entry = entries[lower], case .inboundVerified = entry.source else { return }
         entry.source = .inboundVerified(Date())
@@ -232,7 +232,7 @@ public final class PeerDirectory {
     }
 
     /// 定时主动驱逐超过 120s TTL 的非 mDNS 入站路由（热点/跨子网直连），返回是否有在线集合变化。
-    public func pruneExpiredInboundRoutes(ttlSeconds: TimeInterval = 120) -> Bool {
+    func pruneExpiredInboundRoutes(ttlSeconds: TimeInterval = 120) -> Bool {
         let now = Date()
         var expiredIds: [String] = []
         for (pid, entry) in entries {
@@ -251,7 +251,7 @@ public final class PeerDirectory {
 
     /// 同步刷新内存在线列表与已发现设备列表中的对端显示名。
     @discardableResult
-    public func updatePeerDeviceName(deviceId: String, name: String) -> Bool {
+    func updatePeerDeviceName(deviceId: String, name: String) -> Bool {
         let lower = deviceId.lowercased()
         let trimmed = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
         guard !trimmed.isEmpty else { return false }
@@ -289,13 +289,13 @@ public final class PeerDirectory {
     }
 
     /// LAN 拨号/请求失败或设备撤销时立即置离线，消除卡片图标虚绿。
-    public func markPeerOffline(_ peerId: String) {
+    func markPeerOffline(_ peerId: String) {
         let lower = peerId.lowercased()
         entries.removeValue(forKey: lower)
         lanPeers.removeAll { $0.deviceId == lower }
     }
 
-    public func clearAll() {
+    func clearAll() {
         entries = [:]
         lanPeers = []
         nearbyDevices = []
@@ -330,7 +330,7 @@ public final class PeerDirectory {
         }
     }
 
-    nonisolated public static func hostString(from endpoint: NWEndpoint) -> String? {
+    nonisolated static func hostString(from endpoint: NWEndpoint) -> String? {
         if case .hostPort(let host, _) = endpoint {
             return "\(host)"
         }

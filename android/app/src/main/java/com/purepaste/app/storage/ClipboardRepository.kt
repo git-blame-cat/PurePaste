@@ -18,8 +18,6 @@ class ClipboardRepository(
     private val dao = db.clipboardDao()
     private val syncDao = db.syncDao()
 
-    fun observe(query: String): Flow<List<ClipboardListItem>> = observe(ClipboardQuery(keyword = query))
-
     /** 列表查询与 LAN 在线对端目标批量投影（O(N) 一次聚合，仅计入当前在线且未撤销的对端）。 */
     fun observe(query: ClipboardQuery): Flow<List<ClipboardListItem>> {
         val tokens = tokenize(query.keyword)
@@ -58,66 +56,44 @@ class ClipboardRepository(
             ) { statement -> args.forEachIndexed { index, value -> statement.bindText(index + 1, value) } },
         )
         return combine(baseFlow, syncDao.observePeerTargets(), syncDao.observeActivePeers(), onlinePeerIds) { rows, peerTargets, activePeers, onlineIds ->
-            if (rows.isEmpty()) return@combine rows
+            if (rows.isEmpty() || activePeers.isEmpty()) return@combine rows
             val activeTargetIds = activePeers.mapTo(HashSet(activePeers.size)) { "peer:${it.deviceId.lowercase(Locale.ROOT)}" }
-            if (onlineIds.isEmpty()) {
-                // 所有 LAN 对端当前离线时，聚合非撤销对端的历史已确认事实，避免已同步卡片退化为灰色未同步
-                if (activeTargetIds.isEmpty()) return@combine rows
-                val bySyncKey = HashMap<String, MutableList<SyncItemTargetEntity>>(rows.size)
-                for (t in peerTargets) {
-                    if (t.targetId in activeTargetIds) {
-                        bySyncKey.getOrPut(t.syncKey) { ArrayList(2) }.add(t)
-                    }
-                }
-                if (bySyncKey.isEmpty()) return@combine rows
-                return@combine rows.map { row ->
-                    val list = bySyncKey[row.syncKey] ?: return@map row
-                    var best = "none"
-                    var pushedUpToDate = false
-                    for (t in list) {
-                        if (rankConfirmed(t.confirmedContent) > rankConfirmed(best)) {
-                            best = t.confirmedContent
-                        }
-                        if (t.confirmedContent == "complete" && t.pushedLocalSeq >= row.syncLocalSeq) {
-                            pushedUpToDate = true
-                        }
-                    }
-                    row.copy(
-                        lanConfirmedContent = best,
-                        lanPushedUpToDate = pushedUpToDate,
-                        lanAllComplete = false,
-                        lanLastError = null,
-                    )
-                }
+            val onlineActiveTargetIds = onlineIds.mapNotNullTo(HashSet(onlineIds.size)) { id ->
+                "peer:${id.lowercase(Locale.ROOT)}".takeIf { it in activeTargetIds }
             }
-            val onlineTargetIds = onlineIds.mapTo(HashSet(onlineIds.size)) { "peer:${it.lowercase(Locale.ROOT)}" }
+            val hasOnline = onlineActiveTargetIds.isNotEmpty()
+            val scopeTargetIds = if (hasOnline) onlineActiveTargetIds else activeTargetIds
             val bySyncKey = HashMap<String, MutableList<SyncItemTargetEntity>>(rows.size)
             for (t in peerTargets) {
-                if (t.targetId in onlineTargetIds && t.targetId in activeTargetIds) {
+                if (t.targetId in scopeTargetIds) {
                     bySyncKey.getOrPut(t.syncKey) { ArrayList(2) }.add(t)
                 }
             }
             if (bySyncKey.isEmpty()) return@combine rows
-            val totalOnline = onlineTargetIds.count { it in activeTargetIds }.coerceAtLeast(1)
+            val totalOnline = scopeTargetIds.size.coerceAtLeast(1)
             rows.map { row ->
                 val list = bySyncKey[row.syncKey] ?: return@map row
                 var best = "none"
                 var pushedCount = 0
                 var completeCount = 0
+                var offlinePushed = false
                 var lastErr: String? = null
                 for (t in list) {
-                    if (rankConfirmed(t.confirmedContent) > rankConfirmed(best)) {
-                        best = t.confirmedContent
+                    if (rankConfirmed(t.confirmedContent) > rankConfirmed(best)) best = t.confirmedContent
+                    if (hasOnline) {
+                        if (t.pushedLocalSeq >= row.syncLocalSeq) pushedCount++
+                        if (t.confirmedContent == "complete") completeCount++
+                        if (lastErr == null && !t.lastError.isNullOrBlank()) lastErr = t.lastError
+                    } else if (t.confirmedContent == "complete" && t.pushedLocalSeq >= row.syncLocalSeq) {
+                        // 所有 LAN 对端当前离线时，保留非撤销对端的历史已确认事实，避免已同步卡片退化为灰色未同步
+                        offlinePushed = true
                     }
-                    if (t.pushedLocalSeq >= row.syncLocalSeq) pushedCount += 1
-                    if (t.confirmedContent == "complete") completeCount += 1
-                    if (lastErr == null && !t.lastError.isNullOrBlank()) lastErr = t.lastError
                 }
                 row.copy(
                     lanConfirmedContent = best,
-                    lanPushedUpToDate = pushedCount >= totalOnline,
-                    lanAllComplete = completeCount >= totalOnline,
-                    lanLastError = lastErr,
+                    lanPushedUpToDate = if (hasOnline) pushedCount >= totalOnline else offlinePushed,
+                    lanAllComplete = hasOnline && completeCount >= totalOnline,
+                    lanLastError = if (hasOnline) lastErr else null,
                 )
             }
         }
@@ -133,12 +109,7 @@ class ClipboardRepository(
     fun observeApps(): Flow<List<ClipboardAppEntity>> = dao.observeApps()
 
     suspend fun item(id: String): ClipboardItemEntity? = dao.get(id)
-    suspend fun itemBySyncKey(syncKey: String): ClipboardItemEntity? = dao.getBySyncKey(syncKey)
     suspend fun activeCount(): Int = dao.activeCount()
-    suspend fun activeSizeBytes(): Long = dao.activeSizeBytes()
-
-    suspend fun localBlobPath(syncKey: String): String? =
-        syncDao.blobsForItem(syncKey).firstOrNull { !it.optional && it.localAvailable }?.localPath
 
     suspend fun evictExpired(maxItems: Int, retentionHours: Long = 24): Int {
         val cutoff = ProtocolTime.hoursAgo(retentionHours.coerceAtLeast(1))
@@ -154,60 +125,28 @@ class ClipboardRepository(
     private suspend fun evictCandidates(selector: suspend () -> List<ClipboardItemEntity>): Int {
         val victims = db.inImmediateTransaction {
             val candidates = selector()
-            val blobInfos = candidates.associateWith { item ->
-                syncDao.blobsForItem(item.syncKey)
-            }
+            val blobInfos = candidates.associateWith { item -> syncDao.blobsForItem(item.syncKey) }
             if (candidates.isNotEmpty()) {
                 dao.deleteByIds(candidates.map { it.id })
                 // 本地保留期/配额淘汰直接物理移除 sync_items（不写墓碑、不发远端删除），并级联清理孤立 sync_blobs
-                candidates.forEach { item ->
-                    syncDao.deleteSyncItem(item.syncKey)
-                }
+                candidates.forEach { item -> syncDao.deleteSyncItem(item.syncKey) }
                 syncDao.pruneUnreferencedBlobs()
             }
             blobInfos
         }
         victims.forEach { (item, blobs) ->
-            for (b in blobs) {
-                if (b.role == "source_icon") {
-                    // 共享来源应用图标若仍被 clipboard_apps 引用则绝不删除
-                    if (dao.countAppsUsingIcon(b.plaintextSha256) > 0) continue
-                }
-                b.localPath?.let { path -> cleanupManagedFile(path) }
-            }
-            // 同步清理 received/<syncKey> 整目录（覆盖 archive.zip + extracted/ 展开视图）
-            filesRoot?.let { root ->
-                val receivedDir = File(root, "clipboard-content/received/${item.syncKey}")
-                if (receivedDir.exists()) runCatching { receivedDir.deleteRecursively() }
-            }
-            if (item.kind == "image") {
-                filesRoot?.let { root ->
-                    val target = File(root, item.content).canonicalFile
-                    if (target.path.startsWith(root.canonicalPath + File.separator)) target.delete()
-                }
-            }
-            item.thumbnailFile?.let { thumbnailRoot?.resolve(it)?.delete() }
+            val extraImage = if (item.kind == "image" && filesRoot != null) File(filesRoot, item.content).absolutePath else null
+            StorageFiles.cleanupItemFiles(
+                filesRoot = filesRoot,
+                clipboardDao = dao,
+                syncKey = item.syncKey,
+                blobs = blobs,
+                extraImagePath = extraImage,
+                thumbnailFile = item.thumbnailFile,
+                thumbnailRoot = thumbnailRoot,
+            )
         }
         return victims.size
-    }
-
-    private fun cleanupManagedFile(path: String) {
-        val root = filesRoot ?: return
-        runCatching {
-            val target = File(path).canonicalFile
-            val rootPrefix = root.canonicalPath + File.separator
-            if (!target.path.startsWith(rootPrefix)) return
-            val receivedRoot = File(root, "clipboard-content/received").canonicalPath + File.separator
-            if (target.path.startsWith(receivedRoot)) {
-                val rel = target.path.removePrefix(receivedRoot)
-                val syncKeyDir = rel.substringBefore(File.separator)
-                if (syncKeyDir.isNotBlank()) {
-                    File(root, "clipboard-content/received/$syncKeyDir").deleteRecursively()
-                    return
-                }
-            }
-            if (target.isDirectory) target.deleteRecursively() else target.delete()
-        }
     }
 
     private fun tokenize(query: String): List<String> = query

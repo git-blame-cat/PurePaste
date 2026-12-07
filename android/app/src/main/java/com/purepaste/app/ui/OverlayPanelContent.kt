@@ -1,17 +1,12 @@
 package com.purepaste.app.ui
 
 import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -32,34 +27,23 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.purepaste.app.MainActivity
 import com.purepaste.app.platform.PurePastePreferences
-import com.purepaste.app.platform.SafFileHelper
 import com.purepaste.app.storage.ClipboardItemEntity
 import com.purepaste.app.storage.ClipboardListItem
 import com.purepaste.app.storage.ClipboardQuery
-import com.purepaste.app.storage.DeletePolicy
 import com.purepaste.app.sync.ClipboardPasteMode
 import com.purepaste.app.sync.HubConnectionState
 import com.purepaste.app.sync.PurePasteRuntime
 import kotlinx.coroutines.launch
-import java.io.File
-
-private val OVERLAY_TABS = listOf(
-    Triple(null, "全部", LucideIcons.History),
-    Triple("favorite", "收藏", LucideIcons.StarFilled),
-    Triple("text", "文本", LucideIcons.FileText),
-    Triple("image", "图片", LucideIcons.Image),
-    Triple("files", "文件", LucideIcons.Folder),
-)
 
 /**
  * 悬浮窗剪贴板抽屉面板（1:1 对齐 EcoPaste OverlayWindowHelper / OverlayItemRenderer，与主页共用 SharedClipboardCard）：
@@ -102,7 +86,7 @@ fun OverlayClipboardPanel(
     var keyword by remember { mutableStateOf("") }
     var searchEditing by remember { mutableStateOf(false) }
     var activeGroupId by remember { mutableStateOf<String?>(null) }
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { OVERLAY_TABS.size })
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { BUILTIN_CLIPBOARD_TABS.size })
     val chipRowState = rememberLazyListState()
 
     var actionTarget by remember { mutableStateOf<ClipboardListItem?>(null) }
@@ -125,7 +109,7 @@ fun OverlayClipboardPanel(
     LaunchedEffect(pagerState.currentPage, activeGroupId, visibleGroups) {
         val targetIndex = if (activeGroupId != null) {
             val gIdx = visibleGroups.indexOfFirst { it.id == activeGroupId }
-            if (gIdx >= 0) OVERLAY_TABS.size + gIdx else 0
+            if (gIdx >= 0) BUILTIN_CLIPBOARD_TABS.size + gIdx else 0
         } else {
             pagerState.currentPage
         }
@@ -157,134 +141,29 @@ fun OverlayClipboardPanel(
         }
     }
 
-    fun isFavoriteTabActive(): Boolean = activeGroupId == null && OVERLAY_TABS[pagerState.currentPage].first == "favorite"
+    fun isFavoriteTabActive(): Boolean = activeGroupId == null && BUILTIN_CLIPBOARD_TABS[pagerState.currentPage].category == "favorite"
+
+    val actionHandler = remember(context, runtime, preferences) {
+        ClipboardItemActionHandler(
+            context = context,
+            scope = scope,
+            runtime = runtime,
+            preferences = preferences,
+            onBeforeExternalActivity = onDismiss,
+            onShowPreview = { previewTarget = it },
+            onConfirmDelete = { deleteConfirmTarget = it },
+        )
+    }
 
     fun requestDelete(target: ClipboardListItem) {
-        val isFavTab = isFavoriteTabActive()
-        if (!deletePolicy.canDelete(target, isFavTab)) {
-            Toast.makeText(context, "受删除保护限制，无法删除此条目", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val needsConfirm = deleteConfirm || (target.isFavorite && deleteFavConfirm) || (target.isPinned && deletePinConfirm)
-        if (needsConfirm) {
-            deleteConfirmTarget = target
-        } else {
-            scope.launch {
-                val ok = runtime.deleteItem(target, isFavTab)
-                if (!ok) Toast.makeText(context, "受删除保护限制，无法删除此条目", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    fun openExternal(target: ClipboardListItem) {
-        scope.launch {
-            val entity = runtime.item(target.id) ?: return@launch
-            when {
-                entity.subKind == "url" -> {
-                    val raw = entity.content.trim()
-                    val url = if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) raw else "https://$raw"
-                    onDismiss()
-                    runCatching {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    }
-                }
-                entity.subKind == "email" -> {
-                    onDismiss()
-                    runCatching {
-                        context.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${entity.content.trim()}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    }
-                }
-                entity.kind == "files" -> {
-                    val info = runtime.localContentInfo(entity.syncKey)
-                    val extUri = info?.externalUri
-                    if (extUri != null) {
-                        val name = parseFileSummaryNames(entity.content).firstOrNull() ?: entity.summary.orEmpty().ifBlank { "file" }
-                        onDismiss()
-                        val (_, msg) = SafFileHelper.openExternalUri(context, extUri, name, isTree = info.isExternalTree)
-                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                        return@launch
-                    }
-                    val file = info?.file
-                    val single = when {
-                        file == null -> null
-                        file.isFile -> file
-                        file.isDirectory -> file.walkTopDown().firstOrNull(File::isFile)
-                        else -> null
-                    }
-                    if (single != null) {
-                        val name = parseFileSummaryNames(entity.content).firstOrNull() ?: single.name
-                        onDismiss()
-                        val (_, msg) = SafFileHelper.openLocalFile(context, single, name)
-                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    } else if (runtime.isOverAutoDownloadLimit(entity.sizeBytes)) {
-                        Toast.makeText(context, "文件较大，请在主界面选择保存位置后下载", Toast.LENGTH_SHORT).show()
-                    } else {
-                        runtime.requestRemoteFile(entity.syncKey)
-                        Toast.makeText(context, "远端文件尚未下载，已开始拉取", Toast.LENGTH_SHORT).show()
-                    }
-                }
-                else -> previewTarget = entity
-            }
-        }
-    }
-
-    fun shareExternal(target: ClipboardListItem) {
-        scope.launch {
-            val entity = runtime.item(target.id) ?: return@launch
-            when (entity.kind) {
-                "text" -> {
-                    onDismiss()
-                    val (ok, msg) = SafFileHelper.shareText(context, entity.content)
-                    if (!ok) Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                }
-                "image" -> {
-                    if (target.isRemoteBlobUnready) {
-                        runtime.requestRemoteFile(entity.syncKey)
-                        Toast.makeText(context, "远端图片尚未下载，已开始拉取", Toast.LENGTH_SHORT).show()
-                        return@launch
-                    }
-                    val file = File(context.filesDir, entity.content)
-                    val ext = file.extension.ifBlank { "png" }
-                    onDismiss()
-                    val (ok, msg) = SafFileHelper.shareLocalFile(context, file, "PurePaste-${entity.id.take(8)}.$ext")
-                    if (!ok) Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                }
-                "files" -> {
-                    if (target.isRemoteBlobUnready) {
-                        if (runtime.isOverAutoDownloadLimit(entity.sizeBytes)) {
-                            Toast.makeText(context, "文件较大，请在主界面选择保存位置后下载", Toast.LENGTH_SHORT).show()
-                        } else {
-                            runtime.requestRemoteFile(entity.syncKey)
-                            Toast.makeText(context, "远端文件尚未下载，已开始拉取", Toast.LENGTH_SHORT).show()
-                        }
-                        return@launch
-                    }
-                    val info = runtime.localContentInfo(entity.syncKey)
-                    val extUri = info?.externalUri
-                    if (extUri != null) {
-                        val fallbackName = parseFileSummaryNames(entity.content).firstOrNull() ?: entity.summary.orEmpty().ifBlank { "file" }
-                        onDismiss()
-                        val (ok, msg) = SafFileHelper.shareExternalUri(context, extUri, fallbackName, isTree = info.isExternalTree)
-                        if (!ok) Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                        return@launch
-                    }
-                    val file = info?.file
-                    if (file == null || !file.exists()) {
-                        if (runtime.isOverAutoDownloadLimit(entity.sizeBytes)) {
-                            Toast.makeText(context, "文件较大，请在主界面选择保存位置后下载", Toast.LENGTH_SHORT).show()
-                        } else {
-                            runtime.requestRemoteFile(entity.syncKey)
-                            Toast.makeText(context, "远端文件尚未下载，已开始拉取", Toast.LENGTH_SHORT).show()
-                        }
-                        return@launch
-                    }
-                    val fallbackName = parseFileSummaryNames(entity.content).firstOrNull() ?: file.name
-                    onDismiss()
-                    val (ok, msg) = SafFileHelper.shareZipOrDirectory(context, file, fallbackName)
-                    if (!ok) Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
+        actionHandler.requestDelete(
+            item = target,
+            deletePolicy = deletePolicy,
+            isFavoriteTab = isFavoriteTabActive(),
+            deleteConfirm = deleteConfirm,
+            deleteFavConfirm = deleteFavConfirm,
+            deletePinConfirm = deletePinConfirm,
+        )
     }
 
     val panelBg = when {
@@ -296,7 +175,7 @@ fun OverlayClipboardPanel(
     val surfaceBg = colors.surfaceBg
     val sheetSurfaceBg = colors.elevatedSurfaceBg
 
-    val cardCallbacks = remember(prefGen, activeGroupId, pagerState.currentPage) {
+    val cardCallbacks = remember(prefGen, activeGroupId, pagerState.currentPage, actionHandler) {
         CardActionCallbacks(
             onTap = {
                 val mode = when {
@@ -308,36 +187,16 @@ fun OverlayClipboardPanel(
             },
             onLongPress = { actionTarget = it },
             onFavorite = { scope.launch { runtime.toggleFavorite(it.id) } },
-            onCopy = {
-                scope.launch {
-                    val mode = if (it.kind == "text" && preferences.boolean(PurePastePreferences.COPY_PLAIN, false)) ClipboardPasteMode.PLAIN_TEXT else ClipboardPasteMode.NORMAL
-                    val ok = runtime.copyItem(it.id, mode)
-                    Toast.makeText(context, if (ok) "已复制到剪贴板" else "内容未就绪", Toast.LENGTH_SHORT).show()
-                }
-            },
-            onSaveOrDownload = {
-                scope.launch {
-                    runtime.requestRemoteFile(it.syncKey)
-                    Toast.makeText(context, "已加入下载队列", Toast.LENGTH_SHORT).show()
+            onCopy = { actionHandler.copyItem(it) },
+            onSaveOrDownload = { target ->
+                if (target.isRemoteBlobUnready) {
+                    scope.launch { actionHandler.triggerRemoteFileDownload(target) }
+                } else {
+                    Toast.makeText(context, "请在主界面另存为", Toast.LENGTH_SHORT).show()
                 }
             },
             onDelete = ::requestDelete,
-            onRetrySync = { scope.launch { runtime.requestRemoteFile(it.syncKey) } },
-            onSyncChannel = { target, ch, action ->
-                scope.launch {
-                    if (action == com.purepaste.app.storage.SyncChannelAction.DOWNLOAD) {
-                        if (runtime.isOverAutoDownloadLimit(target.sizeBytes)) {
-                            Toast.makeText(context, "文件较大，请在主界面选择保存位置后下载", Toast.LENGTH_SHORT).show()
-                        } else {
-                            runtime.requestRemoteFile(target.syncKey)
-                            Toast.makeText(context, "已开始拉取远端文件", Toast.LENGTH_SHORT).show()
-                        }
-                    } else {
-                        val (_, msg) = runtime.syncSingleItemNow(target.syncKey, ch)
-                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    }
-                }
-            },
+            onSyncChannel = { target, ch, action -> actionHandler.handleSyncChannel(target, ch, action) },
             onCancelTransfer = { target ->
                 scope.launch { runtime.cancelActiveTransferForItem(target.syncKey) }
             },
@@ -427,148 +286,55 @@ fun OverlayClipboardPanel(
                         )
                     }
                 }
-                // LAN 按钮（与主页语义完全一致：在线显绿、发现未配对设备显蓝与蓝点）
                 val pairedIds = remember(pairedPeers) { pairedPeers.map { it.deviceId }.toSet() }
                 val hasUnpaired = discoveredPeers.any { it.deviceId !in pairedIds }
-                IconButton(onClick = { syncSheetTab = "lan" }, modifier = Modifier.size(36.dp)) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = if (!lanEnabled) LucideIcons.WifiOff else LucideIcons.Wifi,
-                            contentDescription = "局域网同步",
-                            tint = when {
-                                !lanEnabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
-                                lanOnline -> colors.success
-                                hasUnpaired -> colors.primary
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(16.dp),
-                        )
-                        if (lanEnabled && hasUnpaired) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .offset(x = 3.dp, y = (-1).dp)
-                                    .size(5.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.primary),
-                            )
-                        }
-                    }
-                }
-                // Cloud 按钮（已配置：连接中显蓝，在线显绿，断连失败显橙色与提示点）
-                IconButton(onClick = { syncSheetTab = "hub" }, modifier = Modifier.size(36.dp)) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = if (hubConfigured) LucideIcons.Cloud else LucideIcons.CloudOff,
-                            contentDescription = "云端同步状态",
-                            tint = when {
-                                !hubConfigured -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
-                                hubConnectionState == HubConnectionState.CONNECTED -> colors.success
-                                hubConnectionState == HubConnectionState.CONNECTING -> colors.primary
-                                else -> colors.warning
-                            },
-                            modifier = Modifier.size(16.dp),
-                        )
-                        if (hubConfigured && hubConnectionState == HubConnectionState.DISCONNECTED) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .offset(x = 3.dp, y = (-1).dp)
-                                    .size(5.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.warning),
-                            )
-                        }
-                    }
-                }
+                LanStatusIconButton(
+                    lanEnabled = lanEnabled,
+                    lanOnline = lanOnline,
+                    hasUnpaired = hasUnpaired,
+                    colors = colors,
+                    size = 36.dp,
+                    onClick = { syncSheetTab = "lan" },
+                )
+                CloudStatusIconButton(
+                    hubConfigured = hubConfigured,
+                    hubConnectionState = hubConnectionState,
+                    colors = colors,
+                    size = 36.dp,
+                    onClick = { syncSheetTab = "hub" },
+                )
             }
 
-            // 分类胶囊滑块（无描边纯色胶囊 + 自定义分组色点 + 自动居中滚动）
-            LazyRow(
-                state = chipRowState,
+            // 分类胶囊滑块（与主页共用 CategoryTabsBar + 自定义分组色点 + 自动居中滚动）
+            CategoryTabsBar(
+                listState = chipRowState,
+                currentPage = pagerState.currentPage,
+                activeGroupId = activeGroupId,
+                visibleGroups = visibleGroups,
+                surfaceBg = surfaceBg,
+                verticalPadding = 5.dp,
                 modifier = Modifier.systemGestureExclusion(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                items(OVERLAY_TABS.indices.toList()) { idx ->
-                    val (_, label, icon) = OVERLAY_TABS[idx]
-                    val active = activeGroupId == null && pagerState.currentPage == idx
-                    Surface(
-                        shape = CircleShape,
-                        color = if (active) Color(0xFF007AFF) else surfaceBg,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable {
-                                activeGroupId = null
-                                scope.launch { pagerState.animateScrollToPage(idx) }
-                            },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.5.dp),
-                        ) {
-                            Icon(
-                                icon,
-                                contentDescription = null,
-                                tint = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Text(
-                                text = label,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-                items(visibleGroups, key = { it.id }) { group ->
-                    val active = activeGroupId == group.id
-                    val dotColor = parseHexColor(group.icon) ?: Color(0xFF007AFF)
-                    Surface(
-                        shape = CircleShape,
-                        color = if (active) Color(0xFF007AFF) else surfaceBg,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable { activeGroupId = if (active) null else group.id },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.5.dp)
-                                    .clip(CircleShape)
-                                    .background(if (active) Color.White else dotColor),
-                            )
-                            Text(
-                                text = group.name,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
+                onSelectBuiltinTab = { idx ->
+                    activeGroupId = null
+                    scope.launch { pagerState.animateScrollToPage(idx) }
+                },
+                onSelectGroup = { activeGroupId = it },
+            )
 
-            // 内容列表
+            // 内容列表（与主页共用 ClipboardCardListPage）
             if (activeGroupId != null) {
                 val query = remember(keyword, activeGroupId, sort) {
                     ClipboardQuery(keyword = keyword, groupId = activeGroupId, sort = sort)
                 }
-                OverlayCardList(
+                ClipboardCardListPage(
                     runtime = runtime,
                     query = query,
-                    keyword = keyword,
                     redactSecrets = redactSecrets,
                     fileLimit = fileLimit,
                     deletePolicy = deletePolicy,
                     isFavoriteTab = false,
                     callbacks = cardCallbacks,
+                    compact = true,
                     modifier = Modifier.weight(1f).fillMaxWidth().systemGestureExclusion(),
                 )
             } else {
@@ -576,421 +342,280 @@ fun OverlayClipboardPanel(
                     state = pagerState,
                     modifier = Modifier.weight(1f).fillMaxWidth().systemGestureExclusion(),
                 ) { pageIndex ->
-                    val tabCategory = OVERLAY_TABS[pageIndex].first
+                    val tabCategory = BUILTIN_CLIPBOARD_TABS[pageIndex].category
                     val query = remember(keyword, tabCategory, sort) {
                         ClipboardQuery(keyword = keyword, category = tabCategory ?: "all", sort = sort)
                     }
-                    OverlayCardList(
+                    ClipboardCardListPage(
                         runtime = runtime,
                         query = query,
-                        keyword = keyword,
                         redactSecrets = redactSecrets,
                         fileLimit = fileLimit,
                         deletePolicy = deletePolicy,
                         isFavoriteTab = tabCategory == "favorite",
                         callbacks = cardCallbacks,
+                        compact = true,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
             }
         }
 
-        // 窗内长按动作菜单叠层（与主页完全对齐）
+        // 1. 窗内长按动作菜单叠层
         actionTarget?.let { target ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.36f))
-                    .clickable { actionTarget = null },
-                contentAlignment = Alignment.BottomCenter,
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-                    color = sheetSurfaceBg,
-                    modifier = Modifier.fillMaxWidth().clickable(enabled = false) {},
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(itemTypeLabel(target.kind, target.subKind), fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 6.dp))
-                        OverlayActionRow(LucideIcons.Eye, "查看完整内容") {
-                            actionTarget = null; scope.launch { previewTarget = runtime.item(target.id) }
-                        }
-                        OverlayActionRow(LucideIcons.ClipboardPaste, "粘贴（默认）") { actionTarget = null; onPaste(target.id, ClipboardPasteMode.NORMAL) }
-                        OverlayActionRow(LucideIcons.Share2, "分享给其他应用") { actionTarget = null; shareExternal(target) }
-                        if (target.kind == "text") {
-                            OverlayActionRow(LucideIcons.FileText, "纯文本粘贴") { actionTarget = null; onPaste(target.id, ClipboardPasteMode.PLAIN_TEXT) }
-                        }
-                        if (target.kind == "files") {
-                            OverlayActionRow(LucideIcons.Link, "粘贴文件路径") { actionTarget = null; onPaste(target.id, ClipboardPasteMode.PATH) }
-                            OverlayActionRow(LucideIcons.ExternalLink, "打开文件 / 安装 APK") { actionTarget = null; openExternal(target) }
-                        }
-                        if (target.subKind == "url" || target.subKind == "email") {
-                            OverlayActionRow(LucideIcons.ExternalLink, if (target.subKind == "url") "在浏览器打开链接" else "发送邮件") {
-                                actionTarget = null; openExternal(target)
-                            }
-                        }
-                        OverlayActionRow(LucideIcons.Pin, if (target.isPinned) "取消置顶" else "置顶") {
-                            actionTarget = null; scope.launch { runtime.togglePinned(target.id) }
-                        }
-                        OverlayActionRow(LucideIcons.NotebookPen, "添加 / 编辑备注") {
-                            actionTarget = null; noteDraft = target.note.orEmpty(); noteTarget = target
-                        }
-                        OverlayActionRow(LucideIcons.Bookmark, "移入自定义分组") {
-                            actionTarget = null; assignGroupTarget = target
-                        }
-                        OverlayActionRow(LucideIcons.Trash2, "删除条目", Color(0xFFFF3B30)) {
-                            actionTarget = null; requestDelete(target)
-                        }
-                    }
-                }
+            OverlayScrimSheet(surfaceBg = sheetSurfaceBg, bottomSheet = true, onDismiss = { actionTarget = null }) {
+                Text(itemTypeLabel(target.kind, target.subKind), fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 6.dp))
+                ClipboardItemActionsContent(
+                    target = target,
+                    isOverlay = true,
+                    onPreview = { actionTarget = null; scope.launch { previewTarget = runtime.item(target.id) } },
+                    onPrimaryAction = { actionTarget = null; onPaste(target.id, ClipboardPasteMode.NORMAL) },
+                    onShare = { actionTarget = null; actionHandler.shareExternal(target) },
+                    onPlainTextAction = { actionTarget = null; onPaste(target.id, ClipboardPasteMode.PLAIN_TEXT) },
+                    onPathAction = { actionTarget = null; onPaste(target.id, ClipboardPasteMode.PATH) },
+                    onOpenExternal = { actionTarget = null; actionHandler.openExternal(target, openImagesInSystemViewer = false) },
+                    onTogglePinned = { actionTarget = null; scope.launch { runtime.togglePinned(target.id) } },
+                    onEditNote = { actionTarget = null; noteDraft = target.note.orEmpty(); noteTarget = target },
+                    onAssignGroup = { actionTarget = null; assignGroupTarget = target },
+                    onDelete = { actionTarget = null; requestDelete(target) },
+                )
             }
         }
 
-        // 窗内移入分组叠层
+        // 2. 窗内移入分组叠层
         assignGroupTarget?.let { target ->
-            Box(
-                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.36f)).clickable { assignGroupTarget = null },
-                contentAlignment = Alignment.BottomCenter,
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-                    color = sheetSurfaceBg,
-                    modifier = Modifier.fillMaxWidth().clickable(enabled = false) {},
-                ) {
-                    Column(modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("选择分组", fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 6.dp))
-                        OverlayActionRow(LucideIcons.X, "移出分组") {
-                            assignGroupTarget = null; scope.launch { runtime.assignGroup(target.id, null) }
-                        }
-                        groups.forEach { g ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        assignGroupTarget = null
-                                        scope.launch { runtime.assignGroup(target.id, g.id) }
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Box(Modifier.size(9.dp).clip(CircleShape).background(parseHexColor(g.icon) ?: Color(0xFF007AFF)))
-                                Text(g.name, fontSize = 14.sp)
-                            }
-                        }
-                    }
+            OverlayScrimSheet(surfaceBg = sheetSurfaceBg, bottomSheet = true, onDismiss = { assignGroupTarget = null }) {
+                Text("选择分组", fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 6.dp))
+                GroupPickerContent(groups = groups) { groupId ->
+                    assignGroupTarget = null
+                    scope.launch { runtime.assignGroup(target.id, groupId) }
                 }
             }
         }
 
-        // 窗内合并同步状态叠层（[局域网 | 云端] 一键切换）
+        // 3. 窗内合并同步状态叠层（[局域网 | 云端] 一键切换）
         syncSheetTab?.let { activeTab ->
-            Box(
-                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.36f)).clickable { syncSheetTab = null },
-                contentAlignment = Alignment.BottomCenter,
+            OverlayScrimSheet(
+                surfaceBg = sheetSurfaceBg,
+                bottomSheet = true,
+                verticalSpacing = 10.dp,
+                onDismiss = { syncSheetTab = null },
             ) {
-                Surface(
-                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-                    color = sheetSurfaceBg,
-                    modifier = Modifier.fillMaxWidth().clickable(enabled = false) {},
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SegmentedSyncTabs(
-                                active = activeTab,
-                                onSelect = { syncSheetTab = it },
-                                modifier = Modifier.weight(1f),
-                            )
-                            IconButton(onClick = { syncSheetTab = null }, modifier = Modifier.size(30.dp)) {
-                                Icon(LucideIcons.X, contentDescription = "关闭", modifier = Modifier.size(18.dp))
-                            }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SegmentedSyncTabs(
+                        active = activeTab,
+                        onSelect = { syncSheetTab = it },
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = { syncSheetTab = null }, modifier = Modifier.size(30.dp)) {
+                        Icon(LucideIcons.X, contentDescription = "关闭", modifier = Modifier.size(18.dp))
+                    }
+                }
+                val spaceTitle = syncState?.spaceName?.trim()?.ifEmpty { "我的同步空间" } ?: "我的同步空间"
+                if (activeTab == "lan") {
+                    val pairedIds = pairedPeers.map { it.deviceId }.toSet()
+                    val unpairedCount = discoveredPeers.count { it.deviceId !in pairedIds }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("已配对设备 (${pairedPeers.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(spaceTitle, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        if (activeTab == "lan") {
-                            val pairedIds = pairedPeers.map { it.deviceId }.toSet()
-                            val unpairedCount = discoveredPeers.count { it.deviceId !in pairedIds }
-                            val spaceTitle = syncState?.spaceName?.trim()?.ifEmpty { "我的同步空间" } ?: "我的同步空间"
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("已配对设备 (${pairedPeers.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    Text(spaceTitle, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                TextButton(onClick = {
-                                    runtime.refreshLanDiscovery()
-                                    Toast.makeText(context, "正在重新扫描局域网设备…", Toast.LENGTH_SHORT).show()
-                                }) { Text("刷新扫描", fontSize = 12.sp) }
-                            }
-                            if (pairedPeers.isEmpty()) {
-                                val hint = if (unpairedCount > 0) {
-                                    "暂未配对设备（附近发现 $unpairedCount 台未配对设备），请在主界面完成配对"
-                                } else {
-                                    "暂未配对设备，请确认两端连在同一 Wi-Fi 并在主界面完成配对"
-                                }
-                                Text(hint, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            } else {
-                                pairedPeers.forEach { peer ->
-                                    val isOnline = peer.deviceId.lowercase() in onlinePeerIds
-                                    val peerAddr = if (isOnline && !peer.lanHost.isNullOrBlank()) "${peer.lanHost}:${peer.lanPort ?: 0}" else null
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Box(Modifier.size(8.dp).clip(CircleShape).background(if (isOnline) colors.success else colors.muted))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(peer.deviceName, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                                            Text(
-                                                "${platformDisplayName(peer.platform)} · ${peerAddr ?: if (isOnline) "在线" else "离线"}",
-                                                fontSize = 11.sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = if (peerAddr != null) {
-                                                    Modifier.clickable { copyUiTextIgnoringCapture(context, "设备地址", peerAddr) }
-                                                } else {
-                                                    Modifier
-                                                },
-                                            )
-                                        }
-                                        TextButton(onClick = { scope.launch { runtime.reconnectPeer(peer.deviceId) } }) { Text("重连", fontSize = 12.sp) }
-                                    }
-                                }
-                            }
+                        TextButton(onClick = {
+                            runtime.refreshLanDiscovery()
+                            Toast.makeText(context, "正在重新扫描局域网设备…", Toast.LENGTH_SHORT).show()
+                        }) { Text("刷新扫描", fontSize = 12.sp) }
+                    }
+                    if (pairedPeers.isEmpty()) {
+                        val hint = if (unpairedCount > 0) {
+                            "暂未配对设备（附近发现 $unpairedCount 台未配对设备），请在主界面完成配对"
                         } else {
-                            val spaceTitle = syncState?.spaceName?.trim()?.ifEmpty { "我的同步空间" } ?: "我的同步空间"
-                            if (!hubConfigured) {
-                                Text(
-                                    text = "当前为纯局域网模式，未启用云端同步",
-                                    fontSize = 13.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            } else {
-                                CloudStatusSummaryCard(
-                                    hubConnected = hubConnected,
-                                    spaceName = spaceTitle,
-                                    serverVersion = hubServerVersion,
-                                    hubUrl = runtime.configuredHubUrl(),
-                                    colors = colors,
-                                    onCopyUrl = { copyUiTextIgnoringCapture(context, "云端地址", runtime.configuredHubUrl()) },
-                                    onReconnect = {
-                                        scope.launch {
-                                            runtime.reconnectHubOnly()
-                                            Toast.makeText(context, "已触发云端重连", Toast.LENGTH_SHORT).show()
-                                        }
-                                    },
-                                )
-                            }
+                            "暂未配对设备，请确认两端连在同一 Wi-Fi 并在主界面完成配对"
                         }
-                        FilledTonalButton(
-                            onClick = {
-                                val targetRoute = if (activeTab == "hub") MainActivity.ROUTE_CLOUD else MainActivity.ROUTE_SYNC
-                                syncSheetTab = null
-                                onDismiss()
-                                val intent = Intent(context, MainActivity::class.java)
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                                    .putExtra(MainActivity.EXTRA_OPEN_ROUTE, targetRoute)
-                                runCatching { context.startActivity(intent) }
-                            },
-                            shape = CircleShape,
-                            modifier = Modifier.fillMaxWidth().height(38.dp),
-                        ) {
-                            Text(
-                                text = if (activeTab == "hub") "前往主界面查看云端记录与设备" else "打开完整多端同步管理",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
+                        Text(hint, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        pairedPeers.forEach { peer ->
+                            PairedPeerRow(
+                                deviceName = peer.deviceName,
+                                platform = peer.platform,
+                                lanHost = peer.lanHost,
+                                lanPort = peer.lanPort,
+                                isOnline = peer.deviceId.lowercase() in onlinePeerIds,
+                                colors = colors,
+                                onCopyAddress = { copyUiTextIgnoringCapture(context, "设备地址", it) },
+                                onReconnect = { scope.launch { runtime.reconnectPeer(peer.deviceId) } },
                             )
                         }
                     }
+                } else {
+                    if (!hubConfigured) {
+                        Text(
+                            text = "当前为纯局域网模式，未启用云端同步",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        CloudStatusSummaryCard(
+                            hubConnected = hubConnected,
+                            spaceName = spaceTitle,
+                            serverVersion = hubServerVersion,
+                            hubUrl = runtime.configuredHubUrl(),
+                            colors = colors,
+                            onCopyUrl = { copyUiTextIgnoringCapture(context, "云端地址", runtime.configuredHubUrl()) },
+                            onReconnect = {
+                                scope.launch {
+                                    runtime.reconnectHubOnly()
+                                    Toast.makeText(context, "已触发云端重连", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        )
+                    }
+                }
+                FilledTonalButton(
+                    onClick = {
+                        val targetRoute = if (activeTab == "hub") MainActivity.ROUTE_CLOUD else MainActivity.ROUTE_SYNC
+                        syncSheetTab = null
+                        onDismiss()
+                        val intent = Intent(context, MainActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            .putExtra(MainActivity.EXTRA_OPEN_ROUTE, targetRoute)
+                        runCatching { context.startActivity(intent) }
+                    },
+                    shape = CircleShape,
+                    modifier = Modifier.fillMaxWidth().height(38.dp),
+                ) {
+                    Text(
+                        text = if (activeTab == "hub") "前往主界面查看云端记录与设备" else "打开完整多端同步管理",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
             }
         }
 
-        // 窗内完整预览叠层（修复文件列表解析 + 支持敏感原文开关与复制）
+        // 4. 窗内完整预览叠层
         previewTarget?.let { entity ->
             var previewRevealed by remember(entity.id) { mutableStateOf(false) }
-            Box(
-                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)).clickable { previewTarget = null },
-                contentAlignment = Alignment.Center,
+            OverlayScrimSheet(
+                surfaceBg = sheetSurfaceBg,
+                bottomSheet = false,
+                outerPadding = 16.dp,
+                verticalSpacing = 10.dp,
+                onDismiss = { previewTarget = null },
             ) {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = sheetSurfaceBg,
-                    modifier = Modifier.fillMaxWidth().padding(16.dp).clickable(enabled = false) {},
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("${itemTypeLabel(entity.kind, entity.subKind)} 预览", fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                            if (entity.isSensitive && redactSecrets) {
-                                TextButton(onClick = { previewRevealed = !previewRevealed }) {
-                                    Text(if (previewRevealed) "隐藏" else "显示原文", fontSize = 12.sp)
-                                }
-                            }
-                            TextButton(onClick = {
-                                scope.launch {
-                                    val ok = runtime.copyItem(entity.id, ClipboardPasteMode.NORMAL)
-                                    Toast.makeText(context, if (ok) "已复制" else "内容未就绪", Toast.LENGTH_SHORT).show()
-                                }
-                            }) { Text("复制", fontSize = 12.sp) }
-                            TextButton(onClick = { previewTarget = null }) { Text("关闭", fontSize = 12.sp) }
-                        }
-                        when {
-                            entity.isSensitive && redactSecrets && !previewRevealed -> {
-                                Text("••••••••••••••••（敏感内容已按隐私设置脱敏）", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            entity.kind == "image" -> {
-                                val bmp = rememberCachedBitmap(File(context.filesDir, entity.content).absolutePath)
-                                if (bmp != null) {
-                                    Box(
-                                        modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(RoundedCornerShape(10.dp)),
-                                    ) {
-                                        CheckerboardCanvas(modifier = Modifier.matchParentSize())
-                                        Image(bmp, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                                    }
-                                } else {
-                                    Text("图片暂未就绪或位于远端", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                            entity.kind == "files" -> {
-                                val names = parseFileSummaryNames(entity.content)
-                                names.forEach { name ->
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Icon(fileIconForName(name), null, tint = Color(0xFF007AFF), modifier = Modifier.size(16.dp))
-                                        Text(name, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                                entity.sizeBytes?.takeIf { it > 0 }?.let {
-                                    Text("总体积：${formatBytesCompact(it)}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                            else -> {
-                                Text(entity.content, fontSize = 13.5.sp, lineHeight = 19.sp)
-                            }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("${itemTypeLabel(entity.kind, entity.subKind)} 预览", fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    if (entity.isSensitive && redactSecrets) {
+                        TextButton(onClick = { previewRevealed = !previewRevealed }) {
+                            Text(if (previewRevealed) "隐藏" else "显示原文", fontSize = 12.sp)
                         }
                     }
+                    TextButton(onClick = {
+                        scope.launch {
+                            val ok = runtime.copyItem(entity.id, ClipboardPasteMode.NORMAL)
+                            Toast.makeText(context, if (ok) "已复制" else "内容未就绪", Toast.LENGTH_SHORT).show()
+                        }
+                    }) { Text("复制", fontSize = 12.sp) }
+                    TextButton(onClick = { previewTarget = null }) { Text("关闭", fontSize = 12.sp) }
                 }
+                ClipboardItemPreviewBody(
+                    entity = entity,
+                    filesDir = context.filesDir,
+                    redactSecrets = redactSecrets,
+                    previewRevealed = previewRevealed,
+                    showRawHtml = false,
+                    imageMaxHeight = 260.dp,
+                )
             }
         }
 
-        // 窗内删除二次确认叠层（敏感内容强制脱敏）
+        // 5. 窗内删除二次确认叠层（敏感内容强制脱敏）
         deleteConfirmTarget?.let { target ->
-            Box(
-                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)).clickable { deleteConfirmTarget = null },
-                contentAlignment = Alignment.Center,
+            OverlayScrimSheet(
+                surfaceBg = sheetSurfaceBg,
+                bottomSheet = false,
+                outerPadding = 24.dp,
+                verticalSpacing = 12.dp,
+                scrollable = false,
+                onDismiss = { deleteConfirmTarget = null },
             ) {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = sheetSurfaceBg,
-                    modifier = Modifier.fillMaxWidth().padding(24.dp).clickable(enabled = false) {},
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("确认删除该条记录？", fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                        val previewMsg = if (target.isSensitive && redactSecrets) {
-                            "••••••••（敏感内容已隐藏）"
-                        } else {
-                            target.summary.orEmpty().take(60)
-                        }
-                        Text(previewMsg, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TextButton(onClick = { deleteConfirmTarget = null }) { Text("取消") }
-                            TextButton(onClick = {
-                                deleteConfirmTarget = null
-                                scope.launch {
-                                    val ok = runtime.deleteItem(target, isFavoriteTabActive())
-                                    if (!ok) Toast.makeText(context, "受删除保护限制，无法删除此条目", Toast.LENGTH_SHORT).show()
-                                }
-                            }) { Text("删除", color = Color(0xFFFF3B30)) }
-                        }
-                    }
+                Text("确认删除该条记录？", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    deleteConfirmPreview(target, redactSecrets, maxLen = 60),
+                    fontSize = 12.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { deleteConfirmTarget = null }) { Text("取消") }
+                    TextButton(onClick = {
+                        deleteConfirmTarget = null
+                        actionHandler.confirmDeleteNow(target, isFavoriteTabActive())
+                    }) { Text("删除", color = Color(0xFFFF3B30)) }
                 }
             }
         }
 
-        // 窗内备注编辑叠层
+        // 6. 窗内备注编辑叠层
         noteTarget?.let { target ->
-            Box(
-                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)).clickable { noteTarget = null },
-                contentAlignment = Alignment.Center,
+            OverlayScrimSheet(
+                surfaceBg = sheetSurfaceBg,
+                bottomSheet = false,
+                outerPadding = 20.dp,
+                verticalSpacing = 12.dp,
+                scrollable = false,
+                onDismiss = { noteTarget = null },
             ) {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = sheetSurfaceBg,
-                    modifier = Modifier.fillMaxWidth().padding(20.dp).clickable(enabled = false) {},
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("编辑备注", fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                        OutlinedTextField(
-                            value = noteDraft,
-                            onValueChange = { noteDraft = it },
-                            placeholder = { Text("输入备注（留空清除）") },
-                            modifier = Modifier.fillMaxWidth(),
-                            maxLines = 3,
-                        )
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TextButton(onClick = { noteTarget = null }) { Text("取消") }
-                            Spacer(Modifier.width(8.dp))
-                            Button(onClick = {
-                                val text = noteDraft.trim().ifEmpty { null }
-                                noteTarget = null
-                                scope.launch { runtime.updateNote(target.id, text) }
-                            }) { Text("保存") }
-                        }
-                    }
+                Text("编辑备注", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                NoteEditorField(value = noteDraft, onValueChange = { noteDraft = it }, maxLines = 3)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { noteTarget = null }) { Text("取消") }
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = {
+                        val text = noteDraft.trim().ifEmpty { null }
+                        noteTarget = null
+                        scope.launch { runtime.updateNote(target.id, text) }
+                    }) { Text("保存") }
                 }
             }
         }
     }
 }
 
+/** 悬浮窗内部半透明遮罩弹层壳（底部抽屉 / 居中对话框统一复用，替代系统 Dialog 以兼容 TYPE_APPLICATION_OVERLAY）。 */
 @Composable
-private fun OverlayCardList(
-    runtime: PurePasteRuntime,
-    query: ClipboardQuery,
-    keyword: String,
-    redactSecrets: Boolean,
-    fileLimit: Int,
-    deletePolicy: DeletePolicy,
-    isFavoriteTab: Boolean,
-    callbacks: CardActionCallbacks,
-    modifier: Modifier = Modifier,
+private fun OverlayScrimSheet(
+    surfaceBg: Color,
+    bottomSheet: Boolean,
+    outerPadding: Dp = 0.dp,
+    verticalSpacing: Dp = 2.dp,
+    scrollable: Boolean = true,
+    onDismiss: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
 ) {
-    val items by remember(query) { runtime.clipboardRepository.observe(query) }.collectAsState(initial = emptyList())
-    if (items.isEmpty()) {
-        Box(modifier = modifier, contentAlignment = Alignment.Center) {
-            Text("暂无匹配的剪贴板记录", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    } else {
-        val syncEnv = rememberSyncCardEnv(runtime)
-        val listState = rememberLazyListState()
-        val topKey = items.firstOrNull()?.let { "${it.id}:${it.updatedAt}" }
-        var previousTopKey by remember(query) { mutableStateOf<String?>(null) }
-        LaunchedEffect(query) { listState.scrollToItem(0) }
-        LaunchedEffect(topKey) {
-            if (topKey != null && previousTopKey != null && topKey != previousTopKey && listState.firstVisibleItemIndex <= 2) {
-                listState.scrollToItem(0)
-            }
-            previousTopKey = topKey
-        }
-        LazyColumn(
-            state = listState,
-            modifier = modifier,
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+    val shape = if (bottomSheet) RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp) else RoundedCornerShape(18.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = if (bottomSheet) 0.36f else 0.42f))
+            .clickable(onClick = onDismiss),
+        contentAlignment = if (bottomSheet) Alignment.BottomCenter else Alignment.Center,
+    ) {
+        Surface(
+            shape = shape,
+            color = surfaceBg,
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (outerPadding > 0.dp) Modifier.padding(outerPadding) else Modifier)
+                .clickable(enabled = false) {},
         ) {
-            items(items, key = { it.id }) { item ->
-                SharedClipboardCard(
-                    item = item,
-                    runtime = runtime,
-                    keyword = keyword,
-                    redactSecrets = redactSecrets,
-                    fileItemLimit = fileLimit,
-                    callbacks = callbacks,
-                    compact = true,
-                    canDelete = deletePolicy.canDelete(item, isFavoriteTab),
-                    syncEnv = syncEnv,
-                )
-            }
+            Column(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .then(if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+                verticalArrangement = Arrangement.spacedBy(verticalSpacing),
+                content = content,
+            )
         }
     }
 }
@@ -1030,26 +655,5 @@ internal fun SegmentedSyncTabs(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun OverlayActionRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    tint: Color = MaterialTheme.colorScheme.onSurface,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Icon(icon, null, tint = tint, modifier = Modifier.size(19.dp))
-        Text(label, fontSize = 14.sp, color = tint)
     }
 }

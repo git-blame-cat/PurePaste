@@ -75,8 +75,6 @@ public sealed class PeerDirectory
         return pruned;
     }
 
-    public bool PruneExpiredInboundRoutes() => PruneExpiredMdnsRoutes();
-
     public IReadOnlySet<string> OnlinePeerIds()
     {
         var now = DateTimeOffset.UtcNow;

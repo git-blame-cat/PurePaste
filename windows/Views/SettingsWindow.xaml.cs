@@ -248,7 +248,7 @@ public partial class SettingsWindow : Window
     {
         SaveStatusText.Text = message;
         SaveStatusIcon.Glyph = isError ? "AlertTriangle" : "Check";
-        SaveStatusIcon.IconBrush = FrozenBrush(isError ? Color.FromRgb(0xDC, 0x26, 0x26) : Color.FromRgb(0x16, 0xA3, 0x4A));
+        SaveStatusIcon.IconBrush = UiHelpers.FrozenBrush(isError ? Color.FromRgb(0xDC, 0x26, 0x26) : Color.FromRgb(0x16, 0xA3, 0x4A));
     }
 
     private bool TryBuildSettingsFromUi(out RuntimeSettings result, out string? error)
@@ -679,8 +679,8 @@ public partial class SettingsWindow : Window
                 var tintColor = rawPct >= 100
                     ? Color.FromRgb(0xDC, 0x26, 0x26)
                     : (rawPct >= settings.QuotaTriggerPercent ? Color.FromRgb(0xD9, 0x77, 0x06) : Color.FromRgb(0x25, 0x63, 0xEB));
-                StoragePercentText.Foreground = FrozenBrush(tintColor);
-                StorageBar.Foreground = FrozenBrush(tintColor);
+                StoragePercentText.Foreground = UiHelpers.FrozenBrush(tintColor);
+                StorageBar.Foreground = UiHelpers.FrozenBrush(tintColor);
             }
             else
             {
@@ -1157,23 +1157,16 @@ public partial class SettingsWindow : Window
 
     private static void StylePill(Border pill, TextBlock label, string text, Color bg, Color fg)
     {
-        pill.Background = FrozenBrush(bg);
+        pill.Background = UiHelpers.FrozenBrush(bg);
         label.Text = text;
-        label.Foreground = FrozenBrush(fg);
+        label.Foreground = UiHelpers.FrozenBrush(fg);
     }
 
     private static void ShowInlineFeedback(TextBlock target, string text, bool isError)
     {
         target.Text = text;
-        target.Foreground = FrozenBrush(isError ? Color.FromRgb(0xDC, 0x26, 0x26) : Color.FromRgb(0x16, 0xA3, 0x4A));
+        target.Foreground = UiHelpers.FrozenBrush(isError ? Color.FromRgb(0xDC, 0x26, 0x26) : Color.FromRgb(0x16, 0xA3, 0x4A));
         target.Visibility = Visibility.Visible;
-    }
-
-    private static Brush FrozenBrush(Color c)
-    {
-        var b = new SolidColorBrush(c);
-        b.Freeze();
-        return b;
     }
 
     private static bool Checked(CheckBox box) => box.IsChecked == true;
@@ -1216,11 +1209,7 @@ public partial class SettingsWindow : Window
 
     private static string? EmptyToNull(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
-    private static string FormatBytes(long value) =>
-        value < 1024 ? $"{value} B"
-        : value < 1024 * 1024 ? $"{value / 1024d:F1} KiB"
-        : value < 1024L * 1024 * 1024 ? $"{value / 1024d / 1024d:F1} MiB"
-        : $"{value / 1024d / 1024d / 1024d:F2} GiB";
+    private static string FormatBytes(long value) => UiHelpers.FormatBytes(value);
 
     private void Error(string message) =>
         MessageBox.Show(this, message, "PurePaste", MessageBoxButton.OK, MessageBoxImage.Error);

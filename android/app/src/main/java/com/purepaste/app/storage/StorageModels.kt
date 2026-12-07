@@ -6,9 +6,8 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.purepaste.app.sync.CardStatusInput
+import com.purepaste.app.sync.CardStatusOutput
 import com.purepaste.app.sync.CardStatusProjection
-import com.purepaste.app.sync.CardSyncAction
-import com.purepaste.app.sync.CardSyncStatus
 import com.purepaste.app.sync.LiveTransferState
 
 @Entity(tableName = "clipboard_apps")
@@ -226,18 +225,6 @@ data class SyncItemBlobDetail(
     @ColumnInfo(name = "local_available") val localAvailable: Boolean = false,
     @ColumnInfo(name = "updated_at") val updatedAt: String,
 ) {
-    fun toBlobEntity(): SyncBlobEntity = SyncBlobEntity(
-        blobId = blobId,
-        plaintextSha256 = plaintextSha256,
-        chunkHashesJson = chunkHashesJson,
-        plaintextBytes = plaintextBytes,
-        ciphertextBytes = ciphertextBytes,
-        chunkSize = chunkSize,
-        chunkCount = chunkCount,
-        cloudAvailable = cloudAvailable,
-        updatedAt = updatedAt,
-    )
-
     fun toItemBlobEntity(): SyncItemBlobEntity = SyncItemBlobEntity(
         syncKey = syncKey,
         blobId = blobId,
@@ -309,15 +296,6 @@ data class PeerWithStatus(
 
 // --- 列表投影视图模型 ---
 
-enum class SyncChannelVisualState { IDLE, QUEUED, SYNCING, METADATA_ONLY, MANUAL_UPLOAD, COMPLETE, ERROR }
-enum class SyncChannelAction { NONE, UPLOAD, DOWNLOAD, RETRY }
-
-data class SyncChannelPresentation(
-    val state: SyncChannelVisualState,
-    val action: SyncChannelAction,
-    val tooltip: String,
-)
-
 data class ClipboardListItem(
     val id: String,
     @ColumnInfo(name = "sync_key") val syncKey: String,
@@ -375,23 +353,37 @@ data class ClipboardListItem(
     val isRemoteBlobUnready: Boolean
         get() = hasRequiredBlob && !blobLocalAvailable && localState != "external"
 
-    private fun mapOutput(out: com.purepaste.app.sync.CardStatusOutput): SyncChannelPresentation {
-        val visual = when (out.status) {
-            CardSyncStatus.IDLE -> SyncChannelVisualState.IDLE
-            CardSyncStatus.QUEUED -> SyncChannelVisualState.QUEUED
-            CardSyncStatus.SYNCING -> SyncChannelVisualState.SYNCING
-            CardSyncStatus.METADATA -> if (out.action == CardSyncAction.UPLOAD) SyncChannelVisualState.MANUAL_UPLOAD else SyncChannelVisualState.METADATA_ONLY
-            CardSyncStatus.PARTIAL -> SyncChannelVisualState.METADATA_ONLY
-            CardSyncStatus.COMPLETE -> SyncChannelVisualState.COMPLETE
-            CardSyncStatus.ERROR -> SyncChannelVisualState.ERROR
-        }
-        val act = when (out.action) {
-            CardSyncAction.NONE -> SyncChannelAction.NONE
-            CardSyncAction.UPLOAD -> SyncChannelAction.UPLOAD
-            CardSyncAction.DOWNLOAD -> SyncChannelAction.DOWNLOAD
-            CardSyncAction.RETRY -> SyncChannelAction.RETRY
-        }
-        return SyncChannelPresentation(visual, act, out.tooltip)
+    private fun buildStatusInput(
+        channelEnabled: Boolean,
+        hasOnlinePeer: Boolean,
+        syncSensitive: Boolean,
+        pushedUpToDate: Boolean,
+        confirmedContent: String,
+        allOnlinePeersComplete: Boolean,
+        anyPeerError: String?,
+        sourceKind: String,
+        liveTransfer: LiveTransferState?,
+    ): CardStatusInput {
+        val active = liveTransfer?.takeIf { it.sourceKind == sourceKind && (it.state == "running" || it.state == "pending") }
+        return CardStatusInput(
+            channelEnabled = channelEnabled,
+            isEligible = syncEligible && (!isSensitive || syncSensitive),
+            hasOnlinePeer = hasOnlinePeer,
+            prepState = prepState,
+            prepError = prepError,
+            origin = syncOrigin,
+            hasRequiredBlob = hasRequiredBlob,
+            localAvailable = blobLocalAvailable,
+            localState = localState,
+            cloudBlobPolicy = cloudBlobPolicy,
+            cloudBlobAvailable = blobCloudAvailable,
+            pushedUpToDate = pushedUpToDate,
+            confirmedContent = confirmedContent,
+            allOnlinePeersComplete = allOnlinePeersComplete,
+            anyPeerError = anyPeerError,
+            activeTransferDirection = active?.direction,
+            activeTransferProgress = active?.progress,
+        )
     }
 
     fun lanPresentation(
@@ -399,56 +391,36 @@ data class ClipboardListItem(
         lanEnabled: Boolean,
         syncSensitive: Boolean,
         liveTransfer: LiveTransferState? = null,
-    ): SyncChannelPresentation {
-        val active = liveTransfer?.takeIf { it.sourceKind == "lan" && (it.state == "running" || it.state == "pending") }
-        val input = CardStatusInput(
+    ): CardStatusOutput = CardStatusProjection.projectLan(
+        buildStatusInput(
             channelEnabled = lanEnabled,
-            isEligible = syncEligible && (!isSensitive || syncSensitive),
             hasOnlinePeer = onlinePeerCount > 0,
-            prepState = prepState,
-            prepError = prepError,
-            origin = syncOrigin,
-            hasRequiredBlob = hasRequiredBlob,
-            localAvailable = blobLocalAvailable,
-            localState = localState,
-            cloudBlobPolicy = cloudBlobPolicy,
-            cloudBlobAvailable = blobCloudAvailable,
+            syncSensitive = syncSensitive,
             pushedUpToDate = lanPushedUpToDate,
             confirmedContent = lanConfirmedContent,
             allOnlinePeersComplete = lanAllComplete,
             anyPeerError = lanLastError,
-            activeTransferDirection = active?.direction,
-            activeTransferProgress = active?.progress,
-        )
-        return mapOutput(CardStatusProjection.projectLan(input))
-    }
+            sourceKind = "lan",
+            liveTransfer = liveTransfer,
+        ),
+    )
 
     fun cloudPresentation(
         hubConfigured: Boolean,
         hubConnected: Boolean,
         syncSensitive: Boolean,
         liveTransfer: LiveTransferState? = null,
-    ): SyncChannelPresentation {
-        val active = liveTransfer?.takeIf { it.sourceKind == "hub" && (it.state == "running" || it.state == "pending") }
-        val input = CardStatusInput(
+    ): CardStatusOutput = CardStatusProjection.projectHub(
+        buildStatusInput(
             channelEnabled = hubConfigured,
-            isEligible = syncEligible && (!isSensitive || syncSensitive),
             hasOnlinePeer = hubConnected,
-            prepState = prepState,
-            prepError = prepError,
-            origin = syncOrigin,
-            hasRequiredBlob = hasRequiredBlob,
-            localAvailable = blobLocalAvailable,
-            localState = localState,
-            cloudBlobPolicy = cloudBlobPolicy,
-            cloudBlobAvailable = blobCloudAvailable,
+            syncSensitive = syncSensitive,
             pushedUpToDate = hubPushedUpToDate,
             confirmedContent = hubConfirmedContent,
             allOnlinePeersComplete = true,
             anyPeerError = hubLastError,
-            activeTransferDirection = active?.direction,
-            activeTransferProgress = active?.progress,
-        )
-        return mapOutput(CardStatusProjection.projectHub(input))
-    }
+            sourceKind = "hub",
+            liveTransfer = liveTransfer,
+        ),
+    )
 }

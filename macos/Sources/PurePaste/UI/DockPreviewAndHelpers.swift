@@ -646,22 +646,8 @@ struct PreviewSheet: View {
         } else if item.subKind == .color {
             let rawColor = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
             VStack(spacing: 14) {
-                ZStack {
-                    CheckerboardBackground()
-                    if let brush = CSSColorParser.parse(rawColor) {
-                        switch brush {
-                        case .solid(let color): color
-                        case .linear(let grad): grad
-                        case .radial(let grad): grad
-                        case .angular(let grad): grad
-                        }
-                    } else {
-                        Color(hex: rawColor)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: 180)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.primary.opacity(0.10), lineWidth: 1))
+                ColorSwatchPreview(rawColor: rawColor, cornerRadius: 14, strokeColor: Color.primary.opacity(0.10))
+                    .frame(maxWidth: .infinity, maxHeight: 180)
 
                 Text(rawColor)
                     .font(.system(size: 14, weight: .bold, design: .monospaced))

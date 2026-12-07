@@ -1,40 +1,15 @@
 package com.purepaste.app.ui
 
-import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Intent
-import android.net.Uri
-import android.os.PersistableBundle
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -42,40 +17,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.purepaste.app.BuildConfig
-import com.purepaste.app.clipboard.ClipboardCaptureController
-import com.purepaste.app.platform.AndroidModeManager
-import com.purepaste.app.platform.AndroidRunMode
 import com.purepaste.app.platform.PurePastePreferences
-import com.purepaste.app.service.PurePasteOverlayService
 import com.purepaste.app.storage.PeerWithStatus
 import com.purepaste.app.sync.DiscoveredPeer
 import com.purepaste.app.sync.PurePasteRuntime
-import com.purepaste.app.update.AndroidRelease
-import com.purepaste.app.update.AndroidUpdateClient
-import com.purepaste.app.update.InstallerLaunchResult
-import com.purepaste.app.update.UpdateCheckResult
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
 
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -149,29 +102,17 @@ internal fun SyncSettingsDetail(
     var showResetCloudConfirm by remember { mutableStateOf(false) }
     var resettingCloud by remember { mutableStateOf(false) }
 
-    fun copyPlainWithMarker(label: String, text: String, originTag: String) {
-        val cm = context.getSystemService(ClipboardManager::class.java)
-        val clip = ClipData.newPlainText(label, text).apply {
-            description.extras = PersistableBundle().apply {
-                putString(ClipboardCaptureController.ORIGIN_EXTRA, originTag)
-            }
-        }
-        cm?.setPrimaryClip(clip)
-        Toast.makeText(context, "已复制 $label", Toast.LENGTH_SHORT).show()
-    }
-
     // 0. 顶部「当前同步空间」Hero Card
     val currentSpaceId = state?.spaceId.orEmpty()
     val currentEpoch = state?.keyEpoch ?: 1L
     val resolvedName = remember(prefGen) { runtime.resolvedDeviceName() }
     val lanPort = runtime.boundLanPort
 
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = colors.surfaceBg,
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(0.8.dp, colors.primary.copy(alpha = 0.22f), RoundedCornerShape(16.dp)),
+    RoundedBorderCard(
+        surfaceBg = colors.surfaceBg,
+        borderColor = colors.primary.copy(alpha = 0.22f),
+        cornerRadius = 16.dp,
+        borderWidth = 0.8.dp,
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -290,7 +231,7 @@ internal fun SyncSettingsDetail(
                     IconButton(
                         onClick = {
                             if (currentSpaceId.isNotBlank()) {
-                                copyPlainWithMarker("空间 ID", currentSpaceId, "space_id")
+                                copyUiTextIgnoringCapture(context, "空间 ID", currentSpaceId, originTag = "space_id")
                             }
                         },
                         enabled = currentSpaceId.isNotBlank(),
@@ -412,39 +353,21 @@ internal fun SyncSettingsDetail(
                 Text("暂无已配对设备，可通过上方扫码或点击下方附近设备配对。", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
                 activePeers.forEach { peer ->
-                    val isOnline = peer.deviceId.lowercase() in onlinePeerIds
-                    Row(
+                    PairedPeerRow(
+                        deviceName = peer.deviceName,
+                        platform = peer.platform,
+                        lanHost = peer.lanHost,
+                        lanPort = peer.lanPort,
+                        isOnline = peer.deviceId.lowercase() in onlinePeerIds,
+                        colors = colors,
+                        onCopyAddress = { copyUiTextIgnoringCapture(context, "设备地址", it) },
+                        onReconnect = { scope.launch { runtime.reconnectPeer(peer.deviceId) } },
+                        onRemove = { removePeerConfirm = peer },
                         modifier = Modifier
-                            .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
                             .padding(start = 10.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier.size(8.dp).clip(CircleShape)
-                                .background(if (isOnline) colors.success else colors.muted),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(peer.deviceName, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                text = "${platformDisplayName(peer.platform)} · ${if (isOnline) peer.lanHost?.let { "$it:${peer.lanPort ?: ""}" } ?: "在线" else "离线"}",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        TextButton(
-                            onClick = { scope.launch { runtime.reconnectPeer(peer.deviceId) } },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        ) { Text("重连", fontSize = 12.sp) }
-                        TextButton(
-                            onClick = { removePeerConfirm = peer },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        ) { Text("移除", fontSize = 12.sp, color = colors.danger) }
-                    }
+                    )
                 }
             }
 
@@ -509,25 +432,18 @@ internal fun SyncSettingsDetail(
                 )
             } else {
                 unpairedDiscovered.forEach { d ->
-                    Row(
+                    DiscoveredPeerRow(
+                        peer = d,
+                        alreadyPaired = false,
+                        enabled = syncOn && lanOn && !pairingBusy,
+                        colors = colors,
+                        onPair = { onPairDiscoveredPeer(d) },
                         modifier = Modifier
-                            .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
                             .clickable(enabled = syncOn && lanOn && !pairingBusy) { onPairDiscoveredPeer(d) }
                             .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
-                    ) {
-                        Icon(platformDeviceIcon(d.platform), null, tint = colors.primary, modifier = Modifier.size(20.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(d.name.ifBlank { d.host }, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${platformDisplayName(d.platform)} · ${d.host}:${d.port}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        CompactPrimaryButton("配对", enabled = syncOn && lanOn && !pairingBusy, height = 30.dp) {
-                            onPairDiscoveredPeer(d)
-                        }
-                    }
+                    )
                 }
             }
         }
@@ -552,7 +468,7 @@ internal fun SyncSettingsDetail(
                     IconButton(
                         onClick = {
                             if (hubToken.isNotBlank()) {
-                                copyPlainWithMarker("hub_token", hubToken, "hub_token")
+                                copyUiTextIgnoringCapture(context, "hub_token", hubToken, originTag = "hub_token")
                             }
                         },
                         enabled = hubToken.isNotBlank(),
@@ -716,46 +632,42 @@ internal fun SyncSettingsDetail(
                 color = colors.danger,
                 modifier = Modifier.padding(start = 5.dp),
             )
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = colors.surfaceBg,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(0.8.dp, colors.danger.copy(alpha = 0.30f), RoundedCornerShape(14.dp)),
+            RoundedBorderCard(
+                surfaceBg = colors.surfaceBg,
+                borderColor = colors.danger.copy(alpha = 0.30f),
+                borderWidth = 0.8.dp,
             ) {
-                Column {
-                    if (currentEpoch >= 1L) {
-                        DangerActionRow(
-                            title = "轮换空间同步密钥 (Epoch #$currentEpoch)",
-                            subtitle = "升级密钥代次并向已配对设备分发新密钥，同时切代清理旧云端密文",
-                            buttonText = "轮换密钥",
-                            isDestructive = false,
-                            colors = colors,
-                            onClick = { showRotateConfirm = true },
-                        )
-                    }
-                    if (runtime.configuredHubUrl().isNotBlank()) {
-                        SectionDivider(colors.hairline)
-                        DangerActionRow(
-                            title = "清空云端空间数据…",
-                            subtitle = "清除 Go Hub 上全部密文快照与大文件，不影响各设备本地历史且不回推旧记录",
-                            buttonText = if (resettingCloud) "清空中…" else "清空云端…",
-                            enabled = !resettingCloud,
-                            isDestructive = true,
-                            colors = colors,
-                            onClick = { showResetCloudConfirm = true },
-                        )
-                    }
-                    SectionDivider(colors.hairline)
+                if (currentEpoch >= 1L) {
                     DangerActionRow(
-                        title = "离开当前同步空间…",
-                        subtitle = "退出当前空间并自动新建独立本地同步空间，100% 保留本机剪贴板历史",
-                        buttonText = "离开空间…",
-                        isDestructive = true,
+                        title = "轮换空间同步密钥 (Epoch #$currentEpoch)",
+                        subtitle = "升级密钥代次并向已配对设备分发新密钥，同时切代清理旧云端密文",
+                        buttonText = "轮换密钥",
+                        isDestructive = false,
                         colors = colors,
-                        onClick = { showLeaveSpaceConfirm = true },
+                        onClick = { showRotateConfirm = true },
                     )
                 }
+                if (runtime.configuredHubUrl().isNotBlank()) {
+                    SectionDivider(colors.hairline)
+                    DangerActionRow(
+                        title = "清空云端空间数据…",
+                        subtitle = "清除 Go Hub 上全部密文快照与大文件，不影响各设备本地历史且不回推旧记录",
+                        buttonText = if (resettingCloud) "清空中…" else "清空云端…",
+                        enabled = !resettingCloud,
+                        isDestructive = true,
+                        colors = colors,
+                        onClick = { showResetCloudConfirm = true },
+                    )
+                }
+                SectionDivider(colors.hairline)
+                DangerActionRow(
+                    title = "离开当前同步空间…",
+                    subtitle = "退出当前空间并自动新建独立本地同步空间，100% 保留本机剪贴板历史",
+                    buttonText = "离开空间…",
+                    isDestructive = true,
+                    colors = colors,
+                    onClick = { showLeaveSpaceConfirm = true },
+                )
             }
         }
     }
@@ -829,7 +741,7 @@ internal fun SyncSettingsDetail(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             FilledTonalButton(
-                                onClick = { copyPlainWithMarker("配对链接", payload, "pairing_link") },
+                                onClick = { copyUiTextIgnoringCapture(context, "配对链接", payload, originTag = "pairing_link") },
                                 shape = CircleShape,
                                 modifier = Modifier.fillMaxWidth().height(38.dp),
                             ) {
@@ -896,94 +808,89 @@ internal fun SyncSettingsDetail(
     }
 
     removePeerConfirm?.let { target ->
-        AlertDialog(
-            onDismissRequest = { removePeerConfirm = null },
-            title = { Text("移除配对设备？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = { Text("移除「${target.deviceName}」后将停止与该设备的局域网加密同步，之后可在已撤销列表中重新批准。", fontSize = 13.sp) },
-            confirmButton = {
-                TextButton(onClick = {
-                    val id = target.deviceId
-                    removePeerConfirm = null
-                    scope.launch {
-                        runtime.removePeer(id)
-                        Toast.makeText(context, "已撤销设备信任", Toast.LENGTH_SHORT).show()
-                    }
-                }) { Text("移除", color = colors.danger) }
+        ConfirmActionDialog(
+            title = "移除配对设备？",
+            message = "移除「${target.deviceName}」后将停止与该设备的局域网加密同步，之后可在已撤销列表中重新批准。",
+            confirmText = "移除",
+            confirmColor = colors.danger,
+            onConfirm = {
+                val id = target.deviceId
+                removePeerConfirm = null
+                scope.launch {
+                    runtime.removePeer(id)
+                    Toast.makeText(context, "已撤销设备信任", Toast.LENGTH_SHORT).show()
+                }
             },
-            dismissButton = { TextButton(onClick = { removePeerConfirm = null }) { Text("取消") } },
+            onDismiss = { removePeerConfirm = null },
         )
     }
 
     if (showRotateConfirm) {
-        AlertDialog(
-            onDismissRequest = { showRotateConfirm = false },
-            title = { Text("轮换空间同步密钥？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = { Text("将把空间密钥升级至 Epoch #${currentEpoch + 1}：若已配置 Go Hub 会先执行云端切代（清空旧代次密文），随后向已配对在线设备分发新密钥，离线设备重连后自动补齐。", fontSize = 13.sp) },
-            confirmButton = {
-                TextButton(onClick = {
-                    showRotateConfirm = false
-                    scope.launch {
-                        runCatching { runtime.rotateKeys() }
-                            .onSuccess { res ->
-                                Toast.makeText(context, "密钥已升级至 Epoch #${res.keyEpoch}", Toast.LENGTH_SHORT).show()
-                            }
-                            .onFailure { Toast.makeText(context, "轮换失败：${it.message}", Toast.LENGTH_SHORT).show() }
-                    }
-                }) { Text("确认轮换") }
+        ConfirmActionDialog(
+            title = "轮换空间同步密钥？",
+            message = "将把空间密钥升级至 Epoch #${currentEpoch + 1}：若已配置 Go Hub 会先执行云端切代（清空旧代次密文），随后向已配对在线设备分发新密钥，离线设备重连后自动补齐。",
+            confirmText = "确认轮换",
+            onConfirm = {
+                showRotateConfirm = false
+                scope.launch {
+                    runCatching { runtime.rotateKeys() }
+                        .onSuccess { res ->
+                            Toast.makeText(context, "密钥已升级至 Epoch #${res.keyEpoch}", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure { Toast.makeText(context, "轮换失败：${it.message}", Toast.LENGTH_SHORT).show() }
+                }
             },
-            dismissButton = { TextButton(onClick = { showRotateConfirm = false }) { Text("取消") } },
+            onDismiss = { showRotateConfirm = false },
         )
     }
 
     if (showResetCloudConfirm) {
-        AlertDialog(
-            onDismissRequest = { showResetCloudConfirm = false },
-            title = { Text("确认清空云端空间数据？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = { Text("此操作会立即删除 Go Hub 中当前空间的全部加密快照、大文件 Blob 与历史序列，但不会删除任何设备上的本地剪贴板历史；清空后仅后续新增或编辑的记录会同步至云端。", fontSize = 13.sp) },
-            confirmButton = {
-                TextButton(onClick = {
-                    showResetCloudConfirm = false
-                    resettingCloud = true
-                    scope.launch {
-                        val res = runtime.resetCloudSpace()
-                        resettingCloud = false
-                        res.onSuccess {
-                            hubTestResult = true to "已清空云端空间数据（不会回推旧历史）"
-                            Toast.makeText(context, "云端空间数据已清空", Toast.LENGTH_SHORT).show()
-                        }.onFailure { err ->
-                            hubTestResult = false to "清空失败：${err.message}"
-                            Toast.makeText(context, "清空失败：${err.message}", Toast.LENGTH_LONG).show()
-                        }
+        ConfirmActionDialog(
+            title = "确认清空云端空间数据？",
+            message = "此操作会立即删除 Go Hub 中当前空间的全部加密快照、大文件 Blob 与历史序列，但不会删除任何设备上的本地剪贴板历史；清空后仅后续新增或编辑的记录会同步至云端。",
+            confirmText = "确认清空云端",
+            confirmColor = colors.danger,
+            onConfirm = {
+                showResetCloudConfirm = false
+                resettingCloud = true
+                scope.launch {
+                    val res = runtime.resetCloudSpace()
+                    resettingCloud = false
+                    res.onSuccess {
+                        hubTestResult = true to "已清空云端空间数据（不会回推旧历史）"
+                        Toast.makeText(context, "云端空间数据已清空", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        hubTestResult = false to "清空失败：${err.message}"
+                        Toast.makeText(context, "清空失败：${err.message}", Toast.LENGTH_LONG).show()
                     }
-                }) { Text("确认清空云端", color = colors.danger) }
+                }
             },
-            dismissButton = { TextButton(onClick = { showResetCloudConfirm = false }) { Text("取消") } },
+            onDismiss = { showResetCloudConfirm = false },
         )
     }
 
     if (showLeaveSpaceConfirm) {
-        AlertDialog(
-            onDismissRequest = { showLeaveSpaceConfirm = false },
-            title = { Text("离开当前同步空间？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = { Text("将清除已配对设备列表与 Hub 配置，完整保留本机已保存的剪贴板历史，并自动新建一个独立的本地同步空间。", fontSize = 13.sp) },
-            confirmButton = {
-                TextButton(onClick = {
-                    showLeaveSpaceConfirm = false
-                    scope.launch {
-                        runCatching { runtime.leaveCurrentSpace() }
-                            .onSuccess {
-                                hubUrl = ""
-                                hubToken = ""
-                                hubSpkiPin = ""
-                                hubTestResult = null
-                                qrPayload = null
-                                Toast.makeText(context, "已离开原空间并新建独立同步空间", Toast.LENGTH_SHORT).show()
-                            }
-                            .onFailure { Toast.makeText(context, "操作失败：${it.message}", Toast.LENGTH_SHORT).show() }
-                    }
-                }) { Text("确认离开", color = colors.danger) }
+        ConfirmActionDialog(
+            title = "离开当前同步空间？",
+            message = "将清除已配对设备列表与 Hub 配置，完整保留本机已保存的剪贴板历史，并自动新建一个独立的本地同步空间。",
+            confirmText = "确认离开",
+            confirmColor = colors.danger,
+            onConfirm = {
+                showLeaveSpaceConfirm = false
+                scope.launch {
+                    runCatching { runtime.leaveCurrentSpace() }
+                        .onSuccess {
+                            hubUrl = ""
+                            hubToken = ""
+                            hubSpkiPin = ""
+                            hubTestResult = null
+                            qrPayload = null
+                            Toast.makeText(context, "已离开原空间并新建独立同步空间", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure { Toast.makeText(context, "操作失败：${it.message}", Toast.LENGTH_SHORT).show() }
+                }
             },
-            dismissButton = { TextButton(onClick = { showLeaveSpaceConfirm = false }) { Text("取消") } },
+            onDismiss = { showLeaveSpaceConfirm = false },
         )
     }
 }

@@ -1,5 +1,7 @@
 using System.Net.WebSockets;
 using System.Text.Json;
+using PurePaste.Crypto;
+using PurePaste.Storage;
 
 namespace PurePaste.Sync;
 
@@ -13,27 +15,6 @@ internal static class SyncTransportHelpers
         value is not null
         && value.Length == expectedLength
         && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
-
-    public static string CompressRanges(IEnumerable<int> indices)
-    {
-        var values = indices.Distinct().Order().ToArray();
-        if (values.Length == 0) return string.Empty;
-        var parts = new List<string>();
-        var start = values[0];
-        var end = start;
-        foreach (var value in values.Skip(1))
-        {
-            if (value == end + 1)
-            {
-                end = value;
-                continue;
-            }
-            parts.Add(start == end ? start.ToString() : $"{start}-{end}");
-            start = end = value;
-        }
-        parts.Add(start == end ? start.ToString() : $"{start}-{end}");
-        return string.Join(',', parts);
-    }
 
     public static HashSet<int> ParseRangesStrict(string text, int count)
     {
@@ -60,21 +41,112 @@ internal static class SyncTransportHelpers
         return result;
     }
 
-    public static async Task MonitorActivityAsync(ActivityClock clock, CancellationTokenSource linked, int timeoutSeconds = 30)
+    public static void AddLanAuthHeaders(
+        HttpRequestMessage request, string method, string rawTarget,
+        string deviceId, string spaceId, long keyEpoch, int localPort, byte[] lanAuthKey)
     {
-        try
+        var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+        request.Headers.Add("X-PurePaste-Protocol", "3");
+        request.Headers.Add("X-Device-Id", deviceId);
+        request.Headers.Add("X-Space-Id", spaceId);
+        request.Headers.Add("X-Key-Epoch", keyEpoch.ToString());
+        request.Headers.Add("X-Timestamp", ts);
+        request.Headers.Add("X-Lan-Port", localPort.ToString());
+        request.Headers.Add("X-Lan-Signature", SyncCrypto.LanHmacSignature(
+            method, rawTarget, ts, deviceId, spaceId, keyEpoch, lanAuthKey));
+    }
+
+    public static (T Parsed, List<byte[]> Sidecars) DecodeSyncBundle<T>(
+        byte[] rawBody, string? contentType, Func<T, IReadOnlyList<LanSidecarBlobMeta>> selectMeta, string invalidErrorCode)
+    {
+        var isBundle = contentType is not null
+            && contentType.StartsWith(ProtocolV3Constants.SyncBundleContentType, StringComparison.OrdinalIgnoreCase);
+        var jsonBytes = isBundle ? SyncBundleCodec.ExtractJsonPrefix(rawBody) : rawBody;
+        var parsed = JsonSerializer.Deserialize<T>(jsonBytes, ProtocolV3Constants.JsonOptions)
+            ?? throw new InvalidDataException(invalidErrorCode);
+        if (!isBundle) return (parsed, []);
+        var (_, sidecars) = SyncBundleCodec.Decode(rawBody, selectMeta(parsed).Select(s => s.CiphertextBytes).ToArray());
+        return (parsed, sidecars);
+    }
+
+    public static async Task<HashSet<string>> IngestSidecarBlobsAsync(
+        SyncStore store, BlobTransferRuntime blobs,
+        IReadOnlyList<LanSidecarBlobMeta> metas, IReadOnlyList<byte[]> ciphers,
+        string spaceId, long keyEpoch, DerivedKeys keys, CancellationToken ct)
+    {
+        var readyPrimaryKeys = new HashSet<string>(StringComparer.Ordinal);
+        var count = Math.Min(metas.Count, ciphers.Count);
+        for (var i = 0; i < count; i++)
         {
-            while (!linked.IsCancellationRequested)
+            var meta = metas[i];
+            var cipher = ciphers[i];
+            try
             {
-                await Task.Delay(1000, linked.Token);
-                if (clock.Idle > TimeSpan.FromSeconds(timeoutSeconds))
+                if (SyncCrypto.Sha256Hex(cipher) != meta.ChunkSha256.ToLowerInvariant()) continue;
+                foreach (var blob in await store.BlobsByBlobIdAsync(meta.BlobId, ct))
                 {
-                    linked.Cancel();
-                    break;
+                    await blobs.IngestSidecarBlobAsync(blob, cipher, spaceId, keyEpoch, keys, ct);
+                    // 仅主内容 Blob（optional == false）触发就绪与自动写回，隔离 source_icon 避免误覆写剪贴板
+                    if (!blob.Optional) readyPrimaryKeys.Add(blob.SyncKey);
                 }
             }
+            catch { }
         }
+        return readyPrimaryKeys;
+    }
+
+    public static async Task<int> ApplyLanAcksAsync(
+        SyncStore store, IEnumerable<LanSyncAckItem> acks, string targetId, Action<string>? onComplete, CancellationToken ct)
+    {
+        var ts = Rfc3339Milliseconds.Now();
+        var updated = 0;
+        foreach (var ack in acks)
+        {
+            var si = await store.GetSyncItemByItemKeyAsync(ack.ItemKey, ct);
+            if (si is null) continue;
+            var old = await store.GetTargetAsync(si.SyncKey, targetId, ct);
+            await store.UpsertTargetAsync((old ?? new SyncItemTargetRecord(
+                si.SyncKey, targetId, ack.ConfirmedContent, si.LocalSeq, 0, false, null, 0, null, ts)) with
+            {
+                ConfirmedContent = ack.ConfirmedContent,
+                PendingCompleteAck = false,
+                LastError = null,
+                UpdatedAt = ts,
+            }, ct);
+            if (ack.ConfirmedContent == "complete")
+                onComplete?.Invoke(si.SyncKey);
+            updated++;
+        }
+        return updated;
+    }
+
+    public static async Task<DownloadedBlobChunk> ReadDownloadedChunkAsync(
+        HttpResponseMessage response, Action<int>? onBytesRead, CancellationToken ct)
+    {
+        var declaredLen = response.Headers.TryGetValues("X-Chunk-Length", out var lVals)
+            && int.TryParse(lVals.FirstOrDefault(), out var parsedLen)
+            ? parsedLen : -1;
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        var bytes = await BlobTransferRuntime.ReadStreamWithProgressAsync(stream, declaredLen, onBytesRead, ct);
+        var len = declaredLen >= 0 ? declaredLen : bytes.Length;
+        var sha = response.Headers.TryGetValues("X-Chunk-Sha256", out var sVals)
+            ? (sVals.FirstOrDefault() ?? "").ToLowerInvariant()
+            : "";
+        return new DownloadedBlobChunk(bytes, len, sha);
+    }
+
+    /// <summary>等待信号量或超时；由信号唤醒时返回 true，超时返回 false。</summary>
+    public static async Task<bool> WaitSignalOrDelayAsync(SemaphoreSlim signal, TimeSpan delay, CancellationToken ct)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var waitSignal = signal.WaitAsync(linked.Token);
+        var timer = Task.Delay(delay, linked.Token);
+        var winner = await Task.WhenAny(waitSignal, timer);
+        linked.Cancel();
+        try { await winner; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (OperationCanceledException) { }
+        return winner == waitSignal;
     }
 
     public static async Task<JsonDocument?> ReceiveWebSocketJsonAsync(
@@ -100,43 +172,5 @@ internal static class SyncTransportHelpers
             if (result.EndOfMessage) break;
         }
         return JsonDocument.Parse(memory.ToArray());
-    }
-}
-
-public sealed class ActivityClock
-{
-    private long _ticks = DateTime.UtcNow.Ticks;
-    public void Touch() => Interlocked.Exchange(ref _ticks, DateTime.UtcNow.Ticks);
-    public TimeSpan Idle => DateTime.UtcNow - new DateTime(Interlocked.Read(ref _ticks), DateTimeKind.Utc);
-}
-
-public sealed class ActivityStreamContent : HttpContent
-{
-    private readonly Stream _source;
-    public ActivityClock Activity { get; } = new();
-
-    public ActivityStreamContent(Stream source) => _source = source;
-
-    protected override bool TryComputeLength(out long length)
-    {
-        length = _source.Length;
-        return true;
-    }
-
-    protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) =>
-        SerializeToStreamAsync(stream, context, CancellationToken.None);
-
-    protected override async Task SerializeToStreamAsync(
-        Stream stream, System.Net.TransportContext? context, CancellationToken cancellationToken)
-    {
-        var buffer = new byte[65536];
-        while (true)
-        {
-            var read = await _source.ReadAsync(buffer, cancellationToken);
-            if (read == 0) break;
-            Activity.Touch();
-            await stream.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-            Activity.Touch();
-        }
     }
 }

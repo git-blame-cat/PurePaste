@@ -5,6 +5,7 @@ import com.github.luben.zstd.Zstd
 import com.github.luben.zstd.ZstdInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -49,8 +50,6 @@ object ProtocolCrypto {
     fun textContentHash(plainText: String): String = sha256Hex("text:$plainText".toByteArray(Charsets.UTF_8))
 
     fun textSyncKey(contentHash: String): String = uuidV5(SYNC_KEY_UUIDV5_NAMESPACE, "text:${contentHash.lowercase()}")
-
-    fun textSyncKeyFromPlain(plainText: String): String = textSyncKey(textContentHash(plainText))
 
     fun imageSyncKey(contentHash: String): String = uuidV5(SYNC_KEY_UUIDV5_NAMESPACE, "image:${contentHash.lowercase()}")
 
@@ -279,6 +278,18 @@ object ProtocolCrypto {
 
     fun sha256(data: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(data)
     fun sha256Hex(data: ByteArray): String = sha256(data).toHex()
+    fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().toHex()
+    }
     fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(key, "HmacSHA256"))

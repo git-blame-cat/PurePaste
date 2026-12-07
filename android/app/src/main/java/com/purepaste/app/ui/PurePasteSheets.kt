@@ -3,28 +3,21 @@ package com.purepaste.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.PersistableBundle
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -32,38 +25,27 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.purepaste.app.platform.AndroidModeManager
 import com.purepaste.app.clipboard.ClipboardCaptureController
-import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.platform.ResolvedFileEntry
 import com.purepaste.app.platform.SafFileHelper
 import com.purepaste.app.storage.ClipboardGroupEntity
 import com.purepaste.app.storage.ClipboardItemEntity
-import com.purepaste.app.storage.ClipboardListItem
 import com.purepaste.app.storage.ClipboardQuery
 import com.purepaste.app.storage.DeletePolicy
-import com.purepaste.app.sync.ClipboardPasteMode
 import com.purepaste.app.sync.DecryptedCloudRecord
-import com.purepaste.app.sync.DiscoveredPeer
 import com.purepaste.app.sync.HubDeviceItem
 import com.purepaste.app.sync.HubSpaceStatus
 import com.purepaste.app.sync.LiveTransferState
-import com.purepaste.app.sync.PendingPairing
 import com.purepaste.app.sync.PurePasteRuntime
-import com.purepaste.app.update.AndroidRelease
-import com.purepaste.app.update.AndroidUpdateClient
-import com.purepaste.app.update.UpdateCheckResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -89,11 +71,7 @@ internal fun CloudRecordPreviewCard(
     val redacted = record.isSensitive && redactSecrets && !revealed
     val colors = PurePasteColors.current()
 
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = surfaceBg,
-        modifier = Modifier.fillMaxWidth().border(0.6.dp, hairline, RoundedCornerShape(14.dp)),
-    ) {
+    RoundedBorderCard(surfaceBg = surfaceBg, borderColor = hairline) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Surface(shape = CircleShape, color = colors.primary.copy(alpha = 0.12f)) {
@@ -172,11 +150,7 @@ internal fun TransferTaskRow(
     val pct = (progress * 100).toInt()
     val colors = PurePasteColors.current()
 
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = surfaceBg,
-        modifier = Modifier.fillMaxWidth().border(0.6.dp, hairline, RoundedCornerShape(14.dp)),
-    ) {
+    RoundedBorderCard(surfaceBg = surfaceBg, borderColor = hairline) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(
@@ -328,11 +302,7 @@ internal fun AndroidFileDetailsDrawer(
             } else {
                 entries.forEach { entry ->
                     val available = entry.externalUri != null || entry.localFile?.isFile == true || (snapshotFile?.isFile == true && entry.zipEntryName != null)
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = surfaceBg,
-                        modifier = Modifier.fillMaxWidth().border(0.6.dp, hairline, RoundedCornerShape(14.dp)),
-                    ) {
+                    RoundedBorderCard(surfaceBg = surfaceBg, borderColor = hairline) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -530,62 +500,70 @@ internal fun ClipboardCardListPage(
     deletePolicy: DeletePolicy,
     isFavoriteTab: Boolean,
     callbacks: CardActionCallbacks,
+    compact: Boolean = false,
+    modifier: Modifier = Modifier,
     onImportFiles: () -> Unit = {},
     onOpenLan: () -> Unit = {},
 ) {
     val items by remember(query) { runtime.clipboardRepository.observe(query) }.collectAsState(initial = emptyList())
     if (items.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(
-                    modifier = Modifier
-                        .size(64.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF007AFF).copy(alpha = 0.09f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        if (query.keyword.isNotBlank()) LucideIcons.SearchX else LucideIcons.ClipboardPaste,
-                        contentDescription = null,
-                        tint = Color(0xFF007AFF).copy(alpha = 0.72f),
-                        modifier = Modifier.size(30.dp),
+        if (compact) {
+            Box(modifier = modifier, contentAlignment = Alignment.Center) {
+                Text("暂无匹配的剪贴板记录", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else {
+            Box(modifier = modifier.fillMaxSize().padding(horizontal = 32.dp), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF007AFF).copy(alpha = 0.09f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            if (query.keyword.isNotBlank()) LucideIcons.SearchX else LucideIcons.ClipboardPaste,
+                            contentDescription = null,
+                            tint = Color(0xFF007AFF).copy(alpha = 0.72f),
+                            modifier = Modifier.size(30.dp),
+                        )
+                    }
+                    Text(
+                        text = if (query.keyword.isNotBlank()) "未找到匹配的剪贴板记录" else "暂无剪贴板记录",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
                     )
-                }
-                Text(
-                    text = if (query.keyword.isNotBlank()) "未找到匹配的剪贴板记录" else "暂无剪贴板记录",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
-                )
-                Text(
-                    text = if (query.keyword.isNotBlank()) "试试更换关键词或切换分类标签" else "复制文字、图片或链接后将自动收录，也可直接导入文件或连接电脑同步",
-                    fontSize = 12.5.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    lineHeight = 18.sp,
-                )
-                if (query.keyword.isBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        FilledTonalButton(
-                            onClick = onOpenLan,
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-                            modifier = Modifier.height(36.dp),
-                        ) {
-                            Icon(LucideIcons.Wifi, null, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("局域网配对", fontSize = 12.5.sp)
-                        }
-                        OutlinedButton(
-                            onClick = onImportFiles,
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-                            modifier = Modifier.height(36.dp),
-                        ) {
-                            Icon(LucideIcons.Upload, null, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("导入文件", fontSize = 12.5.sp)
+                    Text(
+                        text = if (query.keyword.isNotBlank()) "试试更换关键词或切换分类标签" else "复制文字、图片或链接后将自动收录，也可直接导入文件或连接电脑同步",
+                        fontSize = 12.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 18.sp,
+                    )
+                    if (query.keyword.isBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            FilledTonalButton(
+                                onClick = onOpenLan,
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                                modifier = Modifier.height(36.dp),
+                            ) {
+                                Icon(LucideIcons.Wifi, null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("局域网配对", fontSize = 12.5.sp)
+                            }
+                            OutlinedButton(
+                                onClick = onImportFiles,
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                                modifier = Modifier.height(36.dp),
+                            ) {
+                                Icon(LucideIcons.Upload, null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("导入文件", fontSize = 12.5.sp)
+                            }
                         }
                     }
                 }
@@ -607,8 +585,8 @@ internal fun ClipboardCardListPage(
         }
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 18.dp),
+            modifier = if (compact) modifier else modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = if (compact) 14.dp else 18.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(items, key = { it.id }) { item ->
@@ -619,7 +597,7 @@ internal fun ClipboardCardListPage(
                     redactSecrets = redactSecrets,
                     fileItemLimit = fileLimit,
                     callbacks = callbacks,
-                    compact = false,
+                    compact = compact,
                     canDelete = deletePolicy.canDelete(item, isFavoriteTab),
                     syncEnv = syncEnv,
                 )
@@ -719,7 +697,7 @@ internal fun GroupManagerSheet(
 ) {
     val scope = rememberCoroutineScope()
     val colors = PurePasteColors.current()
-    val palette = listOf("#007AFF", "#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#0D9488")
+    val palette = PurePasteColors.GroupColorPalette
     var newName by remember { mutableStateOf("") }
     var newColor by remember { mutableStateOf(palette.first()) }
     var editingGroup by remember { mutableStateOf<ClipboardGroupEntity?>(null) }
@@ -764,21 +742,7 @@ internal fun GroupManagerSheet(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("标记色", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                palette.forEach { hex ->
-                    val selected = newColor.equals(hex, ignoreCase = true)
-                    Box(
-                        modifier = Modifier
-                            .size(22.dp)
-                            .clip(CircleShape)
-                            .background(parseHexColor(hex) ?: colors.primary)
-                            .border(
-                                width = if (selected) 2.2.dp else 0.dp,
-                                color = if (selected) MaterialTheme.colorScheme.onSurface else Color.Transparent,
-                                shape = CircleShape,
-                            )
-                            .clickable { newColor = hex },
-                    )
-                }
+                GroupColorSwatches(selectedHex = newColor, colors = colors, swatchSize = 22.dp, onSelect = { newColor = it })
             }
             if (groups.isEmpty()) {
                 Text(
@@ -901,23 +865,7 @@ internal fun GroupManagerSheet(
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("分组颜色", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            palette.forEach { hex ->
-                                val selected = editColor.equals(hex, ignoreCase = true)
-                                Box(
-                                    modifier = Modifier
-                                        .size(24.dp)
-                                        .clip(CircleShape)
-                                        .background(parseHexColor(hex) ?: colors.primary)
-                                        .border(
-                                            width = if (selected) 2.2.dp else 0.dp,
-                                            color = if (selected) MaterialTheme.colorScheme.onSurface else Color.Transparent,
-                                            shape = CircleShape,
-                                        )
-                                        .clickable { editColor = hex },
-                                )
-                            }
-                        }
+                        GroupColorSwatches(selectedHex = editColor, colors = colors, swatchSize = 24.dp, onSelect = { editColor = it })
                     }
                 }
             },
@@ -935,17 +883,16 @@ internal fun GroupManagerSheet(
     }
 
     deleteGroupTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deleteGroupTarget = null },
-            title = { Text("确认删除分组「${target.name}」？") },
-            text = { Text("分组内的剪贴板记录不会丢失，会保留在全部历史中。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    deleteGroupTarget = null
-                    scope.launch { runtime.deleteGroup(target.id) }
-                }) { Text("删除", color = colors.danger) }
+        ConfirmActionDialog(
+            title = "确认删除分组「${target.name}」？",
+            message = "分组内的剪贴板记录不会丢失，会保留在全部历史中。",
+            confirmText = "删除",
+            confirmColor = colors.danger,
+            onConfirm = {
+                deleteGroupTarget = null
+                scope.launch { runtime.deleteGroup(target.id) }
             },
-            dismissButton = { TextButton(onClick = { deleteGroupTarget = null }) { Text("取消") } },
+            onDismiss = { deleteGroupTarget = null },
         )
     }
 }
@@ -1069,11 +1016,7 @@ internal fun LazyListScope.cloudSyncItems(
     }
     if (state.cloudRecords.isEmpty() && !state.cloudLoading) {
         item(key = "hub_records_empty") {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = colors.surfaceBg,
-                modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
-            ) {
+            RoundedBorderCard(surfaceBg = colors.surfaceBg, borderColor = colors.hairline) {
                 Text(
                     text = "云端暂无存活记录（端到端加密存储，本机自动解密预览）",
                     fontSize = 12.sp,
@@ -1189,12 +1132,17 @@ internal fun CloudRecordsBottomSheet(
     }
 }
 
-internal fun copyUiTextIgnoringCapture(context: Context, label: String, text: String) {
+internal fun copyUiTextIgnoringCapture(
+    context: Context,
+    label: String,
+    text: String,
+    originTag: String = "purepaste-ui-copy",
+) {
     if (text.isBlank()) return
     val cm = context.getSystemService(ClipboardManager::class.java)
     val clip = ClipData.newPlainText(label, text).apply {
         description.extras = PersistableBundle().apply {
-            putString(ClipboardCaptureController.ORIGIN_EXTRA, "purepaste-ui-copy")
+            putString(ClipboardCaptureController.ORIGIN_EXTRA, originTag)
         }
     }
     cm?.setPrimaryClip(clip)
@@ -1216,11 +1164,7 @@ internal fun CloudStatusSummaryCard(
     } ?: if (hubConnected) "服务端版本未知 · 建议更新镜像" else "连接后读取服务端版本"
     val badgeColor = if (hubConnected) colors.success else colors.primary
 
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = colors.surfaceBg,
-        modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
-    ) {
+    RoundedBorderCard(surfaceBg = colors.surfaceBg, borderColor = colors.hairline) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1316,11 +1260,7 @@ internal fun CloudHubUnconfiguredCard(
     colors: PurePastePalette,
     onConfigure: (() -> Unit)? = null,
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = colors.surfaceBg,
-        modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
-    ) {
+    RoundedBorderCard(surfaceBg = colors.surfaceBg, borderColor = colors.hairline) {
         Column(
             modifier = Modifier.padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1360,11 +1300,7 @@ internal fun CloudQuotaSummaryCard(
     val ratio = if (st.maxBytes > 0L) (st.usedBytes.toFloat() / st.maxBytes.toFloat()).coerceIn(0f, 1f) else 0f
     val percent = (ratio * 100f).toInt()
     val itemsPart = if (st.maxItems > 0) "记录 ${st.itemCount}/${st.maxItems}" else "记录 ${st.itemCount}"
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = colors.surfaceBg,
-        modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
-    ) {
+    RoundedBorderCard(surfaceBg = colors.surfaceBg, borderColor = colors.hairline) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("云端存储", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
@@ -1396,11 +1332,7 @@ internal fun CloudDevicesCard(
     localDeviceId: String,
     colors: PurePastePalette,
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = colors.surfaceBg,
-        modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
-    ) {
+    RoundedBorderCard(surfaceBg = colors.surfaceBg, borderColor = colors.hairline) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             devices.forEach { dev ->
                 val isSelf = dev.deviceId.equals(localDeviceId, ignoreCase = true)

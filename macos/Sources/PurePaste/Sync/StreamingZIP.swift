@@ -1,7 +1,7 @@
 import Foundation
 import zlib
 
-public enum StreamingZIPError: LocalizedError {
+enum StreamingZIPError: LocalizedError {
     case unsafePath(String)
     case symbolicLink(String)
     case duplicatePath(String)
@@ -9,7 +9,7 @@ public enum StreamingZIPError: LocalizedError {
     case sourceChanged(String)
     case malformedArchive
 
-    public var errorDescription: String? {
+    var errorDescription: String? {
         switch self {
         case .unsafePath(let path): "ZIP 路径不安全：\(path)"
         case .symbolicLink(let path): "不允许归档符号链接：\(path)"
@@ -21,14 +21,14 @@ public enum StreamingZIPError: LocalizedError {
     }
 }
 
-public struct ZIPSnapshot: Sendable {
-    public let url: URL
-    public let byteCount: Int64
-    public let entryCount: Int
+struct ZIPSnapshot: Sendable {
+    let url: URL
+    let byteCount: Int64
+    let entryCount: Int
 }
 
 /// 流式 ZIP64 生成器。可压缩内容使用 raw Deflate，已压缩格式使用 STORED；文件内容不整块载入内存。
-public enum StreamingZIP {
+enum StreamingZIP {
     private struct CentralEntry {
         let name: String
         let method: UInt16
@@ -59,7 +59,7 @@ public enum StreamingZIP {
         let totalBytes: UInt64
     }
 
-    public static func createSnapshot(from roots: [URL], destination: URL, quotaBytes: Int64) throws -> ZIPSnapshot {
+    static func createSnapshot(from roots: [URL], destination: URL, quotaBytes: Int64) throws -> ZIPSnapshot {
         guard quotaBytes > 0 else { throw StreamingZIPError.quotaExceeded }
         var entries: [Entry] = []
         var names = Set<String>()
@@ -103,7 +103,7 @@ public enum StreamingZIP {
         }
     }
 
-    public static func safeExtractionURL(entryName: String, root: URL) throws -> URL {
+    static func safeExtractionURL(entryName: String, root: URL) throws -> URL {
         let normalized = try normalize(entryName)
         let destination = root.appendingPathComponent(normalized).standardizedFileURL
         let rootPath = root.standardizedFileURL.path.hasSuffix("/") ? root.standardizedFileURL.path : root.standardizedFileURL.path + "/"
@@ -113,26 +113,9 @@ public enum StreamingZIP {
         return destination
     }
 
-    /// 只读校验 ZIP/ZIP64 中央目录与全部本地头，返回解压后的精确总字节数。
-    public static func preflightExtraction(
-        archive: URL,
-        quotaBytes: Int64 = .max,
-        maxEntryBytes: Int64? = nil,
-        maxCompressionRatio: UInt64 = 1_000
-    ) throws -> Int64 {
-        let handle = try FileHandle(forReadingFrom: archive)
-        defer { try? handle.close() }
-        let plan = try validatedExtractionPlan(
-            handle, quotaBytes: quotaBytes,
-            maxEntryBytes: maxEntryBytes, maxCompressionRatio: maxCompressionRatio
-        )
-        guard plan.totalBytes <= UInt64(Int64.max) else { throw StreamingZIPError.quotaExceeded }
-        return Int64(plan.totalBytes)
-    }
-
     /// 严格解析中央目录并解到同级临时目录，全部条目验证后才原子发布。
     @discardableResult
-    public static func extractSnapshot(
+    static func extractSnapshot(
         archive: URL,
         destination: URL,
         quotaBytes: Int64,

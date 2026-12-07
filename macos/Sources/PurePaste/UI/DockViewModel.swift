@@ -3,42 +3,42 @@ import SwiftUI
 
 /// 应用全局状态协调器，连接 Database、ClipboardEngine、SyncEngine 与 FloatingPanelController。
 @MainActor
-public final class AppViewModel: ObservableObject {
-    @Published public var items: [ClipboardItem] = []
-    @Published public var groups: [ClipboardGroup] = []
-    @Published public var sourceApps: [ClipboardAppRecord] = []
-    @Published public var selectedTab: ClipboardFilterTab = .all
-    @Published public var selectedGroupId: String? = nil
-    @Published public var selectedSourceAppId: String? = nil
-    @Published public var selectedItemId: String? = nil
-    @Published public var searchOpen: Bool = false
-    @Published public var searchFocusToken: Int = 0
-    @Published public var keyword: String = ""
-    @Published public var sort: ClipboardSort = .updatedAtDesc
-    @Published public var settings: AppSettings
-    @Published public var isPinned: Bool = false
-    @Published public var previewItem: ClipboardItem? = nil
-    @Published public var editingNoteItem: ClipboardItem? = nil
-    @Published public var noteDraft: String = ""
-    @Published public var totalCount: Int = 0
-    @Published public var shortcutGuidePresented = false
-    @Published public var groupCreationRequested = false
-    @Published public var commandPressed = false
-    @Published public var isClipboardPaused = false
-    @Published public var scrollResetToken = 0
-    @Published public var copiedFeedbackItemId: String? = nil
-    @Published public var deleteGroupCandidate: ClipboardGroup? = nil
-    @Published public var displayLimit: Int = 100
-    @Published public var autoStartError: String? = nil
-    @Published public var hotKeyConflictMessage: String? = nil
+final class AppViewModel: ObservableObject {
+    @Published var items: [ClipboardItem] = []
+    @Published var groups: [ClipboardGroup] = []
+    @Published var sourceApps: [ClipboardAppRecord] = []
+    @Published var selectedTab: ClipboardFilterTab = .all
+    @Published var selectedGroupId: String? = nil
+    @Published var selectedSourceAppId: String? = nil
+    @Published var selectedItemId: String? = nil
+    @Published var searchOpen: Bool = false
+    @Published var searchFocusToken: Int = 0
+    @Published var keyword: String = ""
+    @Published var sort: ClipboardSort = .updatedAtDesc
+    @Published var settings: AppSettings
+    @Published var isPinned: Bool = false
+    @Published var previewItem: ClipboardItem? = nil
+    @Published var editingNoteItem: ClipboardItem? = nil
+    @Published var noteDraft: String = ""
+    @Published var totalCount: Int = 0
+    @Published var shortcutGuidePresented = false
+    @Published var groupCreationRequested = false
+    @Published var commandPressed = false
+    @Published var isClipboardPaused = false
+    @Published var scrollResetToken = 0
+    @Published var copiedFeedbackItemId: String? = nil
+    @Published var deleteGroupCandidate: ClipboardGroup? = nil
+    @Published var displayLimit: Int = 100
+    @Published var autoStartError: String? = nil
+    @Published var hotKeyConflictMessage: String? = nil
 
-    public let db: Database
-    public let clipboard: ClipboardEngine
-    public let sync: SyncEngine
-    public let panelController: FloatingPanelController
-    public let updater: UpdateClient
-    public let deviceId: String
-    public var cardFramesInPanel: [String: CGRect] = [:]
+    let db: Database
+    let clipboard: ClipboardEngine
+    let sync: SyncEngine
+    let panelController: FloatingPanelController
+    let updater: UpdateClient
+    let deviceId: String
+    var cardFramesInPanel: [String: CGRect] = [:]
     private let previewAnchor = PreviewAnchorState()
     private var previewCardSize: NSSize = .zero
     private var lastPreviewAnchorX: CGFloat?
@@ -50,7 +50,7 @@ public final class AppViewModel: ObservableObject {
     private var syncStatusReloadTask: Task<Void, Never>?
     private var reloadGeneration: Int = 0
 
-    public init() throws {
+    init() throws {
         let db = try Database()
         self.db = db
         let loadedSettings = db.loadSettings()
@@ -298,7 +298,7 @@ public final class AppViewModel: ObservableObject {
     }
 
     /// 异步卸载 SQLite 查询（避免大库搜索/同步刷新阻塞主线程），通过递增代次自动丢弃过期结果。
-    public func reloadItems(refreshFilters: Bool = true, onComplete: (() -> Void)? = nil) {
+    func reloadItems(refreshFilters: Bool = true, onComplete: (() -> Void)? = nil) {
         reloadGeneration &+= 1
         let gen = reloadGeneration
         let database = db
@@ -336,24 +336,7 @@ public final class AppViewModel: ObservableObject {
             }.value
             guard let self, self.reloadGeneration == gen else { return }
             var fetched = result.items
-            let activeByKey = Dictionary(grouping: self.sync.activeTransfers.filter { $0.state == "running" }, by: \.syncKey)
-            if !activeByKey.isEmpty {
-                for idx in fetched.indices {
-                    if let list = activeByKey[fetched[idx].syncKey] {
-                        for tx in list {
-                            if tx.channel == "lan" {
-                                fetched[idx].syncFacts.activeLanDirection = tx.direction
-                                fetched[idx].syncFacts.activeLanProgress = tx.progress
-                                fetched[idx].syncFacts.activeLanBytesPerSecond = tx.bytesPerSecond
-                            } else if tx.channel == "hub" {
-                                fetched[idx].syncFacts.activeHubDirection = tx.direction
-                                fetched[idx].syncFacts.activeHubProgress = tx.progress
-                                fetched[idx].syncFacts.activeHubBytesPerSecond = tx.bytesPerSecond
-                            }
-                        }
-                    }
-                }
-            }
+            self.applyActiveTransfers(to: &fetched)
             self.items = fetched
             if let groups = result.groups { self.groups = groups }
             if let apps = result.apps { self.sourceApps = apps }
@@ -374,49 +357,54 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    /// 传输分块进度热更新：仅原地覆写内存 items 的活跃传输进度与速率，零 SQLite 查询开销。
-    private func refreshActiveTransferFactsInPlace() {
-        let activeByKey = Dictionary(grouping: sync.activeTransfers.filter { $0.state == "running" }, by: \.syncKey)
+    @discardableResult
+    private func applyActiveTransfers(to list: inout [ClipboardItem]) -> Bool {
+        let activeByKey = Dictionary(grouping: sync.transfers.filter { $0.state == "running" }, by: \.syncKey)
         var changed = false
-        var updated = items
-        for idx in updated.indices {
-            let list = activeByKey[updated[idx].syncKey] ?? []
+        for idx in list.indices {
+            let matches = activeByKey[list[idx].syncKey] ?? []
             var lanDir: String? = nil; var lanProg: Double? = nil; var lanBps: Double? = nil
             var hubDir: String? = nil; var hubProg: Double? = nil; var hubBps: Double? = nil
-            for tx in list {
+            for tx in matches {
                 if tx.channel == "lan" {
                     lanDir = tx.direction; lanProg = tx.progress; lanBps = tx.bytesPerSecond
                 } else if tx.channel == "hub" {
                     hubDir = tx.direction; hubProg = tx.progress; hubBps = tx.bytesPerSecond
                 }
             }
-            if updated[idx].syncFacts.activeLanDirection != lanDir
-                || updated[idx].syncFacts.activeLanProgress != lanProg
-                || updated[idx].syncFacts.activeLanBytesPerSecond != lanBps
-                || updated[idx].syncFacts.activeHubDirection != hubDir
-                || updated[idx].syncFacts.activeHubProgress != hubProg
-                || updated[idx].syncFacts.activeHubBytesPerSecond != hubBps {
-                updated[idx].syncFacts.activeLanDirection = lanDir
-                updated[idx].syncFacts.activeLanProgress = lanProg
-                updated[idx].syncFacts.activeLanBytesPerSecond = lanBps
-                updated[idx].syncFacts.activeHubDirection = hubDir
-                updated[idx].syncFacts.activeHubProgress = hubProg
-                updated[idx].syncFacts.activeHubBytesPerSecond = hubBps
+            if list[idx].syncFacts.activeLanDirection != lanDir
+                || list[idx].syncFacts.activeLanProgress != lanProg
+                || list[idx].syncFacts.activeLanBytesPerSecond != lanBps
+                || list[idx].syncFacts.activeHubDirection != hubDir
+                || list[idx].syncFacts.activeHubProgress != hubProg
+                || list[idx].syncFacts.activeHubBytesPerSecond != hubBps {
+                list[idx].syncFacts.activeLanDirection = lanDir
+                list[idx].syncFacts.activeLanProgress = lanProg
+                list[idx].syncFacts.activeLanBytesPerSecond = lanBps
+                list[idx].syncFacts.activeHubDirection = hubDir
+                list[idx].syncFacts.activeHubProgress = hubProg
+                list[idx].syncFacts.activeHubBytesPerSecond = hubBps
                 changed = true
             }
         }
-        if changed {
+        return changed
+    }
+
+    /// 传输分块进度热更新：仅原地覆写内存 items 的活跃传输进度与速率，零 SQLite 查询开销。
+    private func refreshActiveTransferFactsInPlace() {
+        var updated = items
+        if applyActiveTransfers(to: &updated) {
             items = updated
         }
     }
 
-    public func loadMoreIfNeeded(currentIndex: Int) {
+    func loadMoreIfNeeded(currentIndex: Int) {
         guard currentIndex >= max(0, items.count - 12), items.count < totalCount else { return }
         displayLimit += 80
         reloadItems(refreshFilters: false)
     }
 
-    public func toggleClipboardPaused() {
+    func toggleClipboardPaused() {
         isClipboardPaused.toggle()
         if isClipboardPaused {
             clipboard.stopMonitoring()
@@ -426,7 +414,7 @@ public final class AppViewModel: ObservableObject {
         refreshTrayMenu()
     }
 
-    public func presentPreview(_ item: ClipboardItem?) {
+    func presentPreview(_ item: ClipboardItem?) {
         previewItem = item
         guard let item else {
             lastPreviewAnchorX = nil
@@ -458,7 +446,7 @@ public final class AppViewModel: ObservableObject {
         )
     }
 
-    public func updatePreviewAnchorIfNeeded(itemId: String, rect: CGRect) {
+    func updatePreviewAnchorIfNeeded(itemId: String, rect: CGRect) {
         cardFramesInPanel[itemId] = rect
         guard let current = previewItem, current.id == itemId else { return }
         if let prev = lastPreviewAnchorX, abs(prev - rect.midX) < 0.5 { return }
@@ -471,7 +459,7 @@ public final class AppViewModel: ObservableObject {
         panelController.movePreviewWindow(to: placement.windowFrame)
     }
 
-    public func syncAutoStartFromSystem() {
+    func syncAutoStartFromSystem() {
         let actual = FloatingPanelController.isAutoStartEnabled
         if settings.autoStart != actual {
             settings.autoStart = actual
@@ -480,7 +468,7 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func resetPreferences() {
+    func resetPreferences() {
         var defaults = AppSettings()
         defaults.onboardingCompleted = true
         settings = defaults
@@ -488,7 +476,7 @@ public final class AppViewModel: ObservableObject {
         saveSettings()
     }
 
-    public func resumeHotKeysAfterRecording() {
+    func resumeHotKeysAfterRecording() {
         let shortcutChanged = lastSavedSettings.openClipboardShortcut != settings.openClipboardShortcut
             || lastSavedSettings.openPreferenceShortcut != settings.openPreferenceShortcut
         if shortcutChanged {
@@ -501,13 +489,12 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func saveSettings() {
+    func saveSettings() {
         let prev = lastSavedSettings
         settings.storageCleanupTriggerPercent = max(50, min(100, settings.storageCleanupTriggerPercent))
         settings.storageCleanupTargetPercent = max(
             10, min(settings.storageCleanupTriggerPercent - 1, settings.storageCleanupTargetPercent)
         )
-        settings.retentionDays = 0
         if settings.retention.unit != .forever && settings.retention.value <= 0 {
             settings.retention.value = 30
         }
@@ -659,14 +646,14 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func activeItem() -> ClipboardItem? {
+    func activeItem() -> ClipboardItem? {
         if let id = selectedItemId, let found = items.first(where: { $0.id == id }) {
             return found
         }
         return items.first
     }
 
-    public func openSearch(initialText: String?) {
+    func openSearch(initialText: String?) {
         searchOpen = true
         if let initialText, !initialText.isEmpty {
             keyword += initialText
@@ -676,7 +663,7 @@ public final class AppViewModel: ObservableObject {
         searchFocusToken += 1
     }
 
-    public func scheduleDebouncedSearch() {
+    func scheduleDebouncedSearch() {
         searchDebounceTask?.cancel()
         searchDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(200))
@@ -686,7 +673,7 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func closeSearch() {
+    func closeSearch() {
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
         searchOpen = false
@@ -696,7 +683,7 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func handlePanelKeyDown(_ event: NSEvent) -> Bool {
+    func handlePanelKeyDown(_ event: NSEvent) -> Bool {
         if editingNoteItem != nil { return false }
 
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
@@ -857,7 +844,7 @@ public final class AppViewModel: ObservableObject {
     }
 
     /// 外部打开动作统一先从数据库按 id 拉取完整正文，避免长链接/长路径被列表截断。
-    public func openItemExternal(_ item: ClipboardItem) {
+    func openItemExternal(_ item: ClipboardItem) {
         let fullText = (db.fetchFullContent(itemId: item.id) ?? item.content)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if item.subKind == .url {
@@ -876,7 +863,7 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func pasteItem(_ item: ClipboardItem, asPlainText: Bool = false, asFilePath: Bool = false) {
+    func pasteItem(_ item: ClipboardItem, asPlainText: Bool = false, asFilePath: Bool = false) {
         if item.syncFacts.hasRequiredBlob && (item.remoteFileState == "available" || item.remoteFileState == "failed") {
             Task {
                 try? await sync.downloadRemoteBlob(syncKey: item.syncKey, userInitiated: true)
@@ -899,7 +886,7 @@ public final class AppViewModel: ObservableObject {
         reloadItems()
     }
 
-    public func copyItem(_ item: ClipboardItem, asPlainText: Bool = false) {
+    func copyItem(_ item: ClipboardItem, asPlainText: Bool = false) {
         if item.syncFacts.hasRequiredBlob && (item.remoteFileState == "available" || item.remoteFileState == "failed") {
             Task {
                 try? await sync.downloadRemoteBlob(syncKey: item.syncKey, userInitiated: true)
@@ -928,7 +915,7 @@ public final class AppViewModel: ObservableObject {
         reloadItems()
     }
 
-    public func performMiddleClick(_ item: ClipboardItem) {
+    func performMiddleClick(_ item: ClipboardItem) {
         switch settings.middleClick {
         case .disabled: break
         case .singleClickPaste: pasteItem(item)
@@ -938,7 +925,7 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func saveImageToDisk(_ item: ClipboardItem) {
+    func saveImageToDisk(_ item: ClipboardItem) {
         guard item.kind == .image else { return }
         let src = db.dataDir.appendingPathComponent(item.content)
         guard let data = try? Data(contentsOf: src) else { return }
@@ -951,19 +938,19 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func toggleFavorite(_ item: ClipboardItem) {
+    func toggleFavorite(_ item: ClipboardItem) {
         db.toggleFavorite(itemId: item.id, deviceId: deviceId)
         sync.kickDispatch()
         reloadItems()
     }
 
-    public func togglePinned(_ item: ClipboardItem) {
+    func togglePinned(_ item: ClipboardItem) {
         db.togglePinned(itemId: item.id, deviceId: deviceId)
         sync.kickDispatch()
         reloadItems()
     }
 
-    public func canDelete(_ item: ClipboardItem) -> Bool {
+    func canDelete(_ item: ClipboardItem) -> Bool {
         if item.isPinned && !settings.deletePinnedItems { return false }
         if item.isFavorite && !settings.deleteFavoriteItems { return false }
         let currentRangeIsFavorite = selectedGroupId == nil && selectedTab == .favorite
@@ -971,7 +958,7 @@ public final class AppViewModel: ObservableObject {
         return true
     }
 
-    public func deleteItemWithGuard(_ item: ClipboardItem) {
+    func deleteItemWithGuard(_ item: ClipboardItem) {
         guard canDelete(item) else { return }
         let needsConfirm = (item.isPinned && settings.deletePinnedConfirm)
             || (item.isFavorite && settings.deleteFavoriteConfirm)
@@ -995,7 +982,7 @@ public final class AppViewModel: ObservableObject {
         reloadItems()
     }
 
-    public func clearCurrentHistory() {
+    func clearCurrentHistory() {
         let favOnly = selectedTab == .favorite
         let confirmed = panelController.withAutoHideSuspended {
             let alert = NSAlert()
@@ -1012,7 +999,7 @@ public final class AppViewModel: ObservableObject {
         }
     }
 
-    public func createGroup(name: String, icon: String = "#007AFF") {
+    func createGroup(name: String, icon: String = "#007AFF") {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let palette = ["#007AFF", "#34C759", "#FF9500", "#AF52DE", "#FF2D55", "#0D9488"]
@@ -1029,7 +1016,7 @@ public final class AppViewModel: ObservableObject {
         groups = db.listGroups()
     }
 
-    public func deleteGroup(_ group: ClipboardGroup) {
+    func deleteGroup(_ group: ClipboardGroup) {
         db.deleteGroup(groupId: group.id)
         sync.kickDispatch()
         if selectedGroupId == group.id { selectedGroupId = nil }
@@ -1037,13 +1024,13 @@ public final class AppViewModel: ObservableObject {
         reloadItems()
     }
 
-    public func assignItem(_ item: ClipboardItem, toGroup groupId: String?) {
+    func assignItem(_ item: ClipboardItem, toGroup groupId: String?) {
         db.assignItemToGroup(itemId: item.id, groupId: groupId, deviceId: deviceId)
         sync.kickDispatch()
         reloadItems()
     }
 
-    public func saveGroups(_ updated: [ClipboardGroup]) {
+    func saveGroups(_ updated: [ClipboardGroup]) {
         for (index, var group) in updated.enumerated() {
             group.name = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !group.name.isEmpty else { continue }
@@ -1055,12 +1042,12 @@ public final class AppViewModel: ObservableObject {
         reloadItems()
     }
 
-    public func beginEditNote(_ item: ClipboardItem) {
+    func beginEditNote(_ item: ClipboardItem) {
         editingNoteItem = item
         noteDraft = item.note ?? ""
     }
 
-    public func commitNote() {
+    func commitNote() {
         guard let target = editingNoteItem else { return }
         let trimmed = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         db.updateNote(
@@ -1074,7 +1061,7 @@ public final class AppViewModel: ObservableObject {
         reloadItems()
     }
 
-    public func toggleWindowPin() {
+    func toggleWindowPin() {
         isPinned.toggle()
         panelController.isPinned = isPinned
     }

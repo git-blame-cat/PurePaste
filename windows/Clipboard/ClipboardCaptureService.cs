@@ -100,49 +100,36 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
     }
 
     public Task WriteTextAsync(string text, string attributionId, CancellationToken cancellationToken = default, bool isSensitive = false) =>
-        WriteDataAsync(() =>
-        {
-            var data = new DataObject();
-            data.SetText(text);
-            data.SetData(OriginFormat, _guard.NewMarker());
-            if (isSensitive) AttachSensitiveMarkers(data);
-            System.Windows.Clipboard.SetDataObject(data, true);
-            return (text, null, null, null);
-        }, cancellationToken);
+        WriteDataObjectAsync(data => { data.SetText(text); return (text, null, null, null); }, isSensitive, cancellationToken);
 
     public Task WriteImageAsync(BitmapSource image, CancellationToken cancellationToken = default, bool isSensitive = false) =>
-        WriteDataAsync(() =>
-        {
-            var data = new DataObject();
-            data.SetImage(image);
-            data.SetData(OriginFormat, _guard.NewMarker());
-            if (isSensitive) AttachSensitiveMarkers(data);
-            System.Windows.Clipboard.SetDataObject(data, true);
-            return (null, image, null, null);
-        }, cancellationToken);
+        WriteDataObjectAsync(data => { data.SetImage(image); return (null, image, null, null); }, isSensitive, cancellationToken);
 
     public Task WriteFilesAsync(string[] files, CancellationToken cancellationToken = default, string? contentHash = null) =>
-        WriteDataAsync(() =>
-        {
-            var data = new DataObject();
-            data.SetData(DataFormats.FileDrop, files);
-            data.SetData(OriginFormat, _guard.NewMarker());
-            System.Windows.Clipboard.SetDataObject(data, true);
-            return (null, null, contentHash, BuildFilesSignature(files));
-        }, cancellationToken);
+        WriteDataObjectAsync(data => { data.SetData(DataFormats.FileDrop, files); return (null, null, contentHash, BuildFilesSignature(files)); }, false, cancellationToken);
 
     public Task WriteRichTextAsync(
         string plainText, string richContent, string subKind, CancellationToken cancellationToken = default, bool isSensitive = false) =>
-        WriteDataAsync(() =>
+        WriteDataObjectAsync(data =>
         {
-            var data = new DataObject();
             data.SetText(plainText);
             var payload = subKind == "html" ? WrapCfHtml(richContent) : richContent;
             data.SetData(subKind == "html" ? DataFormats.Html : DataFormats.Rtf, payload);
+            return (plainText, null, null, null);
+        }, isSensitive, cancellationToken);
+
+    private Task WriteDataObjectAsync(
+        Func<DataObject, (string? Text, BitmapSource? Image, string? FilesHash, string? FilesSignature)> populate,
+        bool isSensitive,
+        CancellationToken cancellationToken) =>
+        WriteDataAsync(() =>
+        {
+            var data = new DataObject();
+            var result = populate(data);
             data.SetData(OriginFormat, _guard.NewMarker());
             if (isSensitive) AttachSensitiveMarkers(data);
             System.Windows.Clipboard.SetDataObject(data, true);
-            return (plainText, null, null, null);
+            return result;
         }, cancellationToken);
 
     private static void AttachSensitiveMarkers(DataObject data)

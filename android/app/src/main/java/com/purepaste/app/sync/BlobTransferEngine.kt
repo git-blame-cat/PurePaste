@@ -8,8 +8,8 @@ import com.purepaste.app.crypto.CompressionKind
 import com.purepaste.app.crypto.DerivedKeys
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.ProtocolTime
-import com.purepaste.app.crypto.UuidV7
 import com.purepaste.app.storage.PurePasteDatabase
+import com.purepaste.app.storage.StorageFiles
 import com.purepaste.app.storage.SyncItemBlobDetail
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -247,8 +247,74 @@ class BlobTransferEngine(
         transfersMutable.value = activeMap.values.sortedByDescending { it.updatedAtMs }.take(50)
     }
 
-    fun activeTransferFor(syncKey: String): LiveTransferState? =
-        activeMap.values.firstOrNull { it.syncKey == syncKey && (it.state == "running" || it.state == "pending") }
+    /** 上传/下载共用的 120ms 节流进度发布器与取消/失败统一收口器。 */
+    private inner class TransferProgressTracker(
+        val transferId: String,
+        val blob: SyncItemBlobDetail,
+        val direction: String,
+        val sourceKind: String,
+        val enabled: Boolean,
+        val initialBytes: Long = 0L,
+        initialDone: Set<Int> = emptySet(),
+    ) {
+        private val lock = Any()
+        private val done = initialDone.toMutableSet()
+        private val startedAtNs = System.nanoTime()
+        private val streamedBytes = AtomicLong(0L)
+        private val lastPublishNs = AtomicLong(startedAtNs)
+
+        fun start(job: Job?) {
+            if (!enabled) return
+            trackJob(blob.syncKey, job)
+            publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, direction, sourceKind, "running", blob.plaintextBytes, done.size, blob.chunkCount, doneBytes = initialBytes))
+        }
+
+        fun isChunkDone(idx: Int): Boolean = synchronized(lock) { idx in done }
+
+        fun onDelta(delta: Int) {
+            val runBytes = streamedBytes.addAndGet(delta.toLong())
+            if (!enabled) return
+            val nowNs = System.nanoTime()
+            val prev = lastPublishNs.get()
+            if (nowNs - prev >= 120_000_000L && lastPublishNs.compareAndSet(prev, nowNs)) {
+                publishRunning(nowNs, runBytes, synchronized(lock) { done.size })
+            }
+        }
+
+        fun onChunkDone(idx: Int) {
+            val countDone = synchronized(lock) { done.add(idx); done.size }
+            if (enabled) publishRunning(System.nanoTime(), streamedBytes.get(), countDone)
+        }
+
+        fun onCompleted() {
+            if (enabled) {
+                publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, direction, sourceKind, "completed", blob.plaintextBytes, blob.chunkCount, blob.chunkCount, doneBytes = blob.plaintextBytes))
+            }
+        }
+
+        fun handleFailure(err: Throwable, job: Job?): Nothing {
+            if (err is CancellationException || job?.isCancelled == true) {
+                if (enabled) removeTransfer(transferId)
+                throw (err as? CancellationException) ?: CancellationException("transfer_cancelled")
+            }
+            if (enabled) {
+                val countDone = synchronized(lock) { done.size }
+                publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, direction, sourceKind, "failed", blob.plaintextBytes, countDone, blob.chunkCount, err.message))
+            }
+            throw err
+        }
+
+        fun finish(job: Job?) {
+            if (enabled) untrackJob(blob.syncKey, job)
+        }
+
+        private fun publishRunning(nowNs: Long, runBytes: Long, countDone: Int) {
+            val sec = ((nowNs - startedAtNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+            val bps = (runBytes / sec).toLong()
+            val shownBytes = minOf(blob.plaintextBytes, initialBytes + runBytes)
+            publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, direction, sourceKind, "running", blob.plaintextBytes, countDone, blob.chunkCount, bytesPerSecond = bps, doneBytes = shownBytes))
+        }
+    }
 
     /** 扫描本地文件计算 plaintext_sha256 与 4 MiB 块级明文 SHA-256 清单，返回完整 SyncItemBlobDetail。 */
     suspend fun indexLocalFile(
@@ -381,23 +447,17 @@ class BlobTransferEngine(
 
     /** 零拷贝上传 Blob 到 Hub（HEAD 断点续传 + 2 路并发 + complete），返回 complete 推进后的 latest_seq。 */
     suspend fun uploadBlobToHub(blob: SyncItemBlobDetail, keys: DerivedKeys, hub: HubClient): Long = withContext(Dispatchers.IO) {
-        val transferId = "upload:${blob.blobId}"
         val (alreadyComplete, uploadedSet) = hub.headBlob(blob.blobId)
         if (alreadyComplete) {
             db.syncDao().setBlobCloudAvailable(blob.blobId, true, ProtocolTime.now())
             return@withContext 0L
         }
-        val done = uploadedSet.toMutableSet()
-        val initialBytes = minOf(blob.plaintextBytes, done.size.toLong() * blob.chunkSize.toLong())
-        publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, "upload", "hub", "running", blob.plaintextBytes, done.size, blob.chunkCount, doneBytes = initialBytes))
+        val initialBytes = minOf(blob.plaintextBytes, uploadedSet.size.toLong() * blob.chunkSize.toLong())
+        val tracker = TransferProgressTracker("upload:${blob.blobId}", blob, "upload", "hub", enabled = true, initialBytes = initialBytes, initialDone = uploadedSet)
         val manifests = arrayOfNulls<BlobChunkManifest>(blob.chunkCount)
-        val lock = Any()
         val sem = Semaphore(2)
-        val startedAtNs = System.nanoTime()
-        val transferredRun = AtomicLong(0L)
-        val lastPublishNs = AtomicLong(startedAtNs)
         val curJob = currentCoroutineContext()[Job]
-        trackJob(blob.syncKey, curJob)
+        tracker.start(curJob)
         try {
             coroutineScope {
                 (0 until blob.chunkCount).map { idx ->
@@ -405,53 +465,28 @@ class BlobTransferEngine(
                         sem.withPermit {
                             val (cipher, sha) = sealChunkZeroCopy(blob, idx, keys)
                             manifests[idx] = BlobChunkManifest(idx, cipher.size, sha)
-                            val skip = synchronized(lock) { idx in done }
-                            if (!skip) {
+                            if (!tracker.isChunkDone(idx)) {
                                 hub.putBlobChunk(
                                     blobId = blob.blobId, index = idx, chunkCount = blob.chunkCount,
                                     bytes = cipher, sha256 = sha,
                                     onCallCreated = { call -> trackCall(blob.syncKey, call) },
-                                ) { delta ->
-                                    val runBytes = transferredRun.addAndGet(delta.toLong())
-                                    val nowNs = System.nanoTime()
-                                    val prev = lastPublishNs.get()
-                                    if (nowNs - prev >= 120_000_000L && lastPublishNs.compareAndSet(prev, nowNs)) {
-                                        val sec = ((nowNs - startedAtNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                                        val bps = (runBytes / sec).toLong()
-                                        val curDone = synchronized(lock) { done.size }
-                                        val shownBytes = minOf(blob.plaintextBytes, initialBytes + runBytes)
-                                        publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, "upload", "hub", "running", blob.plaintextBytes, curDone, blob.chunkCount, bytesPerSecond = bps, doneBytes = shownBytes))
-                                    }
-                                }
-                                val countDone = synchronized(lock) { done.add(idx); done.size }
-                                val runBytes = transferredRun.get()
-                                val sec = ((System.nanoTime() - startedAtNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                                val bps = (runBytes / sec).toLong()
-                                val shownBytes = minOf(blob.plaintextBytes, initialBytes + runBytes)
-                                publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, "upload", "hub", "running", blob.plaintextBytes, countDone, blob.chunkCount, bytesPerSecond = bps, doneBytes = shownBytes))
+                                    onBytesWritten = tracker::onDelta,
+                                )
+                                tracker.onChunkDone(idx)
                             }
                         }
                     }
                 }.awaitAll()
             }
             val manifestList = manifests.map { requireNotNull(it) }
-            val totalCipher = manifestList.sumOf { it.length.toLong() }
-            val bumpedSeq = hub.completeBlob(blob.blobId, manifestList, totalCipher)
+            val bumpedSeq = hub.completeBlob(blob.blobId, manifestList, manifestList.sumOf { it.length.toLong() })
             db.syncDao().setBlobCloudAvailable(blob.blobId, true, ProtocolTime.now())
-            publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, "upload", "hub", "completed", blob.plaintextBytes, blob.chunkCount, blob.chunkCount, doneBytes = blob.plaintextBytes))
+            tracker.onCompleted()
             bumpedSeq
-        } catch (err: CancellationException) {
-            removeTransfer(transferId)
-            throw err
         } catch (err: Throwable) {
-            if (curJob?.isCancelled == true) {
-                removeTransfer(transferId)
-                throw CancellationException("transfer_cancelled")
-            }
-            publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, "upload", "hub", "failed", blob.plaintextBytes, done.size, blob.chunkCount, err.message))
-            throw err
+            tracker.handleFailure(err, curJob)
         } finally {
-            untrackJob(blob.syncKey, curJob)
+            tracker.finish(curJob)
         }
     }
 
@@ -465,18 +500,10 @@ class BlobTransferEngine(
         fetchChunk: suspend (Int, (Int) -> Unit) -> DownloadedBlobChunk,
         writeOrdered: (ByteArray) -> Unit,
     ): String {
-        val transferId = "download:${blob.blobId}"
-        val done = HashSet<Int>()
-        val lock = Any()
+        val tracker = TransferProgressTracker("download:${blob.blobId}", blob, "download", sourceKind, enabled = trackTransfer)
         val writeLock = Any()
-        val startedAtNs = System.nanoTime()
-        val streamedBytes = AtomicLong(0L)
-        val lastPublishNs = AtomicLong(startedAtNs)
         val curJob = currentCoroutineContext()[Job]
-        if (trackTransfer) {
-            trackJob(blob.syncKey, curJob)
-            publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, "download", sourceKind, "running", blob.plaintextBytes, 0, blob.chunkCount, doneBytes = 0L))
-        }
+        tracker.start(curJob)
 
         val sem = Semaphore(if (sourceKind == "lan") 4 else 2)
         val fullDigest = MessageDigest.getInstance("SHA-256")
@@ -489,19 +516,7 @@ class BlobTransferEngine(
                     async {
                         sem.withPermit {
                             val expectedPlainLen = minOf(blob.chunkSize.toLong(), blob.plaintextBytes - idx.toLong() * blob.chunkSize.toLong()).coerceAtLeast(0L).toInt()
-                            val chunk = fetchChunk(idx) { delta ->
-                                val curBytes = streamedBytes.addAndGet(delta.toLong())
-                                if (trackTransfer) {
-                                    val nowNs = System.nanoTime()
-                                    val prev = lastPublishNs.get()
-                                    if (nowNs - prev >= 120_000_000L && lastPublishNs.compareAndSet(prev, nowNs)) {
-                                        val sec = ((nowNs - startedAtNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                                        val bps = (curBytes / sec).toLong()
-                                        val curDone = synchronized(lock) { done.size }
-                                        publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, "download", sourceKind, "running", blob.plaintextBytes, curDone, blob.chunkCount, bytesPerSecond = bps, doneBytes = minOf(blob.plaintextBytes, curBytes)))
-                                    }
-                                }
-                            }
+                            val chunk = fetchChunk(idx, tracker::onDelta)
                             require(chunk.bytes.size == chunk.declaredLength) { "chunk_length_mismatch" }
                             if (chunk.declaredSha256.length == 64) {
                                 require(ProtocolCrypto.sha256Hex(chunk.bytes) == chunk.declaredSha256) { "chunk_sha256_mismatch" }
@@ -523,13 +538,7 @@ class BlobTransferEngine(
                                     nextWriteIdx++
                                 }
                             }
-                            val countDone = synchronized(lock) { done.add(idx); done.size }
-                            if (trackTransfer) {
-                                val curBytes = streamedBytes.get()
-                                val sec = ((System.nanoTime() - startedAtNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                                val bps = (curBytes / sec).toLong()
-                                publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, "download", sourceKind, "running", blob.plaintextBytes, countDone, blob.chunkCount, bytesPerSecond = bps, doneBytes = minOf(blob.plaintextBytes, curBytes)))
-                            }
+                            tracker.onChunkDone(idx)
                         }
                     }
                 }.awaitAll()
@@ -538,24 +547,12 @@ class BlobTransferEngine(
             val actualSha = ProtocolCrypto.hex(fullDigest.digest())
             require(actualSha == blob.plaintextSha256.lowercase()) { "blob_sha256_mismatch" }
             require(ProtocolCrypto.blobId(keys.blobIdKey, actualSha) == blob.blobId) { "blob_id_mismatch" }
-            if (trackTransfer && publishCompleted) {
-                publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, "download", sourceKind, "completed", blob.plaintextBytes, blob.chunkCount, blob.chunkCount, doneBytes = blob.plaintextBytes))
-            }
+            if (publishCompleted) tracker.onCompleted()
             return actualSha
-        } catch (err: CancellationException) {
-            if (trackTransfer) removeTransfer(transferId)
-            throw err
         } catch (err: Throwable) {
-            if (curJob?.isCancelled == true) {
-                if (trackTransfer) removeTransfer(transferId)
-                throw CancellationException("transfer_cancelled")
-            }
-            if (trackTransfer) {
-                publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, "download", sourceKind, "failed", blob.plaintextBytes, done.size, blob.chunkCount, err.message))
-            }
-            throw err
+            tracker.handleFailure(err, curJob)
         } finally {
-            if (trackTransfer) untrackJob(blob.syncKey, curJob)
+            tracker.finish(curJob)
         }
     }
 
@@ -649,7 +646,7 @@ class BlobTransferEngine(
             }
             "image" -> {
                 val dir = File(filesRoot, "clipboard-content").apply { mkdirs() }
-                val ext = detectImageExtension(tempFile, blob.fileName)
+                val ext = StorageFiles.detectImageExtension(tempFile, blob.fileName)
                 File(dir, "${blob.syncKey}.$ext")
             }
             else -> {
@@ -678,54 +675,9 @@ class BlobTransferEngine(
         val ext = name?.substringAfterLast('.', "")?.lowercase().orEmpty()
         return ext in setOf("zip", "7z", "rar", "gz", "zst", "png", "jpg", "jpeg", "webp", "gif", "heic", "mp4", "mov", "mkv", "mp3", "aac", "apk", "pdf")
     }
-
-    private fun detectImageExtension(file: File, fileName: String?): String {
-        val header = ByteArray(12)
-        val read = runCatching { file.inputStream().use { it.read(header) } }.getOrDefault(0)
-        if (read >= 8 && header[0] == 0x89.toByte() && header[1] == 0x50.toByte() && header[2] == 0x4E.toByte() && header[3] == 0x47.toByte()) return "png"
-        if (read >= 3 && header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() && header[2] == 0xFF.toByte()) return "jpg"
-        if (read >= 12 && header[0] == 0x52.toByte() && header[1] == 0x49.toByte() && header[2] == 0x46.toByte() && header[3] == 0x46.toByte() &&
-            header[8] == 0x57.toByte() && header[9] == 0x45.toByte() && header[10] == 0x42.toByte() && header[11] == 0x50.toByte()
-        ) return "webp"
-        if (read >= 6 && header[0] == 0x47.toByte() && header[1] == 0x49.toByte() && header[2] == 0x46.toByte() && header[3] == 0x38.toByte()) return "gif"
-        val fromName = fileName?.substringAfterLast('.', "")?.lowercase().orEmpty()
-        return if (fromName in setOf("png", "jpg", "jpeg", "webp", "gif", "heic")) fromName else "png"
-    }
-
-    private fun sha256File(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buf = ByteArray(128 * 1024)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                digest.update(buf, 0, n)
-            }
-        }
-        return ProtocolCrypto.hex(digest.digest())
-    }
 }
 
 object RangeCodec {
-    fun encode(values: Set<Int>): String {
-        if (values.isEmpty()) return ""
-        val sorted = values.sorted()
-        val parts = mutableListOf<String>()
-        var start = sorted.first()
-        var prev = start
-        for (value in sorted.drop(1)) {
-            if (value == prev + 1) {
-                prev = value
-            } else {
-                parts += if (start == prev) "$start" else "$start-$prev"
-                start = value
-                prev = value
-            }
-        }
-        parts += if (start == prev) "$start" else "$start-$prev"
-        return parts.joinToString(",")
-    }
-
     fun decode(raw: String?): Set<Int> {
         if (raw.isNullOrBlank()) return emptySet()
         val result = linkedSetOf<Int>()

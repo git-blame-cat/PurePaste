@@ -1,40 +1,24 @@
 package com.purepaste.app.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
-import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -42,30 +26,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.purepaste.app.BuildConfig
-import com.purepaste.app.clipboard.ClipboardCaptureController
 import com.purepaste.app.platform.AndroidModeManager
 import com.purepaste.app.platform.AndroidRunMode
 import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.service.PurePasteOverlayService
-import com.purepaste.app.storage.PeerWithStatus
 import com.purepaste.app.sync.DiscoveredPeer
 import com.purepaste.app.sync.PurePasteRuntime
 import com.purepaste.app.update.AndroidUpdateManager
@@ -304,21 +275,20 @@ internal fun MobileSettingsScreen(
     }
 
     if (showResetDialog) {
-        AlertDialog(
-            onDismissRequest = { showResetDialog = false },
-            title = { Text("重置偏好设置", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-            text = { Text("仅将界面与行为偏好恢复为默认值，不会删除剪贴板历史或同步密钥。", fontSize = 13.sp) },
-            confirmButton = {
-                TextButton(onClick = {
-                    preferences.resetUiPreferences()
-                    onKeepAliveChanged(true)
-                    AndroidModeManager.ensureOverlayService(context)
-                    scope.launch { runtime.reapplyPreferencesAfterReset() }
-                    showResetDialog = false
-                    Toast.makeText(context, "偏好设置已重置并即时生效", Toast.LENGTH_SHORT).show()
-                }) { Text("重置", color = colors.danger, fontSize = 13.sp) }
+        ConfirmActionDialog(
+            title = "重置偏好设置",
+            message = "仅将界面与行为偏好恢复为默认值，不会删除剪贴板历史或同步密钥。",
+            confirmText = "重置",
+            confirmColor = colors.danger,
+            onConfirm = {
+                preferences.resetUiPreferences()
+                onKeepAliveChanged(true)
+                AndroidModeManager.ensureOverlayService(context)
+                scope.launch { runtime.reapplyPreferencesAfterReset() }
+                showResetDialog = false
+                Toast.makeText(context, "偏好设置已重置并即时生效", Toast.LENGTH_SHORT).show()
             },
-            dismissButton = { TextButton(onClick = { showResetDialog = false }) { Text("取消", fontSize = 13.sp) } },
+            onDismiss = { showResetDialog = false },
         )
     }
 }
@@ -1056,13 +1026,9 @@ private fun AboutSettingsDetail(
     val updateFrequency = remember(prefGen) { preferences.string(PurePastePreferences.UPDATE_FREQUENCY, "daily") }
     val skippedVersion = remember(prefGen) { preferences.string(PurePastePreferences.SKIPPED_VERSION, "") }
 
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = colors.surfaceBg,
-        modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
-    ) {
+    RoundedBorderCard(surfaceBg = colors.surfaceBg, borderColor = colors.hairline) {
         Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            PurePasteBrandMark(size = 46.dp, cornerRadius = 12.dp)
+            PurePasteBrandMark(size = 46.dp)
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("PurePaste", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 Text("v${BuildConfig.VERSION_NAME} · arm64-v8a 纯原生", fontSize = 11.5.sp, color = colors.primary, fontWeight = FontWeight.Medium)

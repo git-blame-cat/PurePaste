@@ -505,26 +505,10 @@ public static class DialogSupport
     {
         try
         {
-            var text = value.Trim();
-            if (Uri.TryCreate(text, UriKind.Absolute, out var link)
-                && link.Scheme.Equals("purepaste", StringComparison.OrdinalIgnoreCase))
-            {
-                var query = System.Web.HttpUtility.ParseQueryString(link.Query);
-                var encoded = query["data"];
-                if (string.IsNullOrWhiteSpace(encoded)) return null;
-                text = System.Text.Encoding.UTF8.GetString(Crypto.SyncCrypto.FromBase64Url(encoded));
-            }
-            else if (!text.StartsWith('{'))
-            {
-                text = System.Text.Encoding.UTF8.GetString(Crypto.SyncCrypto.FromBase64Url(text));
-            }
-            using var doc = System.Text.Json.JsonDocument.Parse(text);
+            using var doc = System.Text.Json.JsonDocument.Parse(App.DecodePairPayloadJson(value));
             return doc.RootElement.TryGetProperty("space_id", out var el) ? el.GetString() : null;
         }
-        catch
-        {
-            return null;
-        }
+        catch { return null; }
     }
 
     private static DataTemplate BuildNearbyPeerTemplate()
@@ -576,11 +560,6 @@ public static class DialogSupport
         public string Name => Peer.Name;
         public string Endpoint => $"{Peer.Platform} · {Peer.Host}:{Peer.Port}";
         public string SpaceTag => $"空间 {Peer.SpaceId[..Math.Min(8, Peer.SpaceId.Length)]}";
-        public string PlatformGlyph => Peer.Platform.ToLowerInvariant() switch
-        {
-            "android" => "Smartphone",
-            "macos" => "Laptop",
-            _ => "Monitor"
-        };
+        public string PlatformGlyph => UiHelpers.PlatformToGlyph(Peer.Platform);
     }
 }

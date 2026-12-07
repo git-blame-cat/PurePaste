@@ -15,7 +15,6 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -30,12 +29,7 @@ import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.TextView
 import android.widget.Toast
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.platform.ComposeView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -57,6 +51,7 @@ import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.root.RootInputMonitor
 import com.purepaste.app.sync.ClipboardPasteMode
 import com.purepaste.app.ui.OverlayClipboardPanel
+import com.purepaste.app.ui.PurePasteTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -123,10 +118,10 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     private lateinit var windowManager: WindowManager
     private lateinit var prefs: PurePastePreferences
 
-    private var leftIndicator: TextView? = null
-    private var leftIndicatorParams: WindowManager.LayoutParams? = null
-    private var rightIndicator: TextView? = null
-    private var rightIndicatorParams: WindowManager.LayoutParams? = null
+    private data class CornerHandle(var view: TextView? = null, var params: WindowManager.LayoutParams? = null)
+
+    private val leftHandle = CornerHandle()
+    private val rightHandle = CornerHandle()
     private var fallbackHandle: View? = null
     private var outsideScrimView: View? = null
     private var panelView: ComposeView? = null
@@ -140,8 +135,15 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     private var lastSummonAt = 0L
     private var panelSessionSeq = 0L
     private var activePanelSessionId: Long? = null
-    private val panelVisibleState = mutableStateOf(false)
     private var previewVisualUntil = 0L
+
+    private fun canOperateOverlay(): Boolean =
+        Settings.canDrawOverlays(this) &&
+            prefs.boolean(PurePastePreferences.OVERLAY_GESTURE, false) &&
+            isInteractiveAndUnlocked()
+
+    private fun canRunFullRootMonitor(): Boolean =
+        canOperateOverlay() && AndroidModeManager.currentMode(this) == AndroidRunMode.FULL
 
     private val endPreviewRunnable = Runnable {
         previewVisualUntil = 0L
@@ -149,13 +151,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     }
 
     private val debouncedMonitorRestart = Runnable {
-        if (Settings.canDrawOverlays(this) &&
-            prefs.boolean(PurePastePreferences.OVERLAY_GESTURE, false) &&
-            isInteractiveAndUnlocked() &&
-            AndroidModeManager.currentMode(this) == AndroidRunMode.FULL
-        ) {
-            startRootMonitor()
-        }
+        if (canRunFullRootMonitor()) startRootMonitor()
     }
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -257,7 +253,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
 
     private fun reconcileState(forceMonitorRestart: Boolean) {
         applyForegroundMode()
-        if (!Settings.canDrawOverlays(this) || !prefs.boolean(PurePastePreferences.OVERLAY_GESTURE, false) || !isInteractiveAndUnlocked()) {
+        if (!canOperateOverlay()) {
             suspendSensors()
             return
         }
@@ -276,7 +272,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
 
     private fun applyConfigUpdate(restartMonitor: Boolean) {
         applyForegroundMode()
-        if (!Settings.canDrawOverlays(this) || !prefs.boolean(PurePastePreferences.OVERLAY_GESTURE, false) || !isInteractiveAndUnlocked()) {
+        if (!canOperateOverlay()) {
             suspendSensors()
             return
         }
@@ -295,9 +291,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     }
 
     private fun triggerZonePreview(durationMs: Long) {
-        if (!Settings.canDrawOverlays(this) || !prefs.boolean(PurePastePreferences.OVERLAY_GESTURE, false) || !isInteractiveAndUnlocked()) {
-            return
-        }
+        if (!canOperateOverlay()) return
         previewVisualUntil = SystemClock.uptimeMillis() + durationMs
         mainHandler.removeCallbacks(endPreviewRunnable)
         mainHandler.postDelayed(endPreviewRunnable, durationMs)
@@ -315,7 +309,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     }
 
     private fun refreshIndicatorsOnly() {
-        if (!Settings.canDrawOverlays(this) || !prefs.boolean(PurePastePreferences.OVERLAY_GESTURE, false) || !isInteractiveAndUnlocked()) {
+        if (!canOperateOverlay()) {
             removeCornerIndicators()
             removeFallbackHandle()
             return
@@ -353,14 +347,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     }
 
     private val monitorRecoveryRunnable = Runnable {
-        if (Settings.canDrawOverlays(this) &&
-            prefs.boolean(PurePastePreferences.OVERLAY_GESTURE, false) &&
-            isInteractiveAndUnlocked() &&
-            AndroidModeManager.currentMode(this) == AndroidRunMode.FULL &&
-            rootInputMonitor == null
-        ) {
-            startRootMonitor()
-        }
+        if (canRunFullRootMonitor() && rootInputMonitor == null) startRootMonitor()
     }
 
     private fun startRootMonitor() {
@@ -387,12 +374,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
                         if (ready) {
                             monitorRestartAttempt = 0
                             mainHandler.removeCallbacks(monitorRecoveryRunnable)
-                        } else if (Settings.canDrawOverlays(this) &&
-                            prefs.boolean(PurePastePreferences.OVERLAY_GESTURE, false) &&
-                            isInteractiveAndUnlocked() &&
-                            AndroidModeManager.currentMode(this) == AndroidRunMode.FULL &&
-                            monitorRestartAttempt < 4
-                        ) {
+                        } else if (canRunFullRootMonitor() && monitorRestartAttempt < 4) {
                             val delayMs = (1_000L shl monitorRestartAttempt).coerceAtMost(15_000L)
                             monitorRestartAttempt += 1
                             rootInputMonitor?.stop()
@@ -461,65 +443,54 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         val leftLabel = if (isPreview) "↖ ${leftWDp}×${leftHDp}" else "↖ 上滑呼出"
         val rightLabel = if (isPreview) "${rightWDp}×${rightHDp} ↗" else "上滑呼出 ↗"
 
-        if (leftW > 0 && leftH > 0) {
-            val existing = leftIndicator
-            val existingLp = leftIndicatorParams
-            if (existing != null && existingLp != null) {
-                styleCornerIndicator(existing, leftLabel, density, showVisual, leftHDp)
-                if (existingLp.width != leftW || existingLp.height != leftH) {
-                    existingLp.width = leftW
-                    existingLp.height = leftH
-                    runCatching { windowManager.updateViewLayout(existing, existingLp) }
-                }
-            } else {
-                val view = buildCornerIndicator(leftLabel, density, showVisual, leftHDp)
-                val lp = WindowManager.LayoutParams(leftW, leftH, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT).apply {
-                    gravity = Gravity.BOTTOM or Gravity.START
-                    fitInsetsTypes = 0
-                    fitInsetsSides = 0
-                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
-                runCatching {
-                    windowManager.addView(view, lp)
-                    leftIndicator = view
-                    leftIndicatorParams = lp
-                }
-            }
-        } else {
-            leftIndicator?.let { runCatching { windowManager.removeView(it) } }
-            leftIndicator = null
-            leftIndicatorParams = null
-        }
+        updateCornerHandle(leftHandle, leftW, leftH, leftHDp, leftLabel, Gravity.BOTTOM or Gravity.START, flags, density, showVisual)
+        updateCornerHandle(rightHandle, rightW, rightH, rightHDp, rightLabel, Gravity.BOTTOM or Gravity.END, flags, density, showVisual)
+    }
 
-        if (rightW > 0 && rightH > 0) {
-            val existing = rightIndicator
-            val existingLp = rightIndicatorParams
-            if (existing != null && existingLp != null) {
-                styleCornerIndicator(existing, rightLabel, density, showVisual, rightHDp)
-                if (existingLp.width != rightW || existingLp.height != rightH) {
-                    existingLp.width = rightW
-                    existingLp.height = rightH
-                    runCatching { windowManager.updateViewLayout(existing, existingLp) }
-                }
-            } else {
-                val view = buildCornerIndicator(rightLabel, density, showVisual, rightHDp)
-                val lp = WindowManager.LayoutParams(rightW, rightH, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT).apply {
-                    gravity = Gravity.BOTTOM or Gravity.END
-                    fitInsetsTypes = 0
-                    fitInsetsSides = 0
-                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
-                runCatching {
-                    windowManager.addView(view, lp)
-                    rightIndicator = view
-                    rightIndicatorParams = lp
-                }
-            }
-        } else {
-            rightIndicator?.let { runCatching { windowManager.removeView(it) } }
-            rightIndicator = null
-            rightIndicatorParams = null
+    private fun updateCornerHandle(
+        handle: CornerHandle,
+        widthPx: Int,
+        heightPx: Int,
+        heightDp: Int,
+        label: String,
+        gravity: Int,
+        flags: Int,
+        density: Float,
+        showVisual: Boolean,
+    ) {
+        if (widthPx <= 0 || heightPx <= 0) {
+            removeCornerHandle(handle)
+            return
         }
+        val existing = handle.view
+        val existingLp = handle.params
+        if (existing != null && existingLp != null) {
+            styleCornerIndicator(existing, label, density, showVisual, heightDp)
+            if (existingLp.width != widthPx || existingLp.height != heightPx) {
+                existingLp.width = widthPx
+                existingLp.height = heightPx
+                runCatching { windowManager.updateViewLayout(existing, existingLp) }
+            }
+            return
+        }
+        val view = buildCornerIndicator(label, density, showVisual, heightDp)
+        val lp = WindowManager.LayoutParams(widthPx, heightPx, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT).apply {
+            this.gravity = gravity
+            fitInsetsTypes = 0
+            fitInsetsSides = 0
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        runCatching {
+            windowManager.addView(view, lp)
+            handle.view = view
+            handle.params = lp
+        }
+    }
+
+    private fun removeCornerHandle(handle: CornerHandle) {
+        handle.view?.let { runCatching { windowManager.removeView(it) } }
+        handle.view = null
+        handle.params = null
     }
 
     private fun buildCornerIndicator(label: String, density: Float, showVisual: Boolean, heightDp: Int): TextView =
@@ -547,12 +518,8 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     }
 
     private fun removeCornerIndicators() {
-        leftIndicator?.let { runCatching { windowManager.removeView(it) } }
-        rightIndicator?.let { runCatching { windowManager.removeView(it) } }
-        leftIndicator = null
-        leftIndicatorParams = null
-        rightIndicator = null
-        rightIndicatorParams = null
+        removeCornerHandle(leftHandle)
+        removeCornerHandle(rightHandle)
     }
 
     private fun updateFallbackHandle() {
@@ -595,10 +562,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
             app.ensureRuntimeStarted()
             app.runtime.onAppForegrounded()
         }
-        if (panelView != null) {
-            panelVisibleState.value = true
-            return
-        }
+        if (panelView != null) return
         val sessionId = ++panelSessionSeq
         activePanelSessionId = sessionId
         searchImeFocused = false
@@ -636,8 +600,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         }
 
         // 2. 主体悬浮面板默认 FLAG_NOT_FOCUSABLE + ADJUST_NOTHING，绝不抢占宿主输入框焦点！
-        val blurBehindSupported = Build.VERSION.SDK_INT >= 31 &&
-            runCatching { windowManager.isCrossWindowBlurEnabled }.getOrDefault(false)
+        val blurBehindSupported = runCatching { windowManager.isCrossWindowBlurEnabled }.getOrDefault(false)
         val baseFlags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -656,7 +619,6 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
             }
         }
         panelParams = lp
-        panelVisibleState.value = true
 
         val compose = ComposeView(this).also { v ->
             v.setViewTreeLifecycleOwner(this)
@@ -669,28 +631,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
                 } else false
             }
             v.setContent {
-                val colors = if (isSystemInDarkTheme()) {
-                    darkColorScheme(
-                        primary = ComposeColor(0xFF0A84FF),
-                        onPrimary = ComposeColor.White,
-                        background = ComposeColor(0xFF121212),
-                        surface = ComposeColor(0xFF262626),
-                        surfaceVariant = ComposeColor(0xFF2C2C2E),
-                        onSurface = ComposeColor(0xFFF3F5F8),
-                        onSurfaceVariant = ComposeColor(0xFF9AA3B2),
-                    )
-                } else {
-                    lightColorScheme(
-                        primary = ComposeColor(0xFF007AFF),
-                        onPrimary = ComposeColor.White,
-                        background = ComposeColor(0xFFF2F2F7),
-                        surface = ComposeColor.White,
-                        surfaceVariant = ComposeColor(0xFFE5E5EA),
-                        onSurface = ComposeColor(0xFF111827),
-                        onSurfaceVariant = ComposeColor(0xFF6B7280),
-                    )
-                }
-                MaterialTheme(colorScheme = colors) {
+                PurePasteTheme {
                     OverlayClipboardPanel(
                         runtime = (application as PurePasteApplication).runtime,
                         preferences = prefs,
@@ -774,7 +715,6 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     }
 
     private fun hidePanel() {
-        panelVisibleState.value = false
         searchImeFocused = false
         activePanelSessionId = null
         rootInputMonitor?.setPanelSession(null)

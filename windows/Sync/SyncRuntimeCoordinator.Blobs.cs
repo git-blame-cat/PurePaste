@@ -62,6 +62,7 @@ public sealed partial class SyncRuntimeCoordinator
         var downloadedPrimary = false;
         var missingRequired = false;
 
+        var peers = await _store.GetPeerRoutesAsync(ct);
         foreach (var blob in blobs)
         {
             if (blob.LocalAvailable && !string.IsNullOrWhiteSpace(blob.LocalPath) && File.Exists(blob.LocalPath))
@@ -73,58 +74,7 @@ public sealed partial class SyncRuntimeCoordinator
                 continue;
             }
 
-            string? downloadedFromPeer = null;
-            var ok = false;
-
-            // 1. 优先从 PeerDirectory 已验证在线且持有该条目完整主 Blob 的 LAN 对端 4 路并发满速拉取
-            var completeTargets = await _store.CompleteTargetIdsAsync(syncKey, ct);
-            var peers = await _store.GetPeerRoutesAsync(ct);
-            foreach (var peer in peers)
-            {
-                var tid = "peer:" + peer.DeviceId;
-                if (!forceManual && !completeTargets.Contains(tid)) continue;
-                if (!_peerDirectory.TryGetVerifiedRoute(peer.DeviceId, out var live))
-                    continue;
-                var effective = peer with { Host = live.Host, Port = live.Port };
-                try
-                {
-                    var client = GetOrCreatePeerClient(effective);
-                    await _blobs.DownloadBlobAsync(blob, state.SpaceId, state.KeyEpoch, keys, "lan",
-                        (idx, onDelta, token) => FetchLanBlobChunkAsync(client, blob.BlobId, idx, state.SpaceId, state.KeyEpoch, keys.LanAuthKey, onDelta, token),
-                        ct);
-                    downloadedFromPeer = peer.DeviceId;
-                    ok = true;
-                    break;
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (KeyNotFoundException)
-                {
-                    await _store.HandleBlobNotFoundAsync(syncKey, blob.BlobId, tid, isOptional: false, _peerDirectory.OnlinePeerIds(), ct);
-                    _onDataChanged?.Invoke();
-                }
-                catch { }
-            }
-
-            // 2. 回退到 Go Hub 2 路并发拉取（遇 404 原子自愈，无其他在线完整来源时立即停止循环重试）
-            if (!ok && !_hubEpochStale && _hub is { } hub && (blob.CloudAvailable || forceManual))
-            {
-                try
-                {
-                    await _blobs.DownloadBlobAsync(blob, state.SpaceId, state.KeyEpoch, keys, "hub",
-                        (idx, onDelta, token) => hub.GetBlobChunkAsync(blob.BlobId, idx, onDelta, token),
-                        ct);
-                    ok = true;
-                }
-                catch (KeyNotFoundException)
-                {
-                    await _store.HandleBlobNotFoundAsync(syncKey, blob.BlobId, "hub", isOptional: false, _peerDirectory.OnlinePeerIds(), ct);
-                    _onDataChanged?.Invoke();
-                }
-            }
-
+            var (ok, downloadedFromPeer) = await TryDownloadBlobFromSourcesAsync(blob, state, keys, peers, forceManual, ct);
             if (ok)
             {
                 downloadedPrimary = true;
@@ -163,6 +113,53 @@ public sealed partial class SyncRuntimeCoordinator
         }
     }
 
+    private async Task<(bool Ok, string? DownloadedFromPeer)> TryDownloadBlobFromSourcesAsync(
+        SyncItemBlobRecord blob, SyncState state, DerivedKeys keys, IReadOnlyList<PeerRoute> peers, bool forceManual, CancellationToken ct)
+    {
+        var completeTargets = await _store.CompleteTargetIdsAsync(blob.SyncKey, ct);
+        // 1. 优先从 PeerDirectory 已验证在线且持有完整 Blob 的 LAN 对端 4 路并发满速拉取
+        foreach (var peer in peers)
+        {
+            var tid = "peer:" + peer.DeviceId;
+            if (!forceManual && !completeTargets.Contains(tid)) continue;
+            if (!_peerDirectory.TryGetVerifiedRoute(peer.DeviceId, out var live)) continue;
+            try
+            {
+                var client = GetOrCreatePeerClient(peer with { Host = live.Host, Port = live.Port });
+                await _blobs.DownloadBlobAsync(blob, state.SpaceId, state.KeyEpoch, keys, "lan",
+                    (idx, onDelta, token) => FetchLanBlobChunkAsync(client, blob.BlobId, idx, state.SpaceId, state.KeyEpoch, keys.LanAuthKey, onDelta, token),
+                    ct);
+                return (true, peer.DeviceId);
+            }
+            catch (OperationCanceledException) when (!blob.Optional) { throw; }
+            catch (KeyNotFoundException) when (!blob.Optional)
+            {
+                await _store.HandleBlobNotFoundAsync(blob.SyncKey, blob.BlobId, tid, isOptional: false, _peerDirectory.OnlinePeerIds(), ct);
+                _onDataChanged?.Invoke();
+            }
+            catch { }
+        }
+
+        // 2. 回退到 Go Hub 2 路并发拉取（遇 404 原子自愈，无其他在线完整来源时立即停止循环重试）
+        if (!_hubEpochStale && _hub is { } hub && (blob.CloudAvailable || forceManual))
+        {
+            try
+            {
+                await _blobs.DownloadBlobAsync(blob, state.SpaceId, state.KeyEpoch, keys, "hub",
+                    (idx, onDelta, token) => hub.GetBlobChunkAsync(blob.BlobId, idx, onDelta, token),
+                    ct);
+                return (true, null);
+            }
+            catch (KeyNotFoundException)
+            {
+                await _store.HandleBlobNotFoundAsync(blob.SyncKey, blob.BlobId, "hub", isOptional: blob.Optional, _peerDirectory.OnlinePeerIds(), ct);
+                if (!blob.Optional) _onDataChanged?.Invoke();
+            }
+            catch when (blob.Optional) { }
+        }
+        return (false, null);
+    }
+
     private async Task ProcessOptionalIconDownloadsAsync(CancellationToken ct)
     {
         var state = await _database.GetSyncStateAsync(ct);
@@ -179,38 +176,7 @@ public sealed partial class SyncRuntimeCoordinator
             if (tries >= 2) continue;
             _optionalIconAttempts[icon.BlobId] = tries + 1;
 
-            var ok = false;
-            var completeTargets = await _store.CompleteTargetIdsAsync(icon.SyncKey, ct);
-            foreach (var peer in peers)
-            {
-                if (!completeTargets.Contains("peer:" + peer.DeviceId)) continue;
-                if (!_peerDirectory.TryGetVerifiedRoute(peer.DeviceId, out var live)) continue;
-                try
-                {
-                    var client = GetOrCreatePeerClient(peer with { Host = live.Host, Port = live.Port });
-                    await _blobs.DownloadBlobAsync(icon, state.SpaceId, state.KeyEpoch, keys, "lan",
-                        (idx, onDelta, token) => FetchLanBlobChunkAsync(client, icon.BlobId, idx, state.SpaceId, state.KeyEpoch, keys.LanAuthKey, onDelta, token),
-                        ct);
-                    ok = true;
-                    break;
-                }
-                catch { }
-            }
-            if (!ok && !_hubEpochStale && _hub is { } hub && icon.CloudAvailable)
-            {
-                try
-                {
-                    await _blobs.DownloadBlobAsync(icon, state.SpaceId, state.KeyEpoch, keys, "hub",
-                        (idx, onDelta, token) => hub.GetBlobChunkAsync(icon.BlobId, idx, onDelta, token),
-                        ct);
-                    ok = true;
-                }
-                catch (KeyNotFoundException)
-                {
-                    await _store.HandleBlobNotFoundAsync(icon.SyncKey, icon.BlobId, "hub", isOptional: true, _peerDirectory.OnlinePeerIds(), ct);
-                }
-                catch { }
-            }
+            var (ok, _) = await TryDownloadBlobFromSourcesAsync(icon, state, keys, peers, forceManual: false, ct);
             if (ok)
             {
                 _optionalIconAttempts.TryRemove(icon.BlobId, out _);
@@ -228,13 +194,7 @@ public sealed partial class SyncRuntimeCoordinator
         using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         if (resp.StatusCode == HttpStatusCode.NotFound) throw new KeyNotFoundException("lan_blob_not_found");
         resp.EnsureSuccessStatusCode();
-        var declaredLen = resp.Headers.TryGetValues("X-Chunk-Length", out var lv) && int.TryParse(lv.FirstOrDefault(), out var parsed)
-            ? parsed : -1;
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-        var bytes = await BlobTransferRuntime.ReadStreamWithProgressAsync(stream, declaredLen, onBytesRead, ct);
-        var len = declaredLen >= 0 ? declaredLen : bytes.Length;
-        var sha = resp.Headers.TryGetValues("X-Chunk-Sha256", out var sv) ? (sv.FirstOrDefault() ?? "").ToLowerInvariant() : "";
-        return new DownloadedBlobChunk(bytes, len, sha);
+        return await SyncTransportHelpers.ReadDownloadedChunkAsync(resp, onBytesRead, ct);
     }
 
     private async Task OnRemoteMergedAsync(RemoteMergeOutcome outcome)

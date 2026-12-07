@@ -1,9 +1,8 @@
 package com.purepaste.app.sync
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import com.purepaste.app.crypto.EncryptedAtomicStore
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.ProtocolTime
 import com.purepaste.app.storage.PurePasteDatabase
@@ -21,20 +20,15 @@ import java.security.AlgorithmParameters
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
-import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.ECParameterSpec
 import java.security.spec.ECPoint
 import java.security.spec.ECPublicKeySpec
-import java.util.concurrent.ConcurrentHashMap
 import java.time.Instant
-import javax.crypto.Cipher
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.KeyAgreement
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
 data class PairParty(
     val role: String, val requestId: String, val deviceId: String, val publicKey: ByteArray,
@@ -196,16 +190,15 @@ class PairRequestGuardStore(context: Context) {
             .put("created_at_ms", value.createdAtMillis).put("expires_at_ms", value.expiresAtMillis).put("failures", value.failures)
             .put("state", value.state).put("blocked_until_ms", value.blockedUntilMillis).put("updated_at_ms", value.updatedAtMillis)
         value.response?.let { json.put("response", ProtocolCrypto.base64Url(it)) }
-        val atomic = AtomicFile(file(value.requestId)); val output = atomic.startWrite()
-        try { output.write(json.toString().toByteArray()); output.fd.sync(); atomic.finishWrite(output) }
-        catch (error: Throwable) { atomic.failWrite(output); throw error }
+        EncryptedAtomicStore.writeAtomic(file(value.requestId), json.toString().toByteArray())
     }
 }
 
 class PairCommitStore(context: Context) {
-    private val directory = File(context.noBackupFilesDir, "pair-commits").apply { mkdirs() }
-    private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-    private val alias = "purepaste.pair.commit.v2"
+    private val store = EncryptedAtomicStore(
+        directory = File(context.noBackupFilesDir, "pair-commits"),
+        keyAlias = "purepaste.pair.commit.v2",
+    )
 
     @Synchronized fun write(commit: PairCommit) {
         val json = JSONObject().put("request_id", commit.requestId).put("transcript_hash", commit.transcriptHash)
@@ -215,19 +208,12 @@ class PairCommitStore(context: Context) {
             .put("expires_at", commit.expiresAt).put("state", commit.state).put("failures", commit.failures)
             .apply { if (commit.applicantProofHash.isNotEmpty()) put("applicant_proof_hash", ProtocolCrypto.base64Url(commit.applicantProofHash)) }
             .toString().toByteArray()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
-        cipher.updateAAD(commit.requestId.toByteArray())
-        val payload = byteArrayOf(1) + cipher.iv + cipher.doFinal(json)
-        val atomic = AtomicFile(file(commit.requestId)); val output = atomic.startWrite()
-        try { output.write(payload); output.fd.sync(); atomic.finishWrite(output) } catch (error: Throwable) { atomic.failWrite(output); throw error }
+        store.write(file(commit.requestId), commit.requestId.toByteArray(), json)
     }
 
     @Synchronized fun read(requestId: String): PairCommit? {
-        val file = file(requestId); if (!file.exists()) return null
-        val payload = AtomicFile(file).readFully(); require(payload.size > 29 && payload[0].toInt() == 1)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, payload.copyOfRange(1, 13))) }
-        cipher.updateAAD(requestId.toByteArray())
-        val json = JSONObject(cipher.doFinal(payload, 13, payload.size - 13).decodeToString())
+        val plain = store.read(file(requestId), requestId.toByteArray()) ?: return null
+        val json = JSONObject(plain.decodeToString())
         return PairCommit(requestId, json.getString("transcript_hash"), json.getString("device_id"), json.getString("device_name"),
             json.getString("platform"), json.getString("spki"), ProtocolCrypto.decodeBase64Url(json.getString("bootstrap")),
             ProtocolCrypto.decodeBase64Url(json.getString("true_hash")), ProtocolCrypto.decodeBase64Url(json.getString("false_hash")),
@@ -237,15 +223,9 @@ class PairCommitStore(context: Context) {
 
     fun cleanup() {
         val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
-        directory.listFiles()?.filter { it.lastModified() < cutoff }?.forEach(File::delete)
+        store.directory.listFiles()?.filter { it.lastModified() < cutoff }?.forEach(File::delete)
     }
-    private fun file(requestId: String) = File(directory, "${ProtocolCrypto.sha256Hex(requestId.toByteArray())}.bin")
-    private fun key(): SecretKey {
-        (keyStore.getKey(alias, null) as? SecretKey)?.let { return it }
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        generator.init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT).setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
-        return generator.generateKey()
-    }
+    private fun file(requestId: String) = File(store.directory, "${ProtocolCrypto.sha256Hex(requestId.toByteArray())}.bin")
 }
 
 class PairingEngine(

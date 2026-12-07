@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using PurePaste.Clipboard;
@@ -65,28 +64,19 @@ public sealed partial class SyncStore
         return _vault.TryGetDerivedKeys(state.SpaceId, state.KeyEpoch);
     }
 
-    public async Task<ClipboardItemRow> SaveLocalCaptureAsync(
-        ClipboardItemDraft draft,
-        BlobTransferRuntime blobs,
-        long autoUploadLimitBytes,
-        bool allowAutoUpload,
-        bool autoFavorite,
-        bool allowSensitiveSync = false,
-        CancellationToken ct = default)
+    private static async Task<(List<SyncItemBlobRecord> PreBlobs, string LocalState, string CloudPolicy)> PrepareDraftBlobsAsync(
+        ClipboardItemDraft draft, BlobTransferRuntime blobs, DerivedKeys? keys,
+        long autoUploadLimitBytes, bool allowAutoUpload, CancellationToken ct)
     {
-        var keys = await CurrentKeysAsync(ct);
-        var now = Rfc3339Milliseconds.Now();
-        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var preBlobs = new List<SyncItemBlobRecord>();
-
         if (!draft.IsPendingContent && keys is not null)
         {
             if (!string.IsNullOrWhiteSpace(draft.LocalBlobFilePath) && File.Exists(draft.LocalBlobFilePath))
             {
                 var role = draft.Kind == "image" ? "image" : "file";
+                var fileName = draft.Kind == "files" ? draft.Summary : Path.GetFileName(draft.LocalBlobFilePath);
                 preBlobs.Add(await blobs.IndexLocalFileAsync(
-                    draft.SyncKey, draft.LocalBlobFilePath, role, false, draft.IsZip,
-                    draft.Kind == "files" ? draft.Summary : Path.GetFileName(draft.LocalBlobFilePath), keys, ct));
+                    draft.SyncKey, draft.LocalBlobFilePath, role, false, draft.IsZip, fileName, keys, ct));
             }
             if (!string.IsNullOrWhiteSpace(draft.SourceIconPath) && File.Exists(draft.SourceIconPath))
             {
@@ -106,12 +96,66 @@ public sealed partial class SyncStore
                 : (!allowAutoUpload || autoUploadLimitBytes <= 0 || primaryBytes > autoUploadLimitBytes)
                     ? "defer"
                     : "auto";
+        return (preBlobs, localState, cloudPolicy);
+    }
+
+    private SyncItemRecord BuildUpdatedLocalSyncItem(
+        SyncItemRecord existingSync, ClipboardItemRow finalRow, long lamport, long localSeq, long nowMs,
+        string cloudPolicy, string localState, bool allowSensitiveSync, string now) =>
+        existingSync with
+        {
+            ItemId = finalRow.Id,
+            IsPresent = true,
+            IsSensitive = finalRow.IsSensitive,
+            IsProtected = finalRow.IsFavorite || finalRow.IsPinned,
+            SyncEligible = existingSync.SyncEligible && (!finalRow.IsSensitive || allowSensitiveSync),
+            ContentVerSeq = lamport,
+            ContentVerDevice = _deviceId,
+            LocalSeq = localSeq,
+            PayloadUpdatedAtMs = nowMs,
+            PrepState = "pending_state",
+            PrepError = null,
+            HistoryBackfill = false,
+            CloudBlobPolicy = existingSync.CloudBlobPolicy == "requested" ? "requested" : cloudPolicy,
+            LocalState = localState,
+            UpdatedAt = now,
+        };
+
+    private SyncItemRecord BuildNewLocalSyncItem(
+        ClipboardItemRow finalRow, SyncItemRecord? existingSync, DerivedKeys? keys, bool isPendingContent,
+        long lamport, long localSeq, long nowMs, string cloudPolicy, string localState, bool allowSensitiveSync, string now) =>
+        new(
+            finalRow.SyncKey, "item", finalRow.Id,
+            (isPendingContent || keys is null) ? null : SyncCrypto.ItemKey(finalRow.SyncKey, keys.ItemKeySecret),
+            "local", true, finalRow.IsSensitive, finalRow.IsFavorite || finalRow.IsPinned,
+            lamport, _deviceId, lamport, _deviceId, lamport, _deviceId, lamport, _deviceId,
+            lamport, _deviceId, lamport, _deviceId, lamport, _deviceId,
+            localSeq, existingSync?.HubRev ?? 0, nowMs,
+            isPendingContent ? "pending_content" : "pending_state",
+            null, false, !finalRow.IsSensitive || allowSensitiveSync,
+            cloudPolicy, localState, false, now);
+
+    public async Task<ClipboardItemRow> SaveLocalCaptureAsync(
+        ClipboardItemDraft draft,
+        BlobTransferRuntime blobs,
+        long autoUploadLimitBytes,
+        bool allowAutoUpload,
+        bool autoFavorite,
+        bool allowSensitiveSync = false,
+        CancellationToken ct = default)
+    {
+        var keys = await CurrentKeysAsync(ct);
+        var now = Rfc3339Milliseconds.Now();
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var (preBlobs, localState, cloudPolicy) = await PrepareDraftBlobsAsync(
+            draft, blobs, keys, autoUploadLimitBytes, allowAutoUpload, ct);
 
         var saved = await _database.WriteAsync(async (c, tx) =>
         {
             if (!string.IsNullOrWhiteSpace(draft.SourceAppId))
             {
-                await UpsertAppTxAsync(c, tx, draft.SourceAppId, draft.SourceAppName ?? Path.GetFileNameWithoutExtension(draft.SourceAppId),
+                await UpsertAppTxAsync(c, tx, draft.SourceAppId,
+                    draft.SourceAppName ?? Path.GetFileNameWithoutExtension(draft.SourceAppId),
                     draft.SourceIconHash, null, null, "windows", now, ct);
             }
 
@@ -135,27 +179,7 @@ public sealed partial class SyncStore
                     UpdatedAt = now,
                     RemoteFileState = null,
                 };
-                await UpsertItemTxAsync(c, tx, finalRow, ct);
-                var isProt = finalRow.IsFavorite || finalRow.IsPinned;
-                var nextEligible = existingSync.SyncEligible && (!finalRow.IsSensitive || allowSensitiveSync);
-                nextSync = existingSync with
-                {
-                    ItemId = finalRow.Id,
-                    IsPresent = true,
-                    IsSensitive = finalRow.IsSensitive,
-                    IsProtected = isProt,
-                    SyncEligible = nextEligible,
-                    ContentVerSeq = lamport,
-                    ContentVerDevice = _deviceId,
-                    LocalSeq = localSeq,
-                    PayloadUpdatedAtMs = nowMs,
-                    PrepState = "pending_state",
-                    PrepError = null,
-                    HistoryBackfill = false,
-                    CloudBlobPolicy = existingSync.CloudBlobPolicy == "requested" ? "requested" : cloudPolicy,
-                    LocalState = localState,
-                    UpdatedAt = now,
-                };
+                nextSync = BuildUpdatedLocalSyncItem(existingSync, finalRow, lamport, localSeq, nowMs, cloudPolicy, localState, allowSensitiveSync, now);
             }
             else
             {
@@ -167,20 +191,10 @@ public sealed partial class SyncStore
                     draft.SearchText, draft.FileTypes, draft.SizeBytes, draft.Width, draft.Height, null,
                     0, autoFavorite, false, draft.IsSensitive, null, null,
                     "windows", draft.CreatedAt, now, now);
-                await UpsertItemTxAsync(c, tx, finalRow, ct);
-                var eligible = !finalRow.IsSensitive || allowSensitiveSync;
-                nextSync = new SyncItemRecord(
-                    finalRow.SyncKey, "item", finalRow.Id,
-                    (draft.IsPendingContent || keys is null) ? null : SyncCrypto.ItemKey(finalRow.SyncKey, keys.ItemKeySecret),
-                    "local", true, finalRow.IsSensitive, autoFavorite,
-                    lamport, _deviceId, lamport, _deviceId, lamport, _deviceId, lamport, _deviceId,
-                    lamport, _deviceId, lamport, _deviceId, lamport, _deviceId,
-                    localSeq, existingSync?.HubRev ?? 0, nowMs,
-                    draft.IsPendingContent ? "pending_content" : "pending_state",
-                    null, false, eligible,
-                    cloudPolicy, localState, false, now);
+                nextSync = BuildNewLocalSyncItem(finalRow, existingSync, keys, draft.IsPendingContent, lamport, localSeq, nowMs, cloudPolicy, localState, allowSensitiveSync, now);
             }
 
+            await UpsertItemTxAsync(c, tx, finalRow, ct);
             await UpsertSyncItemTxAsync(c, tx, nextSync, ct);
             foreach (var b in preBlobs) await UpsertBlobTxAsync(c, tx, b, authoritativeCloud: false, ct);
             return finalRow;
@@ -203,32 +217,8 @@ public sealed partial class SyncStore
         var keys = await CurrentKeysAsync(ct);
         var now = Rfc3339Milliseconds.Now();
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var preBlobs = new List<SyncItemBlobRecord>();
-
-        if (keys is not null)
-        {
-            if (!string.IsNullOrWhiteSpace(finalDraft.LocalBlobFilePath) && File.Exists(finalDraft.LocalBlobFilePath))
-            {
-                preBlobs.Add(await blobs.IndexLocalFileAsync(
-                    finalDraft.SyncKey, finalDraft.LocalBlobFilePath, "file", false, finalDraft.IsZip,
-                    finalDraft.Summary, keys, ct));
-            }
-            if (!string.IsNullOrWhiteSpace(finalDraft.SourceIconPath) && File.Exists(finalDraft.SourceIconPath))
-            {
-                preBlobs.Add(await blobs.IndexLocalFileAsync(
-                    finalDraft.SyncKey, finalDraft.SourceIconPath, "source_icon", true, false,
-                    Path.GetFileName(finalDraft.SourceIconPath), keys, ct));
-            }
-        }
-
-        var primaryBlob = preBlobs.FirstOrDefault(b => !b.Optional);
-        var primaryBytes = primaryBlob?.PlaintextBytes ?? finalDraft.SizeBytes;
-        var localState = (finalDraft.Kind == "files" && !finalDraft.IsZip) ? "external" : "managed";
-        var cloudPolicy = primaryBlob is null
-            ? "auto"
-            : (!allowAutoUpload || autoUploadLimitBytes <= 0 || primaryBytes > autoUploadLimitBytes)
-                ? "defer"
-                : "auto";
+        var (preBlobs, localState, cloudPolicy) = await PrepareDraftBlobsAsync(
+            finalDraft, blobs, keys, autoUploadLimitBytes, allowAutoUpload, ct);
 
         var saved = await _database.WriteAsync(async (c, tx) =>
         {
@@ -241,21 +231,9 @@ public sealed partial class SyncStore
             // 清理临时草稿行（sync_items 级联删除并清理孤儿 sync_blobs）
             if (draftSyncKey != finalDraft.SyncKey)
             {
-                await using (var delItem = c.CreateCommand())
-                {
-                    delItem.Transaction = tx;
-                    delItem.CommandText = "DELETE FROM clipboard_items WHERE sync_key = $sk";
-                    PurePasteDatabase.Add(delItem, "$sk", draftSyncKey);
-                    await delItem.ExecuteNonQueryAsync(ct);
-                }
-                await using (var delSync = c.CreateCommand())
-                {
-                    delSync.Transaction = tx;
-                    delSync.CommandText = "DELETE FROM sync_items WHERE sync_key = $sk";
-                    PurePasteDatabase.Add(delSync, "$sk", draftSyncKey);
-                    await delSync.ExecuteNonQueryAsync(ct);
-                }
-                await PruneUnreferencedBlobsTxAsync(c, tx, ct);
+                await PurePasteDatabase.ExecAsync(c, tx, "DELETE FROM clipboard_items WHERE sync_key = $sk", ct, ("$sk", draftSyncKey));
+                await PurePasteDatabase.ExecAsync(c, tx, "DELETE FROM sync_items WHERE sync_key = $sk", ct, ("$sk", draftSyncKey));
+                await PurePasteDatabase.PruneUnreferencedBlobsTxAsync(c, tx, ct);
             }
 
             ClipboardItemRow finalRow;
@@ -274,57 +252,24 @@ public sealed partial class SyncStore
                     UpdatedAt = now,
                     RemoteFileState = null,
                 };
-                await UpsertItemTxAsync(c, tx, finalRow, ct);
-                var isProt = finalRow.IsFavorite || finalRow.IsPinned;
-                var nextEligible = existingSync.SyncEligible && (!finalRow.IsSensitive || allowSensitiveSync);
-                nextSync = existingSync with
-                {
-                    ItemId = finalRow.Id,
-                    IsPresent = true,
-                    IsSensitive = finalRow.IsSensitive,
-                    IsProtected = isProt,
-                    SyncEligible = nextEligible,
-                    ContentVerSeq = lamport,
-                    ContentVerDevice = _deviceId,
-                    LocalSeq = localSeq,
-                    PayloadUpdatedAtMs = nowMs,
-                    PrepState = "pending_state",
-                    PrepError = null,
-                    HistoryBackfill = false,
-                    CloudBlobPolicy = existingSync.CloudBlobPolicy == "requested" ? "requested" : cloudPolicy,
-                    LocalState = localState,
-                    UpdatedAt = now,
-                };
+                nextSync = BuildUpdatedLocalSyncItem(existingSync, finalRow, lamport, localSeq, nowMs, cloudPolicy, localState, allowSensitiveSync, now);
             }
             else
             {
                 // 保留用户在草稿期间可能添加的收藏/置顶/备注/分组
-                var fav = draftRow?.IsFavorite ?? false;
-                var pin = draftRow?.IsPinned ?? false;
-                var note = draftRow?.Note;
-                var groupId = draftRow?.GroupId;
                 finalRow = new ClipboardItemRow(
                     draftRow?.Id ?? finalDraft.Id,
-                    finalDraft.SyncKey, "files", null, groupId, finalDraft.SourceAppId, finalDraft.SourceRevision,
+                    finalDraft.SyncKey, "files", null, draftRow?.GroupId, finalDraft.SourceAppId, finalDraft.SourceRevision,
                     finalDraft.ContentDeviceId, finalDraft.ContentDeviceName, _deviceId,
                     finalDraft.Content, null, finalDraft.ContentHash, null,
                     finalDraft.Summary, 0, finalDraft.SearchText, finalDraft.FileTypes,
                     finalDraft.SizeBytes, null, null, null,
-                    0, fav, pin, finalDraft.IsSensitive, note, null,
+                    0, draftRow?.IsFavorite ?? false, draftRow?.IsPinned ?? false, finalDraft.IsSensitive, draftRow?.Note, null,
                     "windows", draftRow?.CreatedAt ?? finalDraft.CreatedAt, now, now);
-                await UpsertItemTxAsync(c, tx, finalRow, ct);
-                var eligible = !finalRow.IsSensitive || allowSensitiveSync;
-                nextSync = new SyncItemRecord(
-                    finalRow.SyncKey, "item", finalRow.Id,
-                    keys is null ? null : SyncCrypto.ItemKey(finalRow.SyncKey, keys.ItemKeySecret),
-                    "local", true, finalRow.IsSensitive, fav || pin,
-                    lamport, _deviceId, lamport, _deviceId, lamport, _deviceId, lamport, _deviceId,
-                    lamport, _deviceId, lamport, _deviceId, lamport, _deviceId,
-                    localSeq, existingSync?.HubRev ?? 0, nowMs,
-                    "pending_state", null, false, eligible,
-                    cloudPolicy, localState, false, now);
+                nextSync = BuildNewLocalSyncItem(finalRow, existingSync, keys, false, lamport, localSeq, nowMs, cloudPolicy, localState, allowSensitiveSync, now);
             }
 
+            await UpsertItemTxAsync(c, tx, finalRow, ct);
             await UpsertSyncItemTxAsync(c, tx, nextSync, ct);
             foreach (var b in preBlobs) await UpsertBlobTxAsync(c, tx, b, authoritativeCloud: false, ct);
             return finalRow;
@@ -336,17 +281,12 @@ public sealed partial class SyncStore
 
     /// <summary>后台大文件草稿哈希/打包失败时显式进入 failed 状态，避免永久卡死在 pending_content。</summary>
     public Task MarkDraftPrepErrorAsync(string syncKey, string error, CancellationToken ct = default) =>
-        _database.WriteAsync(async (c, tx) =>
+        _database.WriteAsync((c, tx) =>
         {
             var trimmed = string.IsNullOrWhiteSpace(error) ? "draft_preparation_failed" : error.Trim();
-            var msg = trimmed[..Math.Min(200, trimmed.Length)];
-            await using var cmd = c.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = "UPDATE sync_items SET prep_state = 'failed', prep_error = $err, updated_at = $now WHERE sync_key = $sk AND prep_state = 'pending_content'";
-            PurePasteDatabase.Add(cmd, "$err", msg);
-            PurePasteDatabase.Add(cmd, "$now", Rfc3339Milliseconds.Now());
-            PurePasteDatabase.Add(cmd, "$sk", syncKey);
-            await cmd.ExecuteNonQueryAsync(ct);
+            return PurePasteDatabase.ExecAsync(c, tx,
+                "UPDATE sync_items SET prep_state = 'failed', prep_error = $err, updated_at = $now WHERE sync_key = $sk AND prep_state = 'pending_content'",
+                ct, ("$err", trimmed[..Math.Min(200, trimmed.Length)]), ("$now", Rfc3339Milliseconds.Now()), ("$sk", syncKey));
         }, ct);
 
     /// <summary>记录卡片重用；开启“复制/粘贴后刷新时间”时同步推进 content CRDT 版本并触发重封推送。</summary>
@@ -359,31 +299,19 @@ public sealed partial class SyncStore
             var now = Rfc3339Milliseconds.Now();
             if (!refreshUpdatedAt)
             {
-                await using var cntCmd = c.CreateCommand();
-                cntCmd.Transaction = tx;
-                cntCmd.CommandText = "UPDATE clipboard_items SET use_count = use_count + 1 WHERE id = $id";
-                PurePasteDatabase.Add(cntCmd, "$id", cur.Id);
-                await cntCmd.ExecuteNonQueryAsync(ct);
+                await PurePasteDatabase.ExecAsync(c, tx, "UPDATE clipboard_items SET use_count = use_count + 1 WHERE id = $id", ct, ("$id", cur.Id));
                 return false;
             }
 
             var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            await using (var updItem = c.CreateCommand())
-            {
-                updItem.Transaction = tx;
-                updItem.CommandText = "UPDATE clipboard_items SET use_count = use_count + 1, updated_at = $now, updated_by_device_id = $dev WHERE id = $id";
-                PurePasteDatabase.Add(updItem, "$now", now);
-                PurePasteDatabase.Add(updItem, "$dev", _deviceId);
-                PurePasteDatabase.Add(updItem, "$id", cur.Id);
-                await updItem.ExecuteNonQueryAsync(ct);
-            }
+            await PurePasteDatabase.ExecAsync(c, tx,
+                "UPDATE clipboard_items SET use_count = use_count + 1, updated_at = $now, updated_by_device_id = $dev WHERE id = $id",
+                ct, ("$now", now), ("$dev", _deviceId), ("$id", cur.Id));
 
             var oldSync = await GetSyncItemTxAsync(c, tx, cur.SyncKey, ct);
             if (oldSync is null || !oldSync.IsPresent || oldSync.PrepState == "pending_content"
                 || (oldSync.PrepState == "failed" && string.IsNullOrEmpty(oldSync.ItemKey)))
-            {
                 return false;
-            }
 
             var lamport = await PurePasteDatabase.NextLamportAsync(c, tx, now, ct);
             var localSeq = await PurePasteDatabase.NextLocalSeqAsync(c, tx, now, ct);
@@ -463,15 +391,13 @@ public sealed partial class SyncStore
                 }
             }
             await UpsertItemTxAsync(c, tx, nextItem, ct);
-            var isProt = nextItem.IsFavorite || nextItem.IsPinned;
-            var nextEligible = becameIneligibleSensitive ? false : oldSync.SyncEligible;
             await UpsertSyncItemTxAsync(c, tx, nextSync with
             {
                 ItemId = nextItem.Id,
                 IsPresent = true,
                 IsSensitive = nextItem.IsSensitive,
-                IsProtected = isProt,
-                SyncEligible = nextEligible,
+                IsProtected = nextItem.IsFavorite || nextItem.IsPinned,
+                SyncEligible = becameIneligibleSensitive ? false : oldSync.SyncEligible,
                 LocalSeq = localSeq,
                 PayloadUpdatedAtMs = nowMs,
                 PrepState = "pending_state",
@@ -509,21 +435,9 @@ public sealed partial class SyncStore
             if (cur.Kind == "image") localPaths.Add(Path.Combine(_dataRoot, cur.Content));
             if (!string.IsNullOrWhiteSpace(cur.ThumbnailFile)) localPaths.Add(Path.Combine(_dataRoot, cur.ThumbnailFile));
 
-            await using (var del = c.CreateCommand())
-            {
-                del.Transaction = tx;
-                del.CommandText = "DELETE FROM clipboard_items WHERE id = $id";
-                PurePasteDatabase.Add(del, "$id", cur.Id);
-                await del.ExecuteNonQueryAsync(ct);
-            }
-            await using (var clearBlobs = c.CreateCommand())
-            {
-                clearBlobs.Transaction = tx;
-                clearBlobs.CommandText = "DELETE FROM sync_item_blobs WHERE sync_key = $sk";
-                PurePasteDatabase.Add(clearBlobs, "$sk", cur.SyncKey);
-                await clearBlobs.ExecuteNonQueryAsync(ct);
-            }
-            await PruneUnreferencedBlobsTxAsync(c, tx, ct);
+            await PurePasteDatabase.ExecAsync(c, tx, "DELETE FROM clipboard_items WHERE id = $id", ct, ("$id", cur.Id));
+            await PurePasteDatabase.ExecAsync(c, tx, "DELETE FROM sync_item_blobs WHERE sync_key = $sk", ct, ("$sk", cur.SyncKey));
+            await PurePasteDatabase.PruneUnreferencedBlobsTxAsync(c, tx, ct);
 
             var old = await GetSyncItemTxAsync(c, tx, cur.SyncKey, ct) ?? new SyncItemRecord(
                 cur.SyncKey, "item", null, null, "local", false, false, false,
@@ -573,25 +487,7 @@ public sealed partial class SyncStore
             var lamport = await PurePasteDatabase.NextLamportAsync(c, tx, now, ct);
             var localSeq = await PurePasteDatabase.NextLocalSeqAsync(c, tx, now, ct);
 
-            await using (var cmd = c.CreateCommand())
-            {
-                cmd.Transaction = tx;
-                cmd.CommandText = """
-                    INSERT INTO clipboard_groups(id, name, icon, is_hidden, sort_order, created_at, updated_at)
-                    VALUES($id, $name, $icon, $hidden, $sort, $created, $updated)
-                    ON CONFLICT(id) DO UPDATE SET
-                      name = excluded.name, icon = excluded.icon, is_hidden = excluded.is_hidden,
-                      sort_order = excluded.sort_order, updated_at = excluded.updated_at
-                    """;
-                PurePasteDatabase.Add(cmd, "$id", group.Id);
-                PurePasteDatabase.Add(cmd, "$name", group.Name);
-                PurePasteDatabase.Add(cmd, "$icon", group.Icon);
-                PurePasteDatabase.Add(cmd, "$hidden", group.IsHidden ? 1 : 0);
-                PurePasteDatabase.Add(cmd, "$sort", group.SortOrder);
-                PurePasteDatabase.Add(cmd, "$created", group.CreatedAt);
-                PurePasteDatabase.Add(cmd, "$updated", group.UpdatedAt);
-                await cmd.ExecuteNonQueryAsync(ct);
-            }
+            await UpsertGroupTxAsync(c, tx, group, ct);
             var old = await GetSyncItemTxAsync(c, tx, group.Id, ct);
             await UpsertSyncItemTxAsync(c, tx, (old ?? new SyncItemRecord(
                 group.Id, "group", group.Id, null, "local", true, false, true,
@@ -621,13 +517,8 @@ public sealed partial class SyncStore
     {
         var deleted = await _database.WriteAsync(async (c, tx) =>
         {
-            await using (var del = c.CreateCommand())
-            {
-                del.Transaction = tx;
-                del.CommandText = "DELETE FROM clipboard_groups WHERE id = $id";
-                PurePasteDatabase.Add(del, "$id", groupId);
-                if (await del.ExecuteNonQueryAsync(ct) == 0) return false;
-            }
+            if (await PurePasteDatabase.ExecAsync(c, tx, "DELETE FROM clipboard_groups WHERE id = $id", ct, ("$id", groupId)) == 0)
+                return false;
             var now = Rfc3339Milliseconds.Now();
             var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var lamport = await PurePasteDatabase.NextLamportAsync(c, tx, now, ct);
@@ -669,21 +560,12 @@ public sealed partial class SyncStore
         {
             var now = Rfc3339Milliseconds.Now();
             var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            string spaceId = string.Empty;
-            await using (var q = c.CreateCommand())
-            {
-                q.Transaction = tx;
-                q.CommandText = "SELECT space_id FROM sync_state WHERE singleton_id = 1";
-                spaceId = (await q.ExecuteScalarAsync(ct) as string ?? string.Empty).Trim().ToLowerInvariant();
-            }
-            await using (var upd = c.CreateCommand())
-            {
-                upd.Transaction = tx;
-                upd.CommandText = "UPDATE sync_state SET space_name = $sname, updated_at = $now WHERE singleton_id = 1";
-                PurePasteDatabase.Add(upd, "$sname", effective);
-                PurePasteDatabase.Add(upd, "$now", now);
-                await upd.ExecuteNonQueryAsync(ct);
-            }
+            var spaceId = (await PurePasteDatabase.ScalarAsync<string>(c, tx, "SELECT space_id FROM sync_state WHERE singleton_id = 1", ct) ?? string.Empty)
+                .Trim().ToLowerInvariant();
+            await PurePasteDatabase.ExecAsync(c, tx,
+                "UPDATE sync_state SET space_name = $sname, updated_at = $now WHERE singleton_id = 1",
+                ct, ("$sname", effective), ("$now", now));
+
             if (!string.IsNullOrEmpty(spaceId))
             {
                 var syncKey = SyncCrypto.SpaceSyncKey(spaceId);
@@ -727,9 +609,9 @@ public sealed partial class SyncStore
         var keys = await CurrentKeysAsync(ct);
         if (keys is null || string.IsNullOrWhiteSpace(state.SpaceId)) return 0;
 
-        var pending = await _database.ReadAsync(c => QuerySyncItemsAsync(
-            c, $"SELECT {SyncItemSelectColumns} FROM sync_items WHERE prep_state = 'pending_state' ORDER BY local_seq ASC LIMIT $lim",
-            cmd => PurePasteDatabase.Add(cmd, "$lim", limit), ct), ct);
+        var pending = await _database.ReadAsync(c => PurePasteDatabase.QueryListAsync(c, null,
+            $"SELECT {SyncItemSelectColumns} FROM sync_items WHERE prep_state = 'pending_state' ORDER BY local_seq ASC LIMIT $lim",
+            r => ReadSyncItem(r), ct, ("$lim", limit)), ct);
         if (pending.Count == 0) return 0;
 
         var sealedCount = 0;
@@ -778,32 +660,14 @@ public sealed partial class SyncStore
                     // 已同步过的条目在关闭敏感同步时转为敏感：向远端封墓碑（保留本地卡片）
                     var remoteTombstoneForSensitive = si.IsPresent && !si.SyncEligible && await HasEverSyncedAsync(si.SyncKey, ct);
                     var present = si.IsPresent && row is not null && !remoteTombstoneForSensitive;
-                    var blobs = present
-                        ? (await BlobsForItemAsync(si.SyncKey, ct)).Select(b => new SnapshotBlobDescriptor(
-                            b.BlobId, b.Role, b.Optional, b.PlaintextSha256, b.PlaintextBytes, b.CiphertextBytes, b.ChunkSize, b.ChunkCount, b.IsZip, b.FileName))
-                            .OrderBy(b => b.BlobId, StringComparer.Ordinal).ToArray()
-                        : Array.Empty<SnapshotBlobDescriptor>();
+                    var blobs = present ? BuildBlobDescriptors(await BlobsForItemAsync(si.SyncKey, ct)) : Array.Empty<SnapshotBlobDescriptor>();
                     SnapshotItemBody? body = null;
                     if (present && row is not null)
                     {
                         var app = row.SourceAppId is null ? null : await GetAppAsync(row.SourceAppId, ct);
-                        body = new SnapshotItemBody(
-                            row.Kind, row.SubKind, row.GroupId, app,
-                            row.ContentDeviceId, row.ContentDeviceName, row.UpdatedByDeviceId,
-                            row.Kind == "text" ? row.Content : string.Empty,
-                            row.SearchText, row.RichContent, row.ContentHash, row.Summary, row.TextCharCount,
-                            row.FileTypes, row.SizeBytes, row.Width, row.Height, row.UseCount,
-                            row.IsFavorite, row.IsPinned, row.IsSensitive, row.Note, row.Platform,
-                            row.CreatedAt, row.UpdatedAt, row.MetaUpdatedAt);
+                        body = BuildSnapshotBody(row, app);
                     }
-                    var payload = new ItemSnapshotPayload(
-                        3, "item", si.SyncKey, present,
-                        new CrdtItemVersions(
-                            new(si.ContentVerSeq, si.ContentVerDevice), new(si.PresenceVerSeq, si.PresenceVerDevice),
-                            new(si.FavoriteVerSeq, si.FavoriteVerDevice), new(si.PinnedVerSeq, si.PinnedVerDevice),
-                            new(si.NoteVerSeq, si.NoteVerDevice), new(si.GroupRefVerSeq, si.GroupRefVerDevice),
-                            new(si.SensitiveVerSeq, si.SensitiveVerDevice)),
-                        body, blobs);
+                    var payload = new ItemSnapshotPayload(3, "item", si.SyncKey, present, BuildItemVersions(si), body, blobs);
                     plainBytes = JsonSerializer.SerializeToUtf8Bytes(payload, ProtocolV3Constants.JsonOptions);
                     sealedDeleted = !present;
                     sealedProtected = present && si.IsProtected;
@@ -813,10 +677,7 @@ public sealed partial class SyncStore
                 {
                     await _database.WriteAsync((c, tx) => UpsertSyncItemTxAsync(c, tx, si with
                     {
-                        ItemKey = itemKey,
-                        PrepState = "failed",
-                        PrepError = "payload_too_large",
-                        UpdatedAt = now
+                        ItemKey = itemKey, PrepState = "failed", PrepError = "payload_too_large", UpdatedAt = now
                     }, ct), ct);
                     continue;
                 }
@@ -831,11 +692,7 @@ public sealed partial class SyncStore
                     var seq = si.LocalSeq > 0 ? si.LocalSeq : await PurePasteDatabase.NextLocalSeqAsync(c, tx, now, ct);
                     await UpsertSyncItemTxAsync(c, tx, si with
                     {
-                        ItemKey = itemKey,
-                        LocalSeq = seq,
-                        PrepState = "ready",
-                        PrepError = null,
-                        UpdatedAt = now,
+                        ItemKey = itemKey, LocalSeq = seq, PrepState = "ready", PrepError = null, UpdatedAt = now,
                     }, ct);
                     await UpsertPayloadTxAsync(c, tx, new SyncItemPayloadRecord(si.SyncKey, state.KeyEpoch, sealedDeleted, sealedProtected, envelope, sha, now), ct);
                 }, ct);
@@ -846,47 +703,47 @@ public sealed partial class SyncStore
                 var rawErr = string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message;
                 await _database.WriteAsync((c, tx) => UpsertSyncItemTxAsync(c, tx, si with
                 {
-                    PrepState = "failed",
-                    PrepError = rawErr[..Math.Min(200, rawErr.Length)],
-                    UpdatedAt = now
+                    PrepState = "failed", PrepError = rawErr[..Math.Min(200, rawErr.Length)], UpdatedAt = now
                 }, ct), ct);
             }
         }
         return sealedCount;
     }
 
-    // --- Shared Tx Helpers & Readers ---
+    // --- Shared Snapshot Builders & Tx Helpers ---
+
+    private static SnapshotItemBody BuildSnapshotBody(ClipboardItemRow row, SnapshotSourceApp? app) => new(
+        row.Kind, row.SubKind, row.GroupId, app,
+        row.ContentDeviceId, row.ContentDeviceName, row.UpdatedByDeviceId,
+        row.Kind == "text" ? row.Content : string.Empty,
+        row.SearchText, row.RichContent, row.ContentHash, row.Summary, row.TextCharCount,
+        row.FileTypes, row.SizeBytes, row.Width, row.Height, row.UseCount,
+        row.IsFavorite, row.IsPinned, row.IsSensitive, row.Note, row.Platform,
+        row.CreatedAt, row.UpdatedAt, row.MetaUpdatedAt);
+
+    private static CrdtItemVersions BuildItemVersions(SyncItemRecord si) => new(
+        new(si.ContentVerSeq, si.ContentVerDevice), new(si.PresenceVerSeq, si.PresenceVerDevice),
+        new(si.FavoriteVerSeq, si.FavoriteVerDevice), new(si.PinnedVerSeq, si.PinnedVerDevice),
+        new(si.NoteVerSeq, si.NoteVerDevice), new(si.GroupRefVerSeq, si.GroupRefVerDevice),
+        new(si.SensitiveVerSeq, si.SensitiveVerDevice));
+
+    private static SnapshotBlobDescriptor[] BuildBlobDescriptors(IEnumerable<SyncItemBlobRecord> blobs) =>
+        blobs.Select(b => new SnapshotBlobDescriptor(
+                b.BlobId, b.Role, b.Optional, b.PlaintextSha256, b.PlaintextBytes, b.CiphertextBytes, b.ChunkSize, b.ChunkCount, b.IsZip, b.FileName))
+            .OrderBy(b => b.BlobId, StringComparer.Ordinal).ToArray();
 
     private async Task<ItemSnapshotPayload?> BuildLocalSnapshotTxAsync(
         SqliteConnection c, SqliteTransaction tx, string syncKey, SyncItemRecord? si, ClipboardItemRow? row,
         IReadOnlyList<SyncItemBlobRecord> blobs, CancellationToken ct)
     {
         if (si is null) return null;
-        var present = si.IsPresent && row is not null;
         SnapshotItemBody? body = null;
         if (row is not null)
         {
             var app = row.SourceAppId is null ? null : await GetAppTxAsync(c, tx, row.SourceAppId, ct);
-            body = new SnapshotItemBody(
-                row.Kind, row.SubKind, row.GroupId, app,
-                row.ContentDeviceId, row.ContentDeviceName, row.UpdatedByDeviceId,
-                row.Kind == "text" ? row.Content : string.Empty,
-                row.SearchText, row.RichContent, row.ContentHash, row.Summary, row.TextCharCount,
-                row.FileTypes, row.SizeBytes, row.Width, row.Height, row.UseCount,
-                row.IsFavorite, row.IsPinned, row.IsSensitive, row.Note, row.Platform,
-                row.CreatedAt, row.UpdatedAt, row.MetaUpdatedAt);
+            body = BuildSnapshotBody(row, app);
         }
-        return new ItemSnapshotPayload(
-            3, "item", syncKey, present,
-            new CrdtItemVersions(
-                new(si.ContentVerSeq, si.ContentVerDevice), new(si.PresenceVerSeq, si.PresenceVerDevice),
-                new(si.FavoriteVerSeq, si.FavoriteVerDevice), new(si.PinnedVerSeq, si.PinnedVerDevice),
-                new(si.NoteVerSeq, si.NoteVerDevice), new(si.GroupRefVerSeq, si.GroupRefVerDevice),
-                new(si.SensitiveVerSeq, si.SensitiveVerDevice)),
-            body,
-            blobs.Select(b => new SnapshotBlobDescriptor(
-                b.BlobId, b.Role, b.Optional, b.PlaintextSha256, b.PlaintextBytes, b.CiphertextBytes, b.ChunkSize, b.ChunkCount, b.IsZip, b.FileName))
-                .OrderBy(b => b.BlobId, StringComparer.Ordinal).ToArray());
+        return new ItemSnapshotPayload(3, "item", syncKey, si.IsPresent && row is not null, BuildItemVersions(si), body, BuildBlobDescriptors(blobs));
     }
 
     /// <summary>仅当 CRDT 合并产物确实携带 remote 缺失的语义状态时才触发重封重推，杜绝跨端平局乒乓。</summary>
@@ -894,17 +751,13 @@ public sealed partial class SyncStore
     {
         if (merged.IsPresent != remote.IsPresent || merged.Versions != remote.Versions) return true;
         if (!merged.Blobs.Select(b => b.BlobId).SequenceEqual(remote.Blobs.Select(b => b.BlobId), StringComparer.Ordinal)) return true;
-        if (!merged.IsPresent) return false;
-        if (merged.Item is null) return false;
+        if (!merged.IsPresent || merged.Item is null) return false;
         if (remote.Item is null) return true;
-        var m = merged.Item;
-        var r = remote.Item;
+        var (m, r) = (merged.Item, remote.Item);
         if (m.IsFavorite != r.IsFavorite || m.IsPinned != r.IsPinned || m.Note != r.Note ||
             m.GroupId != r.GroupId || m.IsSensitive != r.IsSensitive)
             return true;
-        if (m.Kind == "text" && (m.Content != r.Content || m.RichContent != r.RichContent || m.SubKind != r.SubKind))
-            return true;
-        return false;
+        return m.Kind == "text" && (m.Content != r.Content || m.RichContent != r.RichContent || m.SubKind != r.SubKind);
     }
 
     private void TryDeleteOwnedFile(string path)
@@ -919,12 +772,20 @@ public sealed partial class SyncStore
         catch { }
     }
 
-    private static async Task UpsertAppTxAsync(
-        SqliteConnection c, SqliteTransaction tx, string id, string name, string? iconHash, string? start, string? end, string platform, string now, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+    private static Task UpsertGroupTxAsync(SqliteConnection c, SqliteTransaction tx, GroupUpsertInput g, CancellationToken ct) =>
+        PurePasteDatabase.ExecAsync(c, tx, """
+            INSERT INTO clipboard_groups(id, name, icon, is_hidden, sort_order, created_at, updated_at)
+            VALUES($id, $name, $icon, $hidden, $sort, $created, $updated)
+            ON CONFLICT(id) DO UPDATE SET
+              name = excluded.name, icon = excluded.icon, is_hidden = excluded.is_hidden,
+              sort_order = excluded.sort_order, updated_at = excluded.updated_at
+            """, ct,
+            ("$id", g.Id), ("$name", g.Name), ("$icon", g.Icon), ("$hidden", g.IsHidden ? 1 : 0),
+            ("$sort", g.SortOrder), ("$created", g.CreatedAt), ("$updated", g.UpdatedAt));
+
+    private static Task UpsertAppTxAsync(
+        SqliteConnection c, SqliteTransaction tx, string id, string name, string? iconHash, string? start, string? end, string platform, string now, CancellationToken ct) =>
+        PurePasteDatabase.ExecAsync(c, tx, """
             INSERT INTO clipboard_apps(id, name, icon_hash, accent_start, accent_end, platform, created_at, updated_at)
             VALUES($id, $name, $hash, $s, $e, $plat, $now, $now)
             ON CONFLICT(id) DO UPDATE SET
@@ -933,22 +794,12 @@ public sealed partial class SyncStore
               accent_start = COALESCE(excluded.accent_start, clipboard_apps.accent_start),
               accent_end = COALESCE(excluded.accent_end, clipboard_apps.accent_end),
               updated_at = excluded.updated_at
-            """;
-        PurePasteDatabase.Add(cmd, "$id", id);
-        PurePasteDatabase.Add(cmd, "$name", string.IsNullOrWhiteSpace(name) ? id : name);
-        PurePasteDatabase.Add(cmd, "$hash", iconHash);
-        PurePasteDatabase.Add(cmd, "$s", start);
-        PurePasteDatabase.Add(cmd, "$e", end);
-        PurePasteDatabase.Add(cmd, "$plat", platform is "macos" or "windows" or "android" ? platform : "windows");
-        PurePasteDatabase.Add(cmd, "$now", now);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
+            """, ct,
+            ("$id", id), ("$name", string.IsNullOrWhiteSpace(name) ? id : name), ("$hash", iconHash),
+            ("$s", start), ("$e", end), ("$plat", platform is "macos" or "windows" or "android" ? platform : "windows"), ("$now", now));
 
-    private static async Task UpsertItemTxAsync(SqliteConnection c, SqliteTransaction tx, ClipboardItemRow r, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+    private static Task UpsertItemTxAsync(SqliteConnection c, SqliteTransaction tx, ClipboardItemRow r, CancellationToken ct) =>
+        PurePasteDatabase.ExecAsync(c, tx, """
             INSERT INTO clipboard_items(
               id, sync_key, kind, sub_kind, group_id, source_app_id, source_revision,
               content_device_id, content_device_name, updated_by_device_id,
@@ -977,47 +828,19 @@ public sealed partial class SyncStore
               is_sensitive = excluded.is_sensitive, note = excluded.note,
               remote_file_state = excluded.remote_file_state, platform = excluded.platform,
               created_at = excluded.created_at, updated_at = excluded.updated_at, meta_updated_at = excluded.meta_updated_at
-            """;
-        PurePasteDatabase.Add(cmd, "$id", r.Id);
-        PurePasteDatabase.Add(cmd, "$sk", r.SyncKey);
-        PurePasteDatabase.Add(cmd, "$kind", r.Kind);
-        PurePasteDatabase.Add(cmd, "$sub", r.SubKind);
-        PurePasteDatabase.Add(cmd, "$gid", r.GroupId);
-        PurePasteDatabase.Add(cmd, "$app", r.SourceAppId);
-        PurePasteDatabase.Add(cmd, "$rev", r.SourceRevision);
-        PurePasteDatabase.Add(cmd, "$cdev", r.ContentDeviceId);
-        PurePasteDatabase.Add(cmd, "$cname", r.ContentDeviceName);
-        PurePasteDatabase.Add(cmd, "$udev", r.UpdatedByDeviceId);
-        PurePasteDatabase.Add(cmd, "$content", r.Content);
-        PurePasteDatabase.Add(cmd, "$rich", r.RichContent);
-        PurePasteDatabase.Add(cmd, "$chash", r.ContentHash);
-        PurePasteDatabase.Add(cmd, "$phash", r.PerceptualHash);
-        PurePasteDatabase.Add(cmd, "$sum", r.Summary);
-        PurePasteDatabase.Add(cmd, "$chars", r.TextCharCount);
-        PurePasteDatabase.Add(cmd, "$search", r.SearchText);
-        PurePasteDatabase.Add(cmd, "$ftypes", r.FileTypes);
-        PurePasteDatabase.Add(cmd, "$sz", r.SizeBytes);
-        PurePasteDatabase.Add(cmd, "$w", r.Width);
-        PurePasteDatabase.Add(cmd, "$h", r.Height);
-        PurePasteDatabase.Add(cmd, "$thumb", r.ThumbnailFile);
-        PurePasteDatabase.Add(cmd, "$use", r.UseCount);
-        PurePasteDatabase.Add(cmd, "$fav", r.IsFavorite ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$pin", r.IsPinned ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$sens", r.IsSensitive ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$note", r.Note);
-        PurePasteDatabase.Add(cmd, "$rfs", r.RemoteFileState == "downloading" ? "available" : r.RemoteFileState);
-        PurePasteDatabase.Add(cmd, "$plat", r.Platform is "macos" or "windows" or "android" ? r.Platform : "windows");
-        PurePasteDatabase.Add(cmd, "$cat", r.CreatedAt);
-        PurePasteDatabase.Add(cmd, "$uat", r.UpdatedAt);
-        PurePasteDatabase.Add(cmd, "$mat", r.MetaUpdatedAt);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
+            """, ct,
+            ("$id", r.Id), ("$sk", r.SyncKey), ("$kind", r.Kind), ("$sub", r.SubKind), ("$gid", r.GroupId),
+            ("$app", r.SourceAppId), ("$rev", r.SourceRevision), ("$cdev", r.ContentDeviceId), ("$cname", r.ContentDeviceName),
+            ("$udev", r.UpdatedByDeviceId), ("$content", r.Content), ("$rich", r.RichContent), ("$chash", r.ContentHash),
+            ("$phash", r.PerceptualHash), ("$sum", r.Summary), ("$chars", r.TextCharCount), ("$search", r.SearchText),
+            ("$ftypes", r.FileTypes), ("$sz", r.SizeBytes), ("$w", r.Width), ("$h", r.Height), ("$thumb", r.ThumbnailFile),
+            ("$use", r.UseCount), ("$fav", r.IsFavorite ? 1 : 0), ("$pin", r.IsPinned ? 1 : 0), ("$sens", r.IsSensitive ? 1 : 0),
+            ("$note", r.Note), ("$rfs", r.RemoteFileState == "downloading" ? "available" : r.RemoteFileState),
+            ("$plat", r.Platform is "macos" or "windows" or "android" ? r.Platform : "windows"),
+            ("$cat", r.CreatedAt), ("$uat", r.UpdatedAt), ("$mat", r.MetaUpdatedAt));
 
-    private static async Task UpsertSyncItemTxAsync(SqliteConnection c, SqliteTransaction tx, SyncItemRecord s, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+    private static Task UpsertSyncItemTxAsync(SqliteConnection c, SqliteTransaction tx, SyncItemRecord s, CancellationToken ct) =>
+        PurePasteDatabase.ExecAsync(c, tx, """
             INSERT INTO sync_items(
               sync_key, entity_kind, item_id, item_key, origin, is_present, is_sensitive, is_protected,
               content_ver_seq, content_ver_device, presence_ver_seq, presence_ver_device,
@@ -1046,104 +869,55 @@ public sealed partial class SyncStore
               sync_eligible = excluded.sync_eligible,
               cloud_blob_policy = excluded.cloud_blob_policy, local_state = excluded.local_state,
               needs_blob_pull = excluded.needs_blob_pull, updated_at = excluded.updated_at
-            """;
-        PurePasteDatabase.Add(cmd, "$sk", s.SyncKey);
-        PurePasteDatabase.Add(cmd, "$ek", s.EntityKind);
-        PurePasteDatabase.Add(cmd, "$iid", s.ItemId);
-        PurePasteDatabase.Add(cmd, "$ik", s.ItemKey);
-        PurePasteDatabase.Add(cmd, "$org", s.Origin);
-        PurePasteDatabase.Add(cmd, "$pres", s.IsPresent ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$sens", s.IsSensitive ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$prot", s.IsProtected ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$cs", s.ContentVerSeq); PurePasteDatabase.Add(cmd, "$cd", s.ContentVerDevice);
-        PurePasteDatabase.Add(cmd, "$ps", s.PresenceVerSeq); PurePasteDatabase.Add(cmd, "$pd", s.PresenceVerDevice);
-        PurePasteDatabase.Add(cmd, "$fs", s.FavoriteVerSeq); PurePasteDatabase.Add(cmd, "$fd", s.FavoriteVerDevice);
-        PurePasteDatabase.Add(cmd, "$pis", s.PinnedVerSeq); PurePasteDatabase.Add(cmd, "$pid", s.PinnedVerDevice);
-        PurePasteDatabase.Add(cmd, "$ns", s.NoteVerSeq); PurePasteDatabase.Add(cmd, "$nd", s.NoteVerDevice);
-        PurePasteDatabase.Add(cmd, "$gs", s.GroupRefVerSeq); PurePasteDatabase.Add(cmd, "$gd", s.GroupRefVerDevice);
-        PurePasteDatabase.Add(cmd, "$ss", s.SensitiveVerSeq); PurePasteDatabase.Add(cmd, "$sd", s.SensitiveVerDevice);
-        PurePasteDatabase.Add(cmd, "$ls", s.LocalSeq);
-        PurePasteDatabase.Add(cmd, "$hr", s.HubRev);
-        PurePasteDatabase.Add(cmd, "$pms", s.PayloadUpdatedAtMs);
-        PurePasteDatabase.Add(cmd, "$pst", s.PrepState);
-        PurePasteDatabase.Add(cmd, "$perr", s.PrepError);
-        PurePasteDatabase.Add(cmd, "$hb", s.HistoryBackfill ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$elig", s.SyncEligible ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$cbp", s.CloudBlobPolicy);
-        PurePasteDatabase.Add(cmd, "$lst", s.LocalState);
-        PurePasteDatabase.Add(cmd, "$nbp", s.NeedsBlobPull ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$uat", s.UpdatedAt);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
+            """, ct,
+            ("$sk", s.SyncKey), ("$ek", s.EntityKind), ("$iid", s.ItemId), ("$ik", s.ItemKey), ("$org", s.Origin),
+            ("$pres", s.IsPresent ? 1 : 0), ("$sens", s.IsSensitive ? 1 : 0), ("$prot", s.IsProtected ? 1 : 0),
+            ("$cs", s.ContentVerSeq), ("$cd", s.ContentVerDevice), ("$ps", s.PresenceVerSeq), ("$pd", s.PresenceVerDevice),
+            ("$fs", s.FavoriteVerSeq), ("$fd", s.FavoriteVerDevice), ("$pis", s.PinnedVerSeq), ("$pid", s.PinnedVerDevice),
+            ("$ns", s.NoteVerSeq), ("$nd", s.NoteVerDevice), ("$gs", s.GroupRefVerSeq), ("$gd", s.GroupRefVerDevice),
+            ("$ss", s.SensitiveVerSeq), ("$sd", s.SensitiveVerDevice), ("$ls", s.LocalSeq), ("$hr", s.HubRev),
+            ("$pms", s.PayloadUpdatedAtMs), ("$pst", s.PrepState), ("$perr", s.PrepError),
+            ("$hb", s.HistoryBackfill ? 1 : 0), ("$elig", s.SyncEligible ? 1 : 0),
+            ("$cbp", s.CloudBlobPolicy), ("$lst", s.LocalState), ("$nbp", s.NeedsBlobPull ? 1 : 0), ("$uat", s.UpdatedAt));
 
-    private static async Task UpsertPayloadTxAsync(SqliteConnection c, SqliteTransaction tx, SyncItemPayloadRecord p, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+    private static Task UpsertPayloadTxAsync(SqliteConnection c, SqliteTransaction tx, SyncItemPayloadRecord p, CancellationToken ct) =>
+        PurePasteDatabase.ExecAsync(c, tx, """
             INSERT INTO sync_item_payloads(sync_key, key_epoch, sealed_deleted, sealed_protected, envelope, envelope_sha256, updated_at)
             VALUES($sk, $ep, $del, $prot, $env, $sha, $now)
             ON CONFLICT(sync_key) DO UPDATE SET
               key_epoch = excluded.key_epoch, sealed_deleted = excluded.sealed_deleted,
               sealed_protected = excluded.sealed_protected, envelope = excluded.envelope,
               envelope_sha256 = excluded.envelope_sha256, updated_at = excluded.updated_at
-            """;
-        PurePasteDatabase.Add(cmd, "$sk", p.SyncKey);
-        PurePasteDatabase.Add(cmd, "$ep", p.KeyEpoch);
-        PurePasteDatabase.Add(cmd, "$del", p.SealedDeleted ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$prot", p.SealedProtected ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$env", p.Envelope);
-        PurePasteDatabase.Add(cmd, "$sha", p.EnvelopeSha256);
-        PurePasteDatabase.Add(cmd, "$now", p.UpdatedAt);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
+            """, ct,
+            ("$sk", p.SyncKey), ("$ep", p.KeyEpoch), ("$del", p.SealedDeleted ? 1 : 0),
+            ("$prot", p.SealedProtected ? 1 : 0), ("$env", p.Envelope), ("$sha", p.EnvelopeSha256), ("$now", p.UpdatedAt));
+
+    private static async Task<bool> IsBlobCloudAvailableTxAsync(SqliteConnection c, SqliteTransaction? tx, string blobId, CancellationToken ct) =>
+        await PurePasteDatabase.ScalarAsync<long>(c, tx, "SELECT cloud_available FROM sync_blobs WHERE blob_id = $bid LIMIT 1", ct, ("$bid", blobId)) != 0;
 
     /// <summary>先写物理实体表 sync_blobs，再写条目引用表 sync_item_blobs（满足外键约束）；仅 Hub 权威来源允许覆盖 cloud_available。</summary>
     private static async Task UpsertBlobTxAsync(
         SqliteConnection c, SqliteTransaction tx, SyncItemBlobRecord b, bool authoritativeCloud, CancellationToken ct)
     {
-        var wasCloudAvailable = false;
-        if (authoritativeCloud && !b.CloudAvailable)
-        {
-            await using var chk = c.CreateCommand();
-            chk.Transaction = tx;
-            chk.CommandText = "SELECT cloud_available FROM sync_blobs WHERE blob_id = $bid LIMIT 1";
-            PurePasteDatabase.Add(chk, "$bid", b.BlobId);
-            var scalar = await chk.ExecuteScalarAsync(ct);
-            wasCloudAvailable = scalar is not null && scalar is not DBNull && Convert.ToInt64(scalar) != 0;
-        }
-        await using (var blobCmd = c.CreateCommand())
-        {
-            blobCmd.Transaction = tx;
-            blobCmd.CommandText = """
-                INSERT INTO sync_blobs(
-                  blob_id, plaintext_sha256, chunk_hashes_json, plaintext_bytes,
-                  ciphertext_bytes, chunk_size, chunk_count, cloud_available, updated_at)
-                VALUES($bid, $sha, $ch, $pb, $cb, $cs, $cc, $ca, $now)
-                ON CONFLICT(blob_id) DO UPDATE SET
-                  chunk_hashes_json = CASE WHEN excluded.chunk_hashes_json <> '[]' THEN excluded.chunk_hashes_json ELSE sync_blobs.chunk_hashes_json END,
-                  ciphertext_bytes = CASE WHEN excluded.ciphertext_bytes > 0 THEN excluded.ciphertext_bytes ELSE sync_blobs.ciphertext_bytes END,
-                  cloud_available = CASE WHEN $authCloud = 1 THEN excluded.cloud_available ELSE MAX(sync_blobs.cloud_available, excluded.cloud_available) END,
-                  updated_at = excluded.updated_at
-                """;
-            PurePasteDatabase.Add(blobCmd, "$bid", b.BlobId);
-            PurePasteDatabase.Add(blobCmd, "$sha", b.PlaintextSha256);
-            PurePasteDatabase.Add(blobCmd, "$ch", b.ChunkHashesJson);
-            PurePasteDatabase.Add(blobCmd, "$pb", b.PlaintextBytes);
-            PurePasteDatabase.Add(blobCmd, "$cb", b.CiphertextBytes);
-            PurePasteDatabase.Add(blobCmd, "$cs", b.ChunkSize);
-            PurePasteDatabase.Add(blobCmd, "$cc", b.ChunkCount);
-            PurePasteDatabase.Add(blobCmd, "$ca", b.CloudAvailable ? 1 : 0);
-            PurePasteDatabase.Add(blobCmd, "$authCloud", authoritativeCloud ? 1 : 0);
-            PurePasteDatabase.Add(blobCmd, "$now", b.UpdatedAt);
-            await blobCmd.ExecuteNonQueryAsync(ct);
-        }
+        var wasCloudAvailable = authoritativeCloud && !b.CloudAvailable && await IsBlobCloudAvailableTxAsync(c, tx, b.BlobId, ct);
+        await PurePasteDatabase.ExecAsync(c, tx, """
+            INSERT INTO sync_blobs(
+              blob_id, plaintext_sha256, chunk_hashes_json, plaintext_bytes,
+              ciphertext_bytes, chunk_size, chunk_count, cloud_available, updated_at)
+            VALUES($bid, $sha, $ch, $pb, $cb, $cs, $cc, $ca, $now)
+            ON CONFLICT(blob_id) DO UPDATE SET
+              chunk_hashes_json = CASE WHEN excluded.chunk_hashes_json <> '[]' THEN excluded.chunk_hashes_json ELSE sync_blobs.chunk_hashes_json END,
+              ciphertext_bytes = CASE WHEN excluded.ciphertext_bytes > 0 THEN excluded.ciphertext_bytes ELSE sync_blobs.ciphertext_bytes END,
+              cloud_available = CASE WHEN $authCloud = 1 THEN excluded.cloud_available ELSE MAX(sync_blobs.cloud_available, excluded.cloud_available) END,
+              updated_at = excluded.updated_at
+            """, ct,
+            ("$bid", b.BlobId), ("$sha", b.PlaintextSha256), ("$ch", b.ChunkHashesJson), ("$pb", b.PlaintextBytes),
+            ("$cb", b.CiphertextBytes), ("$cs", b.ChunkSize), ("$cc", b.ChunkCount),
+            ("$ca", b.CloudAvailable ? 1 : 0), ("$authCloud", authoritativeCloud ? 1 : 0), ("$now", b.UpdatedAt));
         if (wasCloudAvailable)
             await DowngradeCloudEvictedBlobTxAsync(c, tx, b.BlobId, b.UpdatedAt, ct);
 
-        await using var linkCmd = c.CreateCommand();
-        linkCmd.Transaction = tx;
-        linkCmd.CommandText = """
+        await PurePasteDatabase.ExecAsync(c, tx, """
             INSERT INTO sync_item_blobs(
               sync_key, blob_id, role, optional, is_zip, file_name, local_path, local_available, updated_at)
             VALUES($sk, $bid, $role, $opt, $zip, $fn, $lp, $la, $now)
@@ -1153,32 +927,13 @@ public sealed partial class SyncStore
               local_path = COALESCE(excluded.local_path, sync_item_blobs.local_path),
               local_available = MAX(sync_item_blobs.local_available, excluded.local_available),
               updated_at = excluded.updated_at
-            """;
-        PurePasteDatabase.Add(linkCmd, "$sk", b.SyncKey);
-        PurePasteDatabase.Add(linkCmd, "$bid", b.BlobId);
-        PurePasteDatabase.Add(linkCmd, "$role", b.Role);
-        PurePasteDatabase.Add(linkCmd, "$opt", b.Optional ? 1 : 0);
-        PurePasteDatabase.Add(linkCmd, "$zip", b.IsZip ? 1 : 0);
-        PurePasteDatabase.Add(linkCmd, "$fn", b.FileName);
-        PurePasteDatabase.Add(linkCmd, "$lp", b.LocalPath);
-        PurePasteDatabase.Add(linkCmd, "$la", b.LocalAvailable ? 1 : 0);
-        PurePasteDatabase.Add(linkCmd, "$now", b.UpdatedAt);
-        await linkCmd.ExecuteNonQueryAsync(ct);
+            """, ct,
+            ("$sk", b.SyncKey), ("$bid", b.BlobId), ("$role", b.Role), ("$opt", b.Optional ? 1 : 0),
+            ("$zip", b.IsZip ? 1 : 0), ("$fn", b.FileName), ("$lp", b.LocalPath), ("$la", b.LocalAvailable ? 1 : 0), ("$now", b.UpdatedAt));
     }
 
-    private static async Task PruneUnreferencedBlobsTxAsync(SqliteConnection c, SqliteTransaction tx, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "DELETE FROM sync_blobs WHERE NOT EXISTS (SELECT 1 FROM sync_item_blobs b WHERE b.blob_id = sync_blobs.blob_id)";
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
-
-    private static async Task UpsertTargetTxAsync(SqliteConnection c, SqliteTransaction tx, SyncItemTargetRecord t, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
+    private static Task UpsertTargetTxAsync(SqliteConnection c, SqliteTransaction tx, SyncItemTargetRecord t, CancellationToken ct) =>
+        PurePasteDatabase.ExecAsync(c, tx, """
             INSERT INTO sync_item_targets(sync_key, target_id, confirmed_content, pushed_local_seq, remote_seq, pending_complete_ack, last_error, attempts, next_retry_at, updated_at)
             VALUES($sk, $tid, $cc, $pls, $rs, $pca, $err, $att, $nra, $now)
             ON CONFLICT(sync_key, target_id) DO UPDATE SET
@@ -1186,124 +941,66 @@ public sealed partial class SyncStore
               remote_seq = excluded.remote_seq, pending_complete_ack = excluded.pending_complete_ack,
               last_error = excluded.last_error, attempts = excluded.attempts, next_retry_at = excluded.next_retry_at,
               updated_at = excluded.updated_at
-            """;
-        PurePasteDatabase.Add(cmd, "$sk", t.SyncKey);
-        PurePasteDatabase.Add(cmd, "$tid", t.TargetId);
-        PurePasteDatabase.Add(cmd, "$cc", t.ConfirmedContent);
-        PurePasteDatabase.Add(cmd, "$pls", t.PushedLocalSeq);
-        PurePasteDatabase.Add(cmd, "$rs", t.RemoteSeq);
-        PurePasteDatabase.Add(cmd, "$pca", t.PendingCompleteAck ? 1 : 0);
-        PurePasteDatabase.Add(cmd, "$err", t.LastError);
-        PurePasteDatabase.Add(cmd, "$att", t.Attempts);
-        PurePasteDatabase.Add(cmd, "$nra", t.NextRetryAt);
-        PurePasteDatabase.Add(cmd, "$now", t.UpdatedAt);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
+            """, ct,
+            ("$sk", t.SyncKey), ("$tid", t.TargetId), ("$cc", t.ConfirmedContent), ("$pls", t.PushedLocalSeq),
+            ("$rs", t.RemoteSeq), ("$pca", t.PendingCompleteAck ? 1 : 0), ("$err", t.LastError),
+            ("$att", t.Attempts), ("$nra", t.NextRetryAt), ("$now", t.UpdatedAt));
 
-    private static async Task<SyncItemTargetRecord?> GetTargetTxAsync(SqliteConnection c, SqliteTransaction? tx, string syncKey, string targetId, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT sync_key, target_id, confirmed_content, pushed_local_seq, remote_seq, pending_complete_ack, last_error, attempts, next_retry_at, updated_at FROM sync_item_targets WHERE sync_key = $sk AND target_id = $tid LIMIT 1";
-        PurePasteDatabase.Add(cmd, "$sk", syncKey);
-        PurePasteDatabase.Add(cmd, "$tid", targetId);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        if (!await r.ReadAsync(ct)) return null;
-        return new SyncItemTargetRecord(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3), r.GetInt64(4), r.GetBoolean(5), r.IsDBNull(6) ? null : r.GetString(6), r.GetInt32(7), r.IsDBNull(8) ? null : r.GetString(8), r.GetString(9));
-    }
+    private static Task<SyncItemTargetRecord?> GetTargetTxAsync(SqliteConnection c, SqliteTransaction? tx, string syncKey, string targetId, CancellationToken ct) =>
+        PurePasteDatabase.QueryOneAsync(c, tx,
+            "SELECT sync_key, target_id, confirmed_content, pushed_local_seq, remote_seq, pending_complete_ack, last_error, attempts, next_retry_at, updated_at FROM sync_item_targets WHERE sync_key = $sk AND target_id = $tid LIMIT 1",
+            r => new SyncItemTargetRecord(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3), r.GetInt64(4), r.GetBoolean(5), Str(r, 6), r.GetInt32(7), Str(r, 8), r.GetString(9)),
+            ct, ("$sk", syncKey), ("$tid", targetId));
 
-    private static async Task<SyncItemRecord?> GetSyncItemTxAsync(SqliteConnection c, SqliteTransaction? tx, string syncKey, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = $"SELECT {SyncItemSelectColumns} FROM sync_items WHERE sync_key = $sk LIMIT 1";
-        PurePasteDatabase.Add(cmd, "$sk", syncKey);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        return await r.ReadAsync(ct) ? ReadSyncItem(r) : null;
-    }
+    private static Task<SyncItemRecord?> GetSyncItemTxAsync(SqliteConnection c, SqliteTransaction? tx, string syncKey, CancellationToken ct) =>
+        PurePasteDatabase.QueryOneAsync(c, tx,
+            $"SELECT {SyncItemSelectColumns} FROM sync_items WHERE sync_key = $sk LIMIT 1",
+            r => ReadSyncItem(r), ct, ("$sk", syncKey));
 
-    private static async Task<IReadOnlyList<SyncItemRecord>> QuerySyncItemsAsync(SqliteConnection c, string sql, Action<SqliteCommand> bind, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.CommandText = sql;
-        bind(cmd);
-        var list = new List<SyncItemRecord>();
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        while (await r.ReadAsync(ct)) list.Add(ReadSyncItem(r));
-        return list;
-    }
-
-    private static async Task<IReadOnlyList<SyncItemBlobRecord>> BlobsForItemTxAsync(SqliteConnection c, SqliteTransaction? tx, string syncKey, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = $"""
+    private static async Task<IReadOnlyList<SyncItemBlobRecord>> BlobsForItemTxAsync(SqliteConnection c, SqliteTransaction? tx, string syncKey, CancellationToken ct) =>
+        await PurePasteDatabase.QueryListAsync(c, tx, $"""
             SELECT {AliasedBlobSelectColumns}
             FROM sync_item_blobs b
             JOIN sync_blobs sb ON sb.blob_id = b.blob_id
             WHERE b.sync_key = $sk
             ORDER BY b.optional ASC, b.blob_id ASC
-            """;
-        PurePasteDatabase.Add(cmd, "$sk", syncKey);
-        var list = new List<SyncItemBlobRecord>();
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        while (await r.ReadAsync(ct)) list.Add(ReadBlob(r));
-        return list;
-    }
+            """, r => ReadBlob(r), ct, ("$sk", syncKey));
 
-    private static async Task<ClipboardItemRow?> GetItemBySyncKeyTxAsync(SqliteConnection c, SqliteTransaction? tx, string syncKey, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = $"SELECT {ClipboardItemSelectColumns} FROM clipboard_items WHERE sync_key = $sk LIMIT 1";
-        PurePasteDatabase.Add(cmd, "$sk", syncKey);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        return await r.ReadAsync(ct) ? ReadItem(r) : null;
-    }
+    private static Task<ClipboardItemRow?> GetItemBySyncKeyTxAsync(SqliteConnection c, SqliteTransaction? tx, string syncKey, CancellationToken ct) =>
+        PurePasteDatabase.QueryOneAsync(c, tx,
+            $"SELECT {ClipboardItemSelectColumns} FROM clipboard_items WHERE sync_key = $sk LIMIT 1",
+            ReadItem, ct, ("$sk", syncKey));
 
-    private static async Task<ClipboardItemRow?> GetItemByIdOrSyncKeyTxAsync(SqliteConnection c, SqliteTransaction? tx, string idOrKey, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = $"SELECT {ClipboardItemSelectColumns} FROM clipboard_items WHERE id = $k OR sync_key = $k LIMIT 1";
-        PurePasteDatabase.Add(cmd, "$k", idOrKey);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        return await r.ReadAsync(ct) ? ReadItem(r) : null;
-    }
+    private static Task<ClipboardItemRow?> GetItemByIdOrSyncKeyTxAsync(SqliteConnection c, SqliteTransaction? tx, string idOrKey, CancellationToken ct) =>
+        PurePasteDatabase.QueryOneAsync(c, tx,
+            $"SELECT {ClipboardItemSelectColumns} FROM clipboard_items WHERE id = $k OR sync_key = $k LIMIT 1",
+            ReadItem, ct, ("$k", idOrKey));
 
     private Task<GroupUpsertInput?> GetGroupAsync(string id, CancellationToken ct) =>
         _database.ReadAsync(c => GetGroupTxAsync(c, null, id, ct), ct);
 
-    private static async Task<GroupUpsertInput?> GetGroupTxAsync(SqliteConnection c, SqliteTransaction? tx, string id, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT id, name, icon, is_hidden, sort_order, created_at, updated_at FROM clipboard_groups WHERE id = $id LIMIT 1";
-        PurePasteDatabase.Add(cmd, "$id", id);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        return await r.ReadAsync(ct) ? new GroupUpsertInput(r.GetString(0), r.GetString(1), r.GetString(2), r.GetBoolean(3), r.GetInt32(4), r.GetString(5), r.GetString(6)) : null;
-    }
+    private static Task<GroupUpsertInput?> GetGroupTxAsync(SqliteConnection c, SqliteTransaction? tx, string id, CancellationToken ct) =>
+        PurePasteDatabase.QueryOneAsync(c, tx,
+            "SELECT id, name, icon, is_hidden, sort_order, created_at, updated_at FROM clipboard_groups WHERE id = $id LIMIT 1",
+            r => new GroupUpsertInput(r.GetString(0), r.GetString(1), r.GetString(2), r.GetBoolean(3), r.GetInt32(4), r.GetString(5), r.GetString(6)),
+            ct, ("$id", id));
 
     private Task<SnapshotSourceApp?> GetAppAsync(string id, CancellationToken ct) =>
         _database.ReadAsync(c => GetAppTxAsync(c, null, id, ct), ct);
 
-    private static async Task<SnapshotSourceApp?> GetAppTxAsync(SqliteConnection c, SqliteTransaction? tx, string id, CancellationToken ct)
-    {
-        await using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT id, name, platform, icon_hash, accent_start, accent_end FROM clipboard_apps WHERE id = $id LIMIT 1";
-        PurePasteDatabase.Add(cmd, "$id", id);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        if (!await r.ReadAsync(ct)) return null;
-        var rawId = r.GetString(0);
-        var platform = r.GetString(2);
-        // 防御性脱敏：Windows 历史完整路径绝不外泄进跨端快照
-        var safeId = platform == "windows" && !rawId.StartsWith("win:", StringComparison.OrdinalIgnoreCase) && (rawId.Contains('\\') || rawId.Contains(':'))
-            ? (ClipboardCaptureService.NormalizeWindowsSourceAppId(rawId) ?? rawId)
-            : rawId;
-        return new SnapshotSourceApp(safeId, r.GetString(1), platform, r.IsDBNull(3) ? null : r.GetString(3),
-            r.IsDBNull(4) ? "#5B8DEF" : r.GetString(4), r.IsDBNull(5) ? "#3D6CE0" : r.GetString(5));
-    }
+    private static Task<SnapshotSourceApp?> GetAppTxAsync(SqliteConnection c, SqliteTransaction? tx, string id, CancellationToken ct) =>
+        PurePasteDatabase.QueryOneAsync(c, tx,
+            "SELECT id, name, platform, icon_hash, accent_start, accent_end FROM clipboard_apps WHERE id = $id LIMIT 1",
+            r =>
+            {
+                var rawId = r.GetString(0);
+                var platform = r.GetString(2);
+                // 防御性脱敏：Windows 历史完整路径绝不外泄进跨端快照
+                var safeId = platform == "windows" && !rawId.StartsWith("win:", StringComparison.OrdinalIgnoreCase) && (rawId.Contains('\\') || rawId.Contains(':'))
+                    ? (ClipboardCaptureService.NormalizeWindowsSourceAppId(rawId) ?? rawId)
+                    : rawId;
+                return new SnapshotSourceApp(safeId, r.GetString(1), platform, Str(r, 3), Str(r, 4) ?? "#5B8DEF", Str(r, 5) ?? "#3D6CE0");
+            }, ct, ("$id", id));
 
     private static SyncItemRecord ReadSyncItem(SqliteDataReader r, int offset = 0) => new(
         r.GetString(offset + 0), r.GetString(offset + 1), Str(r, offset + 2), Str(r, offset + 3),
@@ -1326,9 +1023,9 @@ public sealed partial class SyncStore
         r.GetString(0), r.GetString(1), r.GetString(2), Str(r, 3), Str(r, 4), Str(r, 5), r.GetString(6),
         r.GetString(7), r.GetString(8), r.GetString(9), r.GetString(10), Str(r, 11), r.GetString(12), Str(r, 13),
         r.GetString(14), r.GetInt32(15), Str(r, 16), Str(r, 17), r.GetInt64(18),
-        r.IsDBNull(19) ? null : r.GetInt32(19), r.IsDBNull(20) ? null : r.GetInt32(20), Str(r, 21),
+        PurePasteDatabase.NullableInt(r, 19), PurePasteDatabase.NullableInt(r, 20), Str(r, 21),
         r.GetInt32(22), r.GetBoolean(23), r.GetBoolean(24), r.GetBoolean(25), Str(r, 26), Str(r, 27),
         r.GetString(28), r.GetString(29), r.GetString(30), r.GetString(31));
 
-    private static string? Str(SqliteDataReader r, int i) => r.IsDBNull(i) ? null : r.GetString(i);
+    private static string? Str(SqliteDataReader r, int i) => PurePasteDatabase.NullableStr(r, i);
 }

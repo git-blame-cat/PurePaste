@@ -79,7 +79,6 @@ struct CardRenderEnv: Equatable {
     let lanEnabled: Bool
     let hubConfigured: Bool
     let hubConnected: Bool
-    let autoUploadMaxMB: Int
     let syncSensitive: Bool
     let keyword: String
     let showOriginalPreview: Bool
@@ -115,17 +114,13 @@ struct ClipboardCardView: View, Equatable {
 
     var body: some View {
         let lanPres = item.lanPresentation(
-            localDeviceId: env.deviceId,
             onlinePeerCount: env.onlinePeerCount,
             lanEnabled: env.lanEnabled,
-            autoUploadMaxMB: env.autoUploadMaxMB,
             syncSensitive: env.syncSensitive
         )
         let cloudPres = item.cloudPresentation(
-            localDeviceId: env.deviceId,
             hubConfigured: env.hubConfigured,
             hubConnected: env.hubConnected,
-            autoUploadMaxMB: env.autoUploadMaxMB,
             syncSensitive: env.syncSensitive
         )
         let deviceLabel = item.isLocalOrigin(localDeviceId: env.deviceId) ? "本机" : item.contentDeviceName
@@ -238,7 +233,7 @@ struct ClipboardCardView: View, Equatable {
                                 }
                             } label: {
                                 LucideIcon(.wifi, size: 14, strokeWidth: 1.95)
-                                    .foregroundStyle(syncColor(for: lanPres.state))
+                                    .foregroundStyle(syncColor(for: lanPres.status))
                                     .frame(width: 20, height: 20)
                                     .hoverHighlight(
                                         enabled: lanPres.action != .none,
@@ -256,7 +251,7 @@ struct ClipboardCardView: View, Equatable {
                                 }
                             } label: {
                                 LucideIcon(.cloud, size: 14, strokeWidth: 1.95)
-                                    .foregroundStyle(syncColor(for: cloudPres.state))
+                                    .foregroundStyle(syncColor(for: cloudPres.status))
                                     .frame(width: 20, height: 20)
                                     .hoverHighlight(
                                         enabled: cloudPres.action != .none,
@@ -450,23 +445,9 @@ struct ClipboardCardView: View, Equatable {
             } else if item.subKind == .color {
                 let rawColor = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
                 VStack(alignment: .leading, spacing: 10) {
-                    ZStack {
-                        CheckerboardBackground()
-                        if let brush = CSSColorParser.parse(rawColor) {
-                            switch brush {
-                            case .solid(let color): color
-                            case .linear(let grad): grad
-                            case .radial(let grad): grad
-                            case .angular(let grad): grad
-                            }
-                        } else {
-                            Color(hex: rawColor)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 80)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.black.opacity(0.1), lineWidth: 1))
+                    ColorSwatchPreview(rawColor: rawColor, cornerRadius: 12, strokeColor: Color.black.opacity(0.1))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 80)
 
                     Text(rawColor)
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
@@ -477,7 +458,7 @@ struct ClipboardCardView: View, Equatable {
                 let actionableLink = isCommandLinkActive
                 Group {
                     if actionableLink {
-                        Button { perform(item.subKind == .email ? .sendEmail : .openLink) } label: {
+                        Button { vm.openItemExternal(item) } label: {
                             SearchHighlightedText(value: item.summary, keyword: env.keyword, linkActive: true)
                         }
                         .buttonStyle(.plain)
@@ -615,10 +596,10 @@ struct ClipboardCardView: View, Equatable {
         return nil
     }
 
-    private func syncColor(for state: SyncChannelVisualState) -> Color {
-        switch state {
+    private func syncColor(for status: CardSyncStatus) -> Color {
+        switch status {
         case .complete: Color(hex: colorScheme == .dark ? "#49AA19" : "#52C41A")
-        case .metadataOnly, .manualUpload, .syncing: Color(hex: "#1677FF")
+        case .metadata, .partial, .syncing: Color(hex: "#1677FF")
         case .queued: Color.primary.opacity(0.65)
         case .error: Color(hex: "#FF4D4F")
         case .idle: Color.primary.opacity(0.45)
@@ -657,24 +638,14 @@ struct ClipboardCardView: View, Equatable {
     }
 
     private var visibleActions: [ItemActionKind] {
-        let fixed: [ItemActionKind] = [.copy, .star, .pinItem, .delete]
-        return fixed.filter { action in
+        ItemActionKind.allCases.filter { action in
             action != .delete || vm.canDelete(item)
         }
     }
 
     private func perform(_ action: ItemActionKind) {
         switch action {
-        case .paste: vm.pasteItem(item)
-        case .pastePlain: vm.pasteItem(item, asPlainText: true)
-        case .pastePath: vm.pasteItem(item, asFilePath: true)
         case .copy: vm.copyItem(item)
-        case .copyPlain: vm.copyItem(item, asPlainText: true)
-        case .openLink, .reveal: vm.openItemExternal(item)
-        case .sendEmail:
-            let value = item.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let url = URL(string: "mailto:\(value)") { NSWorkspace.shared.open(url) }
-        case .note: vm.beginEditNote(item)
         case .star: vm.toggleFavorite(item)
         case .pinItem: vm.togglePinned(item)
         case .delete: vm.deleteItemWithGuard(item)
@@ -683,15 +654,7 @@ struct ClipboardCardView: View, Equatable {
 
     private func lucideGlyph(for action: ItemActionKind) -> LucideGlyph {
         switch action {
-        case .paste: .clipboardPaste
-        case .pastePlain: .clipboardType
-        case .pastePath: .fileSymlink
         case .copy: vm.copiedFeedbackItemId == item.id ? .circleCheck : .copy
-        case .copyPlain: vm.copiedFeedbackItemId == item.id ? .circleCheck : .copyCheck
-        case .openLink: .externalLink
-        case .sendEmail: .mail
-        case .reveal: .folderOpen
-        case .note: .notebookPen
         case .star: .star
         case .pinItem: .pin
         case .delete: .trash
@@ -709,22 +672,19 @@ struct ClipboardCardView: View, Equatable {
 
     private func tint(for action: ItemActionKind) -> Color {
         switch action {
-        case .copy where isCopiedFeedback,
-             .copyPlain where isCopiedFeedback: Color(hex: "#52C41A")
+        case .copy where isCopiedFeedback: Color(hex: "#52C41A")
         case .star where item.isFavorite: Color(hex: "#F59E0B")
         case .pinItem where item.isPinned: Color(hex: "#1677FF")
-        case .note where (item.note?.isEmpty == false): Color(hex: "#1677FF")
         default: Color.primary.opacity(0.45)
         }
     }
+
     private func hoverTint(for action: ItemActionKind) -> Color {
         switch action {
         case .delete: Color(hex: "#FF4D4F")
-        case .copy where isCopiedFeedback,
-             .copyPlain where isCopiedFeedback: Color(hex: "#52C41A")
+        case .copy where isCopiedFeedback: Color(hex: "#52C41A")
         case .star where item.isFavorite: Color(hex: "#F59E0B")
         case .pinItem where item.isPinned: Color(hex: "#1677FF")
-        case .note where (item.note?.isEmpty == false): Color(hex: "#1677FF")
         default: Color.primary.opacity(0.85)
         }
     }

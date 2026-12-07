@@ -335,25 +335,10 @@ public sealed class DiskQuotaLeaseManager
     {
         await _database.WriteAsync(async (c, tx) =>
         {
-            await using (var del = c.CreateCommand())
-            {
-                del.Transaction = tx;
-                del.CommandText = "DELETE FROM clipboard_items WHERE sync_key = $key";
-                PurePasteDatabase.Add(del, "$key", candidate.SyncKey);
-                await del.ExecuteNonQueryAsync(ct);
-            }
+            await PurePasteDatabase.ExecAsync(c, tx, "DELETE FROM clipboard_items WHERE sync_key = $key", ct, ("$key", candidate.SyncKey));
             // 本地保留期/配额淘汰直接物理删 sync_items（不写墓碑、不发远端删除），级联清理 payloads/item_blobs/targets 与孤立 sync_blobs
-            await using (var delSync = c.CreateCommand())
-            {
-                delSync.Transaction = tx;
-                delSync.CommandText = "DELETE FROM sync_items WHERE sync_key = $key";
-                PurePasteDatabase.Add(delSync, "$key", candidate.SyncKey);
-                await delSync.ExecuteNonQueryAsync(ct);
-            }
-            await PurePasteDatabase.ExecuteAsync(
-                c, tx,
-                "DELETE FROM sync_blobs WHERE NOT EXISTS (SELECT 1 FROM sync_item_blobs b WHERE b.blob_id = sync_blobs.blob_id);",
-                ct);
+            await PurePasteDatabase.ExecAsync(c, tx, "DELETE FROM sync_items WHERE sync_key = $key", ct, ("$key", candidate.SyncKey));
+            await PurePasteDatabase.PruneUnreferencedBlobsTxAsync(c, tx, ct);
         }, ct);
 
         long freed = 0;
@@ -388,12 +373,8 @@ public sealed class DiskQuotaLeaseManager
         return DateTimeOffset.UtcNow.Subtract(span).ToString(Rfc3339Milliseconds.Format);
     }
 
-    private Task<int> CountActiveItemsAsync(CancellationToken ct) => _database.ReadAsync(async c =>
-    {
-        await using var command = c.CreateCommand();
-        command.CommandText = "SELECT COUNT(*) FROM clipboard_items";
-        return Convert.ToInt32(await command.ExecuteScalarAsync(ct));
-    }, ct);
+    private Task<int> CountActiveItemsAsync(CancellationToken ct) =>
+        _database.ReadAsync(c => PurePasteDatabase.ScalarAsync<int>(c, null, "SELECT COUNT(*) FROM clipboard_items", ct), ct);
 
     public DiskQuotaLease? TryRead(string? id)
     {
@@ -462,9 +443,14 @@ public sealed class DiskQuotaLeaseManager
     private Task<EvictionCandidate?> ReadEvictionCandidateAsync(string? olderThanCutoff, CancellationToken ct) =>
         _database.ReadAsync(async c =>
         {
-            await using var command = c.CreateCommand();
             var cutoffClause = olderThanCutoff is null ? string.Empty : "AND i.updated_at < $cutoff";
-            command.CommandText = $"""
+            var parameters = new List<(string, object?)>
+            {
+                ("$grace", DateTimeOffset.UtcNow.AddHours(-24).ToString(Rfc3339Milliseconds.Format))
+            };
+            if (olderThanCutoff is not null) parameters.Add(("$cutoff", olderThanCutoff));
+
+            var row = await PurePasteDatabase.QueryOneAsync(c, null, $"""
                 SELECT i.sync_key, i.kind, i.content, i.thumbnail_file
                 FROM clipboard_items i
                 LEFT JOIN sync_items si ON si.sync_key = i.sync_key
@@ -475,29 +461,16 @@ public sealed class DiskQuotaLeaseManager
                       SELECT 1 FROM sync_item_targets t WHERE t.sync_key = i.sync_key AND t.confirmed_content <> 'none'
                   ))
                 ORDER BY i.updated_at ASC, i.id ASC LIMIT 1;
-                """;
-            PurePasteDatabase.Add(command, "$grace", DateTimeOffset.UtcNow.AddHours(-24).ToString(Rfc3339Milliseconds.Format));
-            if (olderThanCutoff is not null) PurePasteDatabase.Add(command, "$cutoff", olderThanCutoff);
+                """,
+                r => (Key: r.GetString(0), Kind: r.GetString(1),
+                    Content: PurePasteDatabase.NullableStr(r, 2), Thumbnail: PurePasteDatabase.NullableStr(r, 3)),
+                ct, parameters.ToArray());
+            if (row == default) return null;
 
-            string key, kind;
-            string? content, thumbnail;
-            await using (var reader = await command.ExecuteReaderAsync(ct))
-            {
-                if (!await reader.ReadAsync(ct)) return null;
-                key = reader.GetString(0);
-                kind = reader.GetString(1);
-                content = reader.IsDBNull(2) ? null : reader.GetString(2);
-                thumbnail = reader.IsDBNull(3) ? null : reader.GetString(3);
-            }
-            var paths = new List<string>();
-            await using (var blobs = c.CreateCommand())
-            {
-                blobs.CommandText = "SELECT local_path FROM sync_item_blobs WHERE sync_key = $key AND optional = 0 AND local_path IS NOT NULL";
-                PurePasteDatabase.Add(blobs, "$key", key);
-                await using var r = await blobs.ExecuteReaderAsync(ct);
-                while (await r.ReadAsync(ct)) paths.Add(r.GetString(0));
-            }
-            return new EvictionCandidate(key, kind, content, thumbnail, paths);
+            var paths = await PurePasteDatabase.QueryListAsync(c, null,
+                "SELECT local_path FROM sync_item_blobs WHERE sync_key = $key AND optional = 0 AND local_path IS NOT NULL",
+                r => r.GetString(0), ct, ("$key", row.Key));
+            return new EvictionCandidate(row.Key, row.Kind, row.Content, row.Thumbnail, paths);
         }, ct);
 
     private long DeleteOwned(string path)
@@ -541,20 +514,20 @@ public sealed class DiskQuotaLeaseManager
 
         await _database.ReadAsync(async c =>
         {
-            await using var items = c.CreateCommand();
-            items.CommandText = "SELECT sync_key, kind, content, thumbnail_file FROM clipboard_items";
-            await using var rows = await items.ExecuteReaderAsync(ct);
-            while (await rows.ReadAsync(ct))
+            foreach (var row in await PurePasteDatabase.QueryListAsync(c, null,
+                "SELECT sync_key, kind, content, thumbnail_file FROM clipboard_items",
+                r => (SyncKey: r.GetString(0), Kind: r.GetString(1),
+                    Content: PurePasteDatabase.NullableStr(r, 2), Thumb: PurePasteDatabase.NullableStr(r, 3)), ct))
             {
-                syncKeys.Add(rows.GetString(0));
-                if (rows.GetString(1) == "image" && !rows.IsDBNull(2)) content.Add(NormalizeManaged(rows.GetString(2)));
-                if (!rows.IsDBNull(3)) thumbnails.Add(NormalizeManaged(rows.GetString(3)));
+                syncKeys.Add(row.SyncKey);
+                if (row.Kind == "image" && row.Content is not null) content.Add(NormalizeManaged(row.Content));
+                if (row.Thumb is not null) thumbnails.Add(NormalizeManaged(row.Thumb));
             }
-            await using var blobCmd = c.CreateCommand();
-            blobCmd.CommandText = "SELECT local_path FROM sync_item_blobs WHERE local_path IS NOT NULL";
-            await using var blobRows = await blobCmd.ExecuteReaderAsync(ct);
-            while (await blobRows.ReadAsync(ct))
-                content.Add(NormalizeManaged(blobRows.GetString(0)));
+            foreach (var lp in await PurePasteDatabase.QueryListAsync(c, null,
+                "SELECT local_path FROM sync_item_blobs WHERE local_path IS NOT NULL", r => r.GetString(0), ct))
+            {
+                content.Add(NormalizeManaged(lp));
+            }
             return true;
         }, ct);
 
@@ -572,22 +545,15 @@ public sealed class DiskQuotaLeaseManager
     private async Task<bool> HasDurableReferenceAsync(SqliteConnection c, DiskQuotaLease lease, CancellationToken ct)
     {
         var owned = lease.OwnedPaths.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        await using var command = c.CreateCommand();
-        command.CommandText = "SELECT kind, content, thumbnail_file FROM clipboard_items WHERE kind = 'image' OR thumbnail_file IS NOT NULL";
-        await using var rows = await command.ExecuteReaderAsync(ct);
-        while (await rows.ReadAsync(ct))
-        {
-            if (rows.GetString(0) == "image" && !rows.IsDBNull(1) && owned.Contains(NormalizeManaged(rows.GetString(1)))) return true;
-            if (!rows.IsDBNull(2) && owned.Contains(NormalizeManaged(rows.GetString(2)))) return true;
-        }
-        await using var blobCmd = c.CreateCommand();
-        blobCmd.CommandText = "SELECT local_path FROM sync_item_blobs WHERE local_path IS NOT NULL";
-        await using var blobRows = await blobCmd.ExecuteReaderAsync(ct);
-        while (await blobRows.ReadAsync(ct))
-        {
-            if (owned.Contains(NormalizeManaged(blobRows.GetString(0)))) return true;
-        }
-        return false;
+        var items = await PurePasteDatabase.QueryListAsync(c, null,
+            "SELECT kind, content, thumbnail_file FROM clipboard_items WHERE kind = 'image' OR thumbnail_file IS NOT NULL",
+            r => (Kind: r.GetString(0), Content: PurePasteDatabase.NullableStr(r, 1), Thumb: PurePasteDatabase.NullableStr(r, 2)), ct);
+        if (items.Any(i => (i.Kind == "image" && i.Content is not null && owned.Contains(NormalizeManaged(i.Content)))
+            || (i.Thumb is not null && owned.Contains(NormalizeManaged(i.Thumb)))))
+            return true;
+        var blobPaths = await PurePasteDatabase.QueryListAsync(c, null,
+            "SELECT local_path FROM sync_item_blobs WHERE local_path IS NOT NULL", r => r.GetString(0), ct);
+        return blobPaths.Any(p => owned.Contains(NormalizeManaged(p)));
     }
 
     private void CleanFiles(string relative, Func<string, bool> keep, Func<string, bool> leased)

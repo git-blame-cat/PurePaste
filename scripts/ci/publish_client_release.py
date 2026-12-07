@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""发布客户端资产，并在更新清单覆盖前执行远端摘要与版本单调校验。"""
+"""统一客户端发布脚本：支持版本跳过检查、校验和/更新清单生成与不可变资产发布。"""
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -19,6 +20,8 @@ SEMVER = re.compile(
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
+STABLE_SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+PLATFORM_LABEL = {"macos": "macOS", "windows": "Windows", "android": "Android"}
 
 
 def run(*args: str, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -31,6 +34,33 @@ def run(*args: str, capture: bool = False, check: bool = True) -> subprocess.Com
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
     )
+
+
+def write_github_outputs(**values: object) -> None:
+    output_file = os.environ.get("GITHUB_OUTPUT")
+    if not output_file:
+        return
+    with Path(output_file).open("a", encoding="utf-8") as handle:
+        for key, value in values.items():
+            if value is not None:
+                handle.write(f"{key}={value}\n")
+
+
+def read_unified_version(version_file: Path = Path("VERSION")) -> tuple[str, int]:
+    version = version_file.read_text(encoding="utf-8").strip()
+    match = STABLE_SEMVER.fullmatch(version)
+    if not match:
+        raise SystemExit(f"根目录 VERSION 必须是 x.y.z 稳定语义化版本号：{version}")
+    major, minor, patch = (int(match.group(i)) for i in (1, 2, 3))
+    return version, major * 10000 + minor * 100 + patch
+
+
+def expected_asset_name(platform: str, version: str) -> str:
+    if platform == "macos":
+        return f"PurePaste-{version}-arm64.dmg"
+    if platform == "windows":
+        return f"PurePaste-{version}.exe"
+    return f"PurePaste-{version}-arm64-v8a.apk"
 
 
 def ensure_release(tag: str, title: str, *, prerelease: bool = False) -> None:
@@ -96,12 +126,15 @@ def compare_semver(left: str, right: str) -> int:
     return compare_identifiers(left_pre, right_pre)
 
 
-def release_assets(tag: str) -> dict[str, dict[str, object]]:
+def release_assets(tag: str, *, allow_missing: bool = False) -> dict[str, dict[str, object]]:
     response = run(
         "gh", "api",
         f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}",
         capture=True,
+        check=not allow_missing,
     )
+    if response.returncode != 0:
+        return {}
     payload = json.loads(response.stdout)
     return {asset["name"]: asset for asset in payload.get("assets", [])}
 
@@ -135,8 +168,7 @@ def ensure_immutable_release_asset(tag: str, path: Path, directory: Path) -> str
         print(f"复用摘要一致的既有版本资产：{tag}/{path.name}")
         return local_digest
 
-    # Versioned assets are immutable. A conflicting concurrent upload fails
-    # instead of deleting or replacing an already published binary.
+    # 版本化资产严格不可变：并发冲突直接报错，绝不覆写已发布安装包。
     run("gh", "release", "upload", tag, str(path))
     verify_release_asset(tag, path, local_digest, directory)
     return local_digest
@@ -177,20 +209,133 @@ def manifest_values(platform: str, manifest: dict[str, object]) -> tuple[str, in
     return str(section["version"]), None, str(section["sha256"])
 
 
-def main() -> None:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--platform", choices=("macos", "windows", "android"), required=True)
-    parser.add_argument("--version", required=True)
-    parser.add_argument("--version-code", type=int)
-    parser.add_argument("--asset", type=Path, required=True)
-    parser.add_argument("--checksum", type=Path, required=True)
-    parser.add_argument("--manifest", type=Path, required=True)
-    arguments = parser.parse_args()
+def build_release_notes(platform: str, version: str) -> str:
+    try:
+        prev_tag = subprocess.check_output(
+            ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        rev_args = [f"{prev_tag}..HEAD"]
+    except Exception:
+        rev_args = ["-n", "5"]
 
+    for paths in ([platform, "spec"], ["macos", "windows", "android", "spec"]):
+        cmd = ["git", "log", *rev_args, "--no-merges", "--pretty=format:- %s", "--", *paths]
+        try:
+            lines = [
+                line.strip()
+                for line in subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).splitlines()
+                if line.strip()
+            ]
+            if lines:
+                return "\n".join(lines[:10])
+        except Exception:
+            pass
+    return f"PurePaste {version} {PLATFORM_LABEL[platform]} 更新"
+
+
+def command_check_skip(platform: str) -> None:
+    version, version_code = read_unified_version()
+    asset_name = expected_asset_name(platform, version)
+    assets = release_assets(f"v{version}", allow_missing=True) if os.environ.get("GITHUB_REPOSITORY") else {}
+    skip = asset_name in assets
+    if skip:
+        print(f"v{version} 的 {asset_name} 已发布，跳过重复构建。")
+    write_github_outputs(
+        skip="true" if skip else "false",
+        version=version,
+        version_code=version_code,
+    )
+
+
+def command_prepare_manifest(
+    platform: str, asset_path: Path, manifest_path: Path | None, variant: str
+) -> None:
+    if not asset_path.is_file():
+        raise SystemExit(f"待生成清单的安装包不存在：{asset_path}")
+    version, version_code = read_unified_version()
+    parse_semver(version)
+
+    digest = sha256(asset_path)
+    size = asset_path.stat().st_size
+    checksum_path = Path(f"{asset_path}.sha256")
+    checksum_path.write_text(f"{digest}  {asset_path.name}\n", encoding="utf-8")
+
+    if variant == "release":
+        if manifest_path is None:
+            raise SystemExit("正式版必须指定 --manifest 输出路径")
+        server_url = os.environ["GITHUB_SERVER_URL"].rstrip("/")
+        repo = os.environ["GITHUB_REPOSITORY"]
+        download_url = f"{server_url}/{repo}/releases/download/v{version}/{asset_path.name}"
+        notes = build_release_notes(platform, version)
+        pub_date = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        if platform == "macos":
+            manifest: dict[str, object] = {
+                "protocol_version": 3,
+                "version": version,
+                "url": download_url,
+                "sha256": digest,
+                "size": size,
+                "arch": "arm64",
+                "channel": "beta" if "-" in version.split("+", 1)[0] else "stable",
+                "notes": notes,
+                "pub_date": pub_date,
+            }
+        elif platform == "windows":
+            manifest = {
+                "protocol_version": 3,
+                "version": version,
+                "url": download_url,
+                "sha256": digest,
+                "size": size,
+                "notes": notes,
+                "pub_date": pub_date,
+                "windows": {
+                    "version": version,
+                    "download_url": download_url,
+                    "sha256": digest,
+                    "size": size,
+                    "notes_zh_cn": notes,
+                    "prerelease": False,
+                },
+            }
+        else:
+            manifest = {
+                "protocol_version": 3,
+                "version": version,
+                "version_code": version_code,
+                "url": download_url,
+                "sha256": digest,
+                "size": size,
+                "notes": notes,
+                "pub_date": pub_date,
+                "android": {
+                    "version_name": version,
+                    "version_code": version_code,
+                    "apk_url": download_url,
+                    "sha256": digest,
+                    "size": size,
+                    "release_notes_zh": notes,
+                    "prerelease": False,
+                },
+            }
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    else:
+        print("::notice::Debug 产物只作为 workflow artifact，不生成或发布正式升级清单")
+
+    write_github_outputs(
+        version=version,
+        version_code=version_code,
+        sha256=digest,
+        asset_path=asset_path.as_posix(),
+    )
+
+
+def command_publish(arguments: argparse.Namespace) -> None:
     for name in ("GH_TOKEN", "GITHUB_REPOSITORY", "GITHUB_SHA"):
         if not os.environ.get(name):
             raise SystemExit(f"缺少发布环境变量：{name}")
@@ -214,8 +359,7 @@ def main() -> None:
         installer_digest = ensure_immutable_release_asset(version_tag, arguments.asset, temp)
         ensure_immutable_release_asset(version_tag, arguments.checksum, temp)
 
-        # Re-fetch immediately before touching either manifest. This proves the
-        # target package is still remotely accessible and byte-for-byte intact.
+        # 修改更新清单前立刻回拉安装包核验，确保远端字节完整可读。
         verify_release_asset(version_tag, arguments.asset, installer_digest, temp)
 
         manifest_tag = "updates"
@@ -254,7 +398,7 @@ def main() -> None:
                         f"{arguments.version} != {old_version}"
                     )
 
-        # 只有不可变安装包的远端摘要和锁内单调版本复核均通过后，才更新清单。
+        # 只有不可变安装包的远端摘要和单调版本复核均通过后，才更新清单。
         run("gh", "release", "upload", version_tag, str(arguments.manifest), "--clobber")
         verification_directory = temp / "manifest-verification"
         verification_directory.mkdir()
@@ -263,6 +407,39 @@ def main() -> None:
         )
 
     print(f"已发布 {arguments.platform} {arguments.version}，远端 SHA-256={local_digest}")
+
+
+def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--action",
+        choices=("publish", "check-skip", "prepare-manifest"),
+        default="publish",
+    )
+    parser.add_argument("--platform", choices=("macos", "windows", "android"), required=True)
+    parser.add_argument("--version")
+    parser.add_argument("--version-code", type=int)
+    parser.add_argument("--asset", type=Path)
+    parser.add_argument("--checksum", type=Path)
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--variant", choices=("release", "debug"), default="release")
+    arguments = parser.parse_args()
+
+    if arguments.action == "check-skip":
+        command_check_skip(arguments.platform)
+    elif arguments.action == "prepare-manifest":
+        if arguments.asset is None:
+            raise SystemExit("--action prepare-manifest 必须提供 --asset")
+        command_prepare_manifest(arguments.platform, arguments.asset, arguments.manifest, arguments.variant)
+    else:
+        if not arguments.version or arguments.asset is None or arguments.checksum is None or arguments.manifest is None:
+            raise SystemExit("发布模式必须提供 --version、--asset、--checksum 和 --manifest")
+        command_publish(arguments)
 
 
 if __name__ == "__main__":

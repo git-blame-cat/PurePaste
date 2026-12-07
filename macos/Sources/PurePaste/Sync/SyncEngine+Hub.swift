@@ -387,7 +387,7 @@ extension SyncEngine {
         return try await body(temp)
     }
 
-    public func testHubCredentials() async throws -> HubCredentialCheckResult {
+    func testHubCredentials() async throws -> HubCredentialCheckResult {
         let s = settingsProvider()
         guard let url = URL(string: s.hubUrl), !s.hubUrl.isEmpty else {
             throw HubClientError.insecureURL
@@ -407,7 +407,7 @@ extension SyncEngine {
         return HubCredentialCheckResult(health: health, devices: devices)
     }
 
-    public func hubDeviceSnapshot() async throws -> HubDevicesResponse {
+    func hubDeviceSnapshot() async throws -> HubDevicesResponse {
         let resp = try await withHubClient { client in
             if let health = try? await client.fetchHealth() {
                 let ver = health.serverVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -421,7 +421,7 @@ extension SyncEngine {
         return resp
     }
 
-    public func fetchDecryptedCloudRecords(before: Int64? = nil, limit: Int = 30) async throws -> DecryptedCloudRecordsPage {
+    func fetchDecryptedCloudRecords(before: Int64? = nil, limit: Int = 30) async throws -> DecryptedCloudRecordsPage {
         let page = try await withHubClient { try await $0.fetchRecords(before: before, limit: limit) }
         let expectedEpoch = activeKeyEpoch
         let currentKeys = keys
@@ -468,7 +468,7 @@ extension SyncEngine {
         )
     }
 
-    public func loadCloudRecordImagePreview(_ record: DecryptedCloudRecord) async -> URL? {
+    func loadCloudRecordImagePreview(_ record: DecryptedCloudRecord) async -> URL? {
         guard let blobId = record.imageBlobId, record.imageBlobAvailable,
               let sha = record.imagePlaintextSHA256 else { return nil }
         let cacheURL = db.dataDir.appendingPathComponent("cloud-cache/\(sha).png")
@@ -506,7 +506,7 @@ extension SyncEngine {
         }.value
     }
 
-    public func resetCloudSpace() async throws -> HubSpaceResetResponse {
+    func resetCloudSpace() async throws -> HubSpaceResetResponse {
         let res = try await withHubClient { try await $0.resetSpace() }
         try db.applyCloudSpaceReset(newGeneration: res.spaceResetGeneration, latestSeq: res.latestSeq, prunedThroughSeq: res.prunedThroughSeq)
         updateCachedHubAppliedSeq(db.hubCursor().applied)

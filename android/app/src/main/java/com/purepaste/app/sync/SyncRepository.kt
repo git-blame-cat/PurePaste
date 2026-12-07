@@ -362,35 +362,11 @@ class SyncRepository(
         if (!policy.canDelete(item, isFavoriteGroup)) return false
         val cleanupWork = db.inImmediateTransaction {
             val cur = clipboardDao.get(item.id) ?: return@inImmediateTransaction null
-            val now = ProtocolTime.now()
-            val nowMs = System.currentTimeMillis()
-            val lamport = nextLamport(now)
-            val localSeq = nextLocalSeq(now)
-            val blobs = syncDao.blobsForItem(cur.syncKey)
-            val extraImage = if (cur.kind == "image") File(filesRoot, cur.content).absolutePath else null
-            clipboardDao.deleteById(cur.id)
-            val old = syncDao.syncItem(cur.syncKey)
-            syncDao.upsertSyncItem(
-                (old ?: SyncItemEntity(syncKey = cur.syncKey, entityKind = "item", updatedAt = now)).copy(
-                    itemId = null,
-                    isPresent = false,
-                    isProtected = false,
-                    presenceVerSeq = lamport,
-                    presenceVerDevice = deviceId,
-                    localSeq = localSeq,
-                    payloadUpdatedAtMs = nowMs,
-                    prepState = "pending_state",
-                    prepError = null,
-                    historyBackfill = false,
-                    needsBlobPull = false,
-                    updatedAt = now,
-                ),
-            )
-            syncDao.deleteItemBlobs(cur.syncKey)
+            val work = tombstoneItemInTx(cur, ProtocolTime.now(), System.currentTimeMillis())
             syncDao.pruneUnreferencedBlobs()
-            Triple(cur.syncKey, blobs, extraImage)
+            work
         } ?: return false
-        cleanupItemFiles(cleanupWork.first, cleanupWork.second, cleanupWork.third)
+        StorageFiles.cleanupItemFiles(filesRoot, clipboardDao, cleanupWork.first, cleanupWork.second, cleanupWork.third)
         sealPendingItems(limit = 8)
         return true
     }
@@ -401,39 +377,44 @@ class SyncRepository(
             val filtered = targets.filter { includePinned || !it.isPinned }
             val now = ProtocolTime.now()
             val nowMs = System.currentTimeMillis()
-            val work = mutableListOf<Triple<String, List<SyncItemBlobDetail>, String?>>()
-            for (cur in filtered) {
-                val lamport = nextLamport(now)
-                val localSeq = nextLocalSeq(now)
-                val blobs = syncDao.blobsForItem(cur.syncKey)
-                val extraImage = if (cur.kind == "image") File(filesRoot, cur.content).absolutePath else null
-                work += Triple(cur.syncKey, blobs, extraImage)
-                clipboardDao.deleteById(cur.id)
-                val old = syncDao.syncItem(cur.syncKey)
-                syncDao.upsertSyncItem(
-                    (old ?: SyncItemEntity(syncKey = cur.syncKey, entityKind = "item", updatedAt = now)).copy(
-                        itemId = null,
-                        isPresent = false,
-                        isProtected = false,
-                        presenceVerSeq = lamport,
-                        presenceVerDevice = deviceId,
-                        localSeq = localSeq,
-                        payloadUpdatedAtMs = nowMs,
-                        prepState = "pending_state",
-                        prepError = null,
-                        historyBackfill = false,
-                        needsBlobPull = false,
-                        updatedAt = now,
-                    ),
-                )
-                syncDao.deleteItemBlobs(cur.syncKey)
-            }
+            val work = filtered.map { tombstoneItemInTx(it, now, nowMs) }
             if (filtered.isNotEmpty()) syncDao.pruneUnreferencedBlobs()
             filtered.size to work
         }
-        cleanups.forEach { cleanupItemFiles(it.first, it.second, it.third) }
+        cleanups.forEach { StorageFiles.cleanupItemFiles(filesRoot, clipboardDao, it.first, it.second, it.third) }
         sealPendingItems(limit = 64)
         return count
+    }
+
+    private suspend fun tombstoneItemInTx(
+        cur: ClipboardItemEntity,
+        now: String,
+        nowMs: Long,
+    ): Triple<String, List<SyncItemBlobDetail>, String?> {
+        val lamport = nextLamport(now)
+        val localSeq = nextLocalSeq(now)
+        val blobs = syncDao.blobsForItem(cur.syncKey)
+        val extraImage = if (cur.kind == "image") File(filesRoot, cur.content).absolutePath else null
+        clipboardDao.deleteById(cur.id)
+        val old = syncDao.syncItem(cur.syncKey)
+        syncDao.upsertSyncItem(
+            (old ?: SyncItemEntity(syncKey = cur.syncKey, entityKind = "item", updatedAt = now)).copy(
+                itemId = null,
+                isPresent = false,
+                isProtected = false,
+                presenceVerSeq = lamport,
+                presenceVerDevice = deviceId,
+                localSeq = localSeq,
+                payloadUpdatedAtMs = nowMs,
+                prepState = "pending_state",
+                prepError = null,
+                historyBackfill = false,
+                needsBlobPull = false,
+                updatedAt = now,
+            ),
+        )
+        syncDao.deleteItemBlobs(cur.syncKey)
+        return Triple(cur.syncKey, blobs, extraImage)
     }
 
     suspend fun upsertGroup(group: ClipboardGroupEntity) {
@@ -593,48 +574,12 @@ class SyncRepository(
                     // 若已曾同步过的条目切换为不可同步敏感项，向远端封墓碑（保留本地卡片）
                     val remoteTombstoneForSensitive = si.isPresent && !si.syncEligible && syncDao.hasEverSynced(si.syncKey)
                     val present = si.isPresent && row != null && !remoteTombstoneForSensitive
-                    val blobs = if (present) {
-                        syncDao.blobsForItem(si.syncKey).map { b ->
-                            SnapshotBlobDescriptor(
-                                blobId = b.blobId, role = b.role, optional = b.optional,
-                                plaintextSha256 = b.plaintextSha256, plaintextBytes = b.plaintextBytes,
-                                ciphertextBytes = b.ciphertextBytes, chunkSize = b.chunkSize,
-                                chunkCount = b.chunkCount, isZip = b.isZip, fileName = b.fileName,
-                            )
-                        }.sortedBy { it.blobId }
-                    } else emptyList()
-                    val body = if (present) {
-                        row?.let { r ->
-                            val app = r.sourceAppId?.let { clipboardDao.app(it) }
-                            SnapshotItemBody(
-                                kind = r.kind, subKind = r.subKind, groupId = r.groupId,
-                                sourceApp = app?.let { SnapshotSourceApp(it.id, it.name, it.platform, it.iconHash, it.accentStart ?: "#5B8DEF", it.accentEnd ?: "#3D6CE0") },
-                                contentDeviceId = r.contentDeviceId, contentDeviceName = r.contentDeviceName, updatedByDeviceId = r.updatedByDeviceId,
-                                content = if (r.kind == "text") r.content else "",
-                                searchText = r.searchText, richContent = r.richContent, contentHash = r.contentHash,
-                                summary = r.summary.orEmpty(), textCharCount = r.textCharCount, fileTypes = r.fileTypes,
-                                sizeBytes = r.sizeBytes, width = r.width, height = r.height, useCount = r.useCount,
-                                isFavorite = r.isFavorite, isPinned = r.isPinned, isSensitive = r.isSensitive, note = r.note,
-                                platform = r.platform, createdAt = r.createdAt, updatedAt = r.updatedAt, metaUpdatedAt = r.metaUpdatedAt,
-                            )
-                        }
-                    } else null
-                    val payload = ItemSnapshotPayload(
-                        payloadVersion = 3,
-                        entityKind = "item",
+                    val payload = buildItemSnapshotPayload(
                         syncKey = si.syncKey,
-                        isPresent = present,
-                        versions = CrdtItemVersions(
-                            content = CrdtVersion(si.contentVerSeq, si.contentVerDevice),
-                            presence = CrdtVersion(si.presenceVerSeq, si.presenceVerDevice),
-                            favorite = CrdtVersion(si.favoriteVerSeq, si.favoriteVerDevice),
-                            pinned = CrdtVersion(si.pinnedVerSeq, si.pinnedVerDevice),
-                            note = CrdtVersion(si.noteVerSeq, si.noteVerDevice),
-                            groupRef = CrdtVersion(si.groupRefVerSeq, si.groupRefVerDevice),
-                            sensitive = CrdtVersion(si.sensitiveVerSeq, si.sensitiveVerDevice),
-                        ),
-                        item = body,
-                        blobs = blobs,
+                        si = si,
+                        present = present,
+                        row = if (present) row else null,
+                        blobs = if (present) syncDao.blobsForItem(si.syncKey) else emptyList(),
                     )
                     plainBytes = ProtocolJson.codec.encodeToString(payload).toByteArray(Charsets.UTF_8)
                     sealedDeleted = !present
@@ -688,6 +633,42 @@ class SyncRepository(
         }
         return sealedCount
     }
+
+    /** 统一解码 Base64URL Wire DTO 并合入本地 CRDT（Hub WS/冲突/拉取与 LAN 推拉共用）。 */
+    suspend fun mergePulledWire(
+        wire: HubSyncPulledItem,
+        sourceTargetId: String,
+        includeHubRev: Boolean,
+        autoDownloadLimitBytes: Long,
+    ): RemoteMergeOutcome? = mergeRemoteEnvelope(
+        entityKind = wire.entityKind,
+        itemKey = wire.itemKey,
+        isDeleted = wire.deleted,
+        isProtected = wire.protected,
+        envelope = ProtocolCrypto.decodeBase64Url(wire.envelope),
+        sourceTargetId = sourceTargetId,
+        remoteSeq = wire.seq,
+        hubRev = if (includeHubRev) wire.hubRev else null,
+        availableBlobs = wire.availableBlobIds.toSet(),
+        autoDownloadLimitBytes = autoDownloadLimitBytes,
+    )
+
+    suspend fun mergePushWire(
+        wire: HubSyncPushItem,
+        sourceTargetId: String,
+        autoDownloadLimitBytes: Long,
+    ): RemoteMergeOutcome? = mergeRemoteEnvelope(
+        entityKind = wire.entityKind,
+        itemKey = wire.itemKey,
+        isDeleted = wire.deleted,
+        isProtected = wire.protected,
+        envelope = ProtocolCrypto.decodeBase64Url(wire.envelope),
+        sourceTargetId = sourceTargetId,
+        remoteSeq = 0L,
+        hubRev = null,
+        availableBlobs = wire.availableBlobIds.toSet(),
+        autoDownloadLimitBytes = autoDownloadLimitBytes,
+    )
 
     /** 解密并按 7 字段 CRDT 合并来自 Hub 或 LAN 的远端快照。 */
     suspend fun mergeRemoteEnvelope(
@@ -1100,7 +1081,16 @@ class SyncRepository(
         blobs: List<SyncItemBlobDetail>,
     ): ItemSnapshotPayload? {
         if (si == null) return null
-        val present = si.isPresent && row != null
+        return buildItemSnapshotPayload(syncKey, si, si.isPresent && row != null, row, blobs)
+    }
+
+    private suspend fun buildItemSnapshotPayload(
+        syncKey: String,
+        si: SyncItemEntity,
+        present: Boolean,
+        row: ClipboardItemEntity?,
+        blobs: List<SyncItemBlobDetail>,
+    ): ItemSnapshotPayload {
         val body = row?.let { r ->
             val app = r.sourceAppId?.let { clipboardDao.app(it) }
             SnapshotItemBody(
@@ -1373,37 +1363,5 @@ class SyncRepository(
                 updatedAt = now,
             ),
         )
-    }
-
-    private suspend fun cleanupItemFiles(syncKey: String, blobs: List<SyncItemBlobDetail>, extraImagePath: String?) {
-        for (b in blobs) {
-            if (b.role == "source_icon" && clipboardDao.countAppsUsingIcon(b.plaintextSha256) > 0) {
-                continue
-            }
-            b.localPath?.let { cleanupLocalFile(it) }
-        }
-        runCatching {
-            val receivedDir = File(filesRoot, "clipboard-content/received/$syncKey")
-            if (receivedDir.exists()) receivedDir.deleteRecursively()
-        }
-        extraImagePath?.let { cleanupLocalFile(it) }
-    }
-
-    private fun cleanupLocalFile(path: String) {
-        runCatching {
-            val target = File(path).canonicalFile
-            val rootPrefix = filesRoot.canonicalPath + File.separator
-            if (!target.path.startsWith(rootPrefix)) return
-            val receivedRoot = File(filesRoot, "clipboard-content/received").canonicalPath + File.separator
-            if (target.path.startsWith(receivedRoot)) {
-                val rel = target.path.removePrefix(receivedRoot)
-                val syncKeyDir = rel.substringBefore(File.separator)
-                if (syncKeyDir.isNotBlank()) {
-                    File(filesRoot, "clipboard-content/received/$syncKeyDir").deleteRecursively()
-                    return
-                }
-            }
-            if (target.isDirectory) target.deleteRecursively() else target.delete()
-        }
     }
 }

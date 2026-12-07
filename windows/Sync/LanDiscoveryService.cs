@@ -18,29 +18,36 @@ public static class LanInterfaces
         "nordlynx", "hamachi", "radmin", "teredo", "isatap", "utun"
     ];
 
-    public static IReadOnlyList<(IPAddress Address, IPAddress Mask)> ValidIpv4Subnets()
+    private static IEnumerable<NetworkInterface> ActivePhysicalNics()
     {
-        var result = new List<(IPAddress Address, IPAddress Mask)>();
         foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
         {
             if (nic.OperationalStatus != OperationalStatus.Up
                 || nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
-            {
                 continue;
-            }
             var text = (nic.Name + " " + nic.Description).ToLowerInvariant();
             if (Rejected.Any(text.Contains)) continue;
+            yield return nic;
+        }
+    }
+
+    private static bool IsUsableLanIpv4(IPAddress ip)
+    {
+        if (ip.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any))
+            return false;
+        var bytes = ip.GetAddressBytes();
+        return !(bytes[0] == 169 && bytes[1] == 254);
+    }
+
+    public static IReadOnlyList<(IPAddress Address, IPAddress Mask)> ValidIpv4Subnets()
+    {
+        var result = new List<(IPAddress Address, IPAddress Mask)>();
+        foreach (var nic in ActivePhysicalNics())
+        {
             foreach (var u in nic.GetIPProperties().UnicastAddresses)
             {
-                var ip = u.Address;
-                var bytes = ip.GetAddressBytes();
-                if (ip.AddressFamily == AddressFamily.InterNetwork
-                    && !IPAddress.IsLoopback(ip)
-                    && !(bytes[0] == 169 && bytes[1] == 254))
-                {
-                    var mask = u.IPv4Mask ?? IPAddress.Parse("255.255.255.0");
-                    result.Add((ip, mask));
-                }
+                if (IsUsableLanIpv4(u.Address))
+                    result.Add((u.Address, u.IPv4Mask ?? IPAddress.Parse("255.255.255.0")));
             }
         }
         return result;
@@ -50,34 +57,13 @@ public static class LanInterfaces
         ValidIpv4Subnets().Select(s => s.Address).Distinct().ToArray();
 
     /// <summary>获取当前活跃物理网卡的默认 IPv4 网关列表（用于手机热点/USB 共享 1-RTT 直连探测）。</summary>
-    public static IReadOnlyList<IPAddress> DefaultIpv4Gateways()
-    {
-        var result = new List<IPAddress>();
-        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-        {
-            if (nic.OperationalStatus != OperationalStatus.Up
-                || nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
-            {
-                continue;
-            }
-            var text = (nic.Name + " " + nic.Description).ToLowerInvariant();
-            if (Rejected.Any(text.Contains)) continue;
-            foreach (var gw in nic.GetIPProperties().GatewayAddresses)
-            {
-                var ip = gw.Address;
-                if (ip.AddressFamily != AddressFamily.InterNetwork) continue;
-                var bytes = ip.GetAddressBytes();
-                if (IPAddress.IsLoopback(ip)
-                    || ip.Equals(IPAddress.Any)
-                    || (bytes[0] == 169 && bytes[1] == 254))
-                {
-                    continue;
-                }
-                result.Add(ip);
-            }
-        }
-        return result.Distinct().ToArray();
-    }
+    public static IReadOnlyList<IPAddress> DefaultIpv4Gateways() =>
+        ActivePhysicalNics()
+            .SelectMany(nic => nic.GetIPProperties().GatewayAddresses)
+            .Select(gw => gw.Address)
+            .Where(IsUsableLanIpv4)
+            .Distinct()
+            .ToArray();
 
     public static bool IsSameSubnet(string? candidateHost, IReadOnlyList<(IPAddress Address, IPAddress Mask)> subnets)
     {

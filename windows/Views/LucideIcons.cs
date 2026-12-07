@@ -15,7 +15,6 @@ namespace PurePaste.Views;
 public static class LucideIcons
 {
     public static readonly Geometry Search = Freeze("M11 3a8 8 0 1 0 0 16a8 8 0 1 0 0-16z M21 21l-4.34-4.34");
-    public static readonly Geometry History = Freeze("M3 12a9 9 0 1 0 9-9a9.75 9.75 0 0 0-6.74 2.74L3 8 M3 3v5h5 M12 7v5l4 2");
     public static readonly Geometry Star = Freeze("M11.525 2.295a0.53 0.53 0 0 1 0.95 0l2.31 4.679a2.12 2.12 0 0 0 1.595 1.16l5.166 0.756a0.53 0.53 0 0 1 0.294 0.904l-3.736 3.638a2.12 2.12 0 0 0-0.611 1.878l0.882 5.14a0.53 0.53 0 0 1-0.771 0.56l-4.618-2.428a2.12 2.12 0 0 0-1.973 0L6.396 21.01a0.53 0.53 0 0 1-0.77-0.56l0.881-5.139a2.12 2.12 0 0 0-0.611-1.879L2.16 9.795a0.53 0.53 0 0 1 0.294-0.906l5.165-0.755a2.12 2.12 0 0 0 1.597-1.16z");
     public static readonly Geometry Plus = Freeze("M5 12h14 M12 5v14");
     public static readonly Geometry X = Freeze("M18 6L6 18 M6 6l12 12");
@@ -23,7 +22,6 @@ public static class LucideIcons
     public static readonly Geometry WifiOff = Freeze("M12 20h0.01 M8.5 16.429a5 5 0 0 1 7 0 M5 12.859a10 10 0 0 1 5.17-2.69 M19 12.859a10 10 0 0 0-2.007-1.523 M2 8.82a15 15 0 0 1 4.177-2.643 M22 8.82a15 15 0 0 0-11.288-3.764 M2 2l20 20");
     public static readonly Geometry Cloud = Freeze("M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9");
     public static readonly Geometry CloudOff = Freeze("M22 22L2 2 M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 0 1 3.5 7.3");
-    public static readonly Geometry Link = Freeze("M10 13a5 5 0 0 0 7.54 0.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-0.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71");
     public static readonly Geometry ArrowUpDown = Freeze("M21 16l-4 4l-4-4 M17 20V4 M3 8l4-4l4 4 M7 4v16");
     public static readonly Geometry ListFilter = Freeze("M3 6h18 M7 12h10 M10 18h4");
     public static readonly Geometry Pin = Freeze("M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78 0.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-0.76a2 2 0 0 0-1.11-1.79l-1.78-0.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4a1 1 0 0 1 1 1z");
@@ -47,17 +45,11 @@ public static class LucideIcons
     public static readonly Geometry Info = Freeze("M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20z M12 16v-4 M12 8h0.01");
     public static readonly Geometry ChevronUp = Freeze("M18 15l-6-6l-6 6");
     public static readonly Geometry ChevronDown = Freeze("M6 9l6 6l6-6");
-    public static readonly Geometry Keyboard = Freeze("M10 8h0.01 M12 12h0.01 M14 8h0.01 M16 12h0.01 M18 8h0.01 M6 8h0.01 M7 16h10 M8 12h0.01 M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z");
-    public static readonly Geometry QrCode = Freeze("M3 3h5v5H3z M16 3h5v5h-5z M3 16h5v5H3z M21 16h-3a2 2 0 0 0-2 2v3 M21 21v0.01 M12 7v3a2 2 0 0 1-2 2H7 M3 12h0.01 M12 3h0.01 M12 16v0.01 M16 12h1 M21 12v0.01 M12 21v-1");
     public static readonly Geometry Check = Freeze("M20 6L9 17l-5-5");
     public static readonly Geometry AlertTriangle = Freeze("M21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3z M12 9v4 M12 17h0.01");
-    public static readonly Geometry KeyRound = Freeze("M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h0.172a2 2 0 0 0 1.414-0.586l0.814-0.814a6.5 6.5 0 1 0-4-4z M16.5 7.5a1 1 0 1 0 0-2a1 1 0 1 0 0 2z");
-    public static readonly Geometry LogOut = Freeze("M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4 M16 17l5-5l-5-5 M21 12H9");
-    public static readonly Geometry Unlink = Freeze("M18.84 12.25l1.72-1.71h-0.02a5.004 5.004 0 0 0-0.12-7.07a5.006 5.006 0 0 0-6.95 0l-1.72 1.71 M5.17 11.75l-1.71 1.71a5.004 5.004 0 0 0 0.12 7.07a5.006 5.006 0 0 0 6.95 0l1.71-1.71 M8 2v3 M2 8h3 M16 19v3 M19 16h3");
     public static readonly Geometry Monitor = Freeze("M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M8 21h8 M12 17v4");
     public static readonly Geometry Smartphone = Freeze("M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M12 18h0.01");
     public static readonly Geometry Laptop = Freeze("M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9 M20 16H4 M20 16l1.28 2.55a1 1 0 0 1-0.9 1.45H3.62a1 1 0 0 1-0.9-1.45L4 16");
-    public static readonly Geometry SlidersHorizontal = Freeze("M21 4h-7 M10 4H3 M21 12h-9 M8 12H3 M21 20h-5 M12 20H3 M14 2v4 M8 10v4 M16 18v4");
     public static readonly Geometry Upload = Freeze("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5l-5 5 M12 3v12");
     public static readonly Geometry Download = Freeze("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5l5-5 M12 15V3");
 
@@ -71,7 +63,6 @@ public static class LucideIcons
     public static Geometry ForName(string name) => name switch
     {
         "Search" => Search,
-        "History" => History,
         "Star" => Star,
         "Plus" => Plus,
         "X" => X,
@@ -79,7 +70,6 @@ public static class LucideIcons
         "WifiOff" => WifiOff,
         "Cloud" => Cloud,
         "CloudOff" => CloudOff,
-        "Link" => Link,
         "ArrowUpDown" => ArrowUpDown,
         "ListFilter" => ListFilter,
         "Pin" => Pin,
@@ -101,17 +91,11 @@ public static class LucideIcons
         "Info" => Info,
         "ChevronUp" => ChevronUp,
         "ChevronDown" => ChevronDown,
-        "Keyboard" => Keyboard,
-        "QrCode" => QrCode,
         "Check" => Check,
         "AlertTriangle" => AlertTriangle,
-        "KeyRound" => KeyRound,
-        "LogOut" => LogOut,
-        "Unlink" => Unlink,
         "Monitor" => Monitor,
         "Smartphone" => Smartphone,
         "Laptop" => Laptop,
-        "SlidersHorizontal" => SlidersHorizontal,
         "Upload" => Upload,
         "Download" => Download,
         _ => Copy,

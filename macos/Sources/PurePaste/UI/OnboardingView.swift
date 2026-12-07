@@ -8,14 +8,12 @@ final class OnboardingState: ObservableObject {
     @Published var accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted()
 }
 
-public struct OnboardingView: View {
+struct OnboardingView: View {
     @ObservedObject var vm: AppViewModel
     @StateObject private var state = OnboardingState()
     @StateObject private var localNetworkProbe = LocalNetworkPermissionProbe()
 
-    public init(vm: AppViewModel) { self.vm = vm }
-
-    public var body: some View {
+    var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 ForEach(0..<5, id: \.self) { index in
@@ -241,10 +239,17 @@ public struct OnboardingView: View {
                     ForEach(Array(vm.settings.excludedAppIds.enumerated()), id: \.element) { idx, id in
                         let appMeta = excludedAppMeta(bundleId: id)
                         HStack(spacing: 10) {
-                            Image(nsImage: appMeta.icon)
-                                .resizable()
-                                .frame(width: 22, height: 22)
-                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                            if let icon = appMeta.icon {
+                                Image(nsImage: icon)
+                                    .resizable()
+                                    .frame(width: 22, height: 22)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                            } else {
+                                Image(systemName: "lock.app.dashed")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 22, height: 22)
+                            }
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(appMeta.name).font(.system(size: 12.5, weight: .medium))
                                 Text(id).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
@@ -271,8 +276,14 @@ public struct OnboardingView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
             )
-            Button("选择应用…") { chooseExcludedApplication() }
-                .controlSize(.small)
+            Button("选择应用…") {
+                let added = pickExcludedApplicationBundleIds(existing: vm.settings.excludedAppIds)
+                if !added.isEmpty {
+                    vm.settings.excludedAppIds.append(contentsOf: added)
+                    vm.saveSettings()
+                }
+            }
+            .controlSize(.small)
         }
     }
 
@@ -289,31 +300,5 @@ public struct OnboardingView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 460)
         }
-    }
-
-    private func excludedAppMeta(bundleId: String) -> (name: String, icon: NSImage) {
-        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
-            let name = Bundle(url: appURL)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-                ?? Bundle(url: appURL)?.object(forInfoDictionaryKey: "CFBundleName") as? String
-                ?? appURL.deletingPathExtension().lastPathComponent
-            let icon = NSWorkspace.shared.icon(forFile: appURL.path)
-            return (name, icon)
-        }
-        let fallback = NSImage(systemSymbolName: "lock.app.dashed", accessibilityDescription: bundleId)
-            ?? NSImage()
-        return (bundleId, fallback)
-    }
-
-    private func chooseExcludedApplication() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.application]
-        panel.allowsMultipleSelection = true
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            if let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
-               !vm.settings.excludedAppIds.contains(id) { vm.settings.excludedAppIds.append(id) }
-        }
-        vm.saveSettings()
     }
 }

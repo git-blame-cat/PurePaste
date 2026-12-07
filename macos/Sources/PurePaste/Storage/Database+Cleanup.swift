@@ -4,7 +4,7 @@ import SQLite3
 // MARK: - 存储统计、24h 未同步宽限期清理与 maxStorageMB 滞回淘汰
 
 extension Database {
-    public func storageBreakdown() -> StorageBreakdown {
+    func storageBreakdown() -> StorageBreakdown {
         let fm = FileManager.default
         func fileSize(_ url: URL) -> Int64 {
             Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -38,7 +38,7 @@ extension Database {
     }
 
     /// 3 秒合并防抖：连续复制或远端同步落盘时合并为一次后台检查，避免 10 分钟空窗期，也避免每次写小文本都扫盘。
-    public func scheduleCleanupIfNeeded(
+    func scheduleCleanupIfNeeded(
         settings: AppSettings,
         addedBytes: Int64 = 0,
         forceMeasure: Bool = false,
@@ -72,7 +72,7 @@ extension Database {
     }
 
     @discardableResult
-    public func runCleanup(
+    func runCleanup(
         settings: AppSettings,
         includeOrphanScan: Bool = true,
         forceMeasure: Bool = true
@@ -105,32 +105,20 @@ extension Database {
             try? transaction {
                 if let interval = settings.retention.interval {
                     let cutoff = Self.timestamp(now.addingTimeInterval(-interval))
-                    var ids: [String] = []
-                    try withThrowingStatement("SELECT i.id FROM clipboard_items i WHERE i.updated_at < ? AND \(unsyncedGraceGuard);", on: writeDB) { st in
-                        bindText(st, 1, cutoff)
-                        while sqlite3_step(st) == SQLITE_ROW { ids.append(colText(st, 0)) }
-                    }
+                    let ids = try queryThrowing("SELECT i.id FROM clipboard_items i WHERE i.updated_at < ? AND \(unsyncedGraceGuard);", [.text(cutoff)], on: writeDB) { $0.text(0) }
                     for id in ids {
                         try evictLocalItemUnlocked(itemId: id)
                         count += 1
                     }
                 }
                 if settings.maxCount > 0 {
-                    var total = 0
-                    withStatement("SELECT COUNT(*) FROM clipboard_items;", on: writeDB) { st in
-                        if sqlite3_step(st) == SQLITE_ROW { total = Int(sqlite3_column_int64(st, 0)) }
-                    }
+                    let total = queryOne("SELECT COUNT(*) FROM clipboard_items;", on: writeDB) { $0.int(0) } ?? 0
                     let excess = total - settings.maxCount
                     if excess > 0 {
-                        var ids: [String] = []
-                        try withThrowingStatement("""
-                        SELECT i.id FROM clipboard_items i
-                        WHERE \(unsyncedGraceGuard)
-                        ORDER BY i.updated_at ASC, i.id ASC LIMIT ?;
-                        """, on: writeDB) { st in
-                            sqlite3_bind_int64(st, 1, Int64(excess))
-                            while sqlite3_step(st) == SQLITE_ROW { ids.append(colText(st, 0)) }
-                        }
+                        let ids = try queryThrowing(
+                            "SELECT i.id FROM clipboard_items i WHERE \(unsyncedGraceGuard) ORDER BY i.updated_at ASC, i.id ASC LIMIT ?;",
+                            [.int(excess)], on: writeDB
+                        ) { $0.text(0) }
                         for id in ids {
                             try evictLocalItemUnlocked(itemId: id)
                             count += 1
@@ -160,8 +148,7 @@ extension Database {
                 updatedQuotaCache = true
                 if currentBytes > triggerBytes {
                     let quotaRemoved = writeQueue.sync { () -> Int in
-                        var candidates: [(id: String, sizeBytes: Int64)] = []
-                        withStatement("""
+                        let candidates = query("""
                         SELECT i.id, MAX(i.size_bytes, COALESCE((SELECT SUM(sb.plaintext_bytes) FROM sync_item_blobs b JOIN sync_blobs sb ON sb.blob_id=b.blob_id WHERE b.sync_key=i.sync_key AND b.optional=0 AND b.local_available=1), 0))
                         FROM clipboard_items i
                         LEFT JOIN sync_items si ON si.sync_key=i.sync_key
@@ -169,11 +156,7 @@ extension Database {
                           AND COALESCE(si.local_state, 'managed') = 'managed'
                         ORDER BY i.updated_at ASC, i.id ASC
                         LIMIT 500;
-                        """, on: writeDB) { st in
-                            while sqlite3_step(st) == SQLITE_ROW {
-                                candidates.append((colText(st, 0), max(0, sqlite3_column_int64(st, 1))))
-                            }
-                        }
+                        """, on: writeDB) { (id: $0.text(0), sizeBytes: max(0, $0.int64(1))) }
                         var evicted = 0
                         try? transaction {
                             for cand in candidates {
@@ -208,18 +191,10 @@ extension Database {
     }
 
     func evictLocalItemUnlocked(itemId: String) throws {
-        var syncKey: String?
-        try withThrowingStatement("SELECT sync_key FROM clipboard_items WHERE id=?;", on: writeDB) { st in
-            bindText(st, 1, itemId)
-            if sqlite3_step(st) == SQLITE_ROW { syncKey = colText(st, 0) }
-        }
-        try withThrowingStatement("DELETE FROM clipboard_items WHERE id=?;", on: writeDB) { st in
-            bindText(st, 1, itemId); try requireDone(st)
-        }
+        let syncKey = try queryOneThrowing("SELECT sync_key FROM clipboard_items WHERE id=?;", [.text(itemId)], on: writeDB) { $0.text(0) }
+        try exec("DELETE FROM clipboard_items WHERE id=?;", [.text(itemId)])
         if let syncKey {
-            try withThrowingStatement("DELETE FROM sync_items WHERE sync_key=?;", on: writeDB) { st in
-                bindText(st, 1, syncKey); try requireDone(st)
-            }
+            try exec("DELETE FROM sync_items WHERE sync_key=?;", [.text(syncKey)])
             try pruneUnreferencedBlobsUnlocked()
         }
     }
@@ -240,22 +215,18 @@ extension Database {
     private func snapshotLiveManagedRefsUnlocked() -> (Set<String>, Set<String>) {
         var refs = Set<String>()
         var keys = Set<String>()
-        withStatement("SELECT sync_key,content,thumbnail_file FROM clipboard_items;", on: writeDB) { st in
-            while sqlite3_step(st) == SQLITE_ROW {
-                keys.insert(colText(st, 0))
-                refs.insert(colText(st, 1))
-                if let th = colOptionalText(st, 2) { refs.insert(th) }
-            }
+        for row in query("SELECT sync_key,content,thumbnail_file FROM clipboard_items;", on: writeDB, { ($0.text(0), $0.text(1), $0.optText(2)) }) {
+            keys.insert(row.0)
+            refs.insert(row.1)
+            if let th = row.2 { refs.insert(th) }
         }
-        withStatement("""
+        for row in query("""
         SELECT b.sync_key, b.local_path FROM sync_item_blobs b
         JOIN sync_items si ON si.sync_key=b.sync_key
         WHERE si.is_present=1 AND b.local_path IS NOT NULL;
-        """, on: writeDB) { st in
-            while sqlite3_step(st) == SQLITE_ROW {
-                keys.insert(colText(st, 0))
-                refs.insert(colText(st, 1))
-            }
+        """, on: writeDB, { ($0.text(0), $0.text(1)) }) {
+            keys.insert(row.0)
+            refs.insert(row.1)
         }
         return (refs, keys)
     }

@@ -5,12 +5,11 @@ import SQLite3
 
 extension Database {
     /// 扫描 prep_state='pending_state' 的条目，生成并加密 v3 快照写入 sync_item_payloads（含 sealed_deleted / sealed_protected）。
-    public func preparePendingSnapshots(keys: DerivedKeys, limit: Int = 64) throws -> Int {
+    func preparePendingSnapshots(keys: DerivedKeys, limit: Int = 64) throws -> Int {
         try writeQueue.sync {
             var count = 0
             try transaction {
-                var candidates: [(syncKey: String, entityKind: String, itemId: String?, isPresent: Bool, isSensitive: Bool, syncEligible: Bool, isProtected: Bool, versions: CRDTItemVersions)] = []
-                try withThrowingStatement("""
+                let candidates = try queryThrowing("""
                 SELECT sync_key,entity_kind,item_id,is_present,is_sensitive,sync_eligible,is_protected,
                        content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
                        favorite_ver_seq,favorite_ver_device,pinned_ver_seq,pinned_ver_device,
@@ -20,24 +19,21 @@ extension Database {
                 WHERE prep_state='pending_state'
                 ORDER BY history_backfill ASC, local_seq ASC
                 LIMIT ?;
-                """, on: writeDB) { st in
-                    sqlite3_bind_int64(st, 1, Int64(limit))
-                    while sqlite3_step(st) == SQLITE_ROW {
-                        let vers = CRDTItemVersions(
-                            content: .init(seq: sqlite3_column_int64(st, 7), deviceId: colText(st, 8)),
-                            presence: .init(seq: sqlite3_column_int64(st, 9), deviceId: colText(st, 10)),
-                            favorite: .init(seq: sqlite3_column_int64(st, 11), deviceId: colText(st, 12)),
-                            pinned: .init(seq: sqlite3_column_int64(st, 13), deviceId: colText(st, 14)),
-                            note: .init(seq: sqlite3_column_int64(st, 15), deviceId: colText(st, 16)),
-                            groupRef: .init(seq: sqlite3_column_int64(st, 17), deviceId: colText(st, 18)),
-                            sensitive: .init(seq: sqlite3_column_int64(st, 19), deviceId: colText(st, 20))
+                """, [.int(limit)], on: writeDB) { r in
+                    (
+                        syncKey: r.text(0), entityKind: r.text(1), itemId: r.optText(2),
+                        isPresent: r.bool(3), isSensitive: r.bool(4),
+                        syncEligible: r.bool(5), isProtected: r.bool(6),
+                        versions: CRDTItemVersions(
+                            content: .init(seq: r.int64(7), deviceId: r.text(8)),
+                            presence: .init(seq: r.int64(9), deviceId: r.text(10)),
+                            favorite: .init(seq: r.int64(11), deviceId: r.text(12)),
+                            pinned: .init(seq: r.int64(13), deviceId: r.text(14)),
+                            note: .init(seq: r.int64(15), deviceId: r.text(16)),
+                            groupRef: .init(seq: r.int64(17), deviceId: r.text(18)),
+                            sensitive: .init(seq: r.int64(19), deviceId: r.text(20))
                         )
-                        candidates.append((
-                            colText(st, 0), colText(st, 1), colOptionalText(st, 2),
-                            sqlite3_column_int(st, 3) != 0, sqlite3_column_int(st, 4) != 0,
-                            sqlite3_column_int(st, 5) != 0, sqlite3_column_int(st, 6) != 0, vers
-                        ))
-                    }
+                    )
                 }
 
                 let now = Self.timestamp(Date())
@@ -57,20 +53,17 @@ extension Database {
                             continue
                         }
                         let cleanName = String(state.spaceName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
-                        let effectiveName = cleanName.isEmpty ? "我的同步空间" : cleanName
                         let snap = SpaceSnapshotPayload(
-                            syncKey: c.syncKey,
-                            isPresent: true,
+                            syncKey: c.syncKey, isPresent: true,
                             versions: CRDTGroupVersions(content: c.versions.content, presence: c.versions.presence),
-                            space: SnapshotSpaceBody(spaceId: sid, name: effectiveName, updatedAt: now),
+                            space: SnapshotSpaceBody(spaceId: sid, name: cleanName.isEmpty ? "我的同步空间" : cleanName, updatedAt: now),
                             blobs: []
                         )
                         plaintext = try JSONEncoder.protocolV3.encode(snap)
                     } else if c.entityKind == "group" {
                         let groupBody: SnapshotGroupBody? = c.isPresent ? loadGroupBodyUnlocked(groupId: c.syncKey) : nil
                         let snap = GroupSnapshotPayload(
-                            syncKey: c.syncKey,
-                            isPresent: c.isPresent && groupBody != nil,
+                            syncKey: c.syncKey, isPresent: c.isPresent && groupBody != nil,
                             versions: CRDTGroupVersions(content: c.versions.content, presence: c.versions.presence),
                             group: groupBody
                         )
@@ -86,7 +79,7 @@ extension Database {
                             try markPrepErrorUnlocked(syncKey: c.syncKey, error: "text_field_too_large", now: now)
                             continue
                         }
-                        let blobs = loadBlobsForSyncKeyUnlocked(syncKey: c.syncKey)
+                        let blobs = loadBlobsUnlocked(syncKey: c.syncKey, on: writeDB)
                             .sorted { $0.blobId < $1.blobId }
                             .map {
                                 SnapshotBlobDescriptor(
@@ -96,17 +89,13 @@ extension Database {
                                     chunkCount: $0.chunkCount, isZip: $0.isZip, fileName: $0.fileName
                                 )
                             }
-                        let snap = ItemSnapshotPayload(
-                            syncKey: c.syncKey, isPresent: true, versions: c.versions,
-                            item: body, blobs: blobs
-                        )
-                        plaintext = try JSONEncoder.protocolV3.encode(snap)
+                        plaintext = try JSONEncoder.protocolV3.encode(ItemSnapshotPayload(
+                            syncKey: c.syncKey, isPresent: true, versions: c.versions, item: body, blobs: blobs
+                        ))
                     } else {
-                        let snap = ItemSnapshotPayload(
-                            syncKey: c.syncKey, isPresent: false, versions: c.versions,
-                            item: nil, blobs: []
-                        )
-                        plaintext = try JSONEncoder.protocolV3.encode(snap)
+                        plaintext = try JSONEncoder.protocolV3.encode(ItemSnapshotPayload(
+                            syncKey: c.syncKey, isPresent: false, versions: c.versions, item: nil, blobs: []
+                        ))
                     }
 
                     if plaintext.count > ProtocolV3.snapshotPlaintextLimit {
@@ -115,9 +104,7 @@ extension Database {
                     }
 
                     let envelope = try SyncCrypto.sealEnvelopeAutoCompress(
-                        plaintext: plaintext,
-                        encKey: keys.encKey,
-                        allowCompress: true,
+                        plaintext: plaintext, encKey: keys.encKey, allowCompress: true,
                         aadBuilder: { flags in
                             SyncCrypto.itemSnapshotAAD(
                                 spaceId: keys.spaceId, keyEpoch: keys.keyEpoch,
@@ -126,28 +113,14 @@ extension Database {
                             )
                         }
                     )
-                    let envSHA = SyncCrypto.sha256Hex(envelope)
-
-                    try withThrowingStatement("""
-                    INSERT INTO sync_item_payloads(sync_key,key_epoch,sealed_deleted,sealed_protected,envelope,envelope_sha256,updated_at)
-                    VALUES(?,?,?,?,?,?,?)
-                    ON CONFLICT(sync_key) DO UPDATE SET
-                        key_epoch=excluded.key_epoch, sealed_deleted=excluded.sealed_deleted,
-                        sealed_protected=excluded.sealed_protected, envelope=excluded.envelope,
-                        envelope_sha256=excluded.envelope_sha256, updated_at=excluded.updated_at;
-                    """, on: writeDB) { st in
-                        bindText(st, 1, c.syncKey); sqlite3_bind_int64(st, 2, Int64(keys.keyEpoch))
-                        sqlite3_bind_int(st, 3, deleted ? 1 : 0); sqlite3_bind_int(st, 4, protected ? 1 : 0)
-                        bindBlob(st, 5, envelope); bindText(st, 6, envSHA); bindText(st, 7, now)
-                        try requireDone(st)
-                    }
-                    try withThrowingStatement(
+                    try upsertSyncItemPayloadUnlocked(
+                        syncKey: c.syncKey, keyEpoch: keys.keyEpoch, deleted: deleted, protected: protected,
+                        envelope: envelope, envelopeSHA256: SyncCrypto.sha256Hex(envelope), now: now
+                    )
+                    try exec(
                         "UPDATE sync_items SET item_key=?, prep_state='ready', prep_error=NULL, updated_at=? WHERE sync_key=?;",
-                        on: writeDB
-                    ) { st in
-                        bindText(st, 1, itemKey); bindText(st, 2, now); bindText(st, 3, c.syncKey)
-                        try requireDone(st)
-                    }
+                        [.text(itemKey), .text(now), .text(c.syncKey)]
+                    )
                     count += 1
                 }
             }
@@ -156,22 +129,16 @@ extension Database {
     }
 
     private func hasEverSyncedUnlocked(syncKey: String) -> Bool {
-        var found = false
-        withStatement("""
+        queryOne("""
         SELECT 1 FROM sync_items WHERE sync_key=? AND (hub_rev > 0 OR EXISTS (SELECT 1 FROM sync_item_targets t WHERE t.sync_key=? AND t.pushed_local_seq > 0)) LIMIT 1;
-        """, on: writeDB) { st in
-            bindText(st, 1, syncKey); bindText(st, 2, syncKey)
-            found = sqlite3_step(st) == SQLITE_ROW
-        }
-        return found
+        """, [.text(syncKey), .text(syncKey)], on: writeDB) { _ in true } ?? false
     }
 
     /// 零合成待发数学谓词查询：实时派生某目标待推送条目，含不可变 sync_eligible 与敏感过滤开关。
-    public func pendingPushCandidates(targetId: String, syncSensitive: Bool, limit: Int = 50) -> [PendingPushCandidate] {
+    func pendingPushCandidates(targetId: String, syncSensitive: Bool, limit: Int = 50) -> [PendingPushCandidate] {
         readQueue.sync {
             let now = Self.timestamp(Date())
-            var out: [PendingPushCandidate] = []
-            withStatement("""
+            return query("""
             SELECT si.sync_key, si.item_key, si.entity_kind, p.key_epoch, si.hub_rev, si.local_seq,
                    p.sealed_deleted, p.sealed_protected, p.envelope, p.envelope_sha256
             FROM sync_items si
@@ -185,45 +152,32 @@ extension Database {
               AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?)
             ORDER BY si.history_backfill ASC, si.local_seq ASC
             LIMIT ?;
-            """, on: readDB) { st in
-                bindText(st, 1, targetId)
-                sqlite3_bind_int(st, 2, syncSensitive ? 1 : 0)
-                bindText(st, 3, now)
-                sqlite3_bind_int64(st, 4, Int64(max(1, min(limit, ProtocolV3.syncBatchCount))))
-                while sqlite3_step(st) == SQLITE_ROW {
-                    let syncKey = colText(st, 0)
-                    let deleted = sqlite3_column_int(st, 6) != 0
-                    let blobs = deleted ? [] : loadBlobsReadUnlocked(syncKey: syncKey)
-                    let blobIds = blobs.map(\.blobId).sorted()
-                    let reqIds = blobs.filter { !$0.optional }.map(\.blobId).sorted()
-                    let availIds = blobs.filter(\.localAvailable).map(\.blobId).sorted()
-                    let inlineCandidates = blobs.filter {
-                        $0.localAvailable && $0.plaintextBytes <= Int64(ProtocolV3.inlineBlobLimit) && $0.chunkCount == 1
-                    }
-                    out.append(PendingPushCandidate(
-                        syncKey: syncKey, itemKey: colText(st, 1), entityKind: colText(st, 2),
-                        keyEpoch: Int(sqlite3_column_int64(st, 3)), hubRev: sqlite3_column_int64(st, 4),
-                        localSeq: sqlite3_column_int64(st, 5), deleted: deleted,
-                        protected: sqlite3_column_int(st, 7) != 0,
-                        envelope: colBlob(st, 8), envelopeSHA256: colText(st, 9),
-                        blobIds: blobIds, requiredBlobIds: reqIds, availableBlobIds: availIds,
-                        inlineCandidates: inlineCandidates
-                    ))
-                }
+            """, [.text(targetId), .bool(syncSensitive), .text(now), .int(max(1, min(limit, ProtocolV3.syncBatchCount)))], on: readDB) { r in
+                let syncKey = r.text(0)
+                let deleted = r.bool(6)
+                let blobs = deleted ? [] : loadBlobsUnlocked(syncKey: syncKey, on: readDB)
+                return PendingPushCandidate(
+                    syncKey: syncKey, itemKey: r.text(1), entityKind: r.text(2),
+                    keyEpoch: r.int(3), hubRev: r.int64(4), localSeq: r.int64(5),
+                    deleted: deleted, protected: r.bool(7),
+                    envelope: r.blob(8), envelopeSHA256: r.text(9),
+                    blobIds: blobs.map(\.blobId).sorted(),
+                    requiredBlobIds: blobs.filter { !$0.optional }.map(\.blobId).sorted(),
+                    availableBlobIds: blobs.filter(\.localAvailable).map(\.blobId).sorted(),
+                    inlineCandidates: blobs.filter { $0.localAvailable && $0.plaintextBytes <= Int64(ProtocolV3.inlineBlobLimit) && $0.chunkCount == 1 }
+                )
             }
-            return out
         }
     }
 
     /// 供 LAN 响应拉取：返回 local_seq > afterSeq 且 <= preWriteLatestSeq（倒序）的就绪快照，严格遵循 sync_eligible。
-    public func localPullItems(afterSeq: Int64, beforeSeq: Int64?, maxSeq: Int64, syncSensitive: Bool, limit: Int) -> ([WireSyncItem], Int64?, Bool, [StoredSyncBlob]) {
+    func localPullItems(afterSeq: Int64, beforeSeq: Int64?, maxSeq: Int64, syncSensitive: Bool, limit: Int) -> ([WireSyncItem], Int64?, Bool, [StoredSyncBlob]) {
         readQueue.sync {
             let cappedLimit = max(1, min(limit, 50))
-            var rows: [(WireSyncItem, [StoredSyncBlob])] = []
             var upper = maxSeq
             if let beforeSeq, beforeSeq > 0 { upper = min(upper, beforeSeq - 1) }
             guard upper > afterSeq else { return ([], nil, false, []) }
-            withStatement("""
+            var rows = query("""
             SELECT si.local_seq, si.sync_key, si.item_key, si.entity_kind, p.key_epoch, si.hub_rev,
                    p.sealed_deleted, p.sealed_protected, p.envelope, p.envelope_sha256, si.updated_at
             FROM sync_items si
@@ -234,45 +188,31 @@ extension Database {
               AND si.local_seq > ? AND si.local_seq <= ?
             ORDER BY si.local_seq DESC
             LIMIT ?;
-            """, on: readDB) { st in
-                sqlite3_bind_int(st, 1, syncSensitive ? 1 : 0)
-                sqlite3_bind_int64(st, 2, afterSeq)
-                sqlite3_bind_int64(st, 3, upper)
-                sqlite3_bind_int64(st, 4, Int64(cappedLimit + 1))
-                while sqlite3_step(st) == SQLITE_ROW {
-                    let syncKey = colText(st, 1)
-                    let deleted = sqlite3_column_int(st, 6) != 0
-                    let blobs = deleted ? [] : loadBlobsReadUnlocked(syncKey: syncKey)
-                    let avail = blobs.filter(\.localAvailable).map(\.blobId).sorted()
-                    let itemInline = blobs.filter {
-                        $0.localAvailable && $0.plaintextBytes <= Int64(ProtocolV3.inlineBlobLimit) && $0.chunkCount == 1
-                    }
-                    let wire = WireSyncItem(
-                        seq: sqlite3_column_int64(st, 0),
-                        itemKey: colText(st, 2), entityKind: colText(st, 3),
-                        keyEpoch: Int(sqlite3_column_int64(st, 4)), hubRev: sqlite3_column_int64(st, 5),
-                        deleted: deleted, protected: sqlite3_column_int(st, 7) != 0,
-                        blobIds: blobs.map(\.blobId).sorted(),
-                        requiredBlobIds: blobs.filter { !$0.optional }.map(\.blobId).sorted(),
-                        availableBlobIds: avail,
-                        envelope: SyncCrypto.base64UrlEncode(colBlob(st, 8)),
-                        envelopeSHA256: colText(st, 9), updatedAt: colText(st, 10)
-                    )
-                    rows.append((wire, itemInline))
-                }
+            """, [.bool(syncSensitive), .int64(afterSeq), .int64(upper), .int(cappedLimit + 1)], on: readDB) { r -> (WireSyncItem, [StoredSyncBlob]) in
+                let syncKey = r.text(1)
+                let deleted = r.bool(6)
+                let blobs = deleted ? [] : loadBlobsUnlocked(syncKey: syncKey, on: readDB)
+                let wire = WireSyncItem(
+                    seq: r.int64(0), itemKey: r.text(2), entityKind: r.text(3),
+                    keyEpoch: r.int(4), hubRev: r.int64(5),
+                    deleted: deleted, protected: r.bool(7),
+                    blobIds: blobs.map(\.blobId).sorted(),
+                    requiredBlobIds: blobs.filter { !$0.optional }.map(\.blobId).sorted(),
+                    availableBlobIds: blobs.filter(\.localAvailable).map(\.blobId).sorted(),
+                    envelope: SyncCrypto.base64UrlEncode(r.blob(8)),
+                    envelopeSHA256: r.text(9), updatedAt: r.text(10)
+                )
+                let itemInline = blobs.filter { $0.localAvailable && $0.plaintextBytes <= Int64(ProtocolV3.inlineBlobLimit) && $0.chunkCount == 1 }
+                return (wire, itemInline)
             }
-            var hasMore = false
-            if rows.count > cappedLimit {
-                hasMore = true
-                rows = Array(rows.prefix(cappedLimit))
-            }
+            let hasMore = rows.count > cappedLimit
+            if hasMore { rows = Array(rows.prefix(cappedLimit)) }
             let items = rows.map(\.0)
-            let inlineBlobs = rows.flatMap(\.1)
-            return (items, items.last?.seq, hasMore, inlineBlobs)
+            return (items, items.last?.seq, hasMore, rows.flatMap(\.1))
         }
     }
 
-    public func recordHubSyncAccepted(_ accepted: [SyncAcceptedItem], pushedSeqByItemKey: [String: Int64], requiredBlobCountByItemKey: [String: Int]) throws {
+    func recordHubSyncAccepted(_ accepted: [SyncAcceptedItem], pushedSeqByItemKey: [String: Int64], requiredBlobCountByItemKey: [String: Int]) throws {
         try writeQueue.sync {
             try transaction {
                 let now = Self.timestamp(Date())
@@ -281,28 +221,24 @@ extension Database {
                     let pushedSeq = pushedSeqByItemKey[acc.itemKey] ?? 0
                     let reqCount = requiredBlobCountByItemKey[acc.itemKey] ?? 0
                     let availSet = Set(acc.availableBlobIds)
-                    // Hub 返回的 available_blob_ids 是云端权威真相，双向覆写 sync_blobs.cloud_available
-                    let blobs = loadBlobsForSyncKeyUnlocked(syncKey: syncKey)
+                    let blobs = loadBlobsUnlocked(syncKey: syncKey, on: writeDB)
                     for b in blobs {
                         try setBlobCloudAvailableUnlocked(blobId: b.blobId, available: availSet.contains(b.blobId), now: now)
                     }
                     let allReqOnCloud = reqCount == 0 || blobs.filter { !$0.optional }.allSatisfy { availSet.contains($0.blobId) }
-                    let confirmed = allReqOnCloud ? "complete" : "metadata"
-                    // Hub 权威 hub_rev 直接覆写（不做 MAX），避免清空云端或淘汰重建后被旧高 rev 锁死
-                    try withThrowingStatement("UPDATE sync_items SET hub_rev=?, updated_at=? WHERE sync_key=?;", on: writeDB) { st in
-                        sqlite3_bind_int64(st, 1, acc.hubRev); bindText(st, 2, now); bindText(st, 3, syncKey); try requireDone(st)
-                    }
+                    try exec("UPDATE sync_items SET hub_rev=?, updated_at=? WHERE sync_key=?;", [.int64(acc.hubRev), .text(now), .text(syncKey)])
                     try upsertTargetFactUnlocked(
                         syncKey: syncKey, targetId: "hub",
-                        confirmedContent: confirmed, pushedLocalSeq: pushedSeq,
-                        remoteSeq: acc.seq, pendingCompleteAck: false, lastError: nil, now: now
+                        confirmedContent: allReqOnCloud ? "complete" : "metadata",
+                        pushedLocalSeq: pushedSeq, remoteSeq: acc.seq,
+                        pendingCompleteAck: false, lastError: nil, now: now
                     )
                 }
             }
         }
     }
 
-    public func recordHubSyncRejected(_ rejected: [SyncRejectedItem]) {
+    func recordHubSyncRejected(_ rejected: [SyncRejectedItem]) {
         writeQueue.sync {
             let now = Self.timestamp(Date())
             let permanentCodes: Set<String> = [
@@ -325,31 +261,22 @@ extension Database {
     }
 
     @discardableResult
-    public func recordTargetAcks(targetId: String, acks: [LANAckEntry], pushedSeqByItemKey: [String: Int64] = [:]) throws -> [String] {
+    func recordTargetAcks(targetId: String, acks: [LANAckEntry], pushedSeqByItemKey: [String: Int64] = [:]) throws -> [String] {
         try writeQueue.sync {
             var completedSyncKeys: [String] = []
             try transaction {
                 let now = Self.timestamp(Date())
                 for ack in acks {
                     guard let syncKey = findSyncKeyByItemKeyUnlocked(ack.itemKey) else { continue }
-                    if ack.confirmedContent == "complete" {
-                        completedSyncKeys.append(syncKey)
-                    }
+                    if ack.confirmedContent == "complete" { completedSyncKeys.append(syncKey) }
                     var pushedSeq = pushedSeqByItemKey[ack.itemKey] ?? 0
-                    // 独立 /lan/v3/acks 或经 Hub 先达再走 LAN 下载的条目可能未携带 pushedSeq，收到 complete 时按当前 local_seq 补齐避免卡在 queued
                     if pushedSeq == 0 && ack.confirmedContent == "complete" {
-                        withStatement("SELECT local_seq FROM sync_items WHERE sync_key=?;", on: writeDB) { st in
-                            bindText(st, 1, syncKey)
-                            if sqlite3_step(st) == SQLITE_ROW {
-                                pushedSeq = sqlite3_column_int64(st, 0)
-                            }
-                        }
+                        pushedSeq = loadSyncItemLocalSeqUnlocked(syncKey: syncKey)
                     }
                     try upsertTargetFactUnlocked(
                         syncKey: syncKey, targetId: targetId,
-                        confirmedContent: ack.confirmedContent,
-                        pushedLocalSeq: pushedSeq, remoteSeq: 0,
-                        pendingCompleteAck: false, lastError: nil, now: now
+                        confirmedContent: ack.confirmedContent, pushedLocalSeq: pushedSeq,
+                        remoteSeq: 0, pendingCompleteAck: false, lastError: nil, now: now
                     )
                 }
             }
@@ -357,34 +284,22 @@ extension Database {
         }
     }
 
-    public func pendingCompleteAcks(targetId: String) -> [LANAckEntry] {
+    func pendingCompleteAcks(targetId: String) -> [LANAckEntry] {
         readQueue.sync {
-            var out: [LANAckEntry] = []
-            withStatement("""
+            query("""
             SELECT si.item_key FROM sync_item_targets t
             JOIN sync_items si ON si.sync_key=t.sync_key
             WHERE t.target_id=? AND t.pending_complete_ack=1 AND si.item_key IS NOT NULL;
-            """, on: readDB) { st in
-                bindText(st, 1, targetId)
-                while sqlite3_step(st) == SQLITE_ROW {
-                    out.append(.init(itemKey: colText(st, 0), confirmedContent: "complete"))
-                }
-            }
-            return out
+            """, [.text(targetId)], on: readDB) { LANAckEntry(itemKey: $0.text(0), confirmedContent: "complete") }
         }
     }
 
-    public func clearPendingCompleteAcks(targetId: String, itemKeys: [String]) {
+    func clearPendingCompleteAcks(targetId: String, itemKeys: [String]) {
         writeQueue.sync {
             try? transaction {
                 for ik in itemKeys {
                     if let sk = findSyncKeyByItemKeyUnlocked(ik) {
-                        try withThrowingStatement(
-                            "UPDATE sync_item_targets SET pending_complete_ack=0 WHERE sync_key=? AND target_id=?;",
-                            on: writeDB
-                        ) { st in
-                            bindText(st, 1, sk); bindText(st, 2, targetId); try requireDone(st)
-                        }
+                        try exec("UPDATE sync_item_targets SET pending_complete_ack=0 WHERE sync_key=? AND target_id=?;", [.text(sk), .text(targetId)])
                     }
                 }
             }
@@ -392,7 +307,7 @@ extension Database {
     }
 
     /// 入站加密快照批量合并（同时服务 Hub pull / Hub conflict / Hub WS / LAN sync）。
-    public func applyInboundWireItems(
+    func applyInboundWireItems(
         _ wireItems: [WireSyncItem],
         sourceTargetId: String,
         keys: DerivedKeys,
@@ -422,8 +337,7 @@ extension Database {
                     let decrypted: Data
                     do {
                         decrypted = try SyncCrypto.openEnvelope(
-                            envelope: envData,
-                            encKey: keys.encKey,
+                            envelope: envData, encKey: keys.encKey,
                             maximumPlaintextBytes: ProtocolV3.snapshotPlaintextLimit,
                             aadBuilder: { flags in
                                 SyncCrypto.itemSnapshotAAD(
@@ -454,7 +368,7 @@ extension Database {
                         }
                         try observeLamportUnlocked(remote.versions.maxSeq)
                         let (appliedName, changed, repush) = try applyInboundSpaceUnlocked(
-                            remote: remote, cleanName: cleanName, wire: wire, sourceTargetId: sourceTargetId, now: now
+                            remote: remote, cleanName: cleanName, wire: wire, envData: envData, sourceTargetId: sourceTargetId, now: now
                         )
                         if let appliedName { updatedSpaceName = appliedName }
                         if changed { changedAny = true }
@@ -469,7 +383,9 @@ extension Database {
                             continue
                         }
                         try observeLamportUnlocked(remote.versions.maxSeq)
-                        let (changed, repush) = try applyInboundGroupUnlocked(remote: remote, wire: wire, sourceTargetId: sourceTargetId, now: now)
+                        let (changed, repush) = try applyInboundGroupUnlocked(
+                            remote: remote, wire: wire, envData: envData, sourceTargetId: sourceTargetId, now: now
+                        )
                         if changed { changedAny = true }
                         if repush { needRepushAny = true }
                         acks.append(.init(itemKey: wire.itemKey, confirmedContent: "complete"))
@@ -483,7 +399,7 @@ extension Database {
                     try observeLamportUnlocked(remote.versions.maxSeq)
 
                     let (liveItem, confirmed, changed, repush) = try applyInboundItemUnlocked(
-                        remote: remote, wire: wire, sourceTargetId: sourceTargetId,
+                        remote: remote, wire: wire, envData: envData, sourceTargetId: sourceTargetId,
                         isHub: isHub, keys: keys, inlineBlobPayloads: inlineBlobPayloads,
                         autoDownloadMaxBytes: autoDownloadMaxBytes, now: now
                     )
@@ -497,28 +413,75 @@ extension Database {
             return InboundSyncApplyOutcome(
                 committedItems: committedItems, acks: acks,
                 changedAny: changedAny, needRepushAny: needRepushAny,
-                decryptionFailedAny: decryptionFailedAny,
-                updatedSpaceName: updatedSpaceName
+                decryptionFailedAny: decryptionFailedAny, updatedSpaceName: updatedSpaceName
             )
         }
+    }
+
+    private func upsertInboundSimpleEntityUnlocked(
+        syncKey: String,
+        entityKind: String,
+        itemId: String?,
+        isPresent: Bool,
+        mergedContentVer: CRDTVersion,
+        mergedPresenceVer: CRDTVersion,
+        localSeq: Int64,
+        needsReseal: Bool,
+        needRepush: Bool,
+        wire: WireSyncItem,
+        envData: Data,
+        sourceTargetId: String,
+        now: String
+    ) throws {
+        let isHub = sourceTargetId == "hub"
+        try exec("""
+        INSERT INTO sync_items(
+            sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
+            content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
+            local_seq,hub_rev,payload_updated_at_ms,prep_state,prep_error,history_backfill,sync_eligible,updated_at
+        ) VALUES(?,?,?,?,'remote',?,0,1,?,?,?,?,?,?,?, ?,NULL,0,1,?)
+        ON CONFLICT(sync_key) DO UPDATE SET
+            item_id=excluded.item_id, item_key=excluded.item_key, is_present=excluded.is_present,
+            content_ver_seq=excluded.content_ver_seq, content_ver_device=excluded.content_ver_device,
+            presence_ver_seq=excluded.presence_ver_seq, presence_ver_device=excluded.presence_ver_device,
+            local_seq=MAX(sync_items.local_seq, excluded.local_seq),
+            hub_rev=CASE WHEN ?=1 THEN excluded.hub_rev ELSE sync_items.hub_rev END,
+            prep_state=excluded.prep_state, prep_error=NULL, updated_at=excluded.updated_at;
+        """, [
+            .text(syncKey), .text(entityKind), .opt(itemId), .text(wire.itemKey), .bool(isPresent),
+            .int64(mergedContentVer.seq), .text(mergedContentVer.deviceId),
+            .int64(mergedPresenceVer.seq), .text(mergedPresenceVer.deviceId),
+            .int64(localSeq), .int64(isHub ? wire.hubRev : 0), .int64(Self.nowMs()),
+            .text(needsReseal ? "pending_state" : "ready"), .text(now), .bool(isHub)
+        ])
+        if !needRepush {
+            try upsertSyncItemPayloadUnlocked(
+                syncKey: syncKey, keyEpoch: wire.keyEpoch, deleted: wire.deleted, protected: wire.protected,
+                envelope: envData, envelopeSHA256: wire.envelopeSHA256, now: now
+            )
+        }
+        try upsertTargetFactUnlocked(
+            syncKey: syncKey, targetId: sourceTargetId,
+            confirmedContent: "complete", pushedLocalSeq: needRepush ? 0 : localSeq,
+            remoteSeq: wire.seq, pendingCompleteAck: false, lastError: nil, now: now
+        )
     }
 
     private func applyInboundSpaceUnlocked(
         remote: SpaceSnapshotPayload,
         cleanName: String,
         wire: WireSyncItem,
+        envData: Data,
         sourceTargetId: String,
         now: String
     ) throws -> (appliedName: String?, changed: Bool, needRepush: Bool) {
-        let localVer = loadSpaceVersionsUnlocked(syncKey: remote.syncKey)
+        let localVer = loadSimpleEntityVersionsUnlocked(syncKey: remote.syncKey, entityKind: "space")
         let localContentVer = localVer?.versions.content ?? .init()
         let localPresenceVer = localVer?.versions.presence ?? .init()
         let currentState = try readSyncStateUnlocked()
 
         let remoteWins: Bool
-        if localVer == nil {
-            remoteWins = true
-        } else if remote.versions.content > localContentVer {
+        if localVer == nil || remote.versions.content > localContentVer {
             remoteWins = true
         } else if localContentVer > remote.versions.content {
             remoteWins = false
@@ -529,84 +492,24 @@ extension Database {
 
         let mergedContentVer = max(localContentVer, remote.versions.content)
         let mergedPresenceVer = max(localPresenceVer, remote.versions.presence)
-        let needRepush = (localVer != nil) && (
-            !remoteWins
-            || mergedContentVer > remote.versions.content
-            || mergedPresenceVer > remote.versions.presence
-        )
-        let localChanged = (localVer == nil)
-            || (remoteWins && currentState.spaceName != cleanName)
-            || mergedContentVer > localContentVer
-            || mergedPresenceVer > localPresenceVer
-        let canReuseSealedLocal = !localChanged && hasReadyLocalPayloadUnlocked(syncKey: remote.syncKey, keyEpoch: wire.keyEpoch)
-        let needsReseal = needRepush && !canReuseSealedLocal
+        let needRepush = (localVer != nil) && (!remoteWins || mergedContentVer > remote.versions.content || mergedPresenceVer > remote.versions.presence)
+        let localChanged = (localVer == nil) || (remoteWins && currentState.spaceName != cleanName) || mergedContentVer > localContentVer || mergedPresenceVer > localPresenceVer
+        let needsReseal = needRepush && !(!localChanged && hasReadyLocalPayloadUnlocked(syncKey: remote.syncKey, keyEpoch: wire.keyEpoch))
         let localSeq = needsReseal ? (try nextLocalSeqUnlocked()) : (localVer?.localSeq ?? 0)
-        let spaceIdLower = remote.space.spaceId.lowercased()
 
         var appliedName: String? = nil
         var changed = false
         if remoteWins && currentState.spaceName != cleanName {
-            try withThrowingStatement(
-                "UPDATE sync_state SET space_name=?, updated_at=? WHERE singleton_id=1;",
-                on: writeDB
-            ) { st in
-                bindText(st, 1, cleanName)
-                bindText(st, 2, now)
-                try requireDone(st)
-            }
+            try exec("UPDATE sync_state SET space_name=?, updated_at=? WHERE singleton_id=1;", [.text(cleanName), .text(now)])
             appliedName = cleanName
             changed = true
         }
 
-        let prepState = needsReseal ? "pending_state" : "ready"
-        try withThrowingStatement("""
-        INSERT INTO sync_items(
-            sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
-            content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
-            local_seq,hub_rev,payload_updated_at_ms,prep_state,prep_error,history_backfill,sync_eligible,updated_at
-        ) VALUES(?,'space',?,?,'remote',1,0,1,?,?,?,?,?,?,?, ?,NULL,0,1,?)
-        ON CONFLICT(sync_key) DO UPDATE SET
-            item_id=excluded.item_id, item_key=excluded.item_key, is_present=1,
-            content_ver_seq=excluded.content_ver_seq, content_ver_device=excluded.content_ver_device,
-            presence_ver_seq=excluded.presence_ver_seq, presence_ver_device=excluded.presence_ver_device,
-            local_seq=MAX(sync_items.local_seq, excluded.local_seq),
-            hub_rev=CASE WHEN ?=1 THEN excluded.hub_rev ELSE sync_items.hub_rev END,
-            prep_state=excluded.prep_state,
-            prep_error=NULL,
-            updated_at=excluded.updated_at;
-        """, on: writeDB) { st in
-            bindText(st, 1, remote.syncKey)
-            bindText(st, 2, spaceIdLower)
-            bindText(st, 3, wire.itemKey)
-            sqlite3_bind_int64(st, 4, mergedContentVer.seq); bindText(st, 5, mergedContentVer.deviceId)
-            sqlite3_bind_int64(st, 6, mergedPresenceVer.seq); bindText(st, 7, mergedPresenceVer.deviceId)
-            sqlite3_bind_int64(st, 8, localSeq)
-            sqlite3_bind_int64(st, 9, sourceTargetId == "hub" ? wire.hubRev : 0)
-            sqlite3_bind_int64(st, 10, Self.nowMs())
-            bindText(st, 11, prepState)
-            bindText(st, 12, now)
-            sqlite3_bind_int(st, 13, sourceTargetId == "hub" ? 1 : 0)
-            try requireDone(st)
-        }
-        if !needRepush, let envData = SyncCrypto.strictBase64UrlDecode(wire.envelope) {
-            try withThrowingStatement("""
-            INSERT INTO sync_item_payloads(sync_key,key_epoch,sealed_deleted,sealed_protected,envelope,envelope_sha256,updated_at)
-            VALUES(?,?,?,?,?,?,?)
-            ON CONFLICT(sync_key) DO UPDATE SET
-                key_epoch=excluded.key_epoch, sealed_deleted=excluded.sealed_deleted,
-                sealed_protected=excluded.sealed_protected, envelope=excluded.envelope,
-                envelope_sha256=excluded.envelope_sha256, updated_at=excluded.updated_at;
-            """, on: writeDB) { st in
-                bindText(st, 1, remote.syncKey); sqlite3_bind_int64(st, 2, Int64(wire.keyEpoch))
-                sqlite3_bind_int(st, 3, wire.deleted ? 1 : 0); sqlite3_bind_int(st, 4, wire.protected ? 1 : 0)
-                bindBlob(st, 5, envData); bindText(st, 6, wire.envelopeSHA256); bindText(st, 7, now)
-                try requireDone(st)
-            }
-        }
-        try upsertTargetFactUnlocked(
-            syncKey: remote.syncKey, targetId: sourceTargetId,
-            confirmedContent: "complete", pushedLocalSeq: needRepush ? 0 : localSeq,
-            remoteSeq: wire.seq, pendingCompleteAck: false, lastError: nil, now: now
+        try upsertInboundSimpleEntityUnlocked(
+            syncKey: remote.syncKey, entityKind: "space", itemId: remote.space.spaceId.lowercased(), isPresent: true,
+            mergedContentVer: mergedContentVer, mergedPresenceVer: mergedPresenceVer,
+            localSeq: localSeq, needsReseal: needsReseal, needRepush: needRepush,
+            wire: wire, envData: envData, sourceTargetId: sourceTargetId, now: now
         )
         return (appliedName, changed, needRepush)
     }
@@ -614,94 +517,39 @@ extension Database {
     private func applyInboundGroupUnlocked(
         remote: GroupSnapshotPayload,
         wire: WireSyncItem,
+        envData: Data,
         sourceTargetId: String,
         now: String
     ) throws -> (changed: Bool, needRepush: Bool) {
-        let localVer = loadGroupVersionsUnlocked(syncKey: remote.syncKey)
+        let localVer = loadSimpleEntityVersionsUnlocked(syncKey: remote.syncKey, entityKind: "group")
         let (mergedPresent, mergedPresenceVer) = CRDTMerge.mergePresence(
             localPresent: localVer?.isPresent ?? false, localVer: localVer?.versions.presence ?? .init(),
             remotePresent: remote.isPresent, remoteVer: remote.versions.presence
         )
         let remoteContentWins = remote.versions.content >= (localVer?.versions.content ?? .init())
         let mergedContentVer = max(localVer?.versions.content ?? .init(), remote.versions.content)
-        let needRepush = (localVer != nil) && (
-            mergedPresent != remote.isPresent
-            || mergedPresenceVer > remote.versions.presence
-            || mergedContentVer > remote.versions.content
-        )
-        let localChanged = (localVer == nil)
-            || mergedPresent != (localVer?.isPresent ?? false)
-            || mergedPresenceVer > (localVer?.versions.presence ?? .init())
-            || mergedContentVer > (localVer?.versions.content ?? .init())
-        let canReuseSealedLocal = !localChanged && hasReadyLocalPayloadUnlocked(syncKey: remote.syncKey, keyEpoch: wire.keyEpoch)
-        let needsReseal = needRepush && !canReuseSealedLocal
+        let needRepush = (localVer != nil) && (mergedPresent != remote.isPresent || mergedPresenceVer > remote.versions.presence || mergedContentVer > remote.versions.content)
+        let localChanged = (localVer == nil) || mergedPresent != (localVer?.isPresent ?? false) || mergedPresenceVer > (localVer?.versions.presence ?? .init()) || mergedContentVer > (localVer?.versions.content ?? .init())
+        let needsReseal = needRepush && !(!localChanged && hasReadyLocalPayloadUnlocked(syncKey: remote.syncKey, keyEpoch: wire.keyEpoch))
         let localSeq = needsReseal ? (try nextLocalSeqUnlocked()) : (localVer?.localSeq ?? 0)
+
         if !mergedPresent {
-            try withThrowingStatement("UPDATE clipboard_items SET group_id=NULL WHERE group_id=?;", on: writeDB) { st in
-                bindText(st, 1, remote.syncKey); try requireDone(st)
-            }
-            try withThrowingStatement("DELETE FROM clipboard_groups WHERE id=?;", on: writeDB) { st in
-                bindText(st, 1, remote.syncKey); try requireDone(st)
-            }
+            try exec("UPDATE clipboard_items SET group_id=NULL WHERE group_id=?;", [.text(remote.syncKey)])
+            try exec("DELETE FROM clipboard_groups WHERE id=?;", [.text(remote.syncKey)])
         } else if remoteContentWins, let g = remote.group {
-            try withThrowingStatement("""
+            try exec("""
             INSERT INTO clipboard_groups(id,name,icon,is_hidden,sort_order,created_at,updated_at)
             VALUES(?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name,icon=excluded.icon,
                 is_hidden=excluded.is_hidden,sort_order=excluded.sort_order,updated_at=excluded.updated_at;
-            """, on: writeDB) { st in
-                bindText(st, 1, g.id); bindText(st, 2, g.name); bindText(st, 3, g.icon)
-                sqlite3_bind_int(st, 4, g.isHidden ? 1 : 0); sqlite3_bind_int64(st, 5, Int64(g.sortOrder))
-                bindText(st, 6, g.createdAt); bindText(st, 7, g.updatedAt); try requireDone(st)
-            }
+            """, [.text(g.id), .text(g.name), .text(g.icon), .bool(g.isHidden), .int(g.sortOrder), .text(g.createdAt), .text(g.updatedAt)])
         }
-        let groupPrepState = needsReseal ? "pending_state" : "ready"
-        try withThrowingStatement("""
-        INSERT INTO sync_items(
-            sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
-            content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
-            local_seq,hub_rev,payload_updated_at_ms,prep_state,prep_error,history_backfill,sync_eligible,updated_at
-        ) VALUES(?,'group',?,?,'remote',?,0,1,?,?,?,?,?,?,?, ?,NULL,0,1,?)
-        ON CONFLICT(sync_key) DO UPDATE SET
-            item_id=excluded.item_id, item_key=excluded.item_key, is_present=excluded.is_present,
-            content_ver_seq=excluded.content_ver_seq, content_ver_device=excluded.content_ver_device,
-            presence_ver_seq=excluded.presence_ver_seq, presence_ver_device=excluded.presence_ver_device,
-            local_seq=MAX(sync_items.local_seq, excluded.local_seq),
-            hub_rev=CASE WHEN ?=1 THEN excluded.hub_rev ELSE sync_items.hub_rev END,
-            prep_state=excluded.prep_state,
-            prep_error=NULL,
-            updated_at=excluded.updated_at;
-        """, on: writeDB) { st in
-            bindText(st, 1, remote.syncKey); bindOptionalText(st, 2, mergedPresent ? remote.syncKey : nil)
-            bindText(st, 3, wire.itemKey); sqlite3_bind_int(st, 4, mergedPresent ? 1 : 0)
-            sqlite3_bind_int64(st, 5, mergedContentVer.seq); bindText(st, 6, mergedContentVer.deviceId)
-            sqlite3_bind_int64(st, 7, mergedPresenceVer.seq); bindText(st, 8, mergedPresenceVer.deviceId)
-            sqlite3_bind_int64(st, 9, localSeq)
-            sqlite3_bind_int64(st, 10, sourceTargetId == "hub" ? wire.hubRev : 0)
-            sqlite3_bind_int64(st, 11, Self.nowMs())
-            bindText(st, 12, groupPrepState)
-            bindText(st, 13, now)
-            sqlite3_bind_int(st, 14, sourceTargetId == "hub" ? 1 : 0); try requireDone(st)
-        }
-        if !needRepush, let envData = SyncCrypto.strictBase64UrlDecode(wire.envelope) {
-            try withThrowingStatement("""
-            INSERT INTO sync_item_payloads(sync_key,key_epoch,sealed_deleted,sealed_protected,envelope,envelope_sha256,updated_at)
-            VALUES(?,?,?,?,?,?,?)
-            ON CONFLICT(sync_key) DO UPDATE SET
-                key_epoch=excluded.key_epoch, sealed_deleted=excluded.sealed_deleted,
-                sealed_protected=excluded.sealed_protected, envelope=excluded.envelope,
-                envelope_sha256=excluded.envelope_sha256, updated_at=excluded.updated_at;
-            """, on: writeDB) { st in
-                bindText(st, 1, remote.syncKey); sqlite3_bind_int64(st, 2, Int64(wire.keyEpoch))
-                sqlite3_bind_int(st, 3, wire.deleted ? 1 : 0); sqlite3_bind_int(st, 4, wire.protected ? 1 : 0)
-                bindBlob(st, 5, envData); bindText(st, 6, wire.envelopeSHA256); bindText(st, 7, now)
-                try requireDone(st)
-            }
-        }
-        try upsertTargetFactUnlocked(
-            syncKey: remote.syncKey, targetId: sourceTargetId,
-            confirmedContent: "complete", pushedLocalSeq: needRepush ? 0 : localSeq,
-            remoteSeq: wire.seq, pendingCompleteAck: false, lastError: nil, now: now
+
+        try upsertInboundSimpleEntityUnlocked(
+            syncKey: remote.syncKey, entityKind: "group", itemId: mergedPresent ? remote.syncKey : nil, isPresent: mergedPresent,
+            mergedContentVer: mergedContentVer, mergedPresenceVer: mergedPresenceVer,
+            localSeq: localSeq, needsReseal: needsReseal, needRepush: needRepush,
+            wire: wire, envData: envData, sourceTargetId: sourceTargetId, now: now
         )
         return (true, needRepush)
     }
@@ -709,6 +557,7 @@ extension Database {
     private func applyInboundItemUnlocked(
         remote: ItemSnapshotPayload,
         wire: WireSyncItem,
+        envData: Data,
         sourceTargetId: String,
         isHub: Bool,
         keys: DerivedKeys,
@@ -724,14 +573,11 @@ extension Database {
            let flags = loadSyncItemSensitiveFlagsUnlocked(syncKey: remote.syncKey),
            flags.isPresent, flags.isSensitive, !flags.syncEligible {
             if isHub {
-                try withThrowingStatement("UPDATE sync_items SET hub_rev=?, updated_at=? WHERE sync_key=?;", on: writeDB) { st in
-                    sqlite3_bind_int64(st, 1, wire.hubRev); bindText(st, 2, now); bindText(st, 3, remote.syncKey); try requireDone(st)
-                }
+                try exec("UPDATE sync_items SET hub_rev=?, updated_at=? WHERE sync_key=?;", [.int64(wire.hubRev), .text(now), .text(remote.syncKey)])
             }
-            let seq = loadSyncItemLocalSeqUnlocked(syncKey: remote.syncKey)
             try upsertTargetFactUnlocked(
                 syncKey: remote.syncKey, targetId: sourceTargetId,
-                confirmedContent: "complete", pushedLocalSeq: seq,
+                confirmedContent: "complete", pushedLocalSeq: loadSyncItemLocalSeqUnlocked(syncKey: remote.syncKey),
                 remoteSeq: wire.seq, pendingCompleteAck: false, lastError: nil, now: now
             )
             return (nil, "complete", false, false)
@@ -739,10 +585,8 @@ extension Database {
         let merged = localSnap.map { CRDTMerge.mergeItemSnapshots(local: $0, remote: remote) } ?? remote
         let needRepush = localSnap != nil && Self.snapshotNeedsRepush(merged: merged, remote: remote)
         let localChanged = localSnap.map { Self.snapshotNeedsRepush(merged: merged, remote: $0) } ?? true
-        let canReuseSealedLocal = !localChanged && hasReadyLocalPayloadUnlocked(syncKey: remote.syncKey, keyEpoch: keys.keyEpoch)
-        let needsReseal = needRepush && !canReuseSealedLocal
-        let existingLocalSeq = loadSyncItemLocalSeqUnlocked(syncKey: remote.syncKey)
-        let nextLocalSeq = needsReseal ? (try nextLocalSeqUnlocked()) : existingLocalSeq
+        let needsReseal = needRepush && !(!localChanged && hasReadyLocalPayloadUnlocked(syncKey: remote.syncKey, keyEpoch: keys.keyEpoch))
+        let nextLocalSeq = needsReseal ? (try nextLocalSeqUnlocked()) : loadSyncItemLocalSeqUnlocked(syncKey: remote.syncKey)
 
         var liveItem: ClipboardItem? = nil
         var allRequiredLocal = true
@@ -750,23 +594,21 @@ extension Database {
         let availSet = Set(wire.availableBlobIds)
 
         if !merged.isPresent {
-            try withThrowingStatement("DELETE FROM clipboard_items WHERE sync_key=?;", on: writeDB) { st in
-                bindText(st, 1, remote.syncKey); try requireDone(st)
-            }
+            try exec("DELETE FROM clipboard_items WHERE sync_key=?;", [.text(remote.syncKey)])
         } else if let body = merged.item {
             if let app = body.sourceApp {
-                try withThrowingStatement("""
+                try exec("""
                 INSERT INTO clipboard_apps(id,name,icon_hash,accent_start,accent_end,platform,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET name=excluded.name,
                     icon_hash=COALESCE(excluded.icon_hash,clipboard_apps.icon_hash),
                     accent_start=excluded.accent_start, accent_end=excluded.accent_end,
                     platform=excluded.platform, updated_at=excluded.updated_at;
-                """, on: writeDB) { st in
-                    bindText(st, 1, app.id); bindText(st, 2, app.name); bindOptionalText(st, 3, app.iconHash)
-                    bindText(st, 4, app.accentStart); bindText(st, 5, app.accentEnd)
-                    bindText(st, 6, app.platform); bindText(st, 7, now); bindText(st, 8, now); try requireDone(st)
-                }
+                """, [
+                    .text(app.id), .text(app.name), .opt(app.iconHash),
+                    .text(app.accentStart), .text(app.accentEnd), .text(app.platform),
+                    .text(now), .text(now)
+                ])
             }
 
             var resolvedContent = body.content
@@ -781,7 +623,7 @@ extension Database {
             var resolvedHeight = body.height
             var resolvedRemoteState: String? = nil
 
-            let existingBlobs = Dictionary(uniqueKeysWithValues: loadBlobsForSyncKeyUnlocked(syncKey: remote.syncKey).map { ($0.blobId, $0) })
+            let existingBlobs = Dictionary(uniqueKeysWithValues: loadBlobsUnlocked(syncKey: remote.syncKey, on: writeDB).map { ($0.blobId, $0) })
 
             for desc in merged.blobs {
                 var localReady = existingBlobs[desc.blobId]?.localAvailable ?? false
@@ -798,14 +640,11 @@ extension Database {
                         }
                     ).0, SyncCrypto.sha256Hex(plain) == desc.plaintextSHA256 {
                         if desc.role == "source_icon" {
-                            let rel = "app-icons/\(desc.plaintextSHA256).png"
-                            let url = dataDir.appendingPathComponent(rel)
-                            try? plain.write(to: url, options: .atomic)
+                            try? plain.write(to: dataDir.appendingPathComponent("app-icons/\(desc.plaintextSHA256).png"), options: .atomic)
                             localReady = true
                         } else if desc.role == "image" {
                             let rel = "images/\(desc.plaintextSHA256).png"
-                            let url = dataDir.appendingPathComponent(rel)
-                            try? plain.write(to: url, options: .atomic)
+                            try? plain.write(to: dataDir.appendingPathComponent(rel), options: .atomic)
                             localReady = true
                             resolvedContent = rel
                             if let thumb = ClipboardEngine.makeThumbnail(imageData: plain, sourceRevision: SyncCrypto.uuidV7(), dataDirectory: dataDir) {
@@ -820,7 +659,6 @@ extension Database {
                 if !desc.optional && !localReady {
                     allRequiredLocal = false
                     resolvedRemoteState = "available"
-                    // 仅当本次来源确实持有该主 Blob 时才置 needs_blob_pull，避免 Hub 淘汰广播(available=[])复活死循环
                     if availSet.contains(desc.blobId),
                        (desc.role == "image" || (autoDownloadMaxBytes > 0 && desc.plaintextBytes <= autoDownloadMaxBytes)) {
                         needsBlobPull = true
@@ -828,13 +666,10 @@ extension Database {
                 }
             }
 
-            var existingRow: (id: String, content: String, thumb: String?, remoteState: String?)?
-            try withThrowingStatement("SELECT id,content,thumbnail_file,remote_file_state FROM clipboard_items WHERE sync_key=? LIMIT 1;", on: writeDB) { st in
-                bindText(st, 1, remote.syncKey)
-                if sqlite3_step(st) == SQLITE_ROW {
-                    existingRow = (colText(st, 0), colText(st, 1), colOptionalText(st, 2), colOptionalText(st, 3))
-                }
-            }
+            let existingRow = try queryOneThrowing(
+                "SELECT id,content,thumbnail_file,remote_file_state FROM clipboard_items WHERE sync_key=? LIMIT 1;",
+                [.text(remote.syncKey)], on: writeDB
+            ) { (id: $0.text(0), content: $0.text(1), thumb: $0.optText(2), remoteState: $0.optText(3)) }
             if let existingRow, body.kind != "text", existingRow.remoteState == nil {
                 resolvedContent = existingRow.content
                 resolvedThumb = existingRow.thumb ?? resolvedThumb
@@ -848,7 +683,7 @@ extension Database {
             let rich = (body.kind == "text" && (subKind == .html || subKind == .rtf) && !(body.richContent?.isEmpty ?? true)) ? body.richContent : nil
             let safeSubKind: ClipboardSubKind? = (rich == nil && (subKind == .html || subKind == .rtf)) ? nil : subKind
 
-            try withThrowingStatement("""
+            try exec("""
             INSERT INTO clipboard_items(
                 id,sync_key,kind,sub_kind,group_id,source_app_id,source_revision,
                 content_device_id,content_device_name,updated_by_device_id,
@@ -878,37 +713,27 @@ extension Database {
                 created_at=MIN(clipboard_items.created_at,excluded.created_at),
                 updated_at=MAX(clipboard_items.updated_at,excluded.updated_at),
                 meta_updated_at=MAX(clipboard_items.meta_updated_at,excluded.meta_updated_at);
-            """, on: writeDB) { st in
-                bindText(st, 1, rowId); bindText(st, 2, remote.syncKey); bindText(st, 3, body.kind)
-                bindOptionalText(st, 4, safeSubKind?.rawValue); bindOptionalText(st, 5, body.groupId)
-                bindOptionalText(st, 6, body.sourceApp?.id); bindText(st, 7, SyncCrypto.uuidV7())
-                bindText(st, 8, body.contentDeviceId); bindText(st, 9, body.contentDeviceName)
-                bindText(st, 10, body.updatedByDeviceId); bindText(st, 11, resolvedContent)
-                bindOptionalText(st, 12, rich); bindText(st, 13, body.contentHash)
-                bindOptionalText(st, 14, nil); bindText(st, 15, body.summary)
-                sqlite3_bind_int64(st, 16, Int64(max(0, body.textCharCount)))
-                bindOptionalText(st, 17, body.searchText); bindOptionalText(st, 18, body.fileTypes)
-                sqlite3_bind_int64(st, 19, max(0, body.sizeBytes))
-                bindOptionalInt(st, 20, resolvedWidth); bindOptionalInt(st, 21, resolvedHeight)
-                bindOptionalText(st, 22, resolvedThumb); sqlite3_bind_int64(st, 23, Int64(max(0, body.useCount)))
-                sqlite3_bind_int(st, 24, body.isFavorite ? 1 : 0)
-                sqlite3_bind_int(st, 25, body.isPinned ? 1 : 0)
-                sqlite3_bind_int(st, 26, body.isSensitive ? 1 : 0)
-                bindOptionalText(st, 27, body.note)
-                bindOptionalText(st, 28, resolvedRemoteState); bindText(st, 29, body.platform)
-                bindText(st, 30, body.createdAt); bindText(st, 31, body.updatedAt); bindText(st, 32, body.metaUpdatedAt)
-                try requireDone(st)
-            }
+            """, [
+                .text(rowId), .text(remote.syncKey), .text(body.kind),
+                .opt(safeSubKind?.rawValue), .opt(body.groupId), .opt(body.sourceApp?.id),
+                .text(SyncCrypto.uuidV7()), .text(body.contentDeviceId), .text(body.contentDeviceName),
+                .text(body.updatedByDeviceId), .text(resolvedContent), .opt(rich),
+                .text(body.contentHash), .null, .text(body.summary), .int(max(0, body.textCharCount)),
+                .opt(body.searchText), .opt(body.fileTypes), .int64(max(0, body.sizeBytes)),
+                .opt(resolvedWidth), .opt(resolvedHeight), .opt(resolvedThumb), .int(max(0, body.useCount)),
+                .bool(body.isFavorite), .bool(body.isPinned), .bool(body.isSensitive),
+                .opt(body.note), .opt(resolvedRemoteState), .text(body.platform),
+                .text(body.createdAt), .text(body.updatedAt), .text(body.metaUpdatedAt)
+            ])
             liveItem = loadItemBySyncKeyUnlocked(syncKey: remote.syncKey)
         }
 
         let isProt = merged.isPresent && ((merged.item?.isPinned ?? false) || (merged.item?.isFavorite ?? false))
         let isSens = merged.item?.isSensitive ?? false
         let localState = allRequiredLocal ? (merged.item?.kind == "files" && localSnap != nil ? "external" : "managed") : "metadata"
-        let prepState = needsReseal ? "pending_state" : "ready"
         let liveRowId: String? = merged.isPresent ? liveItem?.id : nil
 
-        try withThrowingStatement("""
+        try exec("""
         INSERT INTO sync_items(
             sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
             content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
@@ -933,53 +758,34 @@ extension Database {
             local_seq=MAX(sync_items.local_seq, excluded.local_seq),
             hub_rev=CASE WHEN ?=1 THEN excluded.hub_rev ELSE sync_items.hub_rev END,
             payload_updated_at_ms=excluded.payload_updated_at_ms,
-            prep_state=excluded.prep_state,
-            prep_error=NULL,
+            prep_state=excluded.prep_state, prep_error=NULL,
             local_state=CASE WHEN sync_items.local_state IN ('managed','external') AND excluded.local_state='metadata' THEN sync_items.local_state ELSE excluded.local_state END,
             needs_blob_pull=CASE WHEN excluded.is_present=0 OR sync_items.local_state IN ('managed','external') OR excluded.local_state IN ('managed','external') THEN 0 ELSE MAX(sync_items.needs_blob_pull, excluded.needs_blob_pull) END,
             updated_at=excluded.updated_at;
-        """, on: writeDB) { st in
-            bindText(st, 1, remote.syncKey); bindOptionalText(st, 2, liveRowId)
-            bindText(st, 3, wire.itemKey)
-            sqlite3_bind_int(st, 4, merged.isPresent ? 1 : 0)
-            sqlite3_bind_int(st, 5, isSens ? 1 : 0)
-            sqlite3_bind_int(st, 6, isProt ? 1 : 0)
-            sqlite3_bind_int64(st, 7, merged.versions.content.seq); bindText(st, 8, merged.versions.content.deviceId)
-            sqlite3_bind_int64(st, 9, merged.versions.presence.seq); bindText(st, 10, merged.versions.presence.deviceId)
-            sqlite3_bind_int64(st, 11, merged.versions.favorite.seq); bindText(st, 12, merged.versions.favorite.deviceId)
-            sqlite3_bind_int64(st, 13, merged.versions.pinned.seq); bindText(st, 14, merged.versions.pinned.deviceId)
-            sqlite3_bind_int64(st, 15, merged.versions.note.seq); bindText(st, 16, merged.versions.note.deviceId)
-            sqlite3_bind_int64(st, 17, merged.versions.groupRef.seq); bindText(st, 18, merged.versions.groupRef.deviceId)
-            sqlite3_bind_int64(st, 19, merged.versions.sensitive.seq); bindText(st, 20, merged.versions.sensitive.deviceId)
-            sqlite3_bind_int64(st, 21, nextLocalSeq)
-            sqlite3_bind_int64(st, 22, isHub ? wire.hubRev : 0)
-            sqlite3_bind_int64(st, 23, Self.nowMs())
-            bindText(st, 24, prepState)
-            bindText(st, 25, localState)
-            sqlite3_bind_int(st, 26, needsBlobPull ? 1 : 0)
-            bindText(st, 27, now)
-            sqlite3_bind_int(st, 28, isHub ? 1 : 0)
-            try requireDone(st)
-        }
+        """, [
+            .text(remote.syncKey), .opt(liveRowId), .text(wire.itemKey),
+            .bool(merged.isPresent), .bool(isSens), .bool(isProt),
+            .int64(merged.versions.content.seq), .text(merged.versions.content.deviceId),
+            .int64(merged.versions.presence.seq), .text(merged.versions.presence.deviceId),
+            .int64(merged.versions.favorite.seq), .text(merged.versions.favorite.deviceId),
+            .int64(merged.versions.pinned.seq), .text(merged.versions.pinned.deviceId),
+            .int64(merged.versions.note.seq), .text(merged.versions.note.deviceId),
+            .int64(merged.versions.groupRef.seq), .text(merged.versions.groupRef.deviceId),
+            .int64(merged.versions.sensitive.seq), .text(merged.versions.sensitive.deviceId),
+            .int64(nextLocalSeq), .int64(isHub ? wire.hubRev : 0), .int64(Self.nowMs()),
+            .text(needsReseal ? "pending_state" : "ready"), .text(localState),
+            .bool(needsBlobPull), .text(now), .bool(isHub)
+        ])
 
-        if !needRepush, let envData = SyncCrypto.strictBase64UrlDecode(wire.envelope) {
-            try withThrowingStatement("""
-            INSERT INTO sync_item_payloads(sync_key,key_epoch,sealed_deleted,sealed_protected,envelope,envelope_sha256,updated_at)
-            VALUES(?,?,?,?,?,?,?)
-            ON CONFLICT(sync_key) DO UPDATE SET
-                key_epoch=excluded.key_epoch, sealed_deleted=excluded.sealed_deleted,
-                sealed_protected=excluded.sealed_protected, envelope=excluded.envelope,
-                envelope_sha256=excluded.envelope_sha256, updated_at=excluded.updated_at;
-            """, on: writeDB) { st in
-                bindText(st, 1, remote.syncKey); sqlite3_bind_int64(st, 2, Int64(wire.keyEpoch))
-                sqlite3_bind_int(st, 3, wire.deleted ? 1 : 0); sqlite3_bind_int(st, 4, wire.protected ? 1 : 0)
-                bindBlob(st, 5, envData); bindText(st, 6, wire.envelopeSHA256); bindText(st, 7, now)
-                try requireDone(st)
-            }
+        if !needRepush {
+            try upsertSyncItemPayloadUnlocked(
+                syncKey: remote.syncKey, keyEpoch: wire.keyEpoch, deleted: wire.deleted, protected: wire.protected,
+                envelope: envData, envelopeSHA256: wire.envelopeSHA256, now: now
+            )
         }
 
         if merged.isPresent {
-            let existingBlobs = Dictionary(uniqueKeysWithValues: loadBlobsForSyncKeyUnlocked(syncKey: remote.syncKey).map { ($0.blobId, $0) })
+            let existingBlobs = Dictionary(uniqueKeysWithValues: loadBlobsUnlocked(syncKey: remote.syncKey, on: writeDB).map { ($0.blobId, $0) })
             for desc in merged.blobs {
                 let prev = existingBlobs[desc.blobId]
                 var localPath = prev?.localPath
@@ -993,7 +799,6 @@ extension Database {
                         localReady = FileManager.default.fileExists(atPath: localPath!)
                     }
                 }
-                let cloudReady = isHub ? availSet.contains(desc.blobId) : false
                 try upsertSyncBlobUnlocked(
                     StoredSyncBlob(
                         syncKey: remote.syncKey, blobId: desc.blobId, role: desc.role, optional: desc.optional,
@@ -1001,7 +806,7 @@ extension Database {
                         plaintextBytes: desc.plaintextBytes, ciphertextBytes: desc.ciphertextBytes,
                         chunkSize: desc.chunkSize, chunkCount: desc.chunkCount, isZip: desc.isZip,
                         fileName: desc.fileName, localPath: localPath,
-                        cloudAvailable: cloudReady, localAvailable: localReady
+                        cloudAvailable: isHub ? availSet.contains(desc.blobId) : false, localAvailable: localReady
                     ),
                     syncKey: remote.syncKey, authoritativeCloud: isHub, now: now
                 )
@@ -1014,37 +819,25 @@ extension Database {
             if m.kind == "text" {
                 return l.content != m.content || l.richContent != m.richContent || l.subKind != m.subKind
             }
-            let localPrimary = localSnap.blobs.first(where: { !$0.optional })?.blobId
-            let mergedPrimary = merged.blobs.first(where: { !$0.optional })?.blobId
-            return localPrimary != mergedPrimary
+            return localSnap.blobs.first(where: { !$0.optional })?.blobId != merged.blobs.first(where: { !$0.optional })?.blobId
         }()
 
         let confirmedForSource: String
         if !merged.isPresent || merged.blobs.filter({ !$0.optional }).isEmpty {
             confirmedForSource = "complete"
         } else if isHub {
-            let allReqOnHub = merged.blobs.filter { !$0.optional }.allSatisfy { availSet.contains($0.blobId) }
-            confirmedForSource = allReqOnHub ? "complete" : "metadata"
+            confirmedForSource = merged.blobs.filter { !$0.optional }.allSatisfy { availSet.contains($0.blobId) } ? "complete" : "metadata"
         } else {
-            // 严格仅按对端实际宣称持有的 Blob 判定 complete，绝不用本机 allRequiredLocal 冒充对端已下载；
-            // 若内容未变且此前已确认 complete（例如对端已外置保存 external），则保留 complete 不倒退。
             let peerHasAllReq = merged.blobs.filter { !$0.optional }.allSatisfy { availSet.contains($0.blobId) }
-            var alreadyConfirmedComplete = false
-            if !peerHasAllReq && !contentActuallyChanged {
-                withStatement("SELECT confirmed_content FROM sync_item_targets WHERE sync_key=? AND target_id=? LIMIT 1;", on: writeDB) { st in
-                    bindText(st, 1, remote.syncKey); bindText(st, 2, sourceTargetId)
-                    if sqlite3_step(st) == SQLITE_ROW {
-                        alreadyConfirmedComplete = (colText(st, 0) == "complete")
-                    }
-                }
-            }
+            let alreadyConfirmedComplete = !peerHasAllReq && !contentActuallyChanged && (
+                queryOne("SELECT confirmed_content FROM sync_item_targets WHERE sync_key=? AND target_id=? LIMIT 1;", [.text(remote.syncKey), .text(sourceTargetId)], on: writeDB) { $0.text(0) == "complete" } ?? false
+            )
             confirmedForSource = (peerHasAllReq || alreadyConfirmedComplete) ? "complete" : "metadata"
         }
 
         try upsertTargetFactUnlocked(
             syncKey: remote.syncKey, targetId: sourceTargetId,
-            confirmedContent: confirmedForSource,
-            pushedLocalSeq: needRepush ? 0 : nextLocalSeq,
+            confirmedContent: confirmedForSource, pushedLocalSeq: needRepush ? 0 : nextLocalSeq,
             remoteSeq: wire.seq, pendingCompleteAck: false, lastError: nil, now: now
         )
 

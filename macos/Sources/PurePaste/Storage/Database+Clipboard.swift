@@ -4,78 +4,61 @@ import SQLite3
 // MARK: - 来源应用、自定义分组、剪贴板 CRUD 与批量列表查询（零 N+1）
 
 extension Database {
-    public func upsertApp(_ app: ClipboardAppRecord) {
+    func upsertApp(_ app: ClipboardAppRecord) {
         writeQueue.sync {
             let now = Self.timestamp(Date())
-            withStatement("""
+            try? exec("""
             INSERT INTO clipboard_apps (id,name,icon_hash,accent_start,accent_end,platform,created_at,updated_at)
             VALUES (?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name,
               icon_hash=COALESCE(excluded.icon_hash,clipboard_apps.icon_hash),
               accent_start=excluded.accent_start, accent_end=excluded.accent_end,
               platform=excluded.platform, updated_at=excluded.updated_at;
-            """, on: writeDB) { st in
-                bindText(st, 1, app.id); bindText(st, 2, app.name)
-                bindOptionalText(st, 3, app.iconHash)
-                bindText(st, 4, app.accentStart); bindText(st, 5, app.accentEnd)
-                bindText(st, 6, app.platform); bindText(st, 7, now); bindText(st, 8, now)
-                sqlite3_step(st)
-            }
+            """, [
+                .text(app.id), .text(app.name), .opt(app.iconHash),
+                .text(app.accentStart), .text(app.accentEnd), .text(app.platform),
+                .text(now), .text(now)
+            ])
         }
     }
 
-    public func listApps() -> [ClipboardAppRecord] {
+    func listApps() -> [ClipboardAppRecord] {
         readQueue.sync {
-            var result: [ClipboardAppRecord] = []
-            withStatement("SELECT id,name,icon_hash,COALESCE(accent_start,'#2B8FF7'),COALESCE(accent_end,'#1B80F4'),platform FROM clipboard_apps;", on: readDB) { st in
-                while sqlite3_step(st) == SQLITE_ROW {
-                    result.append(.init(
-                        id: colText(st, 0), name: colText(st, 1),
-                        iconHash: colOptionalText(st, 2), accentStart: colText(st, 3),
-                        accentEnd: colText(st, 4), platform: colText(st, 5)
-                    ))
-                }
+            query("SELECT id,name,icon_hash,COALESCE(accent_start,'#2B8FF7'),COALESCE(accent_end,'#1B80F4'),platform FROM clipboard_apps;", on: readDB) { r in
+                ClipboardAppRecord(
+                    id: r.text(0), name: r.text(1), iconHash: r.optText(2),
+                    accentStart: r.text(3), accentEnd: r.text(4), platform: r.text(5)
+                )
             }
-            return result
         }
     }
 
-    public func listGroups() -> [ClipboardGroup] {
+    func listGroups() -> [ClipboardGroup] {
         readQueue.sync {
-            var result: [ClipboardGroup] = []
-            withStatement("SELECT id,name,icon,is_hidden,sort_order FROM clipboard_groups ORDER BY sort_order,created_at,id;", on: readDB) { st in
-                while sqlite3_step(st) == SQLITE_ROW {
-                    result.append(.init(
-                        id: colText(st, 0), name: colText(st, 1), icon: colText(st, 2),
-                        isHidden: sqlite3_column_int(st, 3) != 0,
-                        sortOrder: Int(sqlite3_column_int64(st, 4))
-                    ))
-                }
+            query("SELECT id,name,icon,is_hidden,sort_order FROM clipboard_groups ORDER BY sort_order,created_at,id;", on: readDB) { r in
+                ClipboardGroup(id: r.text(0), name: r.text(1), icon: r.text(2), isHidden: r.bool(3), sortOrder: r.int(4))
             }
-            return result
         }
     }
 
-    public func upsertGroup(_ group: ClipboardGroup) {
+    func upsertGroup(_ group: ClipboardGroup) {
         writeQueue.sync {
             let now = Self.timestamp(Date())
             try? transaction {
-                try withThrowingStatement("""
+                try exec("""
                 INSERT INTO clipboard_groups (id,name,icon,is_hidden,sort_order,created_at,updated_at)
                 VALUES (?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET name=excluded.name,icon=excluded.icon,
                   is_hidden=excluded.is_hidden,sort_order=excluded.sort_order,
                   updated_at=excluded.updated_at;
-                """, on: writeDB) { st in
-                    bindText(st, 1, group.id); bindText(st, 2, group.name); bindText(st, 3, group.icon)
-                    sqlite3_bind_int(st, 4, group.isHidden ? 1 : 0)
-                    sqlite3_bind_int64(st, 5, Int64(group.sortOrder))
-                    bindText(st, 6, now); bindText(st, 7, now); try requireDone(st)
-                }
+                """, [
+                    .text(group.id), .text(group.name), .text(group.icon),
+                    .bool(group.isHidden), .int(group.sortOrder), .text(now), .text(now)
+                ])
                 let lamport = try nextLamportUnlocked()
                 let localSeq = try nextLocalSeqUnlocked()
                 let dev = localDeviceId.isEmpty ? "local" : localDeviceId
-                try withThrowingStatement("""
+                try exec("""
                 INSERT INTO sync_items(
                     sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
                     content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
@@ -87,40 +70,30 @@ extension Database {
                     presence_ver_seq=excluded.presence_ver_seq, presence_ver_device=excluded.presence_ver_device,
                     local_seq=excluded.local_seq, payload_updated_at_ms=excluded.payload_updated_at_ms,
                     prep_state='pending_state', prep_error=NULL, updated_at=excluded.updated_at;
-                """, on: writeDB) { st in
-                    bindText(st, 1, group.id); bindText(st, 2, group.id)
-                    sqlite3_bind_int64(st, 3, lamport); bindText(st, 4, dev)
-                    sqlite3_bind_int64(st, 5, lamport); bindText(st, 6, dev)
-                    sqlite3_bind_int64(st, 7, localSeq); sqlite3_bind_int64(st, 8, Self.nowMs())
-                    bindText(st, 9, now); try requireDone(st)
-                }
+                """, [
+                    .text(group.id), .text(group.id),
+                    .int64(lamport), .text(dev), .int64(lamport), .text(dev),
+                    .int64(localSeq), .int64(Self.nowMs()), .text(now)
+                ])
             }
         }
     }
 
-    public func deleteGroup(groupId: String) {
+    func deleteGroup(groupId: String) {
         writeQueue.sync {
             let now = Self.timestamp(Date())
             try? transaction {
-                var affectedItemIds: [String] = []
-                try withThrowingStatement("SELECT id FROM clipboard_items WHERE group_id=?;", on: writeDB) { st in
-                    bindText(st, 1, groupId)
-                    while sqlite3_step(st) == SQLITE_ROW { affectedItemIds.append(colText(st, 0)) }
-                }
+                let affectedItemIds = try queryThrowing("SELECT id FROM clipboard_items WHERE group_id=?;", [.text(groupId)], on: writeDB) { $0.text(0) }
                 for itemId in affectedItemIds {
                     try mutateItemMetadataUnlocked(itemId: itemId, field: .groupRef, deviceId: localDeviceId) {
-                        try withThrowingStatement("UPDATE clipboard_items SET group_id=NULL,updated_by_device_id=?,meta_updated_at=? WHERE id=?;", on: writeDB) { st in
-                            bindText(st, 1, localDeviceId); bindText(st, 2, now); bindText(st, 3, itemId); try requireDone(st)
-                        }
+                        try exec("UPDATE clipboard_items SET group_id=NULL,updated_by_device_id=?,meta_updated_at=? WHERE id=?;", [.text(localDeviceId), .text(now), .text(itemId)])
                     }
                 }
-                try withThrowingStatement("DELETE FROM clipboard_groups WHERE id=?;", on: writeDB) { st in
-                    bindText(st, 1, groupId); try requireDone(st)
-                }
+                try exec("DELETE FROM clipboard_groups WHERE id=?;", [.text(groupId)])
                 let lamport = try nextLamportUnlocked()
                 let localSeq = try nextLocalSeqUnlocked()
                 let dev = localDeviceId.isEmpty ? "local" : localDeviceId
-                try withThrowingStatement("""
+                try exec("""
                 INSERT INTO sync_items(
                     sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
                     presence_ver_seq,presence_ver_device,local_seq,hub_rev,payload_updated_at_ms,
@@ -131,12 +104,7 @@ extension Database {
                     presence_ver_seq=excluded.presence_ver_seq, presence_ver_device=excluded.presence_ver_device,
                     local_seq=excluded.local_seq, payload_updated_at_ms=excluded.payload_updated_at_ms,
                     prep_state='pending_state', prep_error=NULL, updated_at=excluded.updated_at;
-                """, on: writeDB) { st in
-                    bindText(st, 1, groupId)
-                    sqlite3_bind_int64(st, 2, lamport); bindText(st, 3, dev)
-                    sqlite3_bind_int64(st, 4, localSeq); sqlite3_bind_int64(st, 5, Self.nowMs())
-                    bindText(st, 6, now); try requireDone(st)
-                }
+                """, [.text(groupId), .int64(lamport), .text(dev), .int64(localSeq), .int64(Self.nowMs()), .text(now)])
             }
         }
     }
@@ -144,7 +112,7 @@ extension Database {
     // MARK: - 剪贴板本机采集（含墓碑复活全 7 向量重置、HTML/纯文本无损升级与敏感采集态隔离）
 
     @discardableResult
-    public func insertLocalCapture(_ item: ClipboardItem, draftFiles: Bool = false) throws -> Bool {
+    func insertLocalCapture(_ item: ClipboardItem, draftFiles: Bool = false) throws -> Bool {
         try validateRichContent(item)
         return try writeQueue.sync {
             var insertedNew = false
@@ -154,58 +122,32 @@ extension Database {
                 let lamport = try nextLamportUnlocked()
                 let localSeq = try nextLocalSeqUnlocked()
                 // 敏感条目在关闭敏感同步期间采集时永久置 sync_eligible=0，后续开启敏感同步绝不追溯回推
-                let syncEligible = (!item.isSensitive || syncSensitiveEnabled) ? 1 : 0
+                let syncEligible = !item.isSensitive || syncSensitiveEnabled
 
-                var existingId: String?
-                var existingSyncKey: String?
-                var existingRich: String?
-                if draftFiles {
-                    try withThrowingStatement(
+                let existing: (id: String, syncKey: String, rich: String?)? = draftFiles
+                    ? try queryOneThrowing(
                         "SELECT id,sync_key,rich_content FROM clipboard_items WHERE sync_key=? OR (kind='files' AND content_hash=?) LIMIT 1;",
-                        on: writeDB
-                    ) { st in
-                        bindText(st, 1, item.syncKey); bindText(st, 2, item.contentHash)
-                        if sqlite3_step(st) == SQLITE_ROW {
-                            existingId = colText(st, 0)
-                            existingSyncKey = colText(st, 1)
-                            existingRich = colOptionalText(st, 2)
-                        }
-                    }
-                } else {
-                    try withThrowingStatement(
+                        [.text(item.syncKey), .text(item.contentHash)], on: writeDB, { ($0.text(0), $0.text(1), $0.optText(2)) }
+                    )
+                    : try queryOneThrowing(
                         "SELECT id,sync_key,rich_content FROM clipboard_items WHERE sync_key=? LIMIT 1;",
-                        on: writeDB
-                    ) { st in
-                        bindText(st, 1, item.syncKey)
-                        if sqlite3_step(st) == SQLITE_ROW {
-                            existingId = colText(st, 0)
-                            existingSyncKey = colText(st, 1)
-                            existingRich = colOptionalText(st, 2)
-                        }
-                    }
-                }
-                if let eid = existingId, let eSyncKey = existingSyncKey {
-                    let upgradeRich = (existingRich == nil && item.richContent != nil && item.kind == .text)
+                        [.text(item.syncKey)], on: writeDB, { ($0.text(0), $0.text(1), $0.optText(2)) }
+                    )
+
+                if let existing {
+                    let upgradeRich = (existing.rich == nil && item.richContent != nil && item.kind == .text)
                     if upgradeRich {
-                        try withThrowingStatement("""
-                        UPDATE clipboard_items SET sub_kind=?,rich_content=?,updated_at=?,use_count=use_count+1,source_revision=?
-                        WHERE id=?;
-                        """, on: writeDB) { st in
-                            bindOptionalText(st, 1, item.subKind?.rawValue)
-                            bindOptionalText(st, 2, item.richContent)
-                            bindText(st, 3, now); bindText(st, 4, item.sourceRevision); bindText(st, 5, eid)
-                            try requireDone(st)
-                        }
+                        try exec(
+                            "UPDATE clipboard_items SET sub_kind=?,rich_content=?,updated_at=?,use_count=use_count+1,source_revision=? WHERE id=?;",
+                            [.opt(item.subKind?.rawValue), .opt(item.richContent), .text(now), .text(item.sourceRevision), .text(existing.id)]
+                        )
                     } else {
-                        try withThrowingStatement(
+                        try exec(
                             "UPDATE clipboard_items SET updated_at=?,use_count=use_count+1,source_revision=? WHERE id=?;",
-                            on: writeDB
-                        ) { st in
-                            bindText(st, 1, now); bindText(st, 2, item.sourceRevision); bindText(st, 3, eid)
-                            try requireDone(st)
-                        }
+                            [.text(now), .text(item.sourceRevision), .text(existing.id)]
+                        )
                     }
-                    try withThrowingStatement("""
+                    try exec("""
                     UPDATE sync_items SET
                         content_ver_seq=?, content_ver_device=?, local_seq=?, payload_updated_at_ms=?,
                         sync_eligible=CASE WHEN ?=1 THEN 1 ELSE sync_eligible END,
@@ -217,30 +159,25 @@ extension Database {
                         END,
                         prep_error=NULL, updated_at=?
                     WHERE sync_key=?;
-                    """, on: writeDB) { st in
-                        sqlite3_bind_int64(st, 1, lamport); bindText(st, 2, dev)
-                        sqlite3_bind_int64(st, 3, localSeq); sqlite3_bind_int64(st, 4, Self.nowMs())
-                        sqlite3_bind_int(st, 5, Int32(syncEligible))
-                        sqlite3_bind_int(st, 6, draftFiles ? 1 : 0)
-                        bindText(st, 7, now); bindText(st, 8, eSyncKey)
-                        try requireDone(st)
-                    }
+                    """, [
+                        .int64(lamport), .text(dev), .int64(localSeq), .int64(Self.nowMs()),
+                        .bool(syncEligible), .bool(draftFiles), .text(now), .text(existing.syncKey)
+                    ])
                     return
                 }
 
                 try insertClipboardItemRowUnlocked(item)
                 let prepState = draftFiles ? "pending_content" : "pending_state"
                 let localState = item.kind == .files ? "external" : "managed"
-                let policy: String
-                if item.kind == .text {
-                    policy = "auto"
-                } else if autoUploadThresholdBytes > 0 && item.sizeBytes <= autoUploadThresholdBytes {
-                    policy = "auto"
-                } else {
-                    policy = "defer"
-                }
-                let isProt = (item.isPinned || item.isFavorite) ? 1 : 0
-                try withThrowingStatement("""
+                let policy = (item.kind == .text || (autoUploadThresholdBytes > 0 && item.sizeBytes <= autoUploadThresholdBytes)) ? "auto" : "defer"
+                let isProt = item.isPinned || item.isFavorite
+                var params: [SQLValue] = [.text(item.syncKey), .text(item.id), .bool(item.isSensitive), .bool(isProt)]
+                for _ in 0..<7 { params.append(.int64(lamport)); params.append(.text(dev)) }
+                params.append(contentsOf: [
+                    .int64(localSeq), .int64(Self.nowMs()), .text(prepState),
+                    .bool(syncEligible), .text(policy), .text(localState), .text(now)
+                ])
+                try exec("""
                 INSERT INTO sync_items(
                     sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
                     content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
@@ -253,11 +190,8 @@ extension Database {
                     ?,?,?,?,?,?,?,?,?,?,?,?,?,?,
                     ?,0,?,?,NULL,0,?,?,?,0,?)
                 ON CONFLICT(sync_key) DO UPDATE SET
-                    item_id=excluded.item_id,
-                    origin='local',
-                    is_present=1,
-                    is_sensitive=excluded.is_sensitive,
-                    is_protected=excluded.is_protected,
+                    item_id=excluded.item_id, origin='local', is_present=1,
+                    is_sensitive=excluded.is_sensitive, is_protected=excluded.is_protected,
                     sync_eligible=excluded.sync_eligible,
                     content_ver_seq=excluded.content_ver_seq, content_ver_device=excluded.content_ver_device,
                     presence_ver_seq=excluded.presence_ver_seq, presence_ver_device=excluded.presence_ver_device,
@@ -266,31 +200,11 @@ extension Database {
                     note_ver_seq=excluded.note_ver_seq, note_ver_device=excluded.note_ver_device,
                     group_ref_ver_seq=excluded.group_ref_ver_seq, group_ref_ver_device=excluded.group_ref_ver_device,
                     sensitive_ver_seq=excluded.sensitive_ver_seq, sensitive_ver_device=excluded.sensitive_ver_device,
-                    local_seq=excluded.local_seq,
-                    payload_updated_at_ms=excluded.payload_updated_at_ms,
-                    prep_state=excluded.prep_state,
-                    prep_error=NULL,
-                    cloud_blob_policy=excluded.cloud_blob_policy,
-                    local_state=excluded.local_state,
-                    needs_blob_pull=0,
-                    updated_at=excluded.updated_at;
-                """, on: writeDB) { st in
-                    bindText(st, 1, item.syncKey); bindText(st, 2, item.id)
-                    sqlite3_bind_int(st, 3, item.isSensitive ? 1 : 0)
-                    sqlite3_bind_int(st, 4, Int32(isProt))
-                    for i in stride(from: 5, through: 17, by: 2) {
-                        sqlite3_bind_int64(st, Int32(i), lamport)
-                        bindText(st, Int32(i + 1), dev)
-                    }
-                    sqlite3_bind_int64(st, 19, localSeq)
-                    sqlite3_bind_int64(st, 20, Self.nowMs())
-                    bindText(st, 21, prepState)
-                    sqlite3_bind_int(st, 22, Int32(syncEligible))
-                    bindText(st, 23, policy)
-                    bindText(st, 24, localState)
-                    bindText(st, 25, now)
-                    try requireDone(st)
-                }
+                    local_seq=excluded.local_seq, payload_updated_at_ms=excluded.payload_updated_at_ms,
+                    prep_state=excluded.prep_state, prep_error=NULL,
+                    cloud_blob_policy=excluded.cloud_blob_policy, local_state=excluded.local_state,
+                    needs_blob_pull=0, updated_at=excluded.updated_at;
+                """, params)
                 insertedNew = true
             }
             return insertedNew
@@ -298,7 +212,7 @@ extension Database {
     }
 
     /// 两阶段文件定型：将快速草稿 UUIDv7 单事务原子升级/合并为确定性 UUIDv5 sync_key，并登记单 Blob 分块哈希清单。
-    public func finalizeDraftFilesItem(
+    func finalizeDraftFilesItem(
         draftSyncKey: String,
         finalSyncKey: String,
         contentHash: String,
@@ -307,62 +221,41 @@ extension Database {
         keys: DerivedKeys
     ) throws -> String {
         try writeQueue.sync {
-            var resolvedSyncKey = finalSyncKey
             try transaction {
                 let now = Self.timestamp(Date())
                 let finalItemKey = SyncCrypto.itemKey(syncKey: finalSyncKey, itemKeySecret: keys.itemKeySecret)
-                let policy: String = (autoUploadThresholdBytes > 0 && blob.plaintextBytes <= autoUploadThresholdBytes) ? "auto" : "defer"
+                let policy = (autoUploadThresholdBytes > 0 && blob.plaintextBytes <= autoUploadThresholdBytes) ? "auto" : "defer"
 
                 if draftSyncKey != finalSyncKey {
-                    var existingLiveId: String?
-                    try withThrowingStatement("SELECT id FROM clipboard_items WHERE sync_key=? LIMIT 1;", on: writeDB) { st in
-                        bindText(st, 1, finalSyncKey)
-                        if sqlite3_step(st) == SQLITE_ROW { existingLiveId = colText(st, 0) }
-                    }
-                    if let existingLiveId {
-                        try withThrowingStatement("DELETE FROM clipboard_items WHERE sync_key=?;", on: writeDB) { st in
-                            bindText(st, 1, draftSyncKey); try requireDone(st)
-                        }
-                        try withThrowingStatement("DELETE FROM sync_items WHERE sync_key=?;", on: writeDB) { st in
-                            bindText(st, 1, draftSyncKey); try requireDone(st)
-                        }
+                    if let existingLiveId = try queryOneThrowing("SELECT id FROM clipboard_items WHERE sync_key=? LIMIT 1;", [.text(finalSyncKey)], on: writeDB, { $0.text(0) }) {
+                        try exec("DELETE FROM clipboard_items WHERE sync_key=?;", [.text(draftSyncKey)])
+                        try exec("DELETE FROM sync_items WHERE sync_key=?;", [.text(draftSyncKey)])
                         let lamport = try nextLamportUnlocked()
                         let localSeq = try nextLocalSeqUnlocked()
-                        try withThrowingStatement(
-                            "UPDATE clipboard_items SET updated_at=?,use_count=use_count+1,size_bytes=? WHERE id=?;",
-                            on: writeDB
-                        ) { st in
-                            bindText(st, 1, now); sqlite3_bind_int64(st, 2, totalBytes)
-                            bindText(st, 3, existingLiveId)
-                            try requireDone(st)
-                        }
-                        try withThrowingStatement("""
+                        try exec("UPDATE clipboard_items SET updated_at=?,use_count=use_count+1,size_bytes=? WHERE id=?;", [.text(now), .int64(totalBytes), .text(existingLiveId)])
+                        try exec("""
                         UPDATE sync_items SET
                             item_key=?, content_ver_seq=?, content_ver_device=?, local_seq=?,
                             payload_updated_at_ms=?, prep_state='pending_state', prep_error=NULL,
                             cloud_blob_policy=CASE WHEN cloud_blob_policy='requested' THEN 'requested' ELSE ? END, updated_at=?
                         WHERE sync_key=?;
-                        """, on: writeDB) { st in
-                            bindText(st, 1, finalItemKey); sqlite3_bind_int64(st, 2, lamport)
-                            bindText(st, 3, localDeviceId); sqlite3_bind_int64(st, 4, localSeq)
-                            sqlite3_bind_int64(st, 5, Self.nowMs()); bindText(st, 6, policy)
-                            bindText(st, 7, now); bindText(st, 8, finalSyncKey); try requireDone(st)
-                        }
+                        """, [.text(finalItemKey), .int64(lamport), .text(localDeviceId), .int64(localSeq), .int64(Self.nowMs()), .text(policy), .text(now), .text(finalSyncKey)])
                     } else {
                         // 保留草稿上的可选 Blob 与旧墓碑的 hub_rev，并分配最新 Lamport 重置全 7 向量防复活回退
-                        let draftOptionalBlobs = loadBlobsForSyncKeyUnlocked(syncKey: draftSyncKey).filter(\.optional)
-                        var oldHubRev: Int64 = 0
-                        try withThrowingStatement("SELECT hub_rev FROM sync_items WHERE sync_key=? LIMIT 1;", on: writeDB) { st in
-                            bindText(st, 1, finalSyncKey)
-                            if sqlite3_step(st) == SQLITE_ROW { oldHubRev = sqlite3_column_int64(st, 0) }
-                        }
+                        let draftOptionalBlobs = loadBlobsUnlocked(syncKey: draftSyncKey, on: writeDB).filter(\.optional)
+                        let oldHubRev = try queryOneThrowing("SELECT hub_rev FROM sync_items WHERE sync_key=? LIMIT 1;", [.text(finalSyncKey)], on: writeDB, { $0.int64(0) }) ?? 0
                         let lamport = try nextLamportUnlocked()
                         let localSeq = try nextLocalSeqUnlocked()
                         let dev = localDeviceId.isEmpty ? "local" : localDeviceId
-                        try withThrowingStatement("DELETE FROM sync_items WHERE sync_key=? AND is_present=0;", on: writeDB) { st in
-                            bindText(st, 1, finalSyncKey); try requireDone(st)
-                        }
-                        try withThrowingStatement("""
+                        try exec("DELETE FROM sync_items WHERE sync_key=? AND is_present=0;", [.text(finalSyncKey)])
+                        var params: [SQLValue] = [.text(finalSyncKey), .text(finalItemKey)]
+                        for _ in 0..<7 { params.append(.int64(lamport)); params.append(.text(dev)) }
+                        params.append(contentsOf: [
+                            .int64(localSeq), .int64(oldHubRev), .int64(Self.nowMs()),
+                            .text(policy), .text(blob.isZip ? "managed" : "external"),
+                            .text(now), .text(draftSyncKey)
+                        ])
+                        try exec("""
                         INSERT INTO sync_items(
                             sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
                             content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
@@ -380,81 +273,40 @@ extension Database {
                             history_backfill,sync_eligible,?,?,
                             needs_blob_pull,?
                         FROM sync_items WHERE sync_key=?;
-                        """, on: writeDB) { st in
-                            bindText(st, 1, finalSyncKey); bindText(st, 2, finalItemKey)
-                            for i in stride(from: 3, through: 15, by: 2) {
-                                sqlite3_bind_int64(st, Int32(i), lamport)
-                                bindText(st, Int32(i + 1), dev)
-                            }
-                            sqlite3_bind_int64(st, 17, localSeq)
-                            sqlite3_bind_int64(st, 18, oldHubRev)
-                            sqlite3_bind_int64(st, 19, Self.nowMs())
-                            bindText(st, 20, policy)
-                            bindText(st, 21, blob.isZip ? "managed" : "external")
-                            bindText(st, 22, now)
-                            bindText(st, 23, draftSyncKey)
-                            try requireDone(st)
-                        }
+                        """, params)
                         for opt in draftOptionalBlobs {
                             try upsertSyncBlobUnlocked(opt, syncKey: finalSyncKey, authoritativeCloud: false, now: now)
                         }
-                        try withThrowingStatement("DELETE FROM sync_items WHERE sync_key=?;", on: writeDB) { st in
-                            bindText(st, 1, draftSyncKey); try requireDone(st)
-                        }
-                        try withThrowingStatement("""
-                        UPDATE clipboard_items SET sync_key=?,content_hash=?,size_bytes=? WHERE sync_key=?;
-                        """, on: writeDB) { st in
-                            bindText(st, 1, finalSyncKey); bindText(st, 2, contentHash)
-                            sqlite3_bind_int64(st, 3, totalBytes)
-                            bindText(st, 4, draftSyncKey); try requireDone(st)
-                        }
+                        try exec("DELETE FROM sync_items WHERE sync_key=?;", [.text(draftSyncKey)])
+                        try exec("UPDATE clipboard_items SET sync_key=?,content_hash=?,size_bytes=? WHERE sync_key=?;", [.text(finalSyncKey), .text(contentHash), .int64(totalBytes), .text(draftSyncKey)])
                     }
                 } else {
-                    try withThrowingStatement("UPDATE clipboard_items SET content_hash=?,size_bytes=? WHERE sync_key=?;", on: writeDB) { st in
-                        bindText(st, 1, contentHash); sqlite3_bind_int64(st, 2, totalBytes)
-                        bindText(st, 3, finalSyncKey); try requireDone(st)
-                    }
-                    try withThrowingStatement("""
+                    try exec("UPDATE clipboard_items SET content_hash=?,size_bytes=? WHERE sync_key=?;", [.text(contentHash), .int64(totalBytes), .text(finalSyncKey)])
+                    try exec("""
                     UPDATE sync_items SET item_key=?,prep_state='pending_state',prep_error=NULL,cloud_blob_policy=?,local_state=?,updated_at=?
                     WHERE sync_key=?;
-                    """, on: writeDB) { st in
-                        bindText(st, 1, finalItemKey); bindText(st, 2, policy)
-                        bindText(st, 3, blob.isZip ? "managed" : "external")
-                        bindText(st, 4, now); bindText(st, 5, finalSyncKey)
-                        try requireDone(st)
-                    }
+                    """, [.text(finalItemKey), .text(policy), .text(blob.isZip ? "managed" : "external"), .text(now), .text(finalSyncKey)])
                 }
                 try upsertSyncBlobUnlocked(blob, syncKey: finalSyncKey, authoritativeCloud: false, now: now)
                 try pruneUnreferencedBlobsUnlocked()
-                resolvedSyncKey = finalSyncKey
             }
-            return resolvedSyncKey
+            return finalSyncKey
         }
     }
 
-    public func registerLocalBlob(syncKey: String, blob: StoredSyncBlob) throws {
+    func registerLocalBlob(syncKey: String, blob: StoredSyncBlob) throws {
         try writeQueue.sync {
             try transaction {
                 let now = Self.timestamp(Date())
                 try upsertSyncBlobUnlocked(blob, syncKey: syncKey, authoritativeCloud: false, now: now)
                 // 防撕裂守卫：若条目已提前密封为 ready，挂接新 Blob 后同事务推进 local_seq 并置回 pending_state 重封
-                var wasReady = false
-                withStatement("SELECT 1 FROM sync_items WHERE sync_key=? AND prep_state='ready' LIMIT 1;", on: writeDB) { st in
-                    bindText(st, 1, syncKey)
-                    if sqlite3_step(st) == SQLITE_ROW { wasReady = true }
-                }
+                let wasReady = queryOne("SELECT 1 FROM sync_items WHERE sync_key=? AND prep_state='ready' LIMIT 1;", [.text(syncKey)], on: writeDB) { _ in true } ?? false
                 if wasReady {
                     let nextSeq = try nextLocalSeqUnlocked()
-                    try withThrowingStatement(
+                    try exec(
                         "UPDATE sync_items SET local_seq=?, payload_updated_at_ms=?, prep_state='pending_state', prep_error=NULL, updated_at=? WHERE sync_key=?;",
-                        on: writeDB
-                    ) { st in
-                        sqlite3_bind_int64(st, 1, nextSeq)
-                        sqlite3_bind_int64(st, 2, Self.nowMs())
-                        bindText(st, 3, now)
-                        bindText(st, 4, syncKey)
-                        try requireDone(st)
-                    }
+                        [.int64(nextSeq), .int64(Self.nowMs()), .text(now), .text(syncKey)]
+                    )
                 }
             }
         }
@@ -462,7 +314,42 @@ extension Database {
 
     // MARK: - 主列表查询与 FTS5 trigram 搜索（单页 1 次批量查 sync_item_targets，彻底消除 N+1）
 
-    public func queryItems(
+    private func buildItemFilterSQL(
+        tab: ClipboardFilterTab,
+        groupId: String?,
+        sourceAppId: String?,
+        keyword: String
+    ) -> (whereClause: String, params: [SQLValue]) {
+        var clauses: [String] = []
+        var params: [SQLValue] = []
+        switch tab {
+        case .all: break
+        case .text: clauses.append("i.kind='text'")
+        case .image: clauses.append("i.kind='image'")
+        case .files: clauses.append("i.kind='files'")
+        case .favorite: clauses.append("i.is_favorite=1")
+        }
+        if let groupId, !groupId.isEmpty { clauses.append("i.group_id=?"); params.append(.text(groupId)) }
+        if let sourceAppId, !sourceAppId.isEmpty { clauses.append("i.source_app_id=?"); params.append(.text(sourceAppId)) }
+
+        let tokens = keyword.split(whereSeparator: \Character.isWhitespace).map(String.init)
+        if !tokens.isEmpty {
+            if tokens.contains(where: { $0.unicodeScalars.count < 3 }) {
+                for token in tokens {
+                    clauses.append("(COALESCE(i.search_text,'') LIKE ? ESCAPE '\\' OR COALESCE(i.note,'') LIKE ? ESCAPE '\\' OR COALESCE(i.summary,'') LIKE ? ESCAPE '\\')")
+                    let pattern = SQLValue.text("%\(Self.escapeLike(token))%")
+                    params.append(contentsOf: [pattern, pattern, pattern])
+                }
+            } else {
+                clauses.append("i.sync_key IN (SELECT sync_key FROM clipboard_items_fts WHERE clipboard_items_fts MATCH ?)")
+                let matchExpr = tokens.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }.joined(separator: " ")
+                params.append(.text(matchExpr))
+            }
+        }
+        return (clauses.isEmpty ? "" : "WHERE \(clauses.joined(separator: " AND "))", params)
+    }
+
+    func queryItems(
         tab: ClipboardFilterTab,
         groupId: String?,
         sourceAppId: String? = nil,
@@ -472,33 +359,7 @@ extension Database {
         onlinePeerIds: Set<String> = []
     ) -> [ClipboardItem] {
         readQueue.sync {
-            var clauses: [String] = []
-            var bindings: [String] = []
-            switch tab {
-            case .all: break
-            case .text: clauses.append("i.kind='text'")
-            case .image: clauses.append("i.kind='image'")
-            case .files: clauses.append("i.kind='files'")
-            case .favorite: clauses.append("i.is_favorite=1")
-            }
-            if let groupId, !groupId.isEmpty { clauses.append("i.group_id=?"); bindings.append(groupId) }
-            if let sourceAppId, !sourceAppId.isEmpty { clauses.append("i.source_app_id=?"); bindings.append(sourceAppId) }
-
-            let tokens = keyword.split(whereSeparator: \Character.isWhitespace).map(String.init)
-            if !tokens.isEmpty {
-                if tokens.contains(where: { $0.unicodeScalars.count < 3 }) {
-                    for token in tokens {
-                        clauses.append("(COALESCE(i.search_text,'') LIKE ? ESCAPE '\\' OR COALESCE(i.note,'') LIKE ? ESCAPE '\\' OR COALESCE(i.summary,'') LIKE ? ESCAPE '\\')")
-                        let pattern = "%\(Self.escapeLike(token))%"
-                        bindings.append(pattern); bindings.append(pattern); bindings.append(pattern)
-                    }
-                } else {
-                    clauses.append("i.sync_key IN (SELECT sync_key FROM clipboard_items_fts WHERE clipboard_items_fts MATCH ?)")
-                    bindings.append(tokens.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }.joined(separator: " "))
-                }
-            }
-
-            let whereClause = clauses.isEmpty ? "" : "WHERE \(clauses.joined(separator: " AND "))"
+            let filter = buildItemFilterSQL(tab: tab, groupId: groupId, sourceAppId: sourceAppId, keyword: keyword)
             let order: String
             switch sort {
             case .updatedAtDesc: order = "i.is_pinned DESC,i.updated_at DESC,i.id DESC"
@@ -525,63 +386,48 @@ extension Database {
             LEFT JOIN clipboard_apps a ON a.id=i.source_app_id
             LEFT JOIN sync_items si ON si.sync_key=i.sync_key
             LEFT JOIN sync_item_targets th ON th.sync_key=i.sync_key AND th.target_id='hub'
-            \(whereClause)
+            \(filter.whereClause)
             ORDER BY \(order)
             LIMIT \(max(1, limit));
             """
 
-            var items: [ClipboardItem] = []
             var localSeqBySyncKey: [String: Int64] = [:]
-            withStatement(sql, on: readDB) { st in
-                for (index, value) in bindings.enumerated() { bindText(st, Int32(index + 1), value) }
-                while sqlite3_step(st) == SQLITE_ROW {
-                    let syncKey = colText(st, 1)
-                    let localSeq = sqlite3_column_int64(st, 40)
-                    let hubHasTargetRow = sqlite3_column_type(st, 45) != SQLITE_NULL
-                    let hubPushedSeq = hubHasTargetRow ? sqlite3_column_int64(st, 45) : -1
-                    localSeqBySyncKey[syncKey] = localSeq
-                    items.append(ClipboardItem(
-                        id: colText(st, 0), syncKey: syncKey,
-                        kind: ClipboardKind(rawValue: colText(st, 2)) ?? .text,
-                        subKind: colOptionalText(st, 3).flatMap(ClipboardSubKind.init(rawValue:)),
-                        groupId: colOptionalText(st, 4), sourceAppId: colOptionalText(st, 5),
-                        sourceAppName: colOptionalText(st, 6), sourceAppIconHash: colOptionalText(st, 7),
-                        sourceAppAccentStart: colText(st, 8), sourceAppAccentEnd: colText(st, 9),
-                        sourceRevision: colText(st, 10), contentDeviceId: colText(st, 11),
-                        contentDeviceName: colText(st, 12), updatedByDeviceId: colText(st, 13),
-                        content: colText(st, 14), richContent: nil, contentHash: colText(st, 15),
-                        perceptualHash: colOptionalText(st, 16), summary: colText(st, 17),
-                        textCharCount: Int(sqlite3_column_int64(st, 18)), searchText: nil,
-                        fileTypes: colOptionalText(st, 19), sizeBytes: sqlite3_column_int64(st, 20),
-                        width: colOptionalInt(st, 21), height: colOptionalInt(st, 22),
-                        thumbnailFile: colOptionalText(st, 23), useCount: Int(sqlite3_column_int64(st, 24)),
-                        isFavorite: sqlite3_column_int(st, 25) != 0,
-                        isPinned: sqlite3_column_int(st, 26) != 0,
-                        isSensitive: sqlite3_column_int(st, 27) != 0,
-                        note: colOptionalText(st, 28),
-                        remoteFileState: colOptionalText(st, 29), platform: colText(st, 30),
-                        createdAt: Self.date(colText(st, 31)), updatedAt: Self.date(colText(st, 32)),
-                        metaUpdatedAt: Self.date(colText(st, 33)), deletedAt: nil,
-                        syncFacts: SyncItemFacts(
-                            prepState: colText(st, 34),
-                            prepError: colOptionalText(st, 35),
-                            origin: colText(st, 36),
-                            syncEligible: sqlite3_column_int(st, 37) != 0,
-                            cloudBlobPolicy: colText(st, 38),
-                            localState: colText(st, 39),
-                            hasRequiredBlob: sqlite3_column_int(st, 41) != 0,
-                            localAvailable: sqlite3_column_int(st, 42) != 0,
-                            cloudBlobAvailable: sqlite3_column_int(st, 43) != 0,
-                            lanConfirmedContent: "none",
-                            lanPushedUpToDate: false,
-                            lanAllOnlineComplete: false,
-                            lanLastError: nil,
-                            hubConfirmedContent: colText(st, 44),
-                            hubPushedUpToDate: hubHasTargetRow && hubPushedSeq >= localSeq,
-                            hubLastError: colOptionalText(st, 46)
-                        )
-                    ))
-                }
+            var items = query(sql, filter.params, on: readDB) { r -> ClipboardItem in
+                let syncKey = r.text(1)
+                let localSeq = r.int64(40)
+                let hubHasTargetRow = !r.isNull(45)
+                let hubPushedSeq = hubHasTargetRow ? r.int64(45) : -1
+                localSeqBySyncKey[syncKey] = localSeq
+                return ClipboardItem(
+                    id: r.text(0), syncKey: syncKey,
+                    kind: ClipboardKind(rawValue: r.text(2)) ?? .text,
+                    subKind: r.optText(3).flatMap(ClipboardSubKind.init(rawValue:)),
+                    groupId: r.optText(4), sourceAppId: r.optText(5),
+                    sourceAppName: r.optText(6), sourceAppIconHash: r.optText(7),
+                    sourceAppAccentStart: r.text(8), sourceAppAccentEnd: r.text(9),
+                    sourceRevision: r.text(10), contentDeviceId: r.text(11),
+                    contentDeviceName: r.text(12), updatedByDeviceId: r.text(13),
+                    content: r.text(14), richContent: nil, contentHash: r.text(15),
+                    perceptualHash: r.optText(16), summary: r.text(17),
+                    textCharCount: r.int(18), searchText: nil,
+                    fileTypes: r.optText(19), sizeBytes: r.int64(20),
+                    width: r.optInt(21), height: r.optInt(22),
+                    thumbnailFile: r.optText(23), useCount: r.int(24),
+                    isFavorite: r.bool(25), isPinned: r.bool(26), isSensitive: r.bool(27),
+                    note: r.optText(28), remoteFileState: r.optText(29), platform: r.text(30),
+                    createdAt: Self.date(r.text(31)), updatedAt: Self.date(r.text(32)),
+                    metaUpdatedAt: Self.date(r.text(33)),
+                    syncFacts: SyncItemFacts(
+                        prepState: r.text(34), prepError: r.optText(35),
+                        origin: r.text(36), syncEligible: r.bool(37),
+                        cloudBlobPolicy: r.text(38), localState: r.text(39),
+                        hasRequiredBlob: r.bool(41), localAvailable: r.bool(42),
+                        cloudBlobAvailable: r.bool(43),
+                        hubConfirmedContent: r.text(44),
+                        hubPushedUpToDate: hubHasTargetRow && hubPushedSeq >= localSeq,
+                        hubLastError: r.optText(46)
+                    )
+                )
             }
 
             guard !items.isEmpty else { return items }
@@ -609,7 +455,6 @@ extension Database {
     ) -> [String: (bestConfirmed: String, pushedUpToDate: Bool, allOnlineComplete: Bool, lastError: String?)] {
         guard !syncKeys.isEmpty else { return [:] }
         var rowsByKey: [String: [(peerId: String, confirmed: String, pushedSeq: Int64, err: String?)]] = [:]
-        // 过滤掉已撤销设备，并按单次 IN 批量查询消除 N+1
         let placeholders = Array(repeating: "?", count: syncKeys.count).joined(separator: ",")
         let sql = """
         SELECT t.sync_key, t.target_id, t.confirmed_content, t.pushed_local_seq, t.last_error
@@ -619,28 +464,25 @@ extension Database {
           AND t.target_id LIKE 'peer:%'
           AND (r.removed_at_ms IS NULL OR (r.restored_at_ms IS NOT NULL AND r.restored_at_ms >= r.removed_at_ms));
         """
-        withStatement(sql, on: readDB) { st in
-            for (idx, key) in syncKeys.enumerated() { bindText(st, Int32(idx + 1), key) }
-            while sqlite3_step(st) == SQLITE_ROW {
-                let sk = colText(st, 0)
-                let peerId = String(colText(st, 1).dropFirst("peer:".count))
-                rowsByKey[sk, default: []].append((peerId, colText(st, 2), sqlite3_column_int64(st, 3), colOptionalText(st, 4)))
-            }
+        for row in query(sql, syncKeys.map(SQLValue.text), on: readDB, { r in
+            (r.text(0), String(r.text(1).dropFirst(5)), r.text(2), r.int64(3), r.optText(4))
+        }) {
+            rowsByKey[row.0, default: []].append((row.1, row.2, row.3, row.4))
         }
         func rank(_ c: String) -> Int {
             switch c { case "complete": 2; case "metadata": 1; default: 0 }
         }
+        let normalizedOnline = Set(onlinePeerIds.map { $0.lowercased() })
         var out: [String: (String, Bool, Bool, String?)] = [:]
         out.reserveCapacity(syncKeys.count)
         for sk in syncKeys {
             let rows = rowsByKey[sk] ?? []
             let localSeq = localSeqBySyncKey[sk] ?? 0
-            if onlinePeerIds.isEmpty {
+            if normalizedOnline.isEmpty {
                 let best = rows.max(by: { rank($0.confirmed) < rank($1.confirmed) })?.confirmed ?? "none"
                 let pushed = rows.contains { $0.confirmed == "complete" && $0.pushedSeq >= localSeq }
                 out[sk] = (best, pushed, false, nil)
             } else {
-                let normalizedOnline = Set(onlinePeerIds.map { $0.lowercased() })
                 let onlineRows = rows.filter { normalizedOnline.contains($0.peerId.lowercased()) }
                 let best = onlineRows.max(by: { rank($0.confirmed) < rank($1.confirmed) })?.confirmed ?? "none"
                 let allPushed = normalizedOnline.allSatisfy { pid in
@@ -656,67 +498,29 @@ extension Database {
         return out
     }
 
-    public func countItems(tab: ClipboardFilterTab, groupId: String?, sourceAppId: String?, keyword: String) -> Int {
+    func countItems(tab: ClipboardFilterTab, groupId: String?, sourceAppId: String?, keyword: String) -> Int {
         readQueue.sync {
-            var clauses: [String] = []
-            var bindings: [String] = []
-            switch tab {
-            case .all: break
-            case .text: clauses.append("i.kind='text'")
-            case .image: clauses.append("i.kind='image'")
-            case .files: clauses.append("i.kind='files'")
-            case .favorite: clauses.append("i.is_favorite=1")
-            }
-            if let groupId, !groupId.isEmpty { clauses.append("i.group_id=?"); bindings.append(groupId) }
-            if let sourceAppId, !sourceAppId.isEmpty { clauses.append("i.source_app_id=?"); bindings.append(sourceAppId) }
-            let tokens = keyword.split(whereSeparator: \Character.isWhitespace).map(String.init)
-            if !tokens.isEmpty {
-                if tokens.contains(where: { $0.unicodeScalars.count < 3 }) {
-                    for token in tokens {
-                        clauses.append("(COALESCE(i.search_text,'') LIKE ? ESCAPE '\\' OR COALESCE(i.note,'') LIKE ? ESCAPE '\\' OR COALESCE(i.summary,'') LIKE ? ESCAPE '\\')")
-                        let pattern = "%\(Self.escapeLike(token))%"
-                        bindings.append(pattern); bindings.append(pattern); bindings.append(pattern)
-                    }
-                } else {
-                    clauses.append("i.sync_key IN (SELECT sync_key FROM clipboard_items_fts WHERE clipboard_items_fts MATCH ?)")
-                    bindings.append(tokens.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }.joined(separator: " "))
-                }
-            }
-            let whereClause = clauses.isEmpty ? "" : "WHERE \(clauses.joined(separator: " AND "))"
-            var count = 0
-            withStatement("SELECT COUNT(*) FROM clipboard_items i \(whereClause);", on: readDB) { st in
-                for (idx, val) in bindings.enumerated() { bindText(st, Int32(idx + 1), val) }
-                if sqlite3_step(st) == SQLITE_ROW { count = Int(sqlite3_column_int64(st, 0)) }
-            }
-            return count
+            let filter = buildItemFilterSQL(tab: tab, groupId: groupId, sourceAppId: sourceAppId, keyword: keyword)
+            return queryOne("SELECT COUNT(*) FROM clipboard_items i \(filter.whereClause);", filter.params, on: readDB) { $0.int(0) } ?? 0
         }
     }
 
-    public func fetchFullContent(itemId: String) -> String? {
+    func fetchFullContent(itemId: String) -> String? {
         fetchTextPayload(itemId: itemId)?.plainText
     }
 
-    public func fetchTextPayload(itemId: String) -> StoredTextPayload? {
+    func fetchTextPayload(itemId: String) -> StoredTextPayload? {
         readQueue.sync {
-            var result: StoredTextPayload?
-            withStatement("SELECT content,rich_content,sub_kind FROM clipboard_items WHERE id=? LIMIT 1;", on: readDB) { st in
-                bindText(st, 1, itemId)
-                if sqlite3_step(st) == SQLITE_ROW {
-                    result = .init(
-                        plainText: colText(st, 0), richContent: colOptionalText(st, 1),
-                        subKind: colOptionalText(st, 2).flatMap(ClipboardSubKind.init(rawValue:))
-                    )
-                }
+            queryOne("SELECT content,rich_content,sub_kind FROM clipboard_items WHERE id=? LIMIT 1;", [.text(itemId)], on: readDB) { r in
+                StoredTextPayload(
+                    plainText: r.text(0), richContent: r.optText(1),
+                    subKind: r.optText(2).flatMap(ClipboardSubKind.init(rawValue:))
+                )
             }
-            return result
         }
     }
 
-    public func item(syncKey: String) -> ClipboardItem? {
-        writeQueue.sync { loadItemBySyncKeyUnlocked(syncKey: syncKey) }
-    }
-
-    public func updateThumbnail(
+    func updateThumbnail(
         syncKey: String,
         sourceRevision: String,
         width: Int,
@@ -725,85 +529,67 @@ extension Database {
         perceptualHash: String?
     ) -> Bool {
         writeQueue.sync {
-            var changed = false
-            withStatement("""
-            UPDATE clipboard_items SET width=?,height=?,thumbnail_file=?,perceptual_hash=?
-            WHERE sync_key=? AND source_revision=?;
-            """, on: writeDB) { st in
-                sqlite3_bind_int64(st, 1, Int64(width)); sqlite3_bind_int64(st, 2, Int64(height))
-                bindOptionalText(st, 3, thumbnailFile); bindOptionalText(st, 4, perceptualHash)
-                bindText(st, 5, syncKey); bindText(st, 6, sourceRevision)
-                changed = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(writeDB) == 1
-            }
-            return changed
+            execChanges(
+                "UPDATE clipboard_items SET width=?,height=?,thumbnail_file=?,perceptual_hash=? WHERE sync_key=? AND source_revision=?;",
+                [.int(width), .int(height), .opt(thumbnailFile), .opt(perceptualHash), .text(syncKey), .text(sourceRevision)]
+            ) > 0
         }
     }
 
     // MARK: - 元数据修改与物理删除（不刷新 updated_at，仅推进对应 CRDT 向量）
 
-    enum CRDTField { case favorite, pinned, note, groupRef, sensitive }
+    enum CRDTField { case favorite, pinned, note, groupRef }
 
-    public func toggleFavorite(itemId: String, deviceId: String) {
+    func toggleFavorite(itemId: String, deviceId: String) {
         writeQueue.sync {
             let now = Self.timestamp(Date())
             try? transaction {
                 try mutateItemMetadataUnlocked(itemId: itemId, field: .favorite, deviceId: deviceId) {
-                    try withThrowingStatement("UPDATE clipboard_items SET is_favorite=1-is_favorite,updated_by_device_id=?,meta_updated_at=? WHERE id=?;", on: writeDB) { st in
-                        bindText(st, 1, deviceId); bindText(st, 2, now); bindText(st, 3, itemId); try requireDone(st)
-                    }
+                    try exec("UPDATE clipboard_items SET is_favorite=1-is_favorite,updated_by_device_id=?,meta_updated_at=? WHERE id=?;", [.text(deviceId), .text(now), .text(itemId)])
                 }
             }
         }
     }
 
-    public func togglePinned(itemId: String, deviceId: String) {
+    func togglePinned(itemId: String, deviceId: String) {
         writeQueue.sync {
             let now = Self.timestamp(Date())
             try? transaction {
                 try mutateItemMetadataUnlocked(itemId: itemId, field: .pinned, deviceId: deviceId) {
-                    try withThrowingStatement("UPDATE clipboard_items SET is_pinned=1-is_pinned,updated_by_device_id=?,meta_updated_at=? WHERE id=?;", on: writeDB) { st in
-                        bindText(st, 1, deviceId); bindText(st, 2, now); bindText(st, 3, itemId); try requireDone(st)
-                    }
+                    try exec("UPDATE clipboard_items SET is_pinned=1-is_pinned,updated_by_device_id=?,meta_updated_at=? WHERE id=?;", [.text(deviceId), .text(now), .text(itemId)])
                 }
             }
         }
     }
 
-    public func assignItemToGroup(itemId: String, groupId: String?, deviceId: String) {
+    func assignItemToGroup(itemId: String, groupId: String?, deviceId: String) {
         writeQueue.sync {
             let now = Self.timestamp(Date())
             try? transaction {
                 try mutateItemMetadataUnlocked(itemId: itemId, field: .groupRef, deviceId: deviceId) {
-                    try withThrowingStatement("UPDATE clipboard_items SET group_id=?,updated_by_device_id=?,meta_updated_at=? WHERE id=?;", on: writeDB) { st in
-                        bindOptionalText(st, 1, groupId); bindText(st, 2, deviceId); bindText(st, 3, now); bindText(st, 4, itemId); try requireDone(st)
-                    }
+                    try exec("UPDATE clipboard_items SET group_id=?,updated_by_device_id=?,meta_updated_at=? WHERE id=?;", [.opt(groupId), .text(deviceId), .text(now), .text(itemId)])
                 }
             }
         }
     }
 
-    public func updateNote(itemId: String, note: String?, deviceId: String, autoFavorite: Bool = false) {
+    func updateNote(itemId: String, note: String?, deviceId: String, autoFavorite: Bool = false) {
         let shouldFavorite = autoFavorite && !(note?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         writeQueue.sync {
             let now = Self.timestamp(Date())
             try? transaction {
                 try mutateItemMetadataUnlocked(itemId: itemId, field: .note, alsoFavorite: shouldFavorite, deviceId: deviceId) {
-                    if shouldFavorite {
-                        try withThrowingStatement("UPDATE clipboard_items SET note=?,is_favorite=1,updated_by_device_id=?,meta_updated_at=? WHERE id=?;", on: writeDB) { st in
-                            bindOptionalText(st, 1, note); bindText(st, 2, deviceId); bindText(st, 3, now); bindText(st, 4, itemId); try requireDone(st)
-                        }
-                    } else {
-                        try withThrowingStatement("UPDATE clipboard_items SET note=?,updated_by_device_id=?,meta_updated_at=? WHERE id=?;", on: writeDB) { st in
-                            bindOptionalText(st, 1, note); bindText(st, 2, deviceId); bindText(st, 3, now); bindText(st, 4, itemId); try requireDone(st)
-                        }
-                    }
+                    let sql = shouldFavorite
+                        ? "UPDATE clipboard_items SET note=?,is_favorite=1,updated_by_device_id=?,meta_updated_at=? WHERE id=?;"
+                        : "UPDATE clipboard_items SET note=?,updated_by_device_id=?,meta_updated_at=? WHERE id=?;"
+                    try exec(sql, [.opt(note), .text(deviceId), .text(now), .text(itemId)])
                 }
             }
         }
     }
 
     /// 物理移除 clipboard_items 行，同时在 sync_items 写入墓碑（is_present=0, item_id=NULL）推动跨端删除。
-    public func softDelete(itemId: String, deviceId: String) {
+    func softDelete(itemId: String, deviceId: String) {
         writeQueue.sync {
             try? transaction {
                 try deleteItemByIdUnlocked(itemId: itemId, deviceId: deviceId)
@@ -812,46 +598,32 @@ extension Database {
         }
     }
 
-    public func markReused(itemId: String, updateTimestamp: Bool = true) {
+    func markReused(itemId: String, updateTimestamp: Bool = true) {
         writeQueue.sync {
             let now = Self.timestamp(Date())
             try? transaction {
-                var syncKey: String?
-                try withThrowingStatement("SELECT sync_key FROM clipboard_items WHERE id=?;", on: writeDB) { st in
-                    bindText(st, 1, itemId)
-                    if sqlite3_step(st) == SQLITE_ROW { syncKey = colText(st, 0) }
-                }
-                guard let syncKey else { return }
+                guard let syncKey = try queryOneThrowing("SELECT sync_key FROM clipboard_items WHERE id=?;", [.text(itemId)], on: writeDB, { $0.text(0) }) else { return }
                 let rev = SyncCrypto.uuidV7()
                 if updateTimestamp {
-                    try withThrowingStatement("UPDATE clipboard_items SET use_count=use_count+1,updated_at=?,source_revision=? WHERE id=?;", on: writeDB) { st in
-                        bindText(st, 1, now); bindText(st, 2, rev); bindText(st, 3, itemId); try requireDone(st)
-                    }
+                    try exec("UPDATE clipboard_items SET use_count=use_count+1,updated_at=?,source_revision=? WHERE id=?;", [.text(now), .text(rev), .text(itemId)])
                 } else {
-                    try withThrowingStatement("UPDATE clipboard_items SET use_count=use_count+1,source_revision=? WHERE id=?;", on: writeDB) { st in
-                        bindText(st, 1, rev); bindText(st, 2, itemId); try requireDone(st)
-                    }
+                    try exec("UPDATE clipboard_items SET use_count=use_count+1,source_revision=? WHERE id=?;", [.text(rev), .text(itemId)])
                 }
                 let lamport = try nextLamportUnlocked()
                 let localSeq = try nextLocalSeqUnlocked()
                 let dev = localDeviceId.isEmpty ? "local" : localDeviceId
-                try withThrowingStatement("""
+                try exec("""
                 UPDATE sync_items SET
                     content_ver_seq=?, content_ver_device=?, local_seq=?, payload_updated_at_ms=?,
                     prep_state=CASE WHEN prep_state='pending_content' THEN 'pending_content' ELSE 'pending_state' END,
-                    prep_error=NULL,
-                    updated_at=?
+                    prep_error=NULL, updated_at=?
                 WHERE sync_key=?;
-                """, on: writeDB) { st in
-                    sqlite3_bind_int64(st, 1, lamport); bindText(st, 2, dev)
-                    sqlite3_bind_int64(st, 3, localSeq); sqlite3_bind_int64(st, 4, Self.nowMs())
-                    bindText(st, 5, now); bindText(st, 6, syncKey); try requireDone(st)
-                }
+                """, [.int64(lamport), .text(dev), .int64(localSeq), .int64(Self.nowMs()), .text(now), .text(syncKey)])
             }
         }
     }
 
-    public func clearItems(
+    func clearItems(
         favoriteOnly: Bool,
         includeFavorites: Bool = false,
         includePinned: Bool = false,
@@ -868,10 +640,7 @@ extension Database {
             }
             let whereClause = conditions.isEmpty ? "" : "WHERE \(conditions.joined(separator: " AND "))"
             try? transaction {
-                var ids: [String] = []
-                try withThrowingStatement("SELECT id FROM clipboard_items \(whereClause);", on: writeDB) { st in
-                    while sqlite3_step(st) == SQLITE_ROW { ids.append(colText(st, 0)) }
-                }
+                let ids = try queryThrowing("SELECT id FROM clipboard_items \(whereClause);", on: writeDB) { $0.text(0) }
                 for id in ids {
                     try deleteItemByIdUnlocked(itemId: id, deviceId: deviceId)
                 }
@@ -881,76 +650,47 @@ extension Database {
     }
 
     func mutateItemMetadataUnlocked(itemId: String, field: CRDTField, alsoFavorite: Bool = false, deviceId: String, body: () throws -> Void) throws {
-        var syncKey: String?
-        try withThrowingStatement("SELECT sync_key FROM clipboard_items WHERE id=?;", on: writeDB) { st in
-            bindText(st, 1, itemId)
-            if sqlite3_step(st) == SQLITE_ROW { syncKey = colText(st, 0) }
-        }
-        guard let syncKey else { return }
+        guard let syncKey = try queryOneThrowing("SELECT sync_key FROM clipboard_items WHERE id=?;", [.text(itemId)], on: writeDB, { $0.text(0) }) else { return }
         try body()
-        var isFav = 0, isPin = 0, isSens = 0
-        try withThrowingStatement("SELECT is_favorite,is_pinned,is_sensitive FROM clipboard_items WHERE id=?;", on: writeDB) { st in
-            bindText(st, 1, itemId)
-            if sqlite3_step(st) == SQLITE_ROW {
-                isFav = Int(sqlite3_column_int(st, 0))
-                isPin = Int(sqlite3_column_int(st, 1))
-                isSens = Int(sqlite3_column_int(st, 2))
-            }
-        }
-        let isProt = (isFav != 0 || isPin != 0) ? 1 : 0
+        let flags = try queryOneThrowing("SELECT is_favorite,is_pinned,is_sensitive FROM clipboard_items WHERE id=?;", [.text(itemId)], on: writeDB) {
+            ($0.bool(0), $0.bool(1), $0.bool(2))
+        } ?? (false, false, false)
+        let isProt = flags.0 || flags.1
         let lamport = try nextLamportUnlocked()
         let localSeq = try nextLocalSeqUnlocked()
         let now = Self.timestamp(Date())
         let dev = deviceId.lowercased()
-        var setParts = [
-            "is_sensitive=\(isSens)",
-            "is_protected=\(isProt)",
-            "local_seq=?",
-            "payload_updated_at_ms=?",
-            "prep_state=CASE WHEN prep_state='pending_content' THEN 'pending_content' ELSE 'pending_state' END",
-            "prep_error=NULL",
-            "updated_at=?"
-        ]
+        let fieldPrefix: String
         switch field {
-        case .favorite: setParts.append("favorite_ver_seq=\(lamport), favorite_ver_device='\(dev)'")
-        case .pinned: setParts.append("pinned_ver_seq=\(lamport), pinned_ver_device='\(dev)'")
-        case .note: setParts.append("note_ver_seq=\(lamport), note_ver_device='\(dev)'")
-        case .groupRef: setParts.append("group_ref_ver_seq=\(lamport), group_ref_ver_device='\(dev)'")
-        case .sensitive:
-            setParts.append("sensitive_ver_seq=\(lamport), sensitive_ver_device='\(dev)'")
-            if isSens == 1 && !syncSensitiveEnabled {
-                setParts.append("sync_eligible=0, presence_ver_seq=\(lamport), presence_ver_device='\(dev)'")
-            } else if isSens == 0 {
-                setParts.append("sync_eligible=1")
-            }
+        case .favorite: fieldPrefix = "favorite"
+        case .pinned: fieldPrefix = "pinned"
+        case .note: fieldPrefix = "note"
+        case .groupRef: fieldPrefix = "group_ref"
         }
+        var setParts = [
+            "is_sensitive=?", "is_protected=?", "local_seq=?", "payload_updated_at_ms=?",
+            "prep_state=CASE WHEN prep_state='pending_content' THEN 'pending_content' ELSE 'pending_state' END",
+            "prep_error=NULL", "updated_at=?",
+            "\(fieldPrefix)_ver_seq=?", "\(fieldPrefix)_ver_device=?"
+        ]
+        var params: [SQLValue] = [
+            .bool(flags.2), .bool(isProt), .int64(localSeq), .int64(Self.nowMs()),
+            .text(now), .int64(lamport), .text(dev)
+        ]
         if alsoFavorite {
-            setParts.append("favorite_ver_seq=\(lamport), favorite_ver_device='\(dev)'")
+            setParts.append("favorite_ver_seq=?, favorite_ver_device=?")
+            params.append(contentsOf: [.int64(lamport), .text(dev)])
         }
-        try withThrowingStatement("UPDATE sync_items SET \(setParts.joined(separator: ", ")) WHERE sync_key=?;", on: writeDB) { st in
-            sqlite3_bind_int64(st, 1, localSeq)
-            sqlite3_bind_int64(st, 2, Self.nowMs())
-            bindText(st, 3, now)
-            bindText(st, 4, syncKey)
-            try requireDone(st)
-        }
+        params.append(.text(syncKey))
+        try exec("UPDATE sync_items SET \(setParts.joined(separator: ", ")) WHERE sync_key=?;", params)
     }
 
     func deleteItemByIdUnlocked(itemId: String, deviceId: String) throws {
-        var syncKey: String?
-        try withThrowingStatement("SELECT sync_key FROM clipboard_items WHERE id=?;", on: writeDB) { st in
-            bindText(st, 1, itemId)
-            if sqlite3_step(st) == SQLITE_ROW { syncKey = colText(st, 0) }
-        }
-        guard let syncKey else { return }
-        try withThrowingStatement("DELETE FROM clipboard_items WHERE id=?;", on: writeDB) { st in
-            bindText(st, 1, itemId); try requireDone(st)
-        }
+        guard let syncKey = try queryOneThrowing("SELECT sync_key FROM clipboard_items WHERE id=?;", [.text(itemId)], on: writeDB, { $0.text(0) }) else { return }
+        try exec("DELETE FROM clipboard_items WHERE id=?;", [.text(itemId)])
         let lamport = try nextLamportUnlocked()
         let localSeq = try nextLocalSeqUnlocked()
-        let now = Self.timestamp(Date())
-        let dev = deviceId.lowercased()
-        try withThrowingStatement("""
+        try exec("""
         UPDATE sync_items SET
             item_id=NULL, is_present=0, is_protected=0,
             presence_ver_seq=?, presence_ver_device=?,
@@ -958,10 +698,6 @@ extension Database {
             prep_state='pending_state', prep_error=NULL,
             needs_blob_pull=0, updated_at=?
         WHERE sync_key=?;
-        """, on: writeDB) { st in
-            sqlite3_bind_int64(st, 1, lamport); bindText(st, 2, dev)
-            sqlite3_bind_int64(st, 3, localSeq); sqlite3_bind_int64(st, 4, Self.nowMs())
-            bindText(st, 5, now); bindText(st, 6, syncKey); try requireDone(st)
-        }
+        """, [.int64(lamport), .text(deviceId.lowercased()), .int64(localSeq), .int64(Self.nowMs()), .text(Self.timestamp(Date())), .text(syncKey)])
     }
 }

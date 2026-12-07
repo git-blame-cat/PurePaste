@@ -1,24 +1,7 @@
 package com.purepaste.app.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Intent
-import android.net.Uri
-import android.os.PersistableBundle
-import android.widget.Toast
-import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,13 +12,11 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -48,7 +29,6 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
@@ -59,22 +39,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.purepaste.app.BuildConfig
-import com.purepaste.app.clipboard.ClipboardCaptureController
-import com.purepaste.app.platform.AndroidModeManager
-import com.purepaste.app.platform.AndroidRunMode
-import com.purepaste.app.platform.PurePastePreferences
-import com.purepaste.app.service.PurePasteOverlayService
-import com.purepaste.app.storage.PeerWithStatus
-import com.purepaste.app.sync.DiscoveredPeer
-import com.purepaste.app.sync.PurePasteRuntime
-import com.purepaste.app.update.AndroidRelease
-import com.purepaste.app.update.AndroidUpdateClient
-import com.purepaste.app.update.InstallerLaunchResult
-import com.purepaste.app.update.UpdateCheckResult
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 
 internal data class NumericPreset(val label: String, val value: Int)
@@ -111,13 +75,7 @@ internal fun SettingsSectionCard(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 5.dp),
         )
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = colors.surfaceBg,
-            modifier = Modifier.fillMaxWidth().border(0.6.dp, colors.hairline, RoundedCornerShape(14.dp)),
-        ) {
-            Column(content = content)
-        }
+        RoundedBorderCard(surfaceBg = colors.surfaceBg, borderColor = colors.hairline, content = content)
     }
 }
 
@@ -132,32 +90,6 @@ internal fun StatusPill(text: String, color: Color) {
             Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(color))
             Text(text, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = color, maxLines = 1, softWrap = false)
         }
-    }
-}
-
-@Composable
-internal fun ExpandableSectionHeader(
-    title: String,
-    summary: String,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onToggle)
-            .padding(horizontal = 12.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-        Text(summary, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Icon(
-            imageVector = if (expanded) LucideIcons.ChevronUp else LucideIcons.ChevronDown,
-            contentDescription = if (expanded) "收起" else "展开",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(16.dp),
-        )
     }
 }
 

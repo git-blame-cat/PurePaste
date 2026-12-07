@@ -8,8 +8,8 @@ import UniformTypeIdentifiers
 
 /// macOS 原生剪贴板引擎：保真采集、三层防回环、异步缩略图/来源图标回填与 CGEvent 写回。
 @MainActor
-public final class ClipboardEngine: ObservableObject {
-    public static let originPasteboardType = NSPasteboard.PasteboardType("com.purepaste.origin")
+final class ClipboardEngine: ObservableObject {
+    static let originPasteboardType = NSPasteboard.PasteboardType("com.purepaste.origin")
     private static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
     private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
     nonisolated private static let logger = Logger(subsystem: "com.purepaste.app", category: "clipboard")
@@ -37,21 +37,21 @@ public final class ClipboardEngine: ObservableObject {
         let data: Data
     }
 
-    public let deviceId: String
-    public var deviceName: String { settingsProvider().resolvedDeviceName }
-    public var onItemCaptured: ((ClipboardItem) -> Void)?
-    public var onItemReused: ((ClipboardItem) -> Void)?
-    public var onSourceIconCaptured: ((String, String) -> Void)?
-    public var onSourceIconUpdated: ((String) -> Void)?
-    public var settingsProvider: () -> AppSettings
+    let deviceId: String
+    var deviceName: String { settingsProvider().resolvedDeviceName }
+    var onItemCaptured: ((ClipboardItem) -> Void)?
+    var onItemReused: ((ClipboardItem) -> Void)?
+    var onSourceIconCaptured: ((String, String) -> Void)?
+    var onSourceIconUpdated: ((String) -> Void)?
+    var settingsProvider: () -> AppSettings
 
-    public init(db: Database, deviceId: String, settingsProvider: @escaping () -> AppSettings) {
+    init(db: Database, deviceId: String, settingsProvider: @escaping () -> AppSettings) {
         self.db = db
         self.deviceId = deviceId
         self.settingsProvider = settingsProvider
     }
 
-    public func startMonitoring() {
+    func startMonitoring() {
         stopMonitoring()
         lastChangeCount = NSPasteboard.general.changeCount
         timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
@@ -61,13 +61,13 @@ public final class ClipboardEngine: ObservableObject {
         }
     }
 
-    public func stopMonitoring() {
+    func stopMonitoring() {
         timer?.invalidate()
         timer = nil
     }
 
     /// 写入纯文本到系统剪贴板并附加私有忽略标记，防止配对链接/诊断芯片被本机二次采集并跨端同步。
-    public func copyIgnoringCapture(_ text: String) {
+    func copyIgnoringCapture(_ text: String) {
         let pb = NSPasteboard.general
         let token = beginWriteToken()
         let beforeCount = pb.changeCount
@@ -84,13 +84,13 @@ public final class ClipboardEngine: ObservableObject {
     }
 
     /// 远端同步/写回的文本候选。只有显式归因的候选才参与第 2 层抑制。
-    public func registerSuppression(hash: String, isImage: Bool) {
+    func registerSuppression(hash: String, isImage: Bool) {
         guard !isImage else { return }
         pruneSuppressionState()
         recentCandidates.append(.init(textHash: hash, image: nil, expiresAt: Date().addingTimeInterval(5)))
     }
 
-    public func registerImageSuppression(imageData: Data) {
+    func registerImageSuppression(imageData: Data) {
         guard let fingerprint = SyncCrypto.imageFingerprint256(imageData: imageData) else { return }
         pruneSuppressionState()
         recentCandidates.append(.init(textHash: nil, image: fingerprint, expiresAt: Date().addingTimeInterval(5)))
@@ -277,7 +277,6 @@ public final class ClipboardEngine: ObservableObject {
             createdAt: now,
             updatedAt: now,
             metaUpdatedAt: now,
-            deletedAt: nil,
             syncFacts: .empty
         )
         do {
@@ -337,7 +336,7 @@ public final class ClipboardEngine: ObservableObject {
                 thumbnailFile: nil, useCount: 1, isFavorite: false,
                 isPinned: false, isSensitive: isSystemSensitive, note: nil, remoteFileState: nil,
                 platform: "macos", createdAt: now, updatedAt: now, metaUpdatedAt: now,
-                deletedAt: nil, syncFacts: .empty
+                syncFacts: .empty
             )
             do {
                 guard try database.insertLocalCapture(item) else {
@@ -433,7 +432,6 @@ public final class ClipboardEngine: ObservableObject {
             createdAt: now,
             updatedAt: now,
             metaUpdatedAt: now,
-            deletedAt: nil,
             syncFacts: .empty
         )
         do {
@@ -479,7 +477,7 @@ public final class ClipboardEngine: ObservableObject {
 
     // MARK: - Write Back & Simulated Paste
 
-    public func writeToClipboard(
+    func writeToClipboard(
         item: ClipboardItem,
         asPlainText: Bool = false,
         asFilePath: Bool = false,
@@ -615,7 +613,7 @@ public final class ClipboardEngine: ObservableObject {
         return .png
     }
 
-    public func simulatePaste() {
+    func simulatePaste() {
         let source = CGEventSource(stateID: .combinedSessionState)
         let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true) // V
         keyDown?.flags = .maskCommand
@@ -629,7 +627,7 @@ public final class ClipboardEngine: ObservableObject {
 
     private var cachedCopySound: NSSound?
 
-    public func playCopySound() {
+    func playCopySound() {
         if cachedCopySound == nil,
            let url = Bundle.main.url(forResource: "copy", withExtension: "mp3") {
             cachedCopySound = NSSound(contentsOf: url, byReference: true)
@@ -693,7 +691,7 @@ public final class ClipboardEngine: ObservableObject {
         return (5...8).contains(orientation) ? (height, width) : (width, height)
     }
 
-    nonisolated public static func makeThumbnail(
+    nonisolated static func makeThumbnail(
         imageData: Data,
         sourceRevision: String,
         dataDirectory: URL
@@ -739,7 +737,7 @@ public final class ClipboardEngine: ObservableObject {
     }
 
     /// 启动时用真实 32×32 像素主色提取算法刷新历史应用记录的渐变色，替代早期旧哈希色。
-    public func refreshExistingAppAccents() {
+    func refreshExistingAppAccents() {
         let database = db
         let directory = db.dataDir
         Task.detached(priority: .utility) {
@@ -816,7 +814,7 @@ public final class ClipboardEngine: ObservableObject {
     }
 
     /// 1:1 复刻原 EcoPaste dominantColor.ts：32×32 像素采样 + 12 色相桶加权 + 单色深灰识别 + Apple 渐变协调。
-    nonisolated public static func extractDominantGradient(fromPngData pngData: Data) -> (String, String) {
+    nonisolated static func extractDominantGradient(fromPngData pngData: Data) -> (String, String) {
         let defaultGradient = ("#2B8FF7", "#1B80F4")
         let darkMonochrome = ("#1E293B", "#0F172A")
 

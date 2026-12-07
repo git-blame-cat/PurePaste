@@ -26,6 +26,7 @@ import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.root.RootClipboardMonitor
 import com.purepaste.app.storage.ClipboardAppEntity
 import com.purepaste.app.storage.ClipboardItemEntity
+import com.purepaste.app.storage.StorageFiles
 import com.purepaste.app.sync.SafeZip
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,13 +43,11 @@ import kotlin.math.max
 data class CapturedClipboardItem(
     val entity: ClipboardItemEntity,
     val contentFile: File? = null,
-    val inlineContent: ByteArray? = null,
     val sourceUri: Uri? = null,
     val isZip: Boolean = false,
     val sourceApp: ClipboardAppEntity? = null,
     val sourceIconFile: File? = null,
     val quotaLeaseId: String? = null,
-    val reservedBytes: Long = 0,
 )
 
 /**
@@ -286,16 +285,16 @@ class ClipboardCaptureController(
                             if (child.isDirectory) {
                                 entries += FilesTreeManifestEntry(true, rel, "")
                             } else if (child.isFile) {
-                                entries += FilesTreeManifestEntry(false, rel, sha256File(child))
+                                entries += FilesTreeManifestEntry(false, rel, ProtocolCrypto.sha256File(child))
                             }
                         }
                     } else {
-                        entries += FilesTreeManifestEntry(false, rootName, sha256File(snap))
+                        entries += FilesTreeManifestEntry(false, rootName, ProtocolCrypto.sha256File(snap))
                     }
                 }
                 ProtocolCrypto.filesTreeContentHash(entries)
             } else {
-                sha256File(published)
+                ProtocolCrypto.sha256File(published)
             }
             val names = JSONArray().apply { snapshots.forEach { put(it.name) } }.toString()
             val namesSignature = snapshots.map { it.name }.sorted().joinToString("\n")
@@ -312,7 +311,7 @@ class ClipboardCaptureController(
                 summary = if (snapshots.size > 1) "${snapshots.size} 个文件" else snapshots.single().name,
                 fileTypes = types, sizeBytes = published.length(), useCount = 1, createdAt = now, updatedAt = now, metaUpdatedAt = now,
             )
-            onCaptured(CapturedClipboardItem(entity, published, isZip = multiple, sourceApp = source?.first, sourceIconFile = source?.second, quotaLeaseId = leaseId, reservedBytes = published.length()))
+            onCaptured(CapturedClipboardItem(entity, published, isZip = multiple, sourceApp = source?.first, sourceIconFile = source?.second, quotaLeaseId = leaseId))
             committed = true
         } finally {
             staging.deleteRecursively()
@@ -391,26 +390,19 @@ class ClipboardCaptureController(
         .replace(Regex("[\\x00/\\\\]"), "_").takeIf { it.isNotBlank() && it != "." && it != ".." } ?: fallback
 
     suspend fun writeText(item: ClipboardItemEntity, origin: LoopOrigin = LoopOrigin.WRITEBACK, plainOnly: Boolean = false): Boolean {
-        val gen = loopGuard.registerText(item.content, origin)
-        val token = marker(item.syncKey, gen)
-        val clip = if (!plainOnly && item.subKind == "html" && !item.richContent.isNullOrBlank()) {
-            ClipData.newHtmlText("PurePaste", item.content, item.richContent)
-        } else ClipData.newPlainText("PurePaste", item.content)
-        clip.description.extras = PersistableBundle().apply {
-            putString(ORIGIN_EXTRA, token)
-            if (item.isSensitive) putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
-        }
-        return setOrRevoke(clip, gen)
+        val html = if (!plainOnly && item.subKind == "html" && !item.richContent.isNullOrBlank()) item.richContent else null
+        return writeClipText(item, item.content, html, origin)
     }
 
-    suspend fun writePlainText(item: ClipboardItemEntity, text: String = item.content, origin: LoopOrigin = LoopOrigin.WRITEBACK): Boolean {
+    suspend fun writePlainText(item: ClipboardItemEntity, text: String = item.content, origin: LoopOrigin = LoopOrigin.WRITEBACK): Boolean =
+        writeClipText(item, text, null, origin)
+
+    private fun writeClipText(item: ClipboardItemEntity, text: String, html: String?, origin: LoopOrigin): Boolean {
         val gen = loopGuard.registerText(text, origin)
-        val token = marker(item.syncKey, gen)
-        val clip = ClipData.newPlainText("PurePaste", text).also {
-            it.description.extras = PersistableBundle().apply {
-                putString(ORIGIN_EXTRA, token)
-                if (item.isSensitive) putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
-            }
+        val clip = if (html != null) ClipData.newHtmlText("PurePaste", text, html) else ClipData.newPlainText("PurePaste", text)
+        clip.description.extras = PersistableBundle().apply {
+            putString(ORIGIN_EXTRA, marker(item.syncKey, gen))
+            if (item.isSensitive) putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
         }
         return setOrRevoke(clip, gen)
     }
@@ -452,40 +444,34 @@ class ClipboardCaptureController(
     private fun setOrRevoke(clip: ClipData, generation: Long): Boolean =
         runCatching { clipboard.setPrimaryClip(clip); true }.getOrElse { loopGuard.revoke(generation); false }
 
-    private suspend fun saveText(text: String, sensitive: Boolean, sourcePackage: String?): ClipboardItemEntity? {
-        val maxBytes = prefs.int(PurePastePreferences.MAX_TEXT_MB, 4).takeIf { it > 0 }?.toLong()?.times(1024 * 1024)
-        val rawBytes = text.toByteArray()
-        if (maxBytes != null && rawBytes.size > maxBytes) return null
-        val id = UuidV7.create()
-        val revision = UuidV7.create()
-        val now = ProtocolTime.now()
-        val contentHash = ProtocolCrypto.textContentHash(text)
-        val syncKey = ProtocolCrypto.textSyncKey(contentHash)
-        val summary = text.codePoints().limit(256).toArray().let { String(it, 0, it.size) }
-        val subKind = SensitiveContentClassifier.classifyTextSubKind(text)
-        val entity = ClipboardItemEntity(
-            id = id, syncKey = syncKey, kind = "text", subKind = subKind, sourceAppId = sourcePackage, sourceRevision = revision,
-            contentDeviceId = deviceId, contentDeviceName = deviceNameProvider(), updatedByDeviceId = deviceId,
-            content = text, contentHash = contentHash, summary = summary,
-            textCharCount = text.codePointCount(0, text.length), searchText = text,
-            sizeBytes = rawBytes.size.toLong(), useCount = 1, isSensitive = sensitive,
-            createdAt = now, updatedAt = now, metaUpdatedAt = now,
+    private suspend fun saveText(text: String, sensitive: Boolean, sourcePackage: String?): ClipboardItemEntity? =
+        saveTextEntry(
+            plain = text,
+            richText = null,
+            subKind = SensitiveContentClassifier.classifyTextSubKind(text),
+            sensitive = sensitive,
+            sourcePackage = sourcePackage,
         )
-        val source = sourceApp(sourcePackage)
-        onCaptured(CapturedClipboardItem(entity, sourceApp = source?.first, sourceIconFile = source?.second))
-        return entity
-    }
 
     private suspend fun saveRichText(plainText: String, richText: String, subKind: String, sensitive: Boolean, sourcePackage: String?) {
         // 与 macOS / Windows 对齐：优先保留剪贴板原生 plainText，仅为空时回退 Html.fromHtml，杜绝第 2 层防回环穿透与 sync_key 漂移
         val plain = plainText.ifBlank {
             if (subKind == "html") Html.fromHtml(richText, Html.FROM_HTML_MODE_COMPACT).toString() else ""
         }
-        if (plain.isEmpty()) return
+        if (plain.isEmpty() || loopGuard.shouldSuppressText(plain)) return
+        saveTextEntry(plain, richText, subKind, sensitive, sourcePackage)
+    }
+
+    private suspend fun saveTextEntry(
+        plain: String,
+        richText: String?,
+        subKind: String?,
+        sensitive: Boolean,
+        sourcePackage: String?,
+    ): ClipboardItemEntity? {
         val maxBytes = prefs.int(PurePastePreferences.MAX_TEXT_MB, 4).takeIf { it > 0 }?.toLong()?.times(1024 * 1024)
-        val totalBytes = plain.toByteArray().size + richText.toByteArray().size
-        if (maxBytes != null && totalBytes > maxBytes) return
-        if (loopGuard.shouldSuppressText(plain)) return
+        val totalBytes = plain.toByteArray().size + (richText?.toByteArray()?.size ?: 0)
+        if (maxBytes != null && totalBytes > maxBytes) return null
         val id = UuidV7.create()
         val revision = UuidV7.create()
         val now = ProtocolTime.now()
@@ -501,6 +487,7 @@ class ClipboardCaptureController(
         )
         val source = sourceApp(sourcePackage)
         onCaptured(CapturedClipboardItem(entity, sourceApp = source?.first, sourceIconFile = source?.second))
+        return entity
     }
 
     /** 先单遍流式落盘（同时限额与算 SHA-256），再从私有文件降采样生成指纹与缩略图，避免二次打开瞬态 URI 和大图 OOM。 */
@@ -548,7 +535,7 @@ class ClipboardCaptureController(
             }
 
             // 按魔数使用真实图片扩展名（png/jpg/webp/gif），避免 FileProvider 返回 application/octet-stream 致重采变异为 files
-            val ext = detectImageExtension(temporary)
+            val ext = StorageFiles.detectImageExtension(temporary)
             val relative = "$id-$revision.$ext"
             val dest = File(contentRoot, relative)
             target = dest
@@ -566,27 +553,14 @@ class ClipboardCaptureController(
                 width = bounds.outWidth, height = bounds.outHeight, useCount = 1,
                 isSensitive = sensitive, createdAt = now, updatedAt = now, metaUpdatedAt = now,
             )
-            val inline = if (written <= 512 * 1024) dest.readBytes() else null
             val source = sourceApp(sourcePackage)
-            onCaptured(CapturedClipboardItem(entity, dest, inline, Uri.fromFile(dest), sourceApp = source?.first, sourceIconFile = source?.second, quotaLeaseId = leaseId, reservedBytes = written))
+            onCaptured(CapturedClipboardItem(entity, dest, Uri.fromFile(dest), sourceApp = source?.first, sourceIconFile = source?.second, quotaLeaseId = leaseId))
             stored = true
         } finally {
             temporary.delete()
             if (!stored) target?.delete()
             if (leaseStarted) quotaLeases.release(leaseId)
         }
-    }
-
-    private fun detectImageExtension(file: File): String {
-        val header = ByteArray(12)
-        val read = runCatching { file.inputStream().use { it.read(header) } }.getOrDefault(0)
-        if (read >= 8 && header[0] == 0x89.toByte() && header[1] == 0x50.toByte() && header[2] == 0x4E.toByte() && header[3] == 0x47.toByte()) return "png"
-        if (read >= 3 && header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() && header[2] == 0xFF.toByte()) return "jpg"
-        if (read >= 12 && header[0] == 0x52.toByte() && header[1] == 0x49.toByte() && header[2] == 0x46.toByte() && header[3] == 0x46.toByte() &&
-            header[8] == 0x57.toByte() && header[9] == 0x45.toByte() && header[10] == 0x42.toByte() && header[11] == 0x50.toByte()
-        ) return "webp"
-        if (read >= 6 && header[0] == 0x47.toByte() && header[1] == 0x49.toByte() && header[2] == 0x46.toByte() && header[3] == 0x38.toByte()) return "gif"
-        return "png"
     }
 
     private fun decodeDownsampled(file: File, maxDim: Int): Bitmap? {
@@ -596,19 +570,6 @@ class ClipboardCaptureController(
         var sample = 1
         while (max(opts.outWidth / sample, opts.outHeight / sample) > maxDim) sample *= 2
         return BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
-    }
-
-    private fun sha256File(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buffer = ByteArray(128 * 1024)
-            while (true) {
-                val count = input.read(buffer)
-                if (count < 0) break
-                digest.update(buffer, 0, count)
-            }
-        }
-        return ProtocolCrypto.hex(digest.digest())
     }
 
     private fun sourceApp(packageName: String?): Pair<ClipboardAppEntity, File>? {

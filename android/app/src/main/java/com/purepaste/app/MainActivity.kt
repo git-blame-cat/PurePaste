@@ -8,11 +8,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
-import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +19,7 @@ import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.platform.SafFileHelper
 import com.purepaste.app.service.PurePasteOverlayService
 import com.purepaste.app.ui.PurePasteApp
+import com.purepaste.app.ui.PurePasteTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -106,48 +102,7 @@ class MainActivity : ComponentActivity() {
                     app.clearImportFeedback()
                 }
             }
-            val scheme = if (isSystemInDarkTheme()) {
-                darkColorScheme(
-                    primary = Color(0xFF0A84FF),
-                    onPrimary = Color.White,
-                    primaryContainer = Color(0xFF0A84FF).copy(alpha = 0.22f),
-                    onPrimaryContainer = Color(0xFF7CC0FF),
-                    secondary = Color(0xFF0A84FF),
-                    secondaryContainer = Color(0xFF1F2B3D),
-                    onSecondaryContainer = Color(0xFF8CC5FF),
-                    background = Color(0xFF121212),
-                    surface = Color(0xFF262626),
-                    surfaceContainerLow = Color(0xFF1C1C1E),
-                    surfaceContainer = Color(0xFF262626),
-                    surfaceContainerHigh = Color(0xFF2C2C2E),
-                    surfaceVariant = Color(0xFF2C2C2E),
-                    onSurface = Color(0xFFF3F5F8),
-                    onSurfaceVariant = Color(0xFF9AA3B2),
-                    outline = Color(0xFF3A3A3C),
-                    outlineVariant = Color(0xFF2C2C2E),
-                )
-            } else {
-                lightColorScheme(
-                    primary = Color(0xFF007AFF),
-                    onPrimary = Color.White,
-                    primaryContainer = Color(0xFFE6F2FF),
-                    onPrimaryContainer = Color(0xFF005EC4),
-                    secondary = Color(0xFF007AFF),
-                    secondaryContainer = Color(0xFFE6F2FF),
-                    onSecondaryContainer = Color(0xFF0062CC),
-                    background = Color(0xFFF2F2F7),
-                    surface = Color.White,
-                    surfaceContainerLow = Color(0xFFF2F2F7),
-                    surfaceContainer = Color.White,
-                    surfaceContainerHigh = Color(0xFFE5E5EA),
-                    surfaceVariant = Color(0xFFE5E5EA),
-                    onSurface = Color(0xFF111827),
-                    onSurfaceVariant = Color(0xFF6B7280),
-                    outline = Color(0xFFD1D5DB),
-                    outlineVariant = Color(0xFFE5E7EB),
-                )
-            }
-            MaterialTheme(colorScheme = scheme) {
+            PurePasteTheme {
                 PurePasteApp(
                     runtime = remember { app.runtime },
                     preferences = remember { preferences },
@@ -200,12 +155,6 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching { app.runtime.clipboard.requestSnapshotOnResume() }
         }
-    }
-
-    @Deprecated("Refresh permission snapshot after runtime permission dialog")
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        AndroidModeManager.refreshStatus(this)
     }
 
     private fun importSaf(uris: List<Uri>, persist: Boolean = false) {

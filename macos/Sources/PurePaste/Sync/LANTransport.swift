@@ -5,79 +5,73 @@ import Security
 
 // MARK: - 轻量纯原生 HTTP/1.1 模型（零 SwiftNIO 依赖）
 
-public enum HTTPMethod: String, Sendable, Equatable {
+enum HTTPMethod: String, Sendable, Equatable {
     case GET
     case POST
     case HEAD
     case PUT
-    case DELETE
 }
 
-public struct HTTPResponseStatus: Sendable, Equatable {
-    public let code: UInt
-    public let reasonPhrase: String
+struct HTTPResponseStatus: Sendable, Equatable {
+    let code: UInt
+    let reasonPhrase: String
 
-    public init(code: UInt, reasonPhrase: String) {
-        self.code = code
-        self.reasonPhrase = reasonPhrase
-    }
-
-    public static func == (lhs: HTTPResponseStatus, rhs: HTTPResponseStatus) -> Bool {
+    static func == (lhs: HTTPResponseStatus, rhs: HTTPResponseStatus) -> Bool {
         lhs.code == rhs.code
     }
 
-    public static let ok = HTTPResponseStatus(code: 200, reasonPhrase: "OK")
-    public static let accepted = HTTPResponseStatus(code: 202, reasonPhrase: "Accepted")
-    public static let badRequest = HTTPResponseStatus(code: 400, reasonPhrase: "Bad Request")
-    public static let unauthorized = HTTPResponseStatus(code: 401, reasonPhrase: "Unauthorized")
-    public static let forbidden = HTTPResponseStatus(code: 403, reasonPhrase: "Forbidden")
-    public static let notFound = HTTPResponseStatus(code: 404, reasonPhrase: "Not Found")
-    public static let conflict = HTTPResponseStatus(code: 409, reasonPhrase: "Conflict")
-    public static let payloadTooLarge = HTTPResponseStatus(code: 413, reasonPhrase: "Payload Too Large")
-    public static let upgradeRequired = HTTPResponseStatus(code: 426, reasonPhrase: "Upgrade Required")
-    public static let internalServerError = HTTPResponseStatus(code: 500, reasonPhrase: "Internal Server Error")
-    public static let serviceUnavailable = HTTPResponseStatus(code: 503, reasonPhrase: "Service Unavailable")
+    static let ok = HTTPResponseStatus(code: 200, reasonPhrase: "OK")
+    static let accepted = HTTPResponseStatus(code: 202, reasonPhrase: "Accepted")
+    static let badRequest = HTTPResponseStatus(code: 400, reasonPhrase: "Bad Request")
+    static let unauthorized = HTTPResponseStatus(code: 401, reasonPhrase: "Unauthorized")
+    static let forbidden = HTTPResponseStatus(code: 403, reasonPhrase: "Forbidden")
+    static let notFound = HTTPResponseStatus(code: 404, reasonPhrase: "Not Found")
+    static let conflict = HTTPResponseStatus(code: 409, reasonPhrase: "Conflict")
+    static let payloadTooLarge = HTTPResponseStatus(code: 413, reasonPhrase: "Payload Too Large")
+    static let upgradeRequired = HTTPResponseStatus(code: 426, reasonPhrase: "Upgrade Required")
+    static let internalServerError = HTTPResponseStatus(code: 500, reasonPhrase: "Internal Server Error")
+    static let serviceUnavailable = HTTPResponseStatus(code: 503, reasonPhrase: "Service Unavailable")
 
-    public static func custom(code: UInt, reasonPhrase: String = "") -> HTTPResponseStatus {
+    static func custom(code: UInt, reasonPhrase: String = "") -> HTTPResponseStatus {
         HTTPResponseStatus(code: code, reasonPhrase: reasonPhrase)
     }
 }
 
-public struct HTTPHeaders: Sendable {
-    public private(set) var entries: [(name: String, value: String)]
+struct HTTPHeaders: Sendable {
+    private(set) var entries: [(name: String, value: String)]
 
-    public init(_ entries: [(String, String)] = []) {
+    init(_ entries: [(String, String)] = []) {
         self.entries = entries.map { (name: $0.0, value: $0.1) }
     }
 
-    public mutating func add(name: String, value: String) {
+    mutating func add(name: String, value: String) {
         entries.append((name: name, value: value))
     }
 
-    public mutating func replaceOrAdd(name: String, value: String) {
+    mutating func replaceOrAdd(name: String, value: String) {
         let lower = name.lowercased()
         entries.removeAll { $0.name.lowercased() == lower }
         entries.append((name: name, value: value))
     }
 
-    public func first(name: String) -> String? {
+    func first(name: String) -> String? {
         let lower = name.lowercased()
         return entries.first(where: { $0.name.lowercased() == lower })?.value
     }
 
-    public func values(for name: String) -> [String] {
+    func values(for name: String) -> [String] {
         let lower = name.lowercased()
         return entries.filter { $0.name.lowercased() == lower }.map(\.value)
     }
 }
 
-public struct HTTPRequestHead: Sendable {
-    public let method: HTTPMethod
-    public let uri: String
-    public let headers: HTTPHeaders
-    public let isKeepAlive: Bool
+struct HTTPRequestHead: Sendable {
+    let method: HTTPMethod
+    let uri: String
+    let headers: HTTPHeaders
+    let isKeepAlive: Bool
 
-    public init(method: HTTPMethod, uri: String, headers: HTTPHeaders, httpVersion: String = "HTTP/1.1") {
+    init(method: HTTPMethod, uri: String, headers: HTTPHeaders, httpVersion: String = "HTTP/1.1") {
         self.method = method
         self.uri = uri
         self.headers = headers
@@ -92,48 +86,30 @@ public struct HTTPRequestHead: Sendable {
     }
 }
 
-public struct LANHTTPRequest: Sendable {
-    public let head: HTTPRequestHead
-    public let body: Data
-    public let remoteEndpoint: NWEndpoint?
-    public let tlsPeerPin: String?
+struct LANHTTPRequest: Sendable {
+    let head: HTTPRequestHead
+    let body: Data
+    let remoteEndpoint: NWEndpoint?
+    let tlsPeerPin: String?
 }
 
-public struct LANHTTPResponse: Sendable {
-    public let status: HTTPResponseStatus
-    public var headers: HTTPHeaders
-    public let body: Data
-    public let afterSend: (@Sendable () -> Void)?
-    public let onBytesWritten: (@Sendable (Int) -> Void)?
-    public let tlsPeerPin: String?
-    public let authenticatedPeerId: String?
+struct LANHTTPResponse: Sendable {
+    var status: HTTPResponseStatus
+    var headers: HTTPHeaders = HTTPHeaders()
+    var body: Data = Data()
+    var afterSend: (@Sendable () -> Void)? = nil
+    var onBytesWritten: (@Sendable (Int) -> Void)? = nil
+    var tlsPeerPin: String? = nil
+    var authenticatedPeerId: String? = nil
 
-    public init(
-        status: HTTPResponseStatus,
-        headers: HTTPHeaders = HTTPHeaders(),
-        body: Data = Data(),
-        afterSend: (@Sendable () -> Void)? = nil,
-        onBytesWritten: (@Sendable (Int) -> Void)? = nil,
-        tlsPeerPin: String? = nil,
-        authenticatedPeerId: String? = nil
-    ) {
-        self.status = status
-        self.headers = headers
-        self.body = body
-        self.afterSend = afterSend
-        self.onBytesWritten = onBytesWritten
-        self.tlsPeerPin = tlsPeerPin
-        self.authenticatedPeerId = authenticatedPeerId
-    }
-
-    public static func json(status: HTTPResponseStatus = .ok, body: Data, afterSend: (@Sendable () -> Void)? = nil) -> LANHTTPResponse {
+    static func json(status: HTTPResponseStatus = .ok, body: Data, afterSend: (@Sendable () -> Void)? = nil) -> LANHTTPResponse {
         var headers = HTTPHeaders()
         headers.add(name: "Content-Type", value: "application/json; charset=utf-8")
         headers.add(name: "X-PurePaste-Protocol", value: "\(ProtocolV3.protocolVersion)")
         return .init(status: status, headers: headers, body: body, afterSend: afterSend)
     }
 
-    public static func binary(
+    static func binary(
         status: HTTPResponseStatus = .ok,
         contentType: String,
         headers extra: [(String, String)] = [],
@@ -148,7 +124,7 @@ public struct LANHTTPResponse: Sendable {
         return .init(status: status, headers: headers, body: body, afterSend: afterSend, onBytesWritten: onBytesWritten)
     }
 
-    public func authenticated(peerId: String) -> LANHTTPResponse {
+    func authenticated(peerId: String) -> LANHTTPResponse {
         .init(
             status: status, headers: headers, body: body, afterSend: afterSend,
             onBytesWritten: onBytesWritten, tlsPeerPin: tlsPeerPin, authenticatedPeerId: peerId
@@ -168,7 +144,7 @@ private final class PeerPinBox: @unchecked Sendable {
 private enum NativeTLSFactory {
     private static let verifyQueue = DispatchQueue(label: "com.purepaste.lan.tls-verify", attributes: .concurrent)
 
-    static func makeServerParameters(identity: DeviceIdentity) throws -> NWParameters {
+    private static func makeBaseTLSOptions(identity: DeviceIdentity) throws -> NWProtocolTLS.Options {
         let secIdentity = try SyncCrypto.makeSecIdentity(from: identity)
         guard let protocolIdentity = sec_identity_create(secIdentity) else {
             throw ProtocolV3Error.invalidRecord("sec_protocol_identity_create_failed")
@@ -179,6 +155,12 @@ private enum NativeTLSFactory {
         sec_protocol_options_set_min_tls_protocol_version(secOpts, .TLSv12)
         sec_protocol_options_set_max_tls_protocol_version(secOpts, .TLSv13)
         sec_protocol_options_set_tls_tickets_enabled(secOpts, false)
+        return tlsOptions
+    }
+
+    static func makeServerParameters(identity: DeviceIdentity) throws -> NWParameters {
+        let tlsOptions = try makeBaseTLSOptions(identity: identity)
+        let secOpts = tlsOptions.securityProtocolOptions
         // 强制 mTLS 请求客户端证书（macOS/Windows/Android 三端所有 LAN 端点均携带叶证书），放行自签叶证书后由每条连接独立读取 SPKI 做精确校验
         sec_protocol_options_set_peer_authentication_required(secOpts, true)
         sec_protocol_options_set_verify_block(secOpts, { _, _, completion in
@@ -202,17 +184,8 @@ private enum NativeTLSFactory {
         pinnedSPKI: String?,
         pinBox: PeerPinBox
     ) throws -> NWParameters {
-        let secIdentity = try SyncCrypto.makeSecIdentity(from: identity)
-        guard let protocolIdentity = sec_identity_create(secIdentity) else {
-            throw ProtocolV3Error.invalidRecord("sec_protocol_identity_create_failed")
-        }
-        let tlsOptions = NWProtocolTLS.Options()
-        let secOpts = tlsOptions.securityProtocolOptions
-        sec_protocol_options_set_local_identity(secOpts, protocolIdentity)
-        sec_protocol_options_set_min_tls_protocol_version(secOpts, .TLSv12)
-        sec_protocol_options_set_max_tls_protocol_version(secOpts, .TLSv13)
-        sec_protocol_options_set_tls_tickets_enabled(secOpts, false)
-        sec_protocol_options_set_verify_block(secOpts, { _, secTrust, completion in
+        let tlsOptions = try makeBaseTLSOptions(identity: identity)
+        sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, secTrust, completion in
             let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
             guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
                   let leaf = chain.first else {
@@ -382,69 +355,57 @@ private final class NWByteStream: @unchecked Sendable {
         }
     }
 
-    func readHTTPRequest(maxBodyBytes: Int) async throws -> (head: HTTPRequestHead, body: Data, overflow: Bool) {
+    private func readHTTPHead() async throws -> (startLine: String, headers: HTTPHeaders) {
         let headerBytes = try await readUntil(Data("\r\n\r\n".utf8), maxBytes: 65_536)
         guard let headerText = String(data: headerBytes, encoding: .utf8) else {
             throw HTTPStreamError.malformedHeader
         }
         let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first, !requestLine.isEmpty else {
+        guard let startLine = lines.first, !startLine.isEmpty else {
             throw HTTPStreamError.malformedHeader
         }
+        var headers = HTTPHeaders()
+        for line in lines.dropFirst() where !line.isEmpty {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            headers.add(
+                name: line[..<colon].trimmingCharacters(in: .whitespaces),
+                value: line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            )
+        }
+        return (startLine, headers)
+    }
+
+    func readHTTPRequest(maxBodyBytes: Int) async throws -> (head: HTTPRequestHead, body: Data, overflow: Bool) {
+        let (requestLine, headers) = try await readHTTPHead()
         let parts = requestLine.split(separator: " ", maxSplits: 2)
         guard parts.count >= 2, let method = HTTPMethod(rawValue: String(parts[0]).uppercased()) else {
             throw HTTPStreamError.malformedHeader
         }
-        let uri = String(parts[1])
-        let version = parts.count >= 3 ? String(parts[2]) : "HTTP/1.1"
-        var headers = HTTPHeaders()
-        for line in lines.dropFirst() where !line.isEmpty {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces)
-            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            headers.add(name: name, value: value)
-        }
-        let head = HTTPRequestHead(method: method, uri: uri, headers: headers, httpVersion: version)
+        let head = HTTPRequestHead(
+            method: method, uri: String(parts[1]), headers: headers,
+            httpVersion: parts.count >= 3 ? String(parts[2]) : "HTTP/1.1"
+        )
 
         let transferEncoding = headers.first(name: "Transfer-Encoding")?.lowercased() ?? ""
         if transferEncoding.contains("chunked") {
             do {
-                let body = try await readChunkedBody(maxBytes: maxBodyBytes)
-                return (head, body, false)
+                return (head, try await readChunkedBody(maxBytes: maxBodyBytes), false)
             } catch HTTPStreamError.payloadTooLarge {
                 return (head, Data(), true)
             }
         }
         let contentLength = headers.first(name: "Content-Length").flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 0
-        if contentLength > maxBodyBytes {
-            return (head, Data(), true)
-        }
-        let body = contentLength > 0 ? try await readExact(contentLength) : Data()
-        return (head, body, false)
+        if contentLength > maxBodyBytes { return (head, Data(), true) }
+        return (head, contentLength > 0 ? try await readExact(contentLength) : Data(), false)
     }
 
     func readHTTPResponse(forMethod method: HTTPMethod, maxBodyBytes: Int = 16 * 1024 * 1024) async throws -> (status: HTTPResponseStatus, headers: HTTPHeaders, body: Data) {
-        let headerBytes = try await readUntil(Data("\r\n\r\n".utf8), maxBytes: 65_536)
-        guard let headerText = String(data: headerBytes, encoding: .utf8) else {
-            throw HTTPStreamError.malformedHeader
-        }
-        let lines = headerText.components(separatedBy: "\r\n")
-        guard let statusLine = lines.first else {
-            throw HTTPStreamError.malformedHeader
-        }
+        let (statusLine, headers) = try await readHTTPHead()
         let parts = statusLine.split(separator: " ", maxSplits: 2)
         guard parts.count >= 2, let code = UInt(parts[1]) else {
             throw HTTPStreamError.malformedHeader
         }
-        let reason = parts.count >= 3 ? String(parts[2]) : ""
-        var headers = HTTPHeaders()
-        for line in lines.dropFirst() where !line.isEmpty {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces)
-            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            headers.add(name: name, value: value)
-        }
-        let status = HTTPResponseStatus(code: code, reasonPhrase: reason)
+        let status = HTTPResponseStatus(code: code, reasonPhrase: parts.count >= 3 ? String(parts[2]) : "")
 
         // HEAD 请求或 204/304 响应不读取响应体
         if method == .HEAD || code == 204 || code == 304 || (code >= 100 && code < 200) {
@@ -452,15 +413,13 @@ private final class NWByteStream: @unchecked Sendable {
         }
         let transferEncoding = headers.first(name: "Transfer-Encoding")?.lowercased() ?? ""
         if transferEncoding.contains("chunked") {
-            let body = try await readChunkedBody(maxBytes: maxBodyBytes)
-            return (status, headers, body)
+            return (status, headers, try await readChunkedBody(maxBytes: maxBodyBytes))
         }
         if let lenStr = headers.first(name: "Content-Length"),
            let contentLength = Int(lenStr.trimmingCharacters(in: .whitespaces)),
            contentLength >= 0 {
             if contentLength > maxBodyBytes { throw HTTPStreamError.payloadTooLarge }
-            let body = contentLength > 0 ? try await readExact(contentLength) : Data()
-            return (status, headers, body)
+            return (status, headers, contentLength > 0 ? try await readExact(contentLength) : Data())
         }
         // 无 Content-Length 且非 chunked：读到对端关闭
         var body = buffer
@@ -530,7 +489,7 @@ private func normalizeRemoteEndpoint(_ endpoint: NWEndpoint?) -> NWEndpoint? {
 
 // MARK: - 纯原生 Network.framework mTLS HTTP/1.1 Keep-Alive 服务端
 
-public final class LANHTTPServer: @unchecked Sendable {
+final class LANHTTPServer: @unchecked Sendable {
     private static let serverQueue = DispatchQueue(label: "com.purepaste.lan.server", qos: .userInitiated)
     private static let maxBodyBytes = 12 * 1024 * 1024
 
@@ -548,7 +507,7 @@ public final class LANHTTPServer: @unchecked Sendable {
     private var startedPort: UInt16 = 0
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
 
-    public init(
+    init(
         deviceId: String,
         deviceName: String,
         spaceId: String,
@@ -568,7 +527,7 @@ public final class LANHTTPServer: @unchecked Sendable {
         self.cancelOutboundDial = cancelOutboundDial
     }
 
-    public func start(preferredPort: UInt16) throws {
+    func start(preferredPort: UInt16) throws {
         let params = try NativeTLSFactory.makeServerParameters(identity: identity)
 
         func bindListener(port: NWEndpoint.Port?) throws -> (NWListener, UInt16) {
@@ -778,7 +737,7 @@ public final class LANHTTPServer: @unchecked Sendable {
         }
     }
 
-    public func stop() {
+    func stop() {
         let (l, sdRef, conns) = lock.withLock { () -> (NWListener?, DNSServiceRef?, [NWConnection]) in
             let prevL = listener; listener = nil
             let prevR = dnsServiceRef; dnsServiceRef = nil
@@ -835,7 +794,7 @@ private final class OneShotResume: @unchecked Sendable {
 
 /// 将 NWBrowser 发现的 `.service(name, type, domain, interface)` 经 Darwin `dnssd` 解析为直连 IPv4 `.hostPort`。
 /// 优先选择非回环、非链路本地（非 169.254.x.x）的局域网 IPv4，短超时兜底。
-public enum LANServiceResolver {
+enum LANServiceResolver {
     private static let queue = DispatchQueue(label: "com.purepaste.lan.dnssd-resolver")
 
     private final class Session: @unchecked Sendable {
@@ -1002,7 +961,7 @@ public enum LANServiceResolver {
         }
     }
 
-    public static func resolve(_ endpoint: NWEndpoint, timeoutSeconds: TimeInterval = 2.5) async throws -> NWEndpoint {
+    static func resolve(_ endpoint: NWEndpoint, timeoutSeconds: TimeInterval = 2.5) async throws -> NWEndpoint {
         switch endpoint {
         case .hostPort:
             return endpoint
@@ -1044,7 +1003,7 @@ public enum LANServiceResolver {
 
 // MARK: - 纯原生 Network.framework HTTP/1.1 Keep-Alive mTLS 客户端（SPKI Pinning + 连接池 + 活跃超时）
 
-public final class LANHTTPClient: @unchecked Sendable {
+final class LANHTTPClient: @unchecked Sendable {
     private struct PoolKey: Hashable {
         let peerId: String
         let endpointDescription: String
@@ -1082,7 +1041,7 @@ public final class LANHTTPClient: @unchecked Sendable {
     private var idlePool: [PoolKey: [PooledConnection]] = [:]
     private var activeRequestsByPeer: [String: [ObjectIdentifier: ActiveHandle]] = [:]
 
-    public init(identity: DeviceIdentity) {
+    init(identity: DeviceIdentity) {
         self.identity = identity
     }
 
@@ -1097,7 +1056,7 @@ public final class LANHTTPClient: @unchecked Sendable {
         }
     }
 
-    public func cancelOutstandingRequests(for peerId: String) {
+    func cancelOutstandingRequests(for peerId: String) {
         let lower = peerId.lowercased()
         let (handles, pooled) = lock.withLock { () -> ([ActiveHandle], [PooledConnection]) in
             let active = activeRequestsByPeer.removeValue(forKey: lower).map { Array($0.values) } ?? []
@@ -1213,7 +1172,7 @@ public final class LANHTTPClient: @unchecked Sendable {
         return (NWByteStream(connection: connection), verifiedPin)
     }
 
-    public func send(
+    func send(
         endpoint: NWEndpoint,
         peerId: String? = nil,
         pinnedSPKI: String?,

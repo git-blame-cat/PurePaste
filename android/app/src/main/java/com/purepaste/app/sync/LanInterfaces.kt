@@ -93,6 +93,15 @@ internal object LanInterfaceClassifier {
         return result.toList()
     }
 
+    /** 规范化并校验点分十进制 IPv4 地址（剥离 ::ffff: 前缀与作用域后缀）。 */
+    fun normalizeIpv4Host(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val stripped = raw.trim().removePrefix("::ffff:").substringBefore('%')
+        val parts = stripped.split('.')
+        if (parts.size != 4) return null
+        return if (parts.all { it.toIntOrNull() in 0..255 }) stripped else null
+    }
+
     /** 物理局域网/热点接口快照指纹，用于按真实网卡变动精准重启 NsdManager，避免无意义的重复注销/注册。 */
     fun networkFingerprint(context: Context): String {
         val ifaces = activePhysicalIpv4Subnets().map { "${it.interfaceName}:${it.ip}" }.sorted().joinToString(",")

@@ -32,8 +32,6 @@ class PurePastePreferences private constructor(context: Context) : SharedPrefere
     fun int(key: String, default: Int = 0): Int = target(key).getInt(mapped(key), default)
     fun long(key: String, default: Long = 0): Long = target(key).getLong(mapped(key), default)
     fun string(key: String, default: String = ""): String = target(key).getString(mapped(key), default) ?: default
-    fun stringSet(key: String, default: Set<String> = emptySet()): Set<String> =
-        target(key).getStringSet(mapped(key), default)?.toSet() ?: default
 
     fun putBoolean(key: String, value: Boolean) {
         val stored = if (key == Keys.COLLECT_SECRETS || key == Keys.SYNC_SENSITIVE) !value else value
@@ -43,7 +41,6 @@ class PurePastePreferences private constructor(context: Context) : SharedPrefere
     fun putInt(key: String, value: Int) { target(key).edit().putInt(mapped(key), value).apply() }
     fun putLong(key: String, value: Long) { target(key).edit().putLong(mapped(key), value).apply() }
     fun putString(key: String, value: String) { target(key).edit().putString(mapped(key), value).apply() }
-    fun putStringSet(key: String, value: Set<String>) { target(key).edit().putStringSet(mapped(key), value).apply() }
 
     fun resetUiPreferences() {
         val onboarding = boolean(Keys.ONBOARDING_COMPLETE)
@@ -140,7 +137,6 @@ class PurePastePreferences private constructor(context: Context) : SharedPrefere
         const val PASTE_FILES_AS_PATH = "paste_files_as_path"
         const val UPDATE_ON_REUSE = "update_on_reuse"
         const val AUTO_FAVORITE = "auto_favorite"
-        const val GESTURE_HANDLE_SIZE = "gesture_handle_size"
         const val CUSTOM_DEVICE_NAME = "custom_device_name"
         const val AUTO_UPLOAD_MB = "auto_upload_mb"
         const val AUTO_DOWNLOAD_MB = "auto_download_mb"

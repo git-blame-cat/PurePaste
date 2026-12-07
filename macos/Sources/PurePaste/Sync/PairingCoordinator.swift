@@ -1,17 +1,17 @@
 import CryptoKit
 import Foundation
 
-public struct IncomingPairSessionView: Sendable {
-    public let requestId: String
-    public let deviceId: String
-    public let deviceName: String
-    public let platform: String
-    public let sasCode: String
-    public let tlsSPKIPin: String
+struct IncomingPairSessionView: Sendable {
+    let requestId: String
+    let deviceId: String
+    let deviceName: String
+    let platform: String
+    let sasCode: String
+    let tlsSPKIPin: String
 }
 
 /// Protocol Suite v3 P-256 ECDH + SAS 承诺/揭示配对协调器（支持 hub_tls_spki_sha256 透传与 10 分钟/24 小时持久化确认）。
-public actor PairingCoordinator {
+actor PairingCoordinator {
     private struct ApproverSession {
         let requestId: String
         let applicantDeviceId: String
@@ -34,18 +34,18 @@ public actor PairingCoordinator {
     private let identityPin: String
     private var approverSessions: [String: ApproverSession] = [:]
 
-    public init(database: Database, deviceId: String, deviceName: String, identityPin: String) {
+    init(database: Database, deviceId: String, deviceName: String, identityPin: String) {
         self.db = database
         self.deviceId = deviceId.lowercased()
         self.deviceName = deviceName
         self.identityPin = identityPin
     }
 
-    public func updateDeviceName(_ name: String) {
+    func updateDeviceName(_ name: String) {
         deviceName = name
     }
 
-    public func parseQRPayload(_ raw: String) throws -> PairingQRCode {
+    func parseQRPayload(_ raw: String) throws -> PairingQRCode {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let dataStr: String
         if let comps = URLComponents(string: trimmed),
@@ -69,7 +69,7 @@ public actor PairingCoordinator {
 
     // MARK: - 批准端（Approver）处理 /lan/v3/pair/*
 
-    public func handleRequest(_ body: PairRequestBody, observedClientSPKI: String?) throws -> PairRequestResponse {
+    func handleRequest(_ body: PairRequestBody, observedClientSPKI: String?) throws -> PairRequestResponse {
         guard body.protocolVersion == ProtocolV3.protocolVersion else { throw ProtocolV3Error.unsupportedProtocol }
         guard let appPub = SyncCrypto.strictBase64UrlDecode(body.ephemeralPublicKey), appPub.count == 65,
               let appCommit = SyncCrypto.strictBase64UrlDecode(body.nonceCommitment), appCommit.count == 32,
@@ -114,7 +114,7 @@ public actor PairingCoordinator {
         )
     }
 
-    public func handleReveal(_ body: PairRevealBody) throws -> (PairRevealResponse, IncomingPairSessionView) {
+    func handleReveal(_ body: PairRevealBody) throws -> (PairRevealResponse, IncomingPairSessionView) {
         guard body.protocolVersion == ProtocolV3.protocolVersion else { throw ProtocolV3Error.unsupportedProtocol }
         guard var session = approverSessions[body.requestId], session.expiresAt > Date() else {
             throw ProtocolV3Error.protocolFailure(code: "pair_request_not_found", message: "配对会话不存在或已过期")
@@ -157,14 +157,14 @@ public actor PairingCoordinator {
         return (resp, view)
     }
 
-    public func setUserDecision(requestId: String, approved: Bool) {
+    func setUserDecision(requestId: String, approved: Bool) {
         guard var s = approverSessions[requestId] else { return }
         s.approvedByUser = approved
         s.rejectedByUser = !approved
         approverSessions[requestId] = s
     }
 
-    public func handleApprove(
+    func handleApprove(
         _ body: PairApproveBody,
         spaceId: String,
         spaceName: String,
@@ -277,7 +277,7 @@ public actor PairingCoordinator {
         )
     }
 
-    public func handleConfirm(_ body: PairConfirmBody, currentEpoch: Int) throws {
+    func handleConfirm(_ body: PairConfirmBody, currentEpoch: Int) throws {
         guard body.protocolVersion == ProtocolV3.protocolVersion else { throw ProtocolV3Error.unsupportedProtocol }
         guard let commit = db.loadPairingCommit(requestId: body.requestId) else {
             throw ProtocolV3Error.protocolFailure(code: "pair_request_not_found", message: "未找到配对提交记录")

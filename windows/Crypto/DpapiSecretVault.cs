@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace PurePaste.Crypto;
 
@@ -110,6 +111,15 @@ public sealed class DpapiSecretVault
 
     public void DeleteDeviceSecret(string deviceId, string purpose) =>
         Delete(deviceId, 0, $"device_{purpose}");
+
+    public T? TryReadDeviceJson<T>(string deviceId, string purpose)
+    {
+        var bytes = TryGetDeviceSecret(deviceId, purpose);
+        return bytes is null ? default : JsonSerializer.Deserialize<T>(bytes);
+    }
+
+    public void PutDeviceJson<T>(string deviceId, string purpose, T value) =>
+        PutDeviceSecret(deviceId, purpose, JsonSerializer.SerializeToUtf8Bytes(value));
 
     private static string Alias(string scopeId, long epoch, string purpose)
     {

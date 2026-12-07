@@ -345,16 +345,8 @@ public sealed class KeyRotationService
             Timeout = TimeSpan.FromSeconds(15)
         };
         const string path = "/lan/v3/key-rotate";
-        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
         using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(pending.Request) };
-        request.Headers.Add("X-PurePaste-Protocol", "3");
-        request.Headers.Add("X-Device-Id", _deviceId);
-        request.Headers.Add("X-Space-Id", pending.Request.SpaceId);
-        request.Headers.Add("X-Key-Epoch", pending.FromEpoch.ToString());
-        request.Headers.Add("X-Timestamp", timestamp);
-        request.Headers.Add("X-Lan-Port", localPort.ToString());
-        request.Headers.Add("X-Lan-Signature", SyncCrypto.LanHmacSignature(
-            "POST", path, timestamp, _deviceId, pending.Request.SpaceId, pending.FromEpoch, oldAuth));
+        SyncTransportHelpers.AddLanAuthHeaders(request, "POST", path, _deviceId, pending.Request.SpaceId, pending.FromEpoch, localPort, oldAuth);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         return (response.IsSuccessStatusCode, (int)response.StatusCode);
     }
@@ -374,9 +366,8 @@ public sealed class KeyRotationService
 
     public async Task<HubTokenHandoff?> ReadHubTokenHandoffAsync(CancellationToken ct = default)
     {
-        var bytes = _vault.TryGetDeviceSecret(_deviceId, HubTokenHandoffPurpose);
-        if (bytes is null) return null;
-        var handoff = JsonSerializer.Deserialize<HubTokenHandoff>(bytes) ?? throw new InvalidDataException("invalid_hub_token_handoff");
+        var handoff = _vault.TryReadDeviceJson<HubTokenHandoff>(_deviceId, HubTokenHandoffPurpose);
+        if (handoff is null) return null;
         var state = await _database.GetSyncStateAsync(ct);
         return handoff.SpaceId == state.SpaceId && handoff.KeyEpoch == state.KeyEpoch ? handoff : null;
     }
@@ -385,41 +376,29 @@ public sealed class KeyRotationService
 
     public bool CanAuthenticateRetry(string spaceId, string senderDeviceId, long fromEpoch, long currentEpoch)
     {
-        var bytes = _vault.TryGetDeviceSecret(_deviceId, RetryPurpose(spaceId, senderDeviceId, fromEpoch));
-        if (bytes is null) return false;
-        var boundary = JsonSerializer.Deserialize<RotationRetryBoundary>(bytes);
+        var boundary = _vault.TryReadDeviceJson<RotationRetryBoundary>(_deviceId, RetryPurpose(spaceId, senderDeviceId, fromEpoch));
         return boundary is not null && boundary.SpaceId == spaceId && boundary.SenderDeviceId == senderDeviceId
             && boundary.FromEpoch == fromEpoch && boundary.ToEpoch == currentEpoch
             && boundary.ToEpoch > boundary.FromEpoch && boundary.Phase is "prepared" or "committed";
     }
 
     private string InboundPurpose(string rotationId) => "rotation_" + rotationId.Replace("-", "");
-    private InboundRotation? ReadInbound(string purpose)
-    {
-        var bytes = _vault.TryGetDeviceSecret(_deviceId, purpose);
-        return bytes is null ? null : JsonSerializer.Deserialize<InboundRotation>(bytes);
-    }
-    private void PersistInbound(string purpose, InboundRotation value) =>
-        _vault.PutDeviceSecret(_deviceId, purpose, JsonSerializer.SerializeToUtf8Bytes(value));
+    private InboundRotation? ReadInbound(string purpose) => _vault.TryReadDeviceJson<InboundRotation>(_deviceId, purpose);
+    private void PersistInbound(string purpose, InboundRotation value) => _vault.PutDeviceJson(_deviceId, purpose, value);
 
     private string RetryPurpose(string spaceId, string senderDeviceId, long fromEpoch) =>
         "rotation_retry_" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(spaceId + ":" + senderDeviceId + ":" + fromEpoch)))[..32];
     private void PersistRetryBoundary(string spaceId, string senderDeviceId, long fromEpoch, RotationRetryBoundary value) =>
-        _vault.PutDeviceSecret(_deviceId, RetryPurpose(spaceId, senderDeviceId, fromEpoch), JsonSerializer.SerializeToUtf8Bytes(value));
+        _vault.PutDeviceJson(_deviceId, RetryPurpose(spaceId, senderDeviceId, fromEpoch), value);
 
-    private PendingRotation? ReadPending()
-    {
-        var bytes = _vault.TryGetDeviceSecret(_deviceId, "rotation_pending");
-        return bytes is null ? null : JsonSerializer.Deserialize<PendingRotation>(bytes);
-    }
-    private void WritePending(PendingRotation value) =>
-        _vault.PutDeviceSecret(_deviceId, "rotation_pending", JsonSerializer.SerializeToUtf8Bytes(value));
+    private PendingRotation? ReadPending() => _vault.TryReadDeviceJson<PendingRotation>(_deviceId, "rotation_pending");
+    private void WritePending(PendingRotation value) => _vault.PutDeviceJson(_deviceId, "rotation_pending", value);
 
     private void PersistHubTokenHandoff(PendingRotation value)
     {
         if (value.HubToken is not null)
-            _vault.PutDeviceSecret(_deviceId, HubTokenHandoffPurpose,
-                JsonSerializer.SerializeToUtf8Bytes(new HubTokenHandoff(value.Request.SpaceId, value.ToEpoch, value.HubToken, value.Request.CreatedAt)));
+            _vault.PutDeviceJson(_deviceId, HubTokenHandoffPurpose,
+                new HubTokenHandoff(value.Request.SpaceId, value.ToEpoch, value.HubToken, value.Request.CreatedAt));
     }
 
     private static bool FixedHex(string left, string right) =>

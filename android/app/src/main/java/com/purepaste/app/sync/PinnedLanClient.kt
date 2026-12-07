@@ -15,8 +15,37 @@ import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
+
+/** 在 TLS 握手阶段直接对叶证书公钥执行常量时间 SPKI SHA-256 强固定（LAN 与 Hub 共用）。 */
+internal fun createSpkiPinnedSsl(
+    spkiBase64Url: String,
+    keyManagers: Array<KeyManager>? = null,
+    invalidPinMessage: String = "invalid_spki_pin",
+    missingCertMessage: String = "peer_certificate_missing",
+    mismatchMessage: String = "tls_spki_pin_mismatch",
+): Pair<SSLSocketFactory, X509TrustManager> {
+    val expectedDigest = runCatching { ProtocolCrypto.decodeBase64Url(spkiBase64Url) }.getOrNull()
+    require(expectedDigest != null && expectedDigest.size == 32) { invalidPinMessage }
+    val trustManager = object : X509TrustManager {
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            val leaf = chain?.firstOrNull() ?: throw CertificateException(missingCertMessage)
+            val actualDigest = ProtocolCrypto.sha256(leaf.publicKey.encoded)
+            if (!ProtocolCrypto.constantTimeEquals(actualDigest, expectedDigest)) {
+                throw CertificateException(mismatchMessage)
+            }
+        }
+    }
+    val sslFactory = SSLContext.getInstance("TLS").apply {
+        init(keyManagers, arrayOf(trustManager), SecureRandom())
+    }.socketFactory
+    return sslFactory to trustManager
+}
 
 /** 共享底层 Dispatcher 与 ConnectionPool，并按 (host, spki) 复用 OkHttpClient，彻底消除线程池泄漏。 */
 class PinnedLanClient(private val identity: TlsIdentityStore) {
@@ -51,23 +80,10 @@ class PinnedLanClient(private val identity: TlsIdentityStore) {
         synchronized(cacheLock) {
             clients[key]?.let { return it }
         }
-        val expectedDigest = ProtocolCrypto.decodeBase64Url(spkiBase64Url)
-        require(expectedDigest.size == 32) { "invalid_spki_pin" }
-        // 在 TLS 握手阶段直接对对端叶证书公钥做常量时间 SPKI SHA-256 强固定，避免 OkHttp CertificateChainCleaner 误拒自签证书。
-        val pinningTrustManager = object : X509TrustManager {
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                val leaf = chain?.firstOrNull() ?: throw CertificateException("peer_certificate_missing")
-                val actualDigest = ProtocolCrypto.sha256(leaf.publicKey.encoded)
-                if (!ProtocolCrypto.constantTimeEquals(actualDigest, expectedDigest)) {
-                    throw CertificateException("tls_spki_pin_mismatch")
-                }
-            }
-        }
-        val sslFactory = SSLContext.getInstance("TLS").apply {
-            init(identity.clientKeyManagers(), arrayOf(pinningTrustManager), SecureRandom())
-        }.socketFactory
+        val (sslFactory, pinningTrustManager) = createSpkiPinnedSsl(
+            spkiBase64Url = spkiBase64Url,
+            keyManagers = identity.clientKeyManagers(),
+        )
         val created = baseClient.newBuilder()
             .sslSocketFactory(sslFactory, pinningTrustManager)
             .hostnameVerifier { requested, _ -> requested == host }

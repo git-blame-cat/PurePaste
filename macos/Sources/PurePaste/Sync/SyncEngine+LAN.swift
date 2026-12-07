@@ -496,21 +496,12 @@ extension SyncEngine {
     }
 
     func handleLANSync(req: LANHTTPRequest, peer: StoredSyncPeer) async -> LANHTTPResponse {
-        let ct = req.head.headers.first(name: "Content-Type")?.lowercased() ?? ""
+        let ct = req.head.headers.first(name: "Content-Type")
         let reqBody = req.body
         let parsedReq: (LANSyncRequest, [String: Data])
         do {
             parsedReq = try await Task.detached(priority: .userInitiated) {
-                if ct.contains(ProtocolV3.syncBundleContentType) {
-                    let (jsonBytes, blobMap) = try SyncBundleCodec.decode(body: reqBody) { jb in
-                        try JSONDecoder.protocolV3.decode(LANSyncRequest.self, from: jb).inlineBlobs
-                    }
-                    let decoded = try JSONDecoder.protocolV3.decode(LANSyncRequest.self, from: jsonBytes)
-                    return (decoded, blobMap)
-                } else {
-                    let decoded = try JSONDecoder.protocolV3.decode(LANSyncRequest.self, from: reqBody)
-                    return (decoded, [:])
-                }
+                try SyncBundleCodec.decodePayload(LANSyncRequest.self, body: reqBody, contentType: ct, inlineBlobs: \.inlineBlobs)
             }.value
         } catch {
             return .json(status: .badRequest, body: ProtocolV3.protocolError(code: "invalid_sync_payload", message: "同步载荷解析失败"))
@@ -545,7 +536,7 @@ extension SyncEngine {
                 }
             }
             if !syncReq.acks.isEmpty {
-                try? db.recordTargetAcks(targetId: "peer:\(peerId)", acks: syncReq.acks)
+                _ = try? db.recordTargetAcks(targetId: "peer:\(peerId)", acks: syncReq.acks)
             }
             let wireIn = syncReq.items.map { item in
                 WireSyncItem(
@@ -848,24 +839,16 @@ extension SyncEngine {
         }
 
         let path = "/lan/v3/sync"
-        let ts = String(Int(Date().timeIntervalSince1970))
-        let sig = SyncCrypto.lanHmacSignature(
-            method: "POST", pathAndQuery: path, timestamp: ts,
-            deviceId: ctx.deviceId, spaceId: ctx.spaceId, keyEpoch: ctx.keyEpoch, lanAuthKey: ctx.keys.lanAuthKey
+        let headers = SyncCrypto.signedLANHeaders(
+            method: "POST", pathAndQuery: path,
+            deviceId: ctx.deviceId, spaceId: ctx.spaceId, keyEpoch: ctx.keyEpoch, lanAuthKey: ctx.keys.lanAuthKey,
+            contentType: contentType, lanPort: ctx.localLanPort
         )
         do {
             let resp = try await ctx.lanClient.send(
                 endpoint: route.endpoint, peerId: lowerId, pinnedSPKI: peer.tlsSPKISHA256,
                 method: .POST, pathAndQuery: path,
-                headers: [
-                    ("Content-Type", contentType),
-                    ("X-Device-Id", ctx.deviceId),
-                    ("X-Space-Id", ctx.spaceId),
-                    ("X-Key-Epoch", "\(ctx.keyEpoch)"),
-                    ("X-Timestamp", ts),
-                    ("X-Lan-Signature", sig),
-                    ("X-Lan-Port", "\(ctx.localLanPort)")
-                ],
+                headers: headers,
                 body: body, timeoutSeconds: 20
             )
             if resp.status == .forbidden {
@@ -882,19 +865,11 @@ extension SyncEngine {
                 return .markOffline
             }
 
-            let respCT = resp.headers.first(name: "Content-Type")?.lowercased() ?? ""
-            let syncResp: LANSyncResponse
-            let respInline: [String: Data]
-            if respCT.contains(ProtocolV3.syncBundleContentType) {
-                let (jb, map) = try SyncBundleCodec.decode(body: resp.body) { bytes in
-                    try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: bytes).inlineBlobs
-                }
-                syncResp = try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: jb)
-                respInline = map
-            } else {
-                syncResp = try JSONDecoder.protocolV3.decode(LANSyncResponse.self, from: resp.body)
-                respInline = [:]
-            }
+            let (syncResp, respInline) = try SyncBundleCodec.decodePayload(
+                LANSyncResponse.self, body: resp.body,
+                contentType: resp.headers.first(name: "Content-Type"),
+                inlineBlobs: \.inlineBlobs
+            )
 
             if !pendingAcks.isEmpty {
                 ctx.db.clearPendingCompleteAcks(targetId: targetId, itemKeys: pendingAcks.map(\.itemKey))
@@ -970,19 +945,15 @@ extension SyncEngine {
             acks: [.init(itemKey: itemKey, confirmedContent: "complete")]
         ))) ?? Data()
         let path = "/lan/v3/acks"
-        let ts = String(Int(Date().timeIntervalSince1970))
-        let sig = SyncCrypto.lanHmacSignature(
-            method: "POST", pathAndQuery: path, timestamp: ts,
-            deviceId: deviceId, spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, lanAuthKey: keys.lanAuthKey
+        let headers = SyncCrypto.signedLANHeaders(
+            method: "POST", pathAndQuery: path,
+            deviceId: deviceId, spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, lanAuthKey: keys.lanAuthKey,
+            contentType: "application/json"
         )
         if let resp = try? await lanClient.send(
             endpoint: route.endpoint, peerId: lowerId, pinnedSPKI: peer.tlsSPKISHA256,
             method: .POST, pathAndQuery: path,
-            headers: [
-                ("Content-Type", "application/json"),
-                ("X-Device-Id", deviceId), ("X-Space-Id", activeSpaceId),
-                ("X-Key-Epoch", "\(activeKeyEpoch)"), ("X-Timestamp", ts), ("X-Lan-Signature", sig)
-            ],
+            headers: headers,
             body: body, timeoutSeconds: 10
         ), resp.status == .ok {
             db.clearPendingCompleteAcks(targetId: "peer:\(lowerId)", itemKeys: [itemKey])

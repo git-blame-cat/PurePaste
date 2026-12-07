@@ -390,26 +390,31 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     public async Task LeaveSpaceAsync(CancellationToken ct = default)
     {
         await _transition.WaitAsync(ct);
-        try
-        {
-            Interlocked.Increment(ref _generation);
-            Interlocked.Increment(ref _hubGeneration);
-            Interlocked.Exchange(ref _lastObservedRemovedAtMs, 0);
-            _hubEpochStale = false;
-            _optionalIconAttempts.Clear();
-            await StopLockedAsync();
-            await _store.LeaveToFreshLocalSpaceAsync(ct);
-            _settings = _settings with { HubEnabled = false, HubUrl = null, HubTlsSpkiPin = null };
-            RuntimeSettingsStore.Save(_dataRoot, _settings);
-            _onSettingsChanged?.Invoke(_settings);
-            await BuildLockedAsync(ct);
-            _onDataChanged?.Invoke();
-        }
+        try { await ResetToFreshLocalSpaceLockedAsync(disableLan: false, ct); }
         finally { _transition.Release(); }
     }
 
-    public Task SetLanEnabledAsync(bool enabled, CancellationToken ct) =>
-        RebuildAsync(_settings with { LanEnabled = enabled }, ct);
+    private async Task ResetToFreshLocalSpaceLockedAsync(bool disableLan, CancellationToken ct)
+    {
+        Interlocked.Increment(ref _generation);
+        Interlocked.Increment(ref _hubGeneration);
+        Interlocked.Exchange(ref _lastObservedRemovedAtMs, 0);
+        _hubEpochStale = false;
+        _optionalIconAttempts.Clear();
+        await StopLockedAsync();
+        await _store.LeaveToFreshLocalSpaceAsync(ct);
+        _settings = _settings with
+        {
+            LanEnabled = disableLan ? false : _settings.LanEnabled,
+            HubEnabled = false,
+            HubUrl = null,
+            HubTlsSpkiPin = null
+        };
+        RuntimeSettingsStore.Save(_dataRoot, _settings);
+        _onSettingsChanged?.Invoke(_settings);
+        await BuildLockedAsync(ct);
+        _onDataChanged?.Invoke();
+    }
 
     public async Task<long> RotateAsync(string? newHubToken, CancellationToken ct)
     {
@@ -459,17 +464,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
                     if (!string.Equals(cur.SpaceId, expectedSpaceId, StringComparison.OrdinalIgnoreCase))
                         return;
                 }
-                Interlocked.Increment(ref _generation);
-                Interlocked.Exchange(ref _lastObservedRemovedAtMs, 0);
-                _hubEpochStale = false;
-                _optionalIconAttempts.Clear();
-                await StopLockedAsync();
-                await _store.LeaveToFreshLocalSpaceAsync(CancellationToken.None);
-                _settings = _settings with { LanEnabled = false, HubEnabled = false, HubUrl = null, HubTlsSpkiPin = null };
-                RuntimeSettingsStore.Save(_dataRoot, _settings);
-                _onSettingsChanged?.Invoke(_settings);
-                await BuildLockedAsync(CancellationToken.None);
-                _onDataChanged?.Invoke();
+                await ResetToFreshLocalSpaceLockedAsync(disableLan: true, CancellationToken.None);
             }
             catch { }
             finally
@@ -599,16 +594,6 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
 
     private HubClient RequireHub() => _hub ?? throw new InvalidOperationException("Hub 尚未配置或未启用");
 
-    private static async Task WaitSignalOrDelayAsync(SemaphoreSlim sem, TimeSpan delay, CancellationToken ct)
-    {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var t1 = sem.WaitAsync(linked.Token);
-        var t2 = Task.Delay(delay, linked.Token);
-        var winner = await Task.WhenAny(t1, t2);
-        linked.Cancel();
-        try { await winner; } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
-    }
-
     private static void TrimCloudPreviewCache(string dir, long maxBytes)
     {
         try
@@ -635,22 +620,24 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
         }
     }
 
+    private static async Task StopLoopAsync(CancellationTokenSource? cts, Task? loop)
+    {
+        if (cts is null) return;
+        cts.Cancel();
+        if (loop is not null)
+        {
+            try { await loop; } catch { }
+        }
+        cts.Dispose();
+    }
+
     private async Task StopHubLockedAsync()
     {
         Interlocked.Increment(ref _hubGeneration);
         _hubEpochStale = false;
-        if (_hubCts is not null)
-        {
-            _hubCts.Cancel();
-            try
-            {
-                if (_hubLoop is not null) await _hubLoop;
-            }
-            catch { }
-            _hubCts.Dispose();
-            _hubCts = null;
-            _hubLoop = null;
-        }
+        await StopLoopAsync(_hubCts, _hubLoop);
+        _hubCts = null;
+        _hubLoop = null;
         if (_hub is not null)
         {
             await _hub.DisposeAsync();
@@ -660,30 +647,12 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
 
     private async Task StopBackgroundLoopsLockedAsync()
     {
-        if (_hubCts is not null)
-        {
-            _hubCts.Cancel();
-            try
-            {
-                if (_hubLoop is not null) await _hubLoop;
-            }
-            catch { }
-            _hubCts.Dispose();
-            _hubCts = null;
-            _hubLoop = null;
-        }
-        if (_lanCts is not null)
-        {
-            _lanCts.Cancel();
-            try
-            {
-                if (_lanLoop is not null) await _lanLoop;
-            }
-            catch { }
-            _lanCts.Dispose();
-            _lanCts = null;
-            _lanLoop = null;
-        }
+        await StopLoopAsync(_hubCts, _hubLoop);
+        _hubCts = null;
+        _hubLoop = null;
+        await StopLoopAsync(_lanCts, _lanLoop);
+        _lanCts = null;
+        _lanLoop = null;
     }
 
     private void OnNetworkAddressChanged(object? sender, EventArgs e)

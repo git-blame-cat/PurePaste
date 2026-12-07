@@ -609,36 +609,10 @@ public sealed class LanSyncServer : IAsyncDisposable
     {
         var ackReq = DeserializeJson<LanAcksRequest>(request.Body);
         if (ackReq.ProtocolVersion != 3) throw new InvalidDataException("unsupported_protocol_version");
-        var peerId = auth.DeviceId;
-        var targetId = "peer:" + peerId;
-        var ts = Rfc3339Milliseconds.Now();
-        var updated = 0;
-        foreach (var ack in ackReq.Acks)
-        {
-            var si = await _store.GetSyncItemByItemKeyAsync(ack.ItemKey, ct);
-            if (si is null) continue;
-            var old = await _store.GetTargetAsync(si.SyncKey, targetId, ct);
-            await _store.UpsertTargetAsync((old ?? new SyncItemTargetRecord(
-                si.SyncKey, targetId, ack.ConfirmedContent, si.LocalSeq, 0, false, null, 0, null, ts)) with
-            {
-                ConfirmedContent = ack.ConfirmedContent,
-                PendingCompleteAck = false,
-                LastError = null,
-                UpdatedAt = ts,
-            }, ct);
-            if (ack.ConfirmedContent == "complete")
-                _blobs.CompleteLanServe(si.SyncKey);
-            updated++;
-        }
-        Func<Task>? afterSend = null;
-        if (updated > 0 && _onDataChanged is not null)
-        {
-            afterSend = () =>
-            {
-                _onDataChanged();
-                return Task.CompletedTask;
-            };
-        }
+        var updated = await SyncTransportHelpers.ApplyLanAcksAsync(_store, ackReq.Acks, "peer:" + auth.DeviceId, _blobs.CompleteLanServe, ct);
+        Func<Task>? afterSend = updated > 0 && _onDataChanged is not null
+            ? () => { _onDataChanged(); return Task.CompletedTask; }
+            : null;
         return LanHttpResponse.Json(200, new { protocol_version = 3, accepted = ackReq.Acks.Count }, afterSend);
     }
 
@@ -649,24 +623,8 @@ public sealed class LanSyncServer : IAsyncDisposable
         var epoch = auth.KeyEpoch;
         var keys = _vault.TryGetDerivedKeys(space, epoch) ?? throw new CryptographicException("key_unavailable");
 
-        var rawBody = request.Body;
-        var contentType = request.Header("Content-Type").ToLowerInvariant();
-
-        LanSyncRequest req;
-        List<byte[]> sidecarBlobs;
-        if (contentType.StartsWith(ProtocolV3Constants.SyncBundleContentType, StringComparison.Ordinal))
-        {
-            var jsonBytes = SyncBundleCodec.ExtractJsonPrefix(rawBody);
-            req = JsonSerializer.Deserialize<LanSyncRequest>(jsonBytes, ProtocolV3Constants.JsonOptions)
-                ?? throw new InvalidDataException("invalid_lan_sync_request");
-            (_, sidecarBlobs) = SyncBundleCodec.Decode(rawBody, req.InlineBlobs.Select(s => s.CiphertextBytes).ToArray());
-        }
-        else
-        {
-            req = JsonSerializer.Deserialize<LanSyncRequest>(rawBody, ProtocolV3Constants.JsonOptions)
-                ?? throw new InvalidDataException("invalid_lan_sync_request");
-            sidecarBlobs = [];
-        }
+        var (req, sidecarBlobs) = SyncTransportHelpers.DecodeSyncBundle<LanSyncRequest>(
+            request.Body, request.Header("Content-Type"), r => r.InlineBlobs, "invalid_lan_sync_request");
 
         if (req.ProtocolVersion != 3) throw new InvalidDataException("unsupported_protocol_version");
         var peerNameChanged = !string.IsNullOrWhiteSpace(req.SenderDeviceName)
@@ -676,38 +634,15 @@ public sealed class LanSyncServer : IAsyncDisposable
         var mergedOutcomes = new List<RemoteMergeOutcome>();
         var mergedSyncKeyByItemKey = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        var localRevoked = false;
-        if (req.RemovedDevices.Count > 0)
-            localRevoked = await _store.MergeRemovedPeersAsync(req.RemovedDevices, ct);
-        if (localRevoked)
+        if (req.RemovedDevices.Count > 0 && await _store.MergeRemovedPeersAsync(req.RemovedDevices, ct))
         {
             return LanHttpResponse.Json(
                 403,
                 new { protocol_version = 3, error = new { code = "device_revoked", message = "本机已被移除" } },
-                afterSend: () =>
-                {
-                    _onLocalDeviceRevoked();
-                    return Task.CompletedTask;
-                });
+                afterSend: () => { _onLocalDeviceRevoked(); return Task.CompletedTask; });
         }
         if (req.Acks.Count > 0)
-        {
-            var ts = Rfc3339Milliseconds.Now();
-            foreach (var ack in req.Acks)
-            {
-                var si = await _store.GetSyncItemByItemKeyAsync(ack.ItemKey, ct);
-                if (si is null) continue;
-                var old = await _store.GetTargetAsync(si.SyncKey, targetId, ct);
-                await _store.UpsertTargetAsync((old ?? new SyncItemTargetRecord(
-                    si.SyncKey, targetId, ack.ConfirmedContent, si.LocalSeq, 0, false, null, 0, null, ts)) with
-                {
-                    ConfirmedContent = ack.ConfirmedContent,
-                    PendingCompleteAck = false,
-                    LastError = null,
-                    UpdatedAt = ts,
-                }, ct);
-            }
-        }
+            await SyncTransportHelpers.ApplyLanAcksAsync(_store, req.Acks, targetId, null, ct);
 
         foreach (var push in req.Items)
         {
@@ -726,23 +661,8 @@ public sealed class LanSyncServer : IAsyncDisposable
             catch { }
         }
 
-        var sidecarReadyKeys = new HashSet<string>(StringComparer.Ordinal);
-        for (var i = 0; i < Math.Min(req.InlineBlobs.Count, sidecarBlobs.Count); i++)
-        {
-            var meta = req.InlineBlobs[i];
-            var cipher = sidecarBlobs[i];
-            try
-            {
-                if (SyncCrypto.Sha256Hex(cipher) != meta.ChunkSha256.ToLowerInvariant()) continue;
-                foreach (var blob in await _store.BlobsByBlobIdAsync(meta.BlobId, ct))
-                {
-                    await _blobs.IngestSidecarBlobAsync(blob, cipher, space, epoch, keys, ct);
-                    // 仅主内容 Blob（optional == false）触发就绪与自动写回，隔离 source_icon 避免误覆写剪贴板
-                    if (!blob.Optional) sidecarReadyKeys.Add(blob.SyncKey);
-                }
-            }
-            catch { }
-        }
+        var sidecarReadyKeys = await SyncTransportHelpers.IngestSidecarBlobsAsync(
+            _store, _blobs, req.InlineBlobs, sidecarBlobs, space, epoch, keys, ct);
         foreach (var sk in sidecarReadyKeys) await _onItemBlobsReady(sk, true);
 
         var acks = new List<LanSyncAckItem>(req.Items.Count);
@@ -789,10 +709,24 @@ public sealed class LanSyncServer : IAsyncDisposable
             : LanHttpResponse.Bytes(200, "application/json", respJson, afterSend);
     }
 
-    internal async Task<(List<HubSyncPushItem> Wires, List<LanSidecarBlobMeta> Meta, List<byte[]> Blobs)> BuildLanPushWireBatchAsync(
-        IReadOnlyList<SyncItemRecord> items, string spaceId, long keyEpoch, DerivedKeys keys, CancellationToken ct)
+    internal Task<(List<HubSyncPushItem> Wires, List<LanSidecarBlobMeta> Meta, List<byte[]> Blobs)> BuildLanPushWireBatchAsync(
+        IReadOnlyList<SyncItemRecord> items, string spaceId, long keyEpoch, DerivedKeys keys, CancellationToken ct) =>
+        BuildLanWireBatchAsync(items, spaceId, keyEpoch, keys, (si, payload, itemKey, allIds, reqIds, availIds) =>
+            new HubSyncPushItem(itemKey, si.EntityKind, (int)keyEpoch, 0, payload.SealedDeleted, payload.SealedProtected,
+                allIds, reqIds, SyncCrypto.Base64Url(payload.Envelope), payload.EnvelopeSha256, availIds), ct);
+
+    internal Task<(List<HubSyncPulledItem> Wires, List<LanSidecarBlobMeta> Meta, List<byte[]> Blobs)> BuildLanPullWireBatchAsync(
+        IReadOnlyList<SyncItemRecord> items, string spaceId, long keyEpoch, DerivedKeys keys, CancellationToken ct) =>
+        BuildLanWireBatchAsync(items, spaceId, keyEpoch, keys, (si, payload, itemKey, allIds, reqIds, availIds) =>
+            new HubSyncPulledItem(si.LocalSeq, itemKey, si.EntityKind, (int)keyEpoch, si.HubRev, payload.SealedDeleted, payload.SealedProtected,
+                allIds, reqIds, availIds, SyncCrypto.Base64Url(payload.Envelope), payload.EnvelopeSha256, si.UpdatedAt), ct);
+
+    private async Task<(List<TWire> Wires, List<LanSidecarBlobMeta> Meta, List<byte[]> Blobs)> BuildLanWireBatchAsync<TWire>(
+        IReadOnlyList<SyncItemRecord> items, string spaceId, long keyEpoch, DerivedKeys keys,
+        Func<SyncItemRecord, SyncItemPayloadRecord, string, string[], string[], string[], TWire> createWire,
+        CancellationToken ct)
     {
-        var wires = new List<HubSyncPushItem>(items.Count);
+        var wires = new List<TWire>(items.Count);
         var meta = new List<LanSidecarBlobMeta>();
         var blobs = new List<byte[]>();
         var budget = 0;
@@ -803,37 +737,10 @@ public sealed class LanSyncServer : IAsyncDisposable
             if (payload is null) continue;
             var itemKey = si.ItemKey ?? SyncCrypto.ItemKey(si.SyncKey, keys.ItemKeySecret);
             var itemBlobs = payload.SealedDeleted ? [] : await _store.BlobsForItemAsync(si.SyncKey, ct);
-            wires.Add(new HubSyncPushItem(
-                itemKey, si.EntityKind, (int)keyEpoch, 0, payload.SealedDeleted, payload.SealedProtected,
-                itemBlobs.Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray(),
-                itemBlobs.Where(b => !b.Optional).Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray(),
-                SyncCrypto.Base64Url(payload.Envelope), payload.EnvelopeSha256,
-                itemBlobs.Where(b => b.LocalAvailable).Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray()));
-            CollectSidecars(itemBlobs, spaceId, keyEpoch, keys, meta, blobs, ref budget);
-        }
-        return (wires, meta, blobs);
-    }
-
-    internal async Task<(List<HubSyncPulledItem> Wires, List<LanSidecarBlobMeta> Meta, List<byte[]> Blobs)> BuildLanPullWireBatchAsync(
-        IReadOnlyList<SyncItemRecord> items, string spaceId, long keyEpoch, DerivedKeys keys, CancellationToken ct)
-    {
-        var wires = new List<HubSyncPulledItem>(items.Count);
-        var meta = new List<LanSidecarBlobMeta>();
-        var blobs = new List<byte[]>();
-        var budget = 0;
-
-        foreach (var si in items)
-        {
-            var payload = await _store.GetPayloadAsync(si.SyncKey, ct);
-            if (payload is null) continue;
-            var itemKey = si.ItemKey ?? SyncCrypto.ItemKey(si.SyncKey, keys.ItemKeySecret);
-            var itemBlobs = payload.SealedDeleted ? [] : await _store.BlobsForItemAsync(si.SyncKey, ct);
-            wires.Add(new HubSyncPulledItem(
-                si.LocalSeq, itemKey, si.EntityKind, (int)keyEpoch, si.HubRev, payload.SealedDeleted, payload.SealedProtected,
-                itemBlobs.Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray(),
-                itemBlobs.Where(b => !b.Optional).Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray(),
-                itemBlobs.Where(b => b.LocalAvailable).Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray(),
-                SyncCrypto.Base64Url(payload.Envelope), payload.EnvelopeSha256, si.UpdatedAt));
+            var allIds = itemBlobs.Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray();
+            var reqIds = itemBlobs.Where(b => !b.Optional).Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray();
+            var availIds = itemBlobs.Where(b => b.LocalAvailable).Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray();
+            wires.Add(createWire(si, payload, itemKey, allIds, reqIds, availIds));
             CollectSidecars(itemBlobs, spaceId, keyEpoch, keys, meta, blobs, ref budget);
         }
         return (wires, meta, blobs);

@@ -10,7 +10,6 @@ public static class ProtocolV3Constants
     public const int ProtocolVersion = 3;
     public const int CryptoProfile = 1;
     public const int MaxSnapshotPlaintextBytes = 1_048_576;
-    public const int MaxWsMessageBytes = 2 * 1024 * 1024;
     public const int InlineBlobLimitBytes = 512 * 1024;
     public const int LanBundleMaxBlobBytes = 2 * 1024 * 1024;
     public const int BlobChunkBytes = 4 * 1024 * 1024;
@@ -53,7 +52,6 @@ public sealed record CrdtItemVersions(
 {
     [JsonIgnore]
     public long MaxSeq => new[] { Content.Seq, Presence.Seq, Favorite.Seq, Pinned.Seq, Note.Seq, GroupRef.Seq, Sensitive.Seq }.Max();
-    public static CrdtItemVersions All(CrdtVersion v) => new(v, v, v, v, v, v, v);
 }
 
 public sealed record CrdtGroupVersions(

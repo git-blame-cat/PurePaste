@@ -295,23 +295,10 @@ struct PairingSheetView: View {
 
 // MARK: - 设置页内嵌「云端剪贴板记录与设备」只读端到端解密视图
 
-@MainActor
-private final class CloudInspectorState: ObservableObject {
-    @Published var tab: Int = 0
-    @Published var loading: Bool = false
-    @Published var errorMessage: String?
-    @Published var status: HubStatusSnapshot?
-    @Published var devices: [HubDeviceSnapshot] = []
-    @Published var records: [DecryptedCloudRecord] = []
-    @Published var nextBefore: Int64?
-    @Published var hasMore: Bool = false
-    @Published var totalRecords: Int64 = 0
-}
-
 struct CloudInspectorSheetView: View {
     @ObservedObject var vm: AppViewModel
     @ObservedObject var sync: SyncEngine
-    @StateObject private var state = CloudInspectorState()
+    @StateObject private var model = CloudInspectorModel()
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -326,156 +313,50 @@ struct CloudInspectorSheetView: View {
                     color: sync.hubConnected ? .green : .orange
                 )
                 Spacer()
-                if state.loading {
+                if model.loading {
                     ProgressView().controlSize(.small)
                 }
                 Button {
-                    Task { await reload(reset: true) }
+                    Task { await model.reload(sync: sync, reset: true) }
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                 }
                 .controlSize(.small)
-                .disabled(state.loading)
+                .disabled(model.loading)
 
                 Button("关闭") { dismiss() }
                     .controlSize(.small)
             }
 
-            if let status = state.status {
-                let formatter = ByteCountFormatter()
-                let ratio = status.maxBytes > 0 ? min(1.0, Double(status.usedBytes) / Double(status.maxBytes)) : 0
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("云端存储")
-                            .font(.system(size: 12, weight: .semibold))
-                        Spacer()
-                        Text("\(Int((ratio * 100).rounded()))%")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    ProgressView(value: ratio)
-                    let retentionText = status.retentionDays > 0 ? "保留 \(status.retentionDays) 天" : "永久保留"
-                    Text("已用 \(formatter.string(fromByteCount: status.usedBytes)) / \(formatter.string(fromByteCount: status.maxBytes)) · 记录 \(status.itemCount)/\(status.maxItems > 0 ? "\(status.maxItems)" : "不限") · 附件 \(status.blobCount) · \(retentionText)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(10)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            if let status = model.status {
+                CloudQuotaCardView(status: status)
             }
 
-            Picker("视图", selection: $state.tab) {
-                Text("云端剪贴板记录 (\(state.totalRecords))").tag(0)
-                Text("云端设备 (\(state.devices.count))").tag(1)
+            Picker("视图", selection: $model.tab) {
+                Text("云端剪贴板记录 (\(model.totalRecords))").tag(0)
+                Text("云端设备 (\(model.devices.count))").tag(1)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            if let err = state.errorMessage {
+            if let err = model.errorMessage {
                 Label(err, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
             }
 
-            if state.tab == 0 {
-                if state.loading && state.records.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("正在端到端解密云端记录…").font(.caption).foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if state.records.isEmpty {
-                    Text("当前无云端剪贴板记录")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 8) {
-                            ForEach(state.records) { record in
-                                CloudRecordRowView(record: record, redactSecrets: vm.settings.redactSecrets, sync: sync)
-                            }
-                            if state.hasMore {
-                                Button(state.loading ? "加载中…" : "加载更多") {
-                                    Task { await reload(reset: false) }
-                                }
-                                .controlSize(.small)
-                                .disabled(state.loading)
-                                .padding(.vertical, 6)
-                            }
-                        }
-                    }
+            if model.tab == 0 {
+                CloudRecordsListView(model: model, redactSecrets: vm.settings.redactSecrets, sync: sync) {
+                    Task { await model.reload(sync: sync, reset: false) }
                 }
             } else {
-                if state.loading && state.devices.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("正在加载云端设备…").font(.caption).foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if state.devices.isEmpty {
-                    Text("Hub 暂未返回设备记录")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 8) {
-                            ForEach(state.devices) { device in
-                                HStack(spacing: 10) {
-                                    Image(systemName: platformSymbol(device.platform))
-                                        .font(.system(size: 14))
-                                        .foregroundStyle(device.online ? .green : .secondary)
-                                        .frame(width: 22)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(device.deviceName).font(.system(size: 13, weight: .medium))
-                                        Text("\(SyncEngine.formatPlatformName(device.platform)) · ID \(device.deviceId.prefix(8))")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    StatusPill(text: device.online ? "在线" : "离线", color: device.online ? .green : .secondary)
-                                }
-                                .padding(10)
-                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-                        }
-                    }
-                }
+                CloudDeviceListView(devices: model.devices, loading: model.loading, emptyText: "Hub 暂未返回设备记录")
             }
         }
         .padding(18)
         .frame(width: 560, height: 480)
         .onAppear {
-            Task { await reload(reset: true) }
+            Task { await model.reload(sync: sync, reset: true) }
         }
-    }
-
-    private func reload(reset: Bool) async {
-        guard !state.loading else { return }
-        state.loading = true
-        state.errorMessage = nil
-        defer { state.loading = false }
-        do {
-            let before = reset ? nil : state.nextBefore
-            async let devSnap = sync.hubDeviceSnapshot()
-            async let recPage = sync.fetchDecryptedCloudRecords(before: before, limit: 30)
-            let (devicesValue, recordsValue) = try await (devSnap, recPage)
-            state.devices = devicesValue.devices
-            state.status = devicesValue.hubStatus
-            state.records = reset ? recordsValue.records : state.records + recordsValue.records
-            state.nextBefore = recordsValue.nextBeforeSequence
-            state.hasMore = recordsValue.hasMore
-            state.totalRecords = recordsValue.total
-        } catch {
-            state.errorMessage = "读取云端快照失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func platformSymbol(_ platform: String) -> String {
-        let lower = platform.lowercased()
-        if lower.contains("mac") { return "laptopcomputer" }
-        if lower.contains("win") { return "desktopcomputer" }
-        if lower.contains("android") { return "smartphone" }
-        return "display"
     }
 }

@@ -1,9 +1,7 @@
 package com.purepaste.app.sync
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.AtomicFile
+import com.purepaste.app.crypto.EncryptedAtomicStore
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.TlsIdentityStore
 import kotlinx.coroutines.Dispatchers
@@ -15,12 +13,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
-import java.security.KeyStore
 import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
 data class PairingQrTarget(
     val protocolVersion: Int,
@@ -39,41 +32,29 @@ data class PendingPairConfirm(
 
 /** 申请端在本地空间已提交、远端 confirm 结果未知时的受保护重试记录。 */
 class PairApplicantConfirmStore(context: Context) {
-    private val directory = File(context.noBackupFilesDir, "pair-applicant-confirms").apply { mkdirs() }
-    private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-    private val alias = "purepaste.pair.applicant.confirm.v2"
+    private val store = EncryptedAtomicStore(
+        directory = File(context.noBackupFilesDir, "pair-applicant-confirms"),
+        keyAlias = "purepaste.pair.applicant.confirm.v2",
+    )
 
     @Synchronized fun write(value: PendingPairConfirm) {
         require(ProtocolValidation.canonicalUuid(value.requestId) && value.port in 1..65535)
         val plain = JSONObject().put("request_id", value.requestId).put("host", value.host).put("port", value.port)
             .put("peer_pin", value.peerPin).put("confirmation", ProtocolCrypto.base64Url(value.confirmation)).toString().toByteArray()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
-        cipher.updateAAD(value.requestId.toByteArray())
-        val atomic = AtomicFile(file(value.requestId)); val stream = atomic.startWrite()
-        try { stream.write(byteArrayOf(1) + cipher.iv + cipher.doFinal(plain)); stream.fd.sync(); atomic.finishWrite(stream) }
-        catch (error: Throwable) { atomic.failWrite(stream); throw error }
+        store.write(file(value.requestId), value.requestId.toByteArray(), plain)
     }
 
-    @Synchronized fun all(): List<PendingPairConfirm> = directory.listFiles().orEmpty().mapNotNull { file ->
+    @Synchronized fun all(): List<PendingPairConfirm> = store.directory.listFiles().orEmpty().mapNotNull { file ->
         runCatching {
             val requestId = file.name.removeSuffix(".bin")
-            val payload = AtomicFile(file).readFully(); require(payload.size > 29 && payload[0].toInt() == 1)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, payload.copyOfRange(1, 13))) }
-            cipher.updateAAD(requestId.toByteArray())
-            val json = JSONObject(cipher.doFinal(payload, 13, payload.size - 13).decodeToString())
+            val plain = store.read(file, requestId.toByteArray()) ?: return@mapNotNull null
+            val json = JSONObject(plain.decodeToString())
             PendingPairConfirm(requestId, json.getString("host"), json.getInt("port"), json.getString("peer_pin"), ProtocolCrypto.decodeBase64Url(json.getString("confirmation")))
         }.getOrNull()
     }
 
-    @Synchronized fun delete(requestId: String) { file(requestId).delete() }
-    private fun file(requestId: String) = File(directory, "$requestId.bin")
-    private fun key(): SecretKey {
-        (keyStore.getKey(alias, null) as? SecretKey)?.let { return it }
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        generator.init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-            .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
-        return generator.generateKey()
-    }
+    @Synchronized fun delete(requestId: String) { store.delete(file(requestId)) }
+    private fun file(requestId: String) = File(store.directory, "$requestId.bin")
 }
 
 class PairingOrchestrator(

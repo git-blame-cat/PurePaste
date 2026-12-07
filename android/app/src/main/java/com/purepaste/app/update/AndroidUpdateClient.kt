@@ -8,9 +8,9 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.purepaste.app.BuildConfig
+import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.platform.PurePastePreferences
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -105,7 +105,7 @@ class AndroidUpdateClient(private val context: Context) {
             candidate.delete()
             return@withContext null
         }
-        val sha = runCatching { sha256File(candidate) }.getOrNull()
+        val sha = runCatching { ProtocolCrypto.sha256File(candidate) }.getOrNull()
         if (sha != release.sha256) {
             candidate.delete()
             return@withContext null
@@ -214,19 +214,6 @@ class AndroidUpdateClient(private val context: Context) {
         context.startActivity(installer)
         InstallerLaunchResult.STARTED
     }.getOrDefault(InstallerLaunchResult.UNAVAILABLE)
-
-    private fun sha256File(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        FileInputStream(file).use { input ->
-            val buf = ByteArray(128 * 1024)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                digest.update(buf, 0, n)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
 }
 
 /** 进程级共享自动更新控制器：主页轻横幅、设置页与权限返回自动续装共用同一状态流。 */

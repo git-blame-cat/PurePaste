@@ -17,8 +17,6 @@ import androidx.room.useWriterConnection
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
-import com.purepaste.app.crypto.ProtocolCrypto
-import com.purepaste.app.crypto.ProtocolTime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 
@@ -51,17 +49,17 @@ internal const val LIST_COLUMNS = """
     th.last_error AS hub_last_error
 """
 
+private const val BLOB_DETAIL_SELECT = """
+    SELECT b.sync_key, b.blob_id, b.role, b.optional,
+           sb.plaintext_sha256, sb.chunk_hashes_json, sb.plaintext_bytes, sb.ciphertext_bytes,
+           sb.chunk_size, sb.chunk_count, b.is_zip, b.file_name, b.local_path,
+           sb.cloud_available, b.local_available, b.updated_at
+    FROM sync_item_blobs b
+    JOIN sync_blobs sb ON sb.blob_id = b.blob_id
+"""
+
 @Dao
 interface ClipboardDao {
-    @Query(
-        "SELECT $LIST_COLUMNS FROM clipboard_items i " +
-            "LEFT JOIN clipboard_apps a ON a.id = i.source_app_id " +
-            "LEFT JOIN sync_items si ON si.sync_key = i.sync_key " +
-            "LEFT JOIN sync_item_targets th ON th.sync_key = i.sync_key AND th.target_id = 'hub' " +
-            "ORDER BY i.is_pinned DESC, i.updated_at DESC, i.id DESC LIMIT :limit",
-    )
-    fun observeAll(limit: Int = 100): Flow<List<ClipboardListItem>>
-
     @RawQuery(
         observedEntities = [
             ClipboardItemEntity::class,
@@ -88,14 +86,8 @@ interface ClipboardDao {
     @Query("SELECT * FROM clipboard_items WHERE sync_key = :syncKey LIMIT 1")
     suspend fun getBySyncKey(syncKey: String): ClipboardItemEntity?
 
-    @Query("SELECT * FROM clipboard_items ORDER BY updated_at DESC")
-    suspend fun listAll(): List<ClipboardItemEntity>
-
     @Query("SELECT COUNT(*) FROM clipboard_items")
     suspend fun activeCount(): Int
-
-    @Query("SELECT COALESCE(SUM(size_bytes), 0) FROM clipboard_items")
-    suspend fun activeSizeBytes(): Long
 
     @Query("SELECT * FROM clipboard_apps WHERE id = :id LIMIT 1")
     suspend fun app(id: String): ClipboardAppEntity?
@@ -111,9 +103,6 @@ interface ClipboardDao {
 
     @Query("DELETE FROM clipboard_groups WHERE id = :id")
     suspend fun deleteGroupById(id: String): Int
-
-    @Query("SELECT * FROM clipboard_groups ORDER BY sort_order, id")
-    suspend fun groups(): List<ClipboardGroupEntity>
 
     @Upsert
     suspend fun upsert(item: ClipboardItemEntity)
@@ -354,33 +343,20 @@ interface SyncDao {
     suspend fun itemsNeedingBlobPull(limit: Int = 32): List<SyncItemEntity>
 
     @Query(
-        """
-        SELECT b.sync_key, b.blob_id, b.role, b.optional,
-               sb.plaintext_sha256, sb.chunk_hashes_json, sb.plaintext_bytes, sb.ciphertext_bytes,
-               sb.chunk_size, sb.chunk_count, b.is_zip, b.file_name, b.local_path,
-               sb.cloud_available, b.local_available, b.updated_at
-        FROM sync_item_blobs b
-        JOIN sync_blobs sb ON sb.blob_id = b.blob_id
-        JOIN sync_items si ON si.sync_key = b.sync_key
-        WHERE si.entity_kind = 'item' AND si.is_present = 1
-          AND si.prep_state = 'ready'
-          AND si.sync_eligible = 1
-          AND (:allowSensitive = 1 OR si.is_sensitive = 0)
-          AND (b.optional = 1 OR si.cloud_blob_policy IN ('auto', 'requested'))
-          AND (
-            b.local_available = 1
-            OR (si.local_state = 'external' AND b.is_zip = 0 AND b.local_path LIKE 'content://%')
-          )
-          AND sb.cloud_available = 0
-        GROUP BY b.blob_id
-        ORDER BY b.optional ASC, sb.plaintext_bytes ASC, si.local_seq DESC
-        LIMIT :limit
-        """,
+        "$BLOB_DETAIL_SELECT " +
+            "JOIN sync_items si ON si.sync_key = b.sync_key " +
+            "WHERE si.entity_kind = 'item' AND si.is_present = 1 " +
+            "  AND si.prep_state = 'ready' " +
+            "  AND si.sync_eligible = 1 " +
+            "  AND (:allowSensitive = 1 OR si.is_sensitive = 0) " +
+            "  AND (b.optional = 1 OR si.cloud_blob_policy IN ('auto', 'requested')) " +
+            "  AND (b.local_available = 1 OR (si.local_state = 'external' AND b.is_zip = 0 AND b.local_path LIKE 'content://%')) " +
+            "  AND sb.cloud_available = 0 " +
+            "GROUP BY b.blob_id " +
+            "ORDER BY b.optional ASC, sb.plaintext_bytes ASC, si.local_seq DESC " +
+            "LIMIT :limit",
     )
     suspend fun pendingHubBlobUploads(allowSensitive: Boolean, limit: Int = 32): List<SyncItemBlobDetail>
-
-    @Query("UPDATE sync_items SET prep_state = 'pending_state', item_key = NULL, hub_rev = 0, prep_error = NULL, updated_at = :now")
-    suspend fun markAllForReSeal(now: String)
 
     @Query("UPDATE sync_items SET hub_rev = 0")
     suspend fun resetAllHubRevs(): Int
@@ -395,24 +371,14 @@ interface SyncDao {
     suspend fun downgradeCloudEvictedBlob(blobId: String, now: String): Int
 
     @Query(
-        """
-        SELECT b.sync_key, b.blob_id, b.role, b.optional,
-               sb.plaintext_sha256, sb.chunk_hashes_json, sb.plaintext_bytes, sb.ciphertext_bytes,
-               sb.chunk_size, sb.chunk_count, b.is_zip, b.file_name, b.local_path,
-               sb.cloud_available, b.local_available, b.updated_at
-        FROM sync_item_blobs b
-        JOIN sync_blobs sb ON sb.blob_id = b.blob_id
-        JOIN sync_items si ON si.sync_key = b.sync_key
-        WHERE si.is_present = 1 AND b.optional = 1 AND b.local_available = 0
-        GROUP BY b.blob_id
-        ORDER BY sb.updated_at DESC
-        LIMIT :limit
-        """,
+        "$BLOB_DETAIL_SELECT " +
+            "JOIN sync_items si ON si.sync_key = b.sync_key " +
+            "WHERE si.is_present = 1 AND b.optional = 1 AND b.local_available = 0 " +
+            "GROUP BY b.blob_id " +
+            "ORDER BY sb.updated_at DESC " +
+            "LIMIT :limit",
     )
     suspend fun pendingOptionalIconDownloads(limit: Int = 8): List<SyncItemBlobDetail>
-
-    @Query("DELETE FROM sync_items")
-    suspend fun clearSyncItems()
 
     // --- sync_item_payloads ---
     @Upsert
@@ -449,72 +415,17 @@ interface SyncDao {
     @Query("DELETE FROM sync_item_blobs")
     suspend fun clearAllItemBlobs()
 
-    @Query(
-        """
-        SELECT b.sync_key, b.blob_id, b.role, b.optional,
-               sb.plaintext_sha256, sb.chunk_hashes_json, sb.plaintext_bytes, sb.ciphertext_bytes,
-               sb.chunk_size, sb.chunk_count, b.is_zip, b.file_name, b.local_path,
-               sb.cloud_available, b.local_available, b.updated_at
-        FROM sync_item_blobs b
-        JOIN sync_blobs sb ON sb.blob_id = b.blob_id
-        """,
-    )
+    @Query(BLOB_DETAIL_SELECT)
     suspend fun listAllBlobs(): List<SyncItemBlobDetail>
 
-    @Query(
-        """
-        SELECT b.sync_key, b.blob_id, b.role, b.optional,
-               sb.plaintext_sha256, sb.chunk_hashes_json, sb.plaintext_bytes, sb.ciphertext_bytes,
-               sb.chunk_size, sb.chunk_count, b.is_zip, b.file_name, b.local_path,
-               sb.cloud_available, b.local_available, b.updated_at
-        FROM sync_item_blobs b
-        JOIN sync_blobs sb ON sb.blob_id = b.blob_id
-        WHERE b.sync_key = :syncKey
-        ORDER BY b.optional ASC, b.blob_id ASC
-        """,
-    )
+    @Query("$BLOB_DETAIL_SELECT WHERE b.sync_key = :syncKey ORDER BY b.optional ASC, b.blob_id ASC")
     suspend fun blobsForItem(syncKey: String): List<SyncItemBlobDetail>
 
-    @Query(
-        """
-        SELECT b.sync_key, b.blob_id, b.role, b.optional,
-               sb.plaintext_sha256, sb.chunk_hashes_json, sb.plaintext_bytes, sb.ciphertext_bytes,
-               sb.chunk_size, sb.chunk_count, b.is_zip, b.file_name, b.local_path,
-               sb.cloud_available, b.local_available, b.updated_at
-        FROM sync_item_blobs b
-        JOIN sync_blobs sb ON sb.blob_id = b.blob_id
-        WHERE b.blob_id = :blobId AND b.local_available = 1 AND b.local_path IS NOT NULL
-        LIMIT 1
-        """,
-    )
+    @Query("$BLOB_DETAIL_SELECT WHERE b.blob_id = :blobId AND b.local_available = 1 AND b.local_path IS NOT NULL LIMIT 1")
     suspend fun findLocalBlob(blobId: String): SyncItemBlobDetail?
 
-    @Query(
-        """
-        SELECT b.sync_key, b.blob_id, b.role, b.optional,
-               sb.plaintext_sha256, sb.chunk_hashes_json, sb.plaintext_bytes, sb.ciphertext_bytes,
-               sb.chunk_size, sb.chunk_count, b.is_zip, b.file_name, b.local_path,
-               sb.cloud_available, b.local_available, b.updated_at
-        FROM sync_item_blobs b
-        JOIN sync_blobs sb ON sb.blob_id = b.blob_id
-        WHERE b.blob_id = :blobId
-        """,
-    )
+    @Query("$BLOB_DETAIL_SELECT WHERE b.blob_id = :blobId")
     suspend fun blobsByBlobId(blobId: String): List<SyncItemBlobDetail>
-
-    @Query(
-        """
-        SELECT b.sync_key, b.blob_id, b.role, b.optional,
-               sb.plaintext_sha256, sb.chunk_hashes_json, sb.plaintext_bytes, sb.ciphertext_bytes,
-               sb.chunk_size, sb.chunk_count, b.is_zip, b.file_name, b.local_path,
-               sb.cloud_available, b.local_available, b.updated_at
-        FROM sync_item_blobs b
-        JOIN sync_blobs sb ON sb.blob_id = b.blob_id
-        WHERE b.sync_key = :syncKey AND b.blob_id = :blobId
-        LIMIT 1
-        """,
-    )
-    suspend fun blob(syncKey: String, blobId: String): SyncItemBlobDetail?
 
     @Query("UPDATE sync_item_blobs SET local_available = 1, local_path = :localPath, updated_at = :now WHERE sync_key = :syncKey AND blob_id = :blobId")
     suspend fun setBlobLocalAvailable(syncKey: String, blobId: String, localPath: String, now: String): Int
@@ -542,14 +453,8 @@ interface SyncDao {
     @Query("SELECT EXISTS(SELECT 1 FROM sync_item_targets WHERE sync_key = :syncKey AND confirmed_content <> 'none')")
     suspend fun hasEverSynced(syncKey: String): Boolean
 
-    @Query("SELECT EXISTS(SELECT 1 FROM sync_item_targets WHERE sync_key = :syncKey AND target_id <> :excludeTargetId AND confirmed_content = 'complete')")
-    suspend fun hasOtherCompleteSource(syncKey: String, excludeTargetId: String): Boolean
-
     @Query("SELECT target_id FROM sync_item_targets WHERE sync_key = :syncKey AND confirmed_content = 'complete'")
     suspend fun completeTargetIds(syncKey: String): List<String>
-
-    @Query("DELETE FROM sync_item_targets WHERE target_id = :targetId")
-    suspend fun clearTargetsFor(targetId: String)
 
     @Query("DELETE FROM sync_item_targets")
     suspend fun clearAllTargets()
@@ -582,9 +487,6 @@ interface SyncDao {
 
     @Query("SELECT * FROM sync_target_cursors WHERE target_id = :targetId LIMIT 1")
     suspend fun cursor(targetId: String): SyncTargetCursorEntity?
-
-    @Query("DELETE FROM sync_target_cursors WHERE target_id = :targetId")
-    suspend fun deleteCursor(targetId: String)
 
     @Query("DELETE FROM sync_target_cursors")
     suspend fun clearAllCursors()
@@ -621,13 +523,10 @@ abstract class PurePasteDatabase : RoomDatabase() {
                 .setQueryCoroutineContext(Dispatchers.IO)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .addMigrations(
-                    AuthoritativeSchemaV3.migration1To7,
-                    AuthoritativeSchemaV3.migration2To7,
-                    AuthoritativeSchemaV3.migration3To7,
-                    AuthoritativeSchemaV3.migration4To7,
                     AuthoritativeSchemaV3.migration5To7,
                     AuthoritativeSchemaV3.migration6To7,
                 )
+                .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                 .addCallback(object : Callback() {
                     override fun onCreate(connection: SQLiteConnection) {
                         AuthoritativeSchemaV3.installFts(connection)
@@ -649,10 +548,6 @@ suspend fun <R> RoomDatabase.inImmediateTransaction(block: suspend () -> R): R =
     }
 
 private object AuthoritativeSchemaV3 {
-    val migration1To7 = object : Migration(1, 7) { override fun migrate(connection: SQLiteConnection) = migrateLegacyToV7(connection) }
-    val migration2To7 = object : Migration(2, 7) { override fun migrate(connection: SQLiteConnection) = migrateLegacyToV7(connection) }
-    val migration3To7 = object : Migration(3, 7) { override fun migrate(connection: SQLiteConnection) = migrateLegacyToV7(connection) }
-    val migration4To7 = object : Migration(4, 7) { override fun migrate(connection: SQLiteConnection) = migrateLegacyToV7(connection) }
     val migration5To7 = object : Migration(5, 7) {
         override fun migrate(connection: SQLiteConnection) {
             connection.execSQL("ALTER TABLE sync_items ADD COLUMN sync_eligible INTEGER NOT NULL DEFAULT 1")
@@ -664,265 +559,16 @@ private object AuthoritativeSchemaV3 {
         override fun migrate(connection: SQLiteConnection) = migrateV6ToV7(connection)
     }
 
-    /** v6 → v7 无损范式化升级：7 张同步事实表、4 态 prep_state 双向 CHECK、清理 6 个冗余/死列、抹平残留 'downloading'。 */
+    /** v6 → v7 无损范式化升级：7 张同步事实表、4 态 prep_state 双向 CHECK、清理冗余/死列、抹平残留 'downloading'。 */
     private fun migrateV6ToV7(connection: SQLiteConnection) {
         connection.execSQL("PRAGMA foreign_keys = OFF")
         connection.execSQL("PRAGMA legacy_alter_table = ON")
         try {
-            connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_ai")
-            connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_au")
-            connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_ad")
-            connection.execSQL("DROP TABLE IF EXISTS clipboard_items_fts")
-
-            // 1. 重建 clipboard_items：删 blob_id，将残留 'downloading' 归 'available'
-            connection.execSQL("DROP INDEX IF EXISTS index_clipboard_items_sync_key")
-            connection.execSQL("DROP INDEX IF EXISTS index_clipboard_items_is_pinned_updated_at_id")
-            connection.execSQL("DROP INDEX IF EXISTS index_clipboard_items_is_pinned_created_at_id")
-            connection.execSQL("DROP INDEX IF EXISTS index_clipboard_items_is_pinned_use_count_id")
-            connection.execSQL("DROP INDEX IF EXISTS index_clipboard_items_kind_is_favorite")
-            connection.execSQL("DROP INDEX IF EXISTS index_clipboard_items_group_id")
-            connection.execSQL("DROP INDEX IF EXISTS index_clipboard_items_source_app_id")
-            connection.execSQL("DROP INDEX IF EXISTS index_clipboard_items_content_hash")
-            connection.execSQL("DROP INDEX IF EXISTS index_clipboard_items_blob_id")
-            connection.execSQL("ALTER TABLE clipboard_items RENAME TO clipboard_items_old_v6")
-            connection.execSQL(
-                """
-                CREATE TABLE clipboard_items (
-                    id TEXT NOT NULL PRIMARY KEY,
-                    sync_key TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    sub_kind TEXT,
-                    group_id TEXT,
-                    source_app_id TEXT,
-                    source_revision TEXT NOT NULL,
-                    content_device_id TEXT NOT NULL,
-                    content_device_name TEXT NOT NULL,
-                    updated_by_device_id TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    rich_content TEXT,
-                    content_hash TEXT NOT NULL,
-                    perceptual_hash TEXT,
-                    summary TEXT,
-                    text_char_count INTEGER NOT NULL DEFAULT 0,
-                    search_text TEXT,
-                    file_types TEXT,
-                    size_bytes INTEGER NOT NULL DEFAULT 0,
-                    width INTEGER,
-                    height INTEGER,
-                    thumbnail_file TEXT,
-                    use_count INTEGER NOT NULL DEFAULT 0,
-                    is_favorite INTEGER NOT NULL DEFAULT 0,
-                    is_pinned INTEGER NOT NULL DEFAULT 0,
-                    is_sensitive INTEGER NOT NULL DEFAULT 0,
-                    note TEXT,
-                    remote_file_state TEXT CHECK (remote_file_state IS NULL OR remote_file_state IN ('available', 'failed')),
-                    platform TEXT NOT NULL DEFAULT 'android',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    meta_updated_at TEXT NOT NULL,
-                    FOREIGN KEY(source_app_id) REFERENCES clipboard_apps(id) ON DELETE SET NULL
-                )
-                """.trimIndent(),
-            )
-            connection.execSQL(
-                """
-                INSERT INTO clipboard_items(
-                    id, sync_key, kind, sub_kind, group_id, source_app_id, source_revision,
-                    content_device_id, content_device_name, updated_by_device_id,
-                    content, rich_content, content_hash, perceptual_hash, summary,
-                    text_char_count, search_text, file_types, size_bytes, width, height,
-                    thumbnail_file, use_count, is_favorite, is_pinned, is_sensitive, note,
-                    remote_file_state, platform, created_at, updated_at, meta_updated_at
-                )
-                SELECT
-                    id, sync_key, kind, sub_kind, group_id, source_app_id, source_revision,
-                    content_device_id, content_device_name, updated_by_device_id,
-                    content, rich_content, content_hash, perceptual_hash, summary,
-                    text_char_count, search_text, file_types, size_bytes, width, height,
-                    thumbnail_file, use_count, is_favorite, is_pinned, is_sensitive, note,
-                    CASE WHEN remote_file_state = 'downloading' THEN 'available' ELSE remote_file_state END,
-                    platform, created_at, updated_at, meta_updated_at
-                FROM clipboard_items_old_v6
-                """.trimIndent(),
-            )
-            connection.execSQL("DROP TABLE clipboard_items_old_v6")
-            connection.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_clipboard_items_sync_key ON clipboard_items(sync_key)")
-            connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_is_pinned_updated_at_id ON clipboard_items(is_pinned, updated_at, id)")
-            connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_is_pinned_created_at_id ON clipboard_items(is_pinned, created_at, id)")
-            connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_is_pinned_use_count_id ON clipboard_items(is_pinned, use_count, id)")
-            connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_kind_is_favorite ON clipboard_items(kind, is_favorite)")
-            connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_group_id ON clipboard_items(group_id)")
-            connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_source_app_id ON clipboard_items(source_app_id)")
-            connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_content_hash ON clipboard_items(content_hash)")
-
-            // 2. 重建 sync_items：4 态 prep_state CHECK、合并 manual_share 至 sync_eligible、删除 needs_apply
-            connection.execSQL("DROP INDEX IF EXISTS index_sync_items_item_key")
-            connection.execSQL("DROP INDEX IF EXISTS index_sync_items_prep_state_history_backfill_local_seq")
-            connection.execSQL("DROP INDEX IF EXISTS index_sync_items_entity_kind_item_id")
-            connection.execSQL("DROP INDEX IF EXISTS index_sync_items_prep_state_needs_apply_needs_blob_pull")
-            connection.execSQL("ALTER TABLE sync_items RENAME TO sync_items_old_v6")
-            connection.execSQL(
-                """
-                CREATE TABLE sync_items (
-                    sync_key TEXT NOT NULL PRIMARY KEY,
-                    entity_kind TEXT NOT NULL,
-                    item_id TEXT,
-                    item_key TEXT,
-                    origin TEXT NOT NULL,
-                    is_present INTEGER NOT NULL,
-                    is_sensitive INTEGER NOT NULL,
-                    sync_eligible INTEGER NOT NULL DEFAULT 1,
-                    is_protected INTEGER NOT NULL,
-                    content_ver_seq INTEGER NOT NULL,
-                    content_ver_device TEXT NOT NULL,
-                    presence_ver_seq INTEGER NOT NULL,
-                    presence_ver_device TEXT NOT NULL,
-                    favorite_ver_seq INTEGER NOT NULL,
-                    favorite_ver_device TEXT NOT NULL,
-                    pinned_ver_seq INTEGER NOT NULL,
-                    pinned_ver_device TEXT NOT NULL,
-                    note_ver_seq INTEGER NOT NULL,
-                    note_ver_device TEXT NOT NULL,
-                    group_ref_ver_seq INTEGER NOT NULL,
-                    group_ref_ver_device TEXT NOT NULL,
-                    sensitive_ver_seq INTEGER NOT NULL,
-                    sensitive_ver_device TEXT NOT NULL,
-                    local_seq INTEGER NOT NULL,
-                    hub_rev INTEGER NOT NULL,
-                    payload_updated_at_ms INTEGER NOT NULL,
-                    prep_state TEXT NOT NULL CHECK (prep_state IN ('pending_content', 'pending_state', 'ready', 'failed')),
-                    prep_error TEXT,
-                    history_backfill INTEGER NOT NULL,
-                    cloud_blob_policy TEXT NOT NULL,
-                    local_state TEXT NOT NULL,
-                    needs_blob_pull INTEGER NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    CHECK ((prep_state = 'failed' AND prep_error IS NOT NULL AND length(prep_error) > 0) OR (prep_state <> 'failed' AND prep_error IS NULL))
-                )
-                """.trimIndent(),
-            )
-            connection.execSQL(
-                """
-                INSERT INTO sync_items(
-                    sync_key, entity_kind, item_id, item_key, origin, is_present, is_sensitive, sync_eligible, is_protected,
-                    content_ver_seq, content_ver_device, presence_ver_seq, presence_ver_device,
-                    favorite_ver_seq, favorite_ver_device, pinned_ver_seq, pinned_ver_device,
-                    note_ver_seq, note_ver_device, group_ref_ver_seq, group_ref_ver_device,
-                    sensitive_ver_seq, sensitive_ver_device, local_seq, hub_rev, payload_updated_at_ms,
-                    prep_state, prep_error, history_backfill, cloud_blob_policy, local_state, needs_blob_pull, updated_at
-                )
-                SELECT
-                    sync_key, entity_kind, item_id, item_key, origin, is_present, is_sensitive,
-                    CASE WHEN sync_eligible = 1 OR manual_share = 1 THEN 1 ELSE 0 END,
-                    is_protected,
-                    content_ver_seq, content_ver_device, presence_ver_seq, presence_ver_device,
-                    favorite_ver_seq, favorite_ver_device, pinned_ver_seq, pinned_ver_device,
-                    note_ver_seq, note_ver_device, group_ref_ver_seq, group_ref_ver_device,
-                    sensitive_ver_seq, sensitive_ver_device, local_seq, hub_rev, payload_updated_at_ms,
-                    CASE WHEN prep_error IS NOT NULL AND length(prep_error) > 0 THEN 'failed' ELSE prep_state END,
-                    CASE WHEN prep_error IS NOT NULL AND length(prep_error) > 0 THEN prep_error ELSE NULL END,
-                    CASE WHEN entity_kind = 'group' THEN 0 ELSE history_backfill END,
-                    cloud_blob_policy, local_state, needs_blob_pull, updated_at
-                FROM sync_items_old_v6
-                """.trimIndent(),
-            )
-            connection.execSQL("DROP TABLE sync_items_old_v6")
-            connection.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_sync_items_item_key ON sync_items(item_key)")
-            connection.execSQL("CREATE INDEX IF NOT EXISTS index_sync_items_prep_state_history_backfill_local_seq ON sync_items(prep_state, history_backfill, local_seq)")
-            connection.execSQL("CREATE INDEX IF NOT EXISTS index_sync_items_entity_kind_item_id ON sync_items(entity_kind, item_id)")
-            connection.execSQL("CREATE INDEX IF NOT EXISTS index_sync_items_is_present_needs_blob_pull_updated_at ON sync_items(is_present, needs_blob_pull, updated_at)")
-
-            // 3. 拆分 sync_item_blobs → sync_blobs + 瘦身 sync_item_blobs
-            connection.execSQL("DROP INDEX IF EXISTS index_sync_item_blobs_blob_id")
-            connection.execSQL("ALTER TABLE sync_item_blobs RENAME TO sync_item_blobs_old_v6")
-            connection.execSQL(
-                """
-                CREATE TABLE sync_blobs (
-                    blob_id TEXT NOT NULL PRIMARY KEY,
-                    plaintext_sha256 TEXT NOT NULL,
-                    chunk_hashes_json TEXT NOT NULL,
-                    plaintext_bytes INTEGER NOT NULL,
-                    ciphertext_bytes INTEGER NOT NULL,
-                    chunk_size INTEGER NOT NULL,
-                    chunk_count INTEGER NOT NULL,
-                    cloud_available INTEGER NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """.trimIndent(),
-            )
-            connection.execSQL(
-                """
-                INSERT OR IGNORE INTO sync_blobs(
-                    blob_id, plaintext_sha256, chunk_hashes_json, plaintext_bytes, ciphertext_bytes,
-                    chunk_size, chunk_count, cloud_available, updated_at
-                )
-                SELECT
-                    blob_id,
-                    MIN(plaintext_sha256),
-                    COALESCE(NULLIF(MAX(CASE WHEN chunk_hashes_json <> '[]' THEN chunk_hashes_json ELSE '' END), ''), '[]'),
-                    MAX(plaintext_bytes),
-                    MAX(ciphertext_bytes),
-                    MAX(chunk_size),
-                    MAX(chunk_count),
-                    MAX(cloud_available),
-                    MAX(updated_at)
-                FROM sync_item_blobs_old_v6
-                GROUP BY blob_id
-                """.trimIndent(),
-            )
-            connection.execSQL(
-                """
-                CREATE TABLE sync_item_blobs (
-                    sync_key TEXT NOT NULL,
-                    blob_id TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    optional INTEGER NOT NULL,
-                    is_zip INTEGER NOT NULL,
-                    file_name TEXT,
-                    local_path TEXT,
-                    local_available INTEGER NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY(sync_key, blob_id),
-                    FOREIGN KEY(sync_key) REFERENCES sync_items(sync_key) ON DELETE CASCADE,
-                    FOREIGN KEY(blob_id) REFERENCES sync_blobs(blob_id) ON DELETE NO ACTION
-                )
-                """.trimIndent(),
-            )
-            connection.execSQL(
-                """
-                INSERT OR IGNORE INTO sync_item_blobs(
-                    sync_key, blob_id, role, optional, is_zip, file_name, local_path, local_available, updated_at
-                )
-                SELECT
-                    sync_key, blob_id, role, optional, is_zip, file_name, local_path, local_available, updated_at
-                FROM sync_item_blobs_old_v6
-                """.trimIndent(),
-            )
-            connection.execSQL("DROP TABLE sync_item_blobs_old_v6")
-            connection.execSQL("CREATE INDEX IF NOT EXISTS index_sync_item_blobs_blob_id ON sync_item_blobs(blob_id)")
-
-            // 4. 瘦身 sync_target_cursors：删除死列 realtime_push_cursor / backfill_push_cursor
-            connection.execSQL("ALTER TABLE sync_target_cursors RENAME TO sync_target_cursors_old_v6")
-            connection.execSQL(
-                """
-                CREATE TABLE sync_target_cursors (
-                    target_id TEXT NOT NULL PRIMARY KEY,
-                    synced_seq INTEGER NOT NULL,
-                    window_high INTEGER NOT NULL,
-                    catchup_before INTEGER,
-                    updated_at TEXT NOT NULL
-                )
-                """.trimIndent(),
-            )
-            connection.execSQL(
-                """
-                INSERT OR IGNORE INTO sync_target_cursors(target_id, synced_seq, window_high, catchup_before, updated_at)
-                SELECT target_id, synced_seq, window_high, catchup_before, updated_at
-                FROM sync_target_cursors_old_v6
-                """.trimIndent(),
-            )
-            connection.execSQL("DROP TABLE sync_target_cursors_old_v6")
-
+            dropFts(connection)
+            rebuildClipboardItemsV7(connection)
+            rebuildSyncItemsV7(connection)
+            splitSyncBlobsV7(connection)
+            rebuildTargetCursorsV7(connection)
             installFts(connection)
         } finally {
             connection.execSQL("PRAGMA legacy_alter_table = OFF")
@@ -930,95 +576,22 @@ private object AuthoritativeSchemaV3 {
         }
     }
 
-    fun installFts(connection: SQLiteConnection) {
-        connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_ai")
-        connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_au")
-        connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_ad")
-        connection.execSQL("DROP TABLE IF EXISTS clipboard_items_fts")
-        connection.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_items_fts USING fts5(sync_key UNINDEXED, search_text, note, tokenize='trigram')")
-        connection.execSQL(
-            """
-            CREATE TRIGGER IF NOT EXISTS trg_clipboard_items_fts_ai AFTER INSERT ON clipboard_items BEGIN
-              INSERT INTO clipboard_items_fts(sync_key, search_text, note)
-              VALUES (NEW.sync_key, COALESCE(NEW.search_text, ''), COALESCE(NEW.note, ''));
-            END
-            """.trimIndent(),
-        )
-        connection.execSQL(
-            """
-            CREATE TRIGGER IF NOT EXISTS trg_clipboard_items_fts_au AFTER UPDATE OF sync_key, search_text, note ON clipboard_items BEGIN
-              DELETE FROM clipboard_items_fts WHERE sync_key = OLD.sync_key;
-              INSERT INTO clipboard_items_fts(sync_key, search_text, note)
-              VALUES (NEW.sync_key, COALESCE(NEW.search_text, ''), COALESCE(NEW.note, ''));
-            END
-            """.trimIndent(),
-        )
-        connection.execSQL(
-            """
-            CREATE TRIGGER IF NOT EXISTS trg_clipboard_items_fts_ad AFTER DELETE ON clipboard_items BEGIN
-              DELETE FROM clipboard_items_fts WHERE sync_key = OLD.sync_key;
-            END
-            """.trimIndent(),
-        )
-        connection.execSQL(
-            """
-            INSERT INTO clipboard_items_fts(sync_key, search_text, note)
-            SELECT i.sync_key, COALESCE(i.search_text, ''), COALESCE(i.note, '')
-            FROM clipboard_items i
-            WHERE NOT EXISTS (SELECT 1 FROM clipboard_items_fts f WHERE f.sync_key = i.sync_key)
-            """.trimIndent(),
-        )
-    }
-
-    /** 无损迁移：100% 保留 clipboard_apps / clipboard_groups / clipboard_items，彻底移除旧 v2 表并重建 7 张 v3 同步表。 */
-    private fun migrateLegacyToV7(connection: SQLiteConnection) {
-        val now = ProtocolTime.now()
-        connection.execSQL("PRAGMA foreign_keys = OFF")
-        connection.execSQL("PRAGMA legacy_alter_table = ON")
-        connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_ai")
-        connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_au")
-        connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_ad")
-        connection.execSQL("DROP TABLE IF EXISTS clipboard_items_fts")
-
-        // 1. 清理旧 v2 同步表
+    private fun rebuildClipboardItemsV7(connection: SQLiteConnection) {
         listOf(
-            "sync_outbox_deliveries", "sync_outbox", "sync_inbound_receipts",
-            "sync_item_peer_facts", "sync_item_facts", "sync_blob_transfers",
-            "android_backfill_routes", "android_transfer_retries",
-            "android_source_icon_tasks", "android_blob_routes",
-            "android_content_resources", "android_hub_ack_retries",
-        ).forEach { connection.execSQL("DROP TABLE IF EXISTS $it") }
-
-        // 2. 重建 clipboard_groups（物理删除，去掉 deleted_at）
+            "index_clipboard_items_sync_key",
+            "index_clipboard_items_is_pinned_updated_at_id",
+            "index_clipboard_items_is_pinned_created_at_id",
+            "index_clipboard_items_is_pinned_use_count_id",
+            "index_clipboard_items_kind_is_favorite",
+            "index_clipboard_items_group_id",
+            "index_clipboard_items_source_app_id",
+            "index_clipboard_items_content_hash",
+            "index_clipboard_items_blob_id",
+        ).forEach { connection.execSQL("DROP INDEX IF EXISTS $it") }
+        connection.execSQL("ALTER TABLE clipboard_items RENAME TO clipboard_items_old_v6")
         connection.execSQL(
             """
-            CREATE TABLE IF NOT EXISTS clipboard_groups_v5 (
-                id TEXT NOT NULL PRIMARY KEY,
-                name TEXT NOT NULL,
-                icon TEXT NOT NULL,
-                is_hidden INTEGER NOT NULL DEFAULT 0,
-                sort_order INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """.trimIndent(),
-        )
-        runCatching {
-            connection.execSQL(
-                """
-                INSERT OR IGNORE INTO clipboard_groups_v5(id, name, icon, is_hidden, sort_order, created_at, updated_at)
-                SELECT id, name, icon, is_hidden, sort_order, created_at, updated_at
-                FROM clipboard_groups WHERE deleted_at IS NULL
-                """.trimIndent(),
-            )
-        }
-        connection.execSQL("DROP TABLE IF EXISTS clipboard_groups")
-        connection.execSQL("ALTER TABLE clipboard_groups_v5 RENAME TO clipboard_groups")
-
-        // 3. 重建 clipboard_items（保留全部未删除历史，移除 deleted_at 与 group_id 强外键，规范化确定性 sync_key）
-        connection.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS clipboard_items_v5 (
+            CREATE TABLE clipboard_items (
                 id TEXT NOT NULL PRIMARY KEY,
                 sync_key TEXT NOT NULL,
                 kind TEXT NOT NULL,
@@ -1055,124 +628,51 @@ private object AuthoritativeSchemaV3 {
             )
             """.trimIndent(),
         )
-        runCatching {
-            connection.execSQL(
-                """
-                INSERT OR IGNORE INTO clipboard_items_v5(
-                    id, sync_key, kind, sub_kind, group_id, source_app_id, source_revision,
-                    content_device_id, content_device_name, updated_by_device_id,
-                    content, rich_content, content_hash, perceptual_hash, summary,
-                    text_char_count, search_text, file_types, size_bytes, width, height,
-                    thumbnail_file, use_count, is_favorite, is_pinned, is_sensitive, note,
-                    remote_file_state, platform, created_at, updated_at, meta_updated_at
-                )
-                SELECT
-                    id, sync_key, kind, sub_kind, group_id, source_app_id, source_revision,
-                    content_device_id, content_device_name, updated_by_device_id,
-                    content, rich_content, content_hash, perceptual_hash, summary,
-                    COALESCE(text_char_count, 0), search_text, file_types, COALESCE(size_bytes, 0), width, height,
-                    thumbnail_file, COALESCE(use_count, 0), is_favorite, is_pinned, is_sensitive, note,
-                    CASE WHEN remote_file_state = 'downloading' THEN 'available' ELSE remote_file_state END,
-                    platform, created_at, updated_at, meta_updated_at
-                FROM clipboard_items WHERE deleted_at IS NULL
-                """.trimIndent(),
-            )
-        }
-        connection.execSQL("DROP TABLE IF EXISTS clipboard_items")
-        connection.execSQL("ALTER TABLE clipboard_items_v5 RENAME TO clipboard_items")
-        connection.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_clipboard_items_sync_key ON clipboard_items(sync_key)")
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_is_pinned_updated_at_id ON clipboard_items(is_pinned, updated_at, id)")
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_is_pinned_created_at_id ON clipboard_items(is_pinned, created_at, id)")
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_is_pinned_use_count_id ON clipboard_items(is_pinned, use_count, id)")
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_kind_is_favorite ON clipboard_items(kind, is_favorite)")
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_group_id ON clipboard_items(group_id)")
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_source_app_id ON clipboard_items(source_app_id)")
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_clipboard_items_content_hash ON clipboard_items(content_hash)")
-
-        // 4. 重建 sync_state（保留 space_id/space_name/key_epoch 与高水位）
         connection.execSQL(
             """
-            CREATE TABLE IF NOT EXISTS sync_state_v5 (
-                singleton_id INTEGER NOT NULL PRIMARY KEY,
-                space_id TEXT NOT NULL,
-                space_name TEXT NOT NULL,
-                key_epoch INTEGER NOT NULL,
-                lamport_high_water INTEGER NOT NULL,
-                local_seq_high_water INTEGER NOT NULL,
-                space_reset_generation INTEGER NOT NULL,
-                storage_generation INTEGER NOT NULL,
-                updated_at TEXT NOT NULL
+            INSERT INTO clipboard_items(
+                id, sync_key, kind, sub_kind, group_id, source_app_id, source_revision,
+                content_device_id, content_device_name, updated_by_device_id,
+                content, rich_content, content_hash, perceptual_hash, summary,
+                text_char_count, search_text, file_types, size_bytes, width, height,
+                thumbnail_file, use_count, is_favorite, is_pinned, is_sensitive, note,
+                remote_file_state, platform, created_at, updated_at, meta_updated_at
             )
+            SELECT
+                id, sync_key, kind, sub_kind, group_id, source_app_id, source_revision,
+                content_device_id, content_device_name, updated_by_device_id,
+                content, rich_content, content_hash, perceptual_hash, summary,
+                text_char_count, search_text, file_types, size_bytes, width, height,
+                thumbnail_file, use_count, is_favorite, is_pinned, is_sensitive, note,
+                CASE WHEN remote_file_state = 'downloading' THEN 'available' ELSE remote_file_state END,
+                platform, created_at, updated_at, meta_updated_at
+            FROM clipboard_items_old_v6
             """.trimIndent(),
         )
-        runCatching {
-            connection.execSQL(
-                """
-                INSERT OR REPLACE INTO sync_state_v5(
-                    singleton_id, space_id, space_name, key_epoch,
-                    lamport_high_water, local_seq_high_water, space_reset_generation, storage_generation, updated_at
-                )
-                SELECT 1, space_id, space_name, key_epoch,
-                       MAX(sender_seq_high_water, hub_observed_latest_seq), 0, 0, storage_generation + 1, '$now'
-                FROM sync_state WHERE singleton_id = 1
-                """.trimIndent(),
-            )
-        }
-        connection.execSQL("DROP TABLE IF EXISTS sync_state")
-        connection.execSQL("ALTER TABLE sync_state_v5 RENAME TO sync_state")
+        connection.execSQL("DROP TABLE clipboard_items_old_v6")
+        listOf(
+            "CREATE UNIQUE INDEX IF NOT EXISTS index_clipboard_items_sync_key ON clipboard_items(sync_key)",
+            "CREATE INDEX IF NOT EXISTS index_clipboard_items_is_pinned_updated_at_id ON clipboard_items(is_pinned, updated_at, id)",
+            "CREATE INDEX IF NOT EXISTS index_clipboard_items_is_pinned_created_at_id ON clipboard_items(is_pinned, created_at, id)",
+            "CREATE INDEX IF NOT EXISTS index_clipboard_items_is_pinned_use_count_id ON clipboard_items(is_pinned, use_count, id)",
+            "CREATE INDEX IF NOT EXISTS index_clipboard_items_kind_is_favorite ON clipboard_items(kind, is_favorite)",
+            "CREATE INDEX IF NOT EXISTS index_clipboard_items_group_id ON clipboard_items(group_id)",
+            "CREATE INDEX IF NOT EXISTS index_clipboard_items_source_app_id ON clipboard_items(source_app_id)",
+            "CREATE INDEX IF NOT EXISTS index_clipboard_items_content_hash ON clipboard_items(content_hash)",
+        ).forEach(connection::execSQL)
+    }
 
-        // 5. 重建 sync_peers 与 sync_removed_peers
+    private fun rebuildSyncItemsV7(connection: SQLiteConnection) {
+        listOf(
+            "index_sync_items_item_key",
+            "index_sync_items_prep_state_history_backfill_local_seq",
+            "index_sync_items_entity_kind_item_id",
+            "index_sync_items_prep_state_needs_apply_needs_blob_pull",
+        ).forEach { connection.execSQL("DROP INDEX IF EXISTS $it") }
+        connection.execSQL("ALTER TABLE sync_items RENAME TO sync_items_old_v6")
         connection.execSQL(
             """
-            CREATE TABLE IF NOT EXISTS sync_removed_peers (
-                device_id TEXT NOT NULL PRIMARY KEY,
-                tls_spki_sha256 TEXT,
-                removed_at_ms INTEGER NOT NULL,
-                restored_at_ms INTEGER,
-                updated_at TEXT NOT NULL
-            )
-            """.trimIndent(),
-        )
-        runCatching {
-            val nowMs = System.currentTimeMillis()
-            connection.execSQL(
-                """
-                INSERT OR IGNORE INTO sync_removed_peers(device_id, tls_spki_sha256, removed_at_ms, restored_at_ms, updated_at)
-                SELECT device_id, tls_spki_sha256, $nowMs, NULL, '$now'
-                FROM sync_peers WHERE revoked_at IS NOT NULL
-                """.trimIndent(),
-            )
-        }
-        connection.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS sync_peers_v5 (
-                device_id TEXT NOT NULL PRIMARY KEY,
-                device_name TEXT NOT NULL,
-                platform TEXT NOT NULL,
-                tls_spki_sha256 TEXT NOT NULL,
-                authenticated_epoch INTEGER NOT NULL,
-                lan_host TEXT,
-                lan_port INTEGER,
-                last_seen_at TEXT
-            )
-            """.trimIndent(),
-        )
-        runCatching {
-            connection.execSQL(
-                """
-                INSERT OR IGNORE INTO sync_peers_v5(device_id, device_name, platform, tls_spki_sha256, authenticated_epoch, lan_host, lan_port, last_seen_at)
-                SELECT device_id, device_name, platform, tls_spki_sha256, authenticated_epoch, lan_host, lan_port, last_seen_at
-                FROM sync_peers
-                """.trimIndent(),
-            )
-        }
-        connection.execSQL("DROP TABLE IF EXISTS sync_peers")
-        connection.execSQL("ALTER TABLE sync_peers_v5 RENAME TO sync_peers")
-
-        // 6. 创建其余 6 张 v3 同步表（共 7 张）
-        connection.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS sync_items (
+            CREATE TABLE sync_items (
                 sync_key TEXT NOT NULL PRIMARY KEY,
                 entity_kind TEXT NOT NULL,
                 item_id TEXT,
@@ -1210,28 +710,46 @@ private object AuthoritativeSchemaV3 {
             )
             """.trimIndent(),
         )
-        connection.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_sync_items_item_key ON sync_items(item_key)")
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_sync_items_prep_state_history_backfill_local_seq ON sync_items(prep_state, history_backfill, local_seq)")
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_sync_items_entity_kind_item_id ON sync_items(entity_kind, item_id)")
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_sync_items_is_present_needs_blob_pull_updated_at ON sync_items(is_present, needs_blob_pull, updated_at)")
-
         connection.execSQL(
             """
-            CREATE TABLE IF NOT EXISTS sync_item_payloads (
-                sync_key TEXT NOT NULL PRIMARY KEY,
-                key_epoch INTEGER NOT NULL,
-                sealed_deleted INTEGER NOT NULL,
-                sealed_protected INTEGER NOT NULL,
-                envelope BLOB NOT NULL,
-                envelope_sha256 TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                FOREIGN KEY(sync_key) REFERENCES sync_items(sync_key) ON DELETE CASCADE
+            INSERT INTO sync_items(
+                sync_key, entity_kind, item_id, item_key, origin, is_present, is_sensitive, sync_eligible, is_protected,
+                content_ver_seq, content_ver_device, presence_ver_seq, presence_ver_device,
+                favorite_ver_seq, favorite_ver_device, pinned_ver_seq, pinned_ver_device,
+                note_ver_seq, note_ver_device, group_ref_ver_seq, group_ref_ver_device,
+                sensitive_ver_seq, sensitive_ver_device, local_seq, hub_rev, payload_updated_at_ms,
+                prep_state, prep_error, history_backfill, cloud_blob_policy, local_state, needs_blob_pull, updated_at
             )
+            SELECT
+                sync_key, entity_kind, item_id, item_key, origin, is_present, is_sensitive,
+                CASE WHEN sync_eligible = 1 OR manual_share = 1 THEN 1 ELSE 0 END,
+                is_protected,
+                content_ver_seq, content_ver_device, presence_ver_seq, presence_ver_device,
+                favorite_ver_seq, favorite_ver_device, pinned_ver_seq, pinned_ver_device,
+                note_ver_seq, note_ver_device, group_ref_ver_seq, group_ref_ver_device,
+                sensitive_ver_seq, sensitive_ver_device, local_seq, hub_rev, payload_updated_at_ms,
+                CASE WHEN prep_error IS NOT NULL AND length(prep_error) > 0 THEN 'failed' ELSE prep_state END,
+                CASE WHEN prep_error IS NOT NULL AND length(prep_error) > 0 THEN prep_error ELSE NULL END,
+                CASE WHEN entity_kind = 'group' THEN 0 ELSE history_backfill END,
+                cloud_blob_policy, local_state, needs_blob_pull, updated_at
+            FROM sync_items_old_v6
             """.trimIndent(),
         )
+        connection.execSQL("DROP TABLE sync_items_old_v6")
+        listOf(
+            "CREATE UNIQUE INDEX IF NOT EXISTS index_sync_items_item_key ON sync_items(item_key)",
+            "CREATE INDEX IF NOT EXISTS index_sync_items_prep_state_history_backfill_local_seq ON sync_items(prep_state, history_backfill, local_seq)",
+            "CREATE INDEX IF NOT EXISTS index_sync_items_entity_kind_item_id ON sync_items(entity_kind, item_id)",
+            "CREATE INDEX IF NOT EXISTS index_sync_items_is_present_needs_blob_pull_updated_at ON sync_items(is_present, needs_blob_pull, updated_at)",
+        ).forEach(connection::execSQL)
+    }
+
+    private fun splitSyncBlobsV7(connection: SQLiteConnection) {
+        connection.execSQL("DROP INDEX IF EXISTS index_sync_item_blobs_blob_id")
+        connection.execSQL("ALTER TABLE sync_item_blobs RENAME TO sync_item_blobs_old_v6")
         connection.execSQL(
             """
-            CREATE TABLE IF NOT EXISTS sync_blobs (
+            CREATE TABLE sync_blobs (
                 blob_id TEXT NOT NULL PRIMARY KEY,
                 plaintext_sha256 TEXT NOT NULL,
                 chunk_hashes_json TEXT NOT NULL,
@@ -1246,7 +764,27 @@ private object AuthoritativeSchemaV3 {
         )
         connection.execSQL(
             """
-            CREATE TABLE IF NOT EXISTS sync_item_blobs (
+            INSERT OR IGNORE INTO sync_blobs(
+                blob_id, plaintext_sha256, chunk_hashes_json, plaintext_bytes, ciphertext_bytes,
+                chunk_size, chunk_count, cloud_available, updated_at
+            )
+            SELECT
+                blob_id,
+                MIN(plaintext_sha256),
+                COALESCE(NULLIF(MAX(CASE WHEN chunk_hashes_json <> '[]' THEN chunk_hashes_json ELSE '' END), ''), '[]'),
+                MAX(plaintext_bytes),
+                MAX(ciphertext_bytes),
+                MAX(chunk_size),
+                MAX(chunk_count),
+                MAX(cloud_available),
+                MAX(updated_at)
+            FROM sync_item_blobs_old_v6
+            GROUP BY blob_id
+            """.trimIndent(),
+        )
+        connection.execSQL(
+            """
+            CREATE TABLE sync_item_blobs (
                 sync_key TEXT NOT NULL,
                 blob_id TEXT NOT NULL,
                 role TEXT NOT NULL,
@@ -1262,31 +800,25 @@ private object AuthoritativeSchemaV3 {
             )
             """.trimIndent(),
         )
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_sync_item_blobs_blob_id ON sync_item_blobs(blob_id)")
-
         connection.execSQL(
             """
-            CREATE TABLE IF NOT EXISTS sync_item_targets (
-                sync_key TEXT NOT NULL,
-                target_id TEXT NOT NULL,
-                confirmed_content TEXT NOT NULL,
-                pushed_local_seq INTEGER NOT NULL,
-                remote_seq INTEGER NOT NULL,
-                pending_complete_ack INTEGER NOT NULL,
-                last_error TEXT,
-                attempts INTEGER NOT NULL,
-                next_retry_at TEXT,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY(sync_key, target_id),
-                FOREIGN KEY(sync_key) REFERENCES sync_items(sync_key) ON DELETE CASCADE
+            INSERT OR IGNORE INTO sync_item_blobs(
+                sync_key, blob_id, role, optional, is_zip, file_name, local_path, local_available, updated_at
             )
+            SELECT
+                sync_key, blob_id, role, optional, is_zip, file_name, local_path, local_available, updated_at
+            FROM sync_item_blobs_old_v6
             """.trimIndent(),
         )
-        connection.execSQL("CREATE INDEX IF NOT EXISTS index_sync_item_targets_target_id_pushed_local_seq ON sync_item_targets(target_id, pushed_local_seq)")
+        connection.execSQL("DROP TABLE sync_item_blobs_old_v6")
+        connection.execSQL("CREATE INDEX IF NOT EXISTS index_sync_item_blobs_blob_id ON sync_item_blobs(blob_id)")
+    }
 
+    private fun rebuildTargetCursorsV7(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE sync_target_cursors RENAME TO sync_target_cursors_old_v6")
         connection.execSQL(
             """
-            CREATE TABLE IF NOT EXISTS sync_target_cursors (
+            CREATE TABLE sync_target_cursors (
                 target_id TEXT NOT NULL PRIMARY KEY,
                 synced_seq INTEGER NOT NULL,
                 window_high INTEGER NOT NULL,
@@ -1295,57 +827,57 @@ private object AuthoritativeSchemaV3 {
             )
             """.trimIndent(),
         )
-
-        // 7. 为存量本地条目补种子 sync_items（标记 history_backfill=1 走低优队列，待启动后台补封）
-        val nowMs = System.currentTimeMillis()
         connection.execSQL(
             """
-            INSERT OR IGNORE INTO sync_items(
-                sync_key, entity_kind, item_id, item_key, origin, is_present, is_sensitive, sync_eligible, is_protected,
-                content_ver_seq, content_ver_device, presence_ver_seq, presence_ver_device,
-                favorite_ver_seq, favorite_ver_device, pinned_ver_seq, pinned_ver_device,
-                note_ver_seq, note_ver_device, group_ref_ver_seq, group_ref_ver_device,
-                sensitive_ver_seq, sensitive_ver_device, local_seq, hub_rev, payload_updated_at_ms,
-                prep_state, prep_error, history_backfill, cloud_blob_policy, local_state,
-                needs_blob_pull, updated_at
-            )
-            SELECT
-                sync_key, 'item', id, NULL, 'local', 1, is_sensitive,
-                CASE WHEN is_sensitive = 1 THEN 0 ELSE 1 END,
-                CASE WHEN is_favorite = 1 OR is_pinned = 1 THEN 1 ELSE 0 END,
-                1, content_device_id, 1, content_device_id,
-                1, content_device_id, 1, content_device_id,
-                1, content_device_id, 1, content_device_id,
-                1, content_device_id, 0, 0, $nowMs,
-                'pending_state', NULL, 1, 'auto', 'managed',
-                0, '$now'
-            FROM clipboard_items
+            INSERT OR IGNORE INTO sync_target_cursors(target_id, synced_seq, window_high, catchup_before, updated_at)
+            SELECT target_id, synced_seq, window_high, catchup_before, updated_at
+            FROM sync_target_cursors_old_v6
+            """.trimIndent(),
+        )
+        connection.execSQL("DROP TABLE sync_target_cursors_old_v6")
+    }
+
+    private fun dropFts(connection: SQLiteConnection) {
+        connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_ai")
+        connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_au")
+        connection.execSQL("DROP TRIGGER IF EXISTS trg_clipboard_items_fts_ad")
+        connection.execSQL("DROP TABLE IF EXISTS clipboard_items_fts")
+    }
+
+    fun installFts(connection: SQLiteConnection) {
+        dropFts(connection)
+        connection.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_items_fts USING fts5(sync_key UNINDEXED, search_text, note, tokenize='trigram')")
+        connection.execSQL(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_clipboard_items_fts_ai AFTER INSERT ON clipboard_items BEGIN
+              INSERT INTO clipboard_items_fts(sync_key, search_text, note)
+              VALUES (NEW.sync_key, COALESCE(NEW.search_text, ''), COALESCE(NEW.note, ''));
+            END
             """.trimIndent(),
         )
         connection.execSQL(
             """
-            INSERT OR IGNORE INTO sync_items(
-                sync_key, entity_kind, item_id, item_key, origin, is_present, is_sensitive, sync_eligible, is_protected,
-                content_ver_seq, content_ver_device, presence_ver_seq, presence_ver_device,
-                favorite_ver_seq, favorite_ver_device, pinned_ver_seq, pinned_ver_device,
-                note_ver_seq, note_ver_device, group_ref_ver_seq, group_ref_ver_device,
-                sensitive_ver_seq, sensitive_ver_device, local_seq, hub_rev, payload_updated_at_ms,
-                prep_state, prep_error, history_backfill, cloud_blob_policy, local_state,
-                needs_blob_pull, updated_at
-            )
-            SELECT
-                id, 'group', id, NULL, 'local', 1, 0, 1, 1,
-                1, 'legacy', 1, 'legacy',
-                0, '', 0, '', 0, '', 0, '', 0, '',
-                0, 0, $nowMs,
-                'pending_state', NULL, 0, 'auto', 'managed',
-                0, '$now'
-            FROM clipboard_groups
+            CREATE TRIGGER IF NOT EXISTS trg_clipboard_items_fts_au AFTER UPDATE OF sync_key, search_text, note ON clipboard_items BEGIN
+              DELETE FROM clipboard_items_fts WHERE sync_key = OLD.sync_key;
+              INSERT INTO clipboard_items_fts(sync_key, search_text, note)
+              VALUES (NEW.sync_key, COALESCE(NEW.search_text, ''), COALESCE(NEW.note, ''));
+            END
             """.trimIndent(),
         )
-
-        installFts(connection)
-        connection.execSQL("PRAGMA legacy_alter_table = OFF")
-        connection.execSQL("PRAGMA foreign_keys = ON")
+        connection.execSQL(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_clipboard_items_fts_ad AFTER DELETE ON clipboard_items BEGIN
+              DELETE FROM clipboard_items_fts WHERE sync_key = OLD.sync_key;
+            END
+            """.trimIndent(),
+        )
+        connection.execSQL(
+            """
+            INSERT INTO clipboard_items_fts(sync_key, search_text, note)
+            SELECT i.sync_key, COALESCE(i.search_text, ''), COALESCE(i.note, '')
+            FROM clipboard_items i
+            WHERE NOT EXISTS (SELECT 1 FROM clipboard_items_fts f WHERE f.sync_key = i.sync_key)
+            """.trimIndent(),
+        )
     }
 }

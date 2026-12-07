@@ -245,7 +245,7 @@ public static class ManagementWindows
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            ItemTemplate = ParseDataTemplate(PeerItemTemplateXaml)
+            ItemTemplate = ParseDataTemplate(DeviceItemTemplateXaml)
         };
         var loading = BuildLoadingOverlay("正在加载已配对设备…");
         var emptyState = BuildEmptyPlaceholder("Wifi", "暂未配对同空间设备", "在「设置 → 多端同步」中点击「添加设备 / 配对」即可扫码或发现附近设备。");
@@ -454,7 +454,7 @@ public static class ManagementWindows
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            ItemTemplate = ParseDataTemplate(HubDeviceItemTemplateXaml)
+            ItemTemplate = ParseDataTemplate(DeviceItemTemplateXaml)
         };
         var devicesLoading = BuildLoadingOverlay("正在加载云端设备列表…");
         var devicesEmpty = BuildEmptyPlaceholder("Cloud", "暂无已登记的云端设备", "点击上方「登记本机」即可向云端注册当前设备。");
@@ -1179,7 +1179,7 @@ public static class ManagementWindows
         </DataTemplate>
         """;
 
-    private const string PeerItemTemplateXaml = """
+    private const string DeviceItemTemplateXaml = """
         <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                       xmlns:local="clr-namespace:PurePaste.Views;assembly=PurePaste">
             <Border CornerRadius="8" BorderThickness="1" Padding="12,10" Margin="0,0,0,8"
@@ -1188,34 +1188,8 @@ public static class ManagementWindows
                 <DockPanel>
                     <local:LucideIcon DockPanel.Dock="Left" Glyph="{Binding PlatformGlyph}" Size="20" Margin="0,0,12,0" VerticalAlignment="Center" />
                     <StackPanel DockPanel.Dock="Right" HorizontalAlignment="Right" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding EndpointText}" FontFamily="Consolas" FontSize="11.5" Opacity="0.78" HorizontalAlignment="Right" />
-                        <TextBlock Text="{Binding LastSeenText}" FontSize="11" Opacity="0.6" HorizontalAlignment="Right" Margin="0,2,0,0" />
-                    </StackPanel>
-                    <StackPanel VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="13.5" VerticalAlignment="Center" />
-                            <Border CornerRadius="10" Padding="7,1.5" Margin="8,0,0,0" Background="{Binding StatusBgBrush}" VerticalAlignment="Center">
-                                <TextBlock Text="{Binding StatusLabel}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding StatusFgBrush}" />
-                            </Border>
-                        </StackPanel>
-                        <TextBlock Text="{Binding Subtitle}" FontSize="11.5" Opacity="0.68" Margin="0,3,0,0" />
-                    </StackPanel>
-                </DockPanel>
-            </Border>
-        </DataTemplate>
-        """;
-
-    private const string HubDeviceItemTemplateXaml = """
-        <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                      xmlns:local="clr-namespace:PurePaste.Views;assembly=PurePaste">
-            <Border CornerRadius="8" BorderThickness="1" Padding="12,10" Margin="0,0,0,8"
-                    Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
-                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
-                <DockPanel>
-                    <local:LucideIcon DockPanel.Dock="Left" Glyph="{Binding PlatformGlyph}" Size="20" Margin="0,0,12,0" VerticalAlignment="Center" />
-                    <StackPanel DockPanel.Dock="Right" HorizontalAlignment="Right" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding LastSeenText}" FontSize="11.5" Opacity="0.72" HorizontalAlignment="Right" />
-                        <TextBlock Text="{Binding DeviceIdShort}" FontFamily="Consolas" FontSize="11" Opacity="0.58" HorizontalAlignment="Right" Margin="0,2,0,0" />
+                        <TextBlock Text="{Binding RightTopText}" FontFamily="Consolas" FontSize="11.5" Opacity="0.75" HorizontalAlignment="Right" />
+                        <TextBlock Text="{Binding RightBottomText}" FontFamily="Consolas" FontSize="11" Opacity="0.6" HorizontalAlignment="Right" Margin="0,2,0,0" />
                     </StackPanel>
                     <StackPanel VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -1227,7 +1201,7 @@ public static class ManagementWindows
                                 <TextBlock Text="本机" FontSize="11" FontWeight="SemiBold" Foreground="#0284C7" />
                             </Border>
                         </StackPanel>
-                        <TextBlock Text="{Binding PlatformVersionText}" FontSize="11.5" Opacity="0.68" Margin="0,3,0,0" />
+                        <TextBlock Text="{Binding Subtitle}" FontSize="11.5" Opacity="0.68" Margin="0,3,0,0" />
                     </StackPanel>
                 </DockPanel>
             </Border>
@@ -1284,31 +1258,10 @@ public static class ManagementWindows
         return window;
     }
 
-    private static Brush FrozenBrush(Color color)
-    {
-        var brush = new SolidColorBrush(color);
-        brush.Freeze();
-        return brush;
-    }
-
-    private static string PlatformToGlyph(string platform) => platform.ToLowerInvariant() switch
-    {
-        "android" => "Smartphone",
-        "macos" => "Laptop",
-        _ => "Monitor"
-    };
-
-    private static string FormatBytes(long bytes) =>
-        bytes < 1024 ? $"{bytes} B"
-        : bytes < 1024 * 1024 ? $"{bytes / 1024d:F1} KiB"
-        : bytes < 1024L * 1024 * 1024 ? $"{bytes / 1024d / 1024d:F1} MiB"
-        : $"{bytes / 1024d / 1024d / 1024d:F2} GiB";
-
-    private static string FriendlyTime(string? value) =>
-        !string.IsNullOrWhiteSpace(value)
-        && DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dt)
-            ? dt.ToLocalTime().ToString("MM-dd HH:mm:ss")
-            : (value ?? "未知");
+    private static Brush FrozenBrush(Color color) => UiHelpers.FrozenBrush(color);
+    private static string PlatformToGlyph(string platform) => UiHelpers.PlatformToGlyph(platform);
+    private static string FormatBytes(long bytes) => UiHelpers.FormatBytes(bytes);
+    private static string FriendlyTime(string? value) => UiHelpers.FriendlyTime(value);
 
     private static void Error(Window owner, Exception ex) =>
         MessageBox.Show(owner, ex.Message, "PurePaste", MessageBoxButton.OK, MessageBoxImage.Error);
@@ -1359,19 +1312,12 @@ public static class ManagementWindows
         public string Name => Row.DeviceName;
         public string PlatformGlyph => PlatformToGlyph(Row.Platform);
         public string StatusLabel => Row.IsRevoked ? "已撤销" : IsOnline ? "● 在线" : "○ 离线";
-        public Brush StatusBgBrush => Row.IsRevoked
-            ? FrozenBrush(Color.FromArgb(0x22, 0xDC, 0x26, 0x26))
-            : IsOnline
-                ? FrozenBrush(Color.FromArgb(0x22, 0x16, 0xA3, 0x4A))
-                : FrozenBrush(Color.FromArgb(0x20, 0x80, 0x80, 0x80));
-        public Brush StatusFgBrush => Row.IsRevoked
-            ? FrozenBrush(Color.FromRgb(0xDC, 0x26, 0x26))
-            : IsOnline
-                ? FrozenBrush(Color.FromRgb(0x16, 0xA3, 0x4A))
-                : FrozenBrush(Color.FromRgb(0x6B, 0x72, 0x80));
+        public Brush StatusBgBrush => FrozenBrush(Row.IsRevoked ? Color.FromArgb(0x22, 0xDC, 0x26, 0x26) : IsOnline ? Color.FromArgb(0x22, 0x16, 0xA3, 0x4A) : Color.FromArgb(0x20, 0x80, 0x80, 0x80));
+        public Brush StatusFgBrush => FrozenBrush(Row.IsRevoked ? Color.FromRgb(0xDC, 0x26, 0x26) : IsOnline ? Color.FromRgb(0x16, 0xA3, 0x4A) : Color.FromRgb(0x6B, 0x72, 0x80));
+        public Visibility SelfBadgeVisibility => Visibility.Collapsed;
         public string Subtitle => $"{Row.Platform} · ID {Row.DeviceId[..Math.Min(8, Row.DeviceId.Length)]}";
-        public string EndpointText => !string.IsNullOrWhiteSpace(Row.Host) && Row.Port is > 0 ? $"{Row.Host}:{Row.Port}" : "尚未记录局域网路由";
-        public string LastSeenText => $"最后活跃 {FriendlyTime(Row.LastSeenAt)}";
+        public string RightTopText => !string.IsNullOrWhiteSpace(Row.Host) && Row.Port is > 0 ? $"{Row.Host}:{Row.Port}" : "尚未记录局域网路由";
+        public string RightBottomText => $"最后活跃 {FriendlyTime(Row.LastSeenAt)}";
     }
 
     public sealed record HubDeviceDisplay(HubDeviceItem Device, bool IsSelf)
@@ -1379,14 +1325,10 @@ public static class ManagementWindows
         public string Name => Device.DeviceName;
         public string PlatformGlyph => PlatformToGlyph(Device.Platform);
         public string StatusLabel => Device.Online ? "● 在线" : "○ 离线";
-        public Brush StatusBgBrush => Device.Online
-            ? FrozenBrush(Color.FromArgb(0x22, 0x16, 0xA3, 0x4A))
-            : FrozenBrush(Color.FromArgb(0x20, 0x80, 0x80, 0x80));
-        public Brush StatusFgBrush => Device.Online
-            ? FrozenBrush(Color.FromRgb(0x16, 0xA3, 0x4A))
-            : FrozenBrush(Color.FromRgb(0x6B, 0x72, 0x80));
+        public Brush StatusBgBrush => FrozenBrush(Device.Online ? Color.FromArgb(0x22, 0x16, 0xA3, 0x4A) : Color.FromArgb(0x20, 0x80, 0x80, 0x80));
+        public Brush StatusFgBrush => FrozenBrush(Device.Online ? Color.FromRgb(0x16, 0xA3, 0x4A) : Color.FromRgb(0x6B, 0x72, 0x80));
         public Visibility SelfBadgeVisibility => IsSelf ? Visibility.Visible : Visibility.Collapsed;
-        public string PlatformVersionText
+        public string Subtitle
         {
             get
             {
@@ -1402,7 +1344,7 @@ public static class ManagementWindows
                 return v.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? $"{p} · {v}" : $"{p} · v{v}";
             }
         }
-        public string LastSeenText => $"最后活跃 {FriendlyTime(Device.LastSeenAt)}";
-        public string DeviceIdShort => Device.DeviceId;
+        public string RightTopText => $"最后活跃 {FriendlyTime(Device.LastSeenAt)}";
+        public string RightBottomText => Device.DeviceId;
     }
 }

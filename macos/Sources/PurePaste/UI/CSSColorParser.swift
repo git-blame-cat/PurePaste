@@ -3,15 +3,15 @@ import SwiftUI
 
 /// 解析 CSS 颜色与渐变字符串（对齐 EcoPaste 颜色卡片视觉效果）：
 /// 支持 `#RGB/#RGBA/#RRGGBB/#RRGGBBAA`、`rgb/rgba/hsl/hsla/hwb`、`oklch/oklab`、以及 `linear/radial/conic-gradient`。
-public enum CSSColorParser {
-    public enum ParsedBrush {
+enum CSSColorParser {
+    enum ParsedBrush {
         case solid(Color)
         case linear(LinearGradient)
         case radial(RadialGradient)
         case angular(AngularGradient)
     }
 
-    public static func parse(_ raw: String) -> ParsedBrush? {
+    static func parse(_ raw: String) -> ParsedBrush? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         if lower.hasPrefix("repeating-linear-gradient(") || lower.hasPrefix("linear-gradient(") {
@@ -29,7 +29,7 @@ public enum CSSColorParser {
         return nil
     }
 
-    public static func parseSingleColor(_ raw: String) -> Color? {
+    static func parseSingleColor(_ raw: String) -> Color? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("#") {
             return parseHex(s)
@@ -54,7 +54,7 @@ public enum CSSColorParser {
         }
     }
 
-    public static func parseHex(_ raw: String) -> Color? {
+    static func parseHex(_ raw: String) -> Color? {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleaned.hasPrefix("#") else { return nil }
         let hex = String(cleaned.dropFirst())

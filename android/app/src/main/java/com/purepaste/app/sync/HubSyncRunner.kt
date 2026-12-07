@@ -85,19 +85,7 @@ internal class HubSyncRunner(
         var needRepushAny = false
         for (pulled in change.inlineItems) {
             runCatching {
-                val env = ProtocolCrypto.decodeBase64Url(pulled.envelope)
-                val outcome = syncRepository.mergeRemoteEnvelope(
-                    entityKind = pulled.entityKind,
-                    itemKey = pulled.itemKey,
-                    isDeleted = pulled.deleted,
-                    isProtected = pulled.protected,
-                    envelope = env,
-                    sourceTargetId = "hub",
-                    remoteSeq = pulled.seq,
-                    hubRev = pulled.hubRev,
-                    availableBlobs = pulled.availableBlobIds.toSet(),
-                    autoDownloadLimitBytes = autoDownLimit,
-                )
+                val outcome = syncRepository.mergePulledWire(pulled, "hub", includeHubRev = true, autoDownloadLimitBytes = autoDownLimit)
                 if (outcome != null) {
                     if (outcome.needRepush) needRepushAny = true
                     onRemoteItemMerged(outcome)
@@ -280,45 +268,18 @@ internal class HubSyncRunner(
             var decodeFailedAny = false
             for (conflict in resp.conflicts) {
                 runCatching {
-                    val srv = conflict.current
-                    val env = ProtocolCrypto.decodeBase64Url(srv.envelope)
-                    val outcome = syncRepository.mergeRemoteEnvelope(
-                        entityKind = srv.entityKind,
-                        itemKey = srv.itemKey,
-                        isDeleted = srv.deleted,
-                        isProtected = srv.protected,
-                        envelope = env,
-                        sourceTargetId = "hub",
-                        remoteSeq = srv.seq,
-                        hubRev = srv.hubRev,
-                        availableBlobs = srv.availableBlobIds.toSet(),
-                        autoDownloadLimitBytes = autoDownLimit,
-                    )
+                    val outcome = syncRepository.mergePulledWire(conflict.current, "hub", includeHubRev = true, autoDownloadLimitBytes = autoDownLimit)
                     if (outcome != null) {
                         if (outcome.needRepush) needRepushFromInbound = true
                         onRemoteItemMerged(outcome)
                     }
-                }.onFailure {
-                    decodeFailedAny = true
-                }
+                }.onFailure { decodeFailedAny = true }
             }
 
             // 3. 处理拉取条目
             for (pulled in resp.pullItems) {
                 runCatching {
-                    val env = ProtocolCrypto.decodeBase64Url(pulled.envelope)
-                    val outcome = syncRepository.mergeRemoteEnvelope(
-                        entityKind = pulled.entityKind,
-                        itemKey = pulled.itemKey,
-                        isDeleted = pulled.deleted,
-                        isProtected = pulled.protected,
-                        envelope = env,
-                        sourceTargetId = "hub",
-                        remoteSeq = pulled.seq,
-                        hubRev = pulled.hubRev,
-                        availableBlobs = pulled.availableBlobIds.toSet(),
-                        autoDownloadLimitBytes = autoDownLimit,
-                    )
+                    val outcome = syncRepository.mergePulledWire(pulled, "hub", includeHubRev = true, autoDownloadLimitBytes = autoDownLimit)
                     if (outcome != null) {
                         if (outcome.needRepush) needRepushFromInbound = true
                         onRemoteItemMerged(outcome)
