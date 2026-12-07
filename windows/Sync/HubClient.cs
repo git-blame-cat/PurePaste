@@ -39,8 +39,10 @@ public sealed class HubClient : IAsyncDisposable
     private Task? _connection;
     private ClientWebSocket? _activeSocket;
     private volatile bool _connected;
+    private string? _lastServerVersion;
 
     public bool IsConnected => _connected;
+    public string? LastServerVersion => Volatile.Read(ref _lastServerVersion);
 
     public HubClient(
         HubConfiguration configuration,
@@ -86,6 +88,8 @@ public sealed class HubClient : IAsyncDisposable
         var health = await response.Content.ReadFromJsonAsync<HubHealthResponse>(ProtocolV3Constants.JsonOptions, ct)
             ?? throw new InvalidDataException("invalid_health");
         if (health.ProtocolVersion != 3) throw new InvalidDataException("unsupported_protocol_version");
+        var ver = string.IsNullOrWhiteSpace(health.ServerVersion) ? null : health.ServerVersion.Trim();
+        Volatile.Write(ref _lastServerVersion, ver);
         return health;
     }
 

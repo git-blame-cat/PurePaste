@@ -20,7 +20,10 @@ public static class LucideIcons
     public static readonly Geometry Plus = Freeze("M5 12h14 M12 5v14");
     public static readonly Geometry X = Freeze("M18 6L6 18 M6 6l12 12");
     public static readonly Geometry Wifi = Freeze("M12 20h0.01 M2 8.82a15 15 0 0 1 20 0 M5 12.859a10 10 0 0 1 14 0 M8.5 16.429a5 5 0 0 1 7 0");
+    public static readonly Geometry WifiOff = Freeze("M12 20h0.01 M8.5 16.429a5 5 0 0 1 7 0 M5 12.859a10 10 0 0 1 5.17-2.69 M19 12.859a10 10 0 0 0-2.007-1.523 M2 8.82a15 15 0 0 1 4.177-2.643 M22 8.82a15 15 0 0 0-11.288-3.764 M2 2l20 20");
     public static readonly Geometry Cloud = Freeze("M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9");
+    public static readonly Geometry CloudOff = Freeze("M22 22L2 2 M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 0 1 3.5 7.3");
+    public static readonly Geometry Link = Freeze("M10 13a5 5 0 0 0 7.54 0.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-0.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71");
     public static readonly Geometry ArrowUpDown = Freeze("M21 16l-4 4l-4-4 M17 20V4 M3 8l4-4l4 4 M7 4v16");
     public static readonly Geometry ListFilter = Freeze("M3 6h18 M7 12h10 M10 18h4");
     public static readonly Geometry Pin = Freeze("M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78 0.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-0.76a2 2 0 0 0-1.11-1.79l-1.78-0.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4a1 1 0 0 1 1 1z");
@@ -73,7 +76,10 @@ public static class LucideIcons
         "Plus" => Plus,
         "X" => X,
         "Wifi" => Wifi,
+        "WifiOff" => WifiOff,
         "Cloud" => Cloud,
+        "CloudOff" => CloudOff,
+        "Link" => Link,
         "ArrowUpDown" => ArrowUpDown,
         "ListFilter" => ListFilter,
         "Pin" => Pin,

@@ -215,14 +215,14 @@ public static class ManagementWindows
 
     public static void ShowLanStatus(App app, Window? owner)
     {
-        var window = ListWindow(owner, "局域网与已配对设备", 880, 520);
+        var window = ListWindow(owner, "局域网同步", 880, 520);
         var root = (DockPanel)window.Content;
 
         var header = new TextBlock
         {
             Margin = new Thickness(16, 14, 16, 8),
-            Text = "已配对设备固定校验 P-256 证书 SPKI（纯 HTTP/1.1 Keep-Alive mTLS）；撤销后同步全空间，可随时恢复信任或重新配对。",
-            Opacity = 0.78,
+            Text = "正在读取局域网同步状态…",
+            Opacity = 0.82,
             FontSize = 12.5,
             TextWrapping = TextWrapping.Wrap
         };
@@ -232,9 +232,10 @@ public static class ManagementWindows
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(16, 0, 16, 10) };
         var refresh = new Button { Content = "刷新" };
         var reconnect = new Button { Content = "立即重连", Margin = new Thickness(8, 0, 0, 0) };
+        var copyAddr = new Button { Content = "复制设备地址", Margin = new Thickness(8, 0, 0, 0) };
         var remove = new Button { Content = "撤销选中设备", Margin = new Thickness(8, 0, 0, 0) };
         var restore = new Button { Content = "恢复信任", Margin = new Thickness(8, 0, 0, 0) };
-        foreach (var btn in new[] { refresh, reconnect, remove, restore }) buttons.Children.Add(btn);
+        foreach (var btn in new[] { refresh, reconnect, copyAddr, remove, restore }) buttons.Children.Add(btn);
         DockPanel.SetDock(buttons, Dock.Top);
         root.Children.Add(buttons);
 
@@ -247,7 +248,7 @@ public static class ManagementWindows
             ItemTemplate = ParseDataTemplate(PeerItemTemplateXaml)
         };
         var loading = BuildLoadingOverlay("正在加载已配对设备…");
-        var emptyState = BuildEmptyPlaceholder("Wifi", "暂无已配对的局域网设备", "在「设置 → 多端同步」中点击「添加设备 / 配对」即可扫码或发现附近设备。");
+        var emptyState = BuildEmptyPlaceholder("Wifi", "暂未配对同空间设备", "在「设置 → 多端同步」中点击「添加设备 / 配对」即可扫码或发现附近设备。");
         emptyState.Visibility = Visibility.Collapsed;
         host.Children.Add(list);
         host.Children.Add(emptyState);
@@ -258,9 +259,20 @@ public static class ManagementWindows
         {
             try
             {
+                var state = await app.GetSyncStateAsync();
+                var spaceTitle = string.IsNullOrWhiteSpace(state.SpaceName) ? "我的同步空间" : state.SpaceName;
                 var online = app.OnlinePeerIds;
                 var rows = (await app.UiStore.GetPeersAsync())
-                    .Select(row => new PeerDisplay(row, online.Contains(row.DeviceId))).ToArray();
+                    .Select(row => new PeerDisplay(row, online.Contains(row.DeviceId)))
+                    .OrderByDescending(p => p.IsOnline)
+                    .ThenBy(p => p.Row.IsRevoked)
+                    .ThenBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase)
+                    .ToArray();
+                var activeCount = rows.Count(r => !r.Row.IsRevoked);
+                var onlineCount = rows.Count(r => r.IsOnline);
+                header.Text = app.CurrentSettings.LanEnabled
+                    ? $"同步空间：{spaceTitle} · 在线 {onlineCount} / 已配对 {activeCount} · 本机端口 {app.LocalPort}"
+                    : $"局域网同步已关闭（同步空间：{spaceTitle}），可在「设置 → 多端同步」中重新开启。";
                 list.ItemsSource = rows;
                 loading.Visibility = Visibility.Collapsed;
                 emptyState.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -284,6 +296,13 @@ public static class ManagementWindows
         {
             app.ForceReconnect();
             header.Text = $"已触发局域网重新发现与同步（当前在线 {app.OnlinePeerCount} 台）。";
+        };
+        copyAddr.Click += async (_, _) =>
+        {
+            if (list.SelectedItem is not PeerDisplay item || string.IsNullOrWhiteSpace(item.Row.Host) || item.Row.Port is not > 0) return;
+            var addr = $"{item.Row.Host}:{item.Row.Port}";
+            await app.CopyTextWithOriginAsync(addr, "lan-peer-addr-copy");
+            header.Text = $"已复制设备地址：{addr}";
         };
         remove.Click += async (_, _) =>
         {
@@ -312,13 +331,13 @@ public static class ManagementWindows
         window.Show();
     }
 
-    /// <summary>只读端到端解密云端剪贴板记录 + 云端设备 + 顶部配额卡（登记本机/撤销设备仅位于「云端设备」Tab 内）。</summary>
+    /// <summary>只读端到端解密云端剪贴板记录 + 云端设备 + 顶部状态与存储配额卡（登记本机/撤销设备仅位于「云端设备」Tab 内）。</summary>
     public static void ShowCloudStatus(App app, Window? owner)
     {
-        var window = ListWindow(owner, "云端剪贴板记录与设备", 960, 680);
+        var window = ListWindow(owner, "云端同步", 960, 680);
         var root = (DockPanel)window.Content;
 
-        // 顶部配额卡
+        // 顶部状态与存储配额卡
         var quotaCard = new Border
         {
             Margin = new Thickness(16, 14, 16, 10),
@@ -330,16 +349,50 @@ public static class ManagementWindows
         quotaCard.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
 
         var quotaStack = new StackPanel();
-        var quotaHeader = new DockPanel();
-        var quotaTitle = new TextBlock { Text = "云端空间配额", FontWeight = FontWeights.SemiBold, FontSize = 14, VerticalAlignment = VerticalAlignment.Center };
+        var topRow = new DockPanel();
+        var topActions = new StackPanel { Orientation = Orientation.Horizontal };
+        var reconnectBtn = new Button { Content = "重新连接", Margin = new Thickness(0, 0, 8, 0) };
         var refreshAllBtn = new Button { Content = "刷新" };
-        DockPanel.SetDock(refreshAllBtn, Dock.Right);
-        quotaHeader.Children.Add(refreshAllBtn);
-        quotaHeader.Children.Add(quotaTitle);
+        topActions.Children.Add(reconnectBtn);
+        topActions.Children.Add(refreshAllBtn);
+        DockPanel.SetDock(topActions, Dock.Right);
 
-        var quotaBar = new ProgressBar { Height = 6, Minimum = 0, Maximum = 100, Value = 0, Margin = new Thickness(0, 8, 0, 8) };
-        var quotaSummary = new TextBlock { Text = "正在连接 Go Hub v3…", FontSize = 12, Opacity = 0.8, TextWrapping = TextWrapping.Wrap };
-        quotaStack.Children.Add(quotaHeader);
+        var titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var statusHeadline = new TextBlock { Text = "云端同步", FontWeight = FontWeights.SemiBold, FontSize = 14, VerticalAlignment = VerticalAlignment.Center };
+        var spacePill = BuildPill("我的同步空间", Color.FromArgb(0x18, 0x80, 0x80, 0x80), Color.FromRgb(0x6B, 0x72, 0x80));
+        spacePill.Margin = new Thickness(8, 0, 0, 0);
+        titleStack.Children.Add(statusHeadline);
+        titleStack.Children.Add(spacePill);
+        topRow.Children.Add(topActions);
+        topRow.Children.Add(titleStack);
+
+        var metaRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 10), VerticalAlignment = VerticalAlignment.Center };
+        var serverVersionText = new TextBlock { Text = "连接后读取服务端版本", FontSize = 12, Opacity = 0.78, VerticalAlignment = VerticalAlignment.Center };
+        var copyUrlBtn = new Button
+        {
+            Content = string.IsNullOrWhiteSpace(app.CurrentSettings.HubUrl) ? "未配置云端地址" : app.CurrentSettings.HubUrl,
+            Margin = new Thickness(10, 0, 0, 0),
+            Padding = new Thickness(8, 2, 8, 2),
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 11.5,
+            ToolTip = "点击复制云端地址",
+            Visibility = string.IsNullOrWhiteSpace(app.CurrentSettings.HubUrl) ? Visibility.Collapsed : Visibility.Visible
+        };
+        metaRow.Children.Add(serverVersionText);
+        metaRow.Children.Add(copyUrlBtn);
+
+        var storageHeader = new DockPanel();
+        var storageTitle = new TextBlock { Text = "云端存储", FontWeight = FontWeights.Medium, FontSize = 12.5 };
+        var storagePercent = new TextBlock { Text = "0%", FontFamily = new FontFamily("Consolas"), FontSize = 11.5, Opacity = 0.75 };
+        DockPanel.SetDock(storagePercent, Dock.Right);
+        storageHeader.Children.Add(storagePercent);
+        storageHeader.Children.Add(storageTitle);
+
+        var quotaBar = new ProgressBar { Height = 6, Minimum = 0, Maximum = 100, Value = 0, Margin = new Thickness(0, 6, 0, 6) };
+        var quotaSummary = new TextBlock { Text = "正在读取云端状态…", FontSize = 11.5, Opacity = 0.76, TextWrapping = TextWrapping.Wrap };
+        quotaStack.Children.Add(topRow);
+        quotaStack.Children.Add(metaRow);
+        quotaStack.Children.Add(storageHeader);
         quotaStack.Children.Add(quotaBar);
         quotaStack.Children.Add(quotaSummary);
         quotaCard.Child = quotaStack;
@@ -404,7 +457,7 @@ public static class ManagementWindows
             ItemTemplate = ParseDataTemplate(HubDeviceItemTemplateXaml)
         };
         var devicesLoading = BuildLoadingOverlay("正在加载云端设备列表…");
-        var devicesEmpty = BuildEmptyPlaceholder("Cloud", "暂无已登记的云端设备", "点击上方「登记本机」即可向 Go Hub 注册当前设备。");
+        var devicesEmpty = BuildEmptyPlaceholder("Cloud", "暂无已登记的云端设备", "点击上方「登记本机」即可向云端注册当前设备。");
         devicesEmpty.Visibility = Visibility.Collapsed;
         devicesHost.Children.Add(deviceList);
         devicesHost.Children.Add(devicesEmpty);
@@ -420,11 +473,12 @@ public static class ManagementWindows
             if (status is null) return;
             var pct = status.MaxBytes > 0 ? Math.Min(100d, status.UsedBytes * 100d / status.MaxBytes) : 0d;
             quotaBar.Value = pct;
+            storagePercent.Text = $"{Math.Round(pct):F0}%";
             var limitBytesText = status.MaxBytes > 0 ? FormatBytes(status.MaxBytes) : "不限";
-            var limitItemsText = status.MaxItems > 0 ? $"{status.MaxItems} 条" : "不限";
-            var retText = status.RetentionDays > 0 ? $"{status.RetentionDays} 天" : "永久";
+            var limitItemsText = status.MaxItems > 0 ? $"{status.MaxItems}" : "不限";
+            var retText = status.RetentionDays > 0 ? $"保留 {status.RetentionDays} 天" : "永久保留";
             quotaSummary.Text =
-                $"已用 {FormatBytes(status.UsedBytes)} / {limitBytesText}（{pct:F1}%） · 记录 {status.ItemCount} / {limitItemsText} · Blob {status.BlobCount} 个 · 保留 {retText} · Epoch #{status.KeyEpoch} · Reset #{status.SpaceResetGeneration}";
+                $"已用 {FormatBytes(status.UsedBytes)} / {limitBytesText} · 记录 {status.ItemCount}/{limitItemsText} · 附件 {status.BlobCount} · {retText}";
         }
 
         UIElement BuildRecordCard(DecryptedCloudRecord rec)
@@ -534,7 +588,7 @@ public static class ManagementWindows
             recordsPanel.Children.Clear();
             if (loadedRecords.Count == 0)
             {
-                recordsPanel.Children.Add(BuildEmptyPlaceholder("Cloud", "云端暂无可展示的剪贴板记录", "当有剪贴板条目同步至 Go Hub 后，将在此处完成端到端解密并展示。"));
+                recordsPanel.Children.Add(BuildEmptyPlaceholder("Cloud", "云端暂无可展示的剪贴板记录", "当有剪贴板条目同步至云端后，将在此处完成端到端解密并展示。"));
             }
             else
             {
@@ -550,8 +604,43 @@ public static class ManagementWindows
             refreshAllBtn.IsEnabled = false;
             try
             {
+                var syncState = await app.GetSyncStateAsync();
+                var spaceTitle = string.IsNullOrWhiteSpace(syncState.SpaceName) ? "我的同步空间" : syncState.SpaceName;
+                if (spacePill.Child is TextBlock pillText) pillText.Text = spaceTitle;
+                var cloudConfigured = app.CurrentSettings.HubEnabled && !string.IsNullOrWhiteSpace(app.CurrentSettings.HubUrl);
+                statusHeadline.Text = !cloudConfigured ? "未启用云端同步" : (app.IsHubConnected ? "云端已同步" : "正在等待重连…");
+                copyUrlBtn.Content = app.CurrentSettings.HubUrl;
+                copyUrlBtn.Visibility = cloudConfigured ? Visibility.Visible : Visibility.Collapsed;
+
+                if (!cloudConfigured)
+                {
+                    serverVersionText.Text = "纯局域网模式下无需配置云端";
+                    quotaSummary.Text = "在「设置 → 多端同步」中开启云端同步后，可查看云端存储与记录。";
+                    recordsPanel.Children.Clear();
+                    recordsPanel.Children.Add(BuildEmptyPlaceholder("CloudOff", "当前处于纯局域网模式", "未开启云端同步时，同一局域网设备仍可满速直连。"));
+                    devicesEmpty.Visibility = Visibility.Visible;
+                    return;
+                }
+
                 quotaSummary.Text = "正在加载云端状态与端到端解密记录…";
+                try
+                {
+                    var health = await app.ValidateHubHealthAsync();
+                    var ver = health.ServerVersion?.Trim();
+                    serverVersionText.Text = string.IsNullOrWhiteSpace(ver)
+                        ? "服务端版本未知 · 建议更新镜像"
+                        : (ver.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? $"服务端 {ver}" : $"服务端 v{ver}");
+                }
+                catch
+                {
+                    var cachedVer = app.HubServerVersion;
+                    serverVersionText.Text = string.IsNullOrWhiteSpace(cachedVer)
+                        ? (app.IsHubConnected ? "服务端版本未知 · 建议更新镜像" : "连接后读取服务端版本")
+                        : (cachedVer.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? $"服务端 {cachedVer}" : $"服务端 v{cachedVer}");
+                }
+
                 var devicesResp = await app.ListHubDevicesAsync();
+                statusHeadline.Text = app.IsHubConnected ? "云端已同步" : "正在等待重连…";
                 UpdateQuota(devicesResp.HubStatus);
                 var devRows = (devicesResp.Devices ?? [])
                     .Select(d => new HubDeviceDisplay(d, string.Equals(d.DeviceId, app.Identity.DeviceId, StringComparison.OrdinalIgnoreCase)))
@@ -570,7 +659,7 @@ public static class ManagementWindows
             {
                 quotaSummary.Text = "读取失败：" + ex.Message;
                 recordsPanel.Children.Clear();
-                recordsPanel.Children.Add(BuildEmptyPlaceholder("AlertTriangle", "无法连接 Go Hub", ex.Message));
+                recordsPanel.Children.Add(BuildEmptyPlaceholder("AlertTriangle", "无法连接云端服务", ex.Message));
             }
             finally
             {
@@ -580,6 +669,20 @@ public static class ManagementWindows
             }
         }
 
+        copyUrlBtn.Click += async (_, _) =>
+        {
+            if (string.IsNullOrWhiteSpace(app.CurrentSettings.HubUrl)) return;
+            await app.CopyTextWithOriginAsync(app.CurrentSettings.HubUrl, "hub-url-copy");
+            var old = copyUrlBtn.Content;
+            copyUrlBtn.Content = "已复制云端地址";
+            await Task.Delay(1500);
+            if (window.IsVisible) copyUrlBtn.Content = old;
+        };
+        reconnectBtn.Click += (_, _) =>
+        {
+            app.ReconnectHubOnly();
+            statusHeadline.Text = "正在重新连接云端…";
+        };
         refreshAllBtn.Click += async (_, _) => await LoadInitialAsync();
         loadMoreBtn.Click += async (_, _) =>
         {
@@ -1283,7 +1386,22 @@ public static class ManagementWindows
             ? FrozenBrush(Color.FromRgb(0x16, 0xA3, 0x4A))
             : FrozenBrush(Color.FromRgb(0x6B, 0x72, 0x80));
         public Visibility SelfBadgeVisibility => IsSelf ? Visibility.Visible : Visibility.Collapsed;
-        public string PlatformVersionText => $"{Device.Platform} · v{Device.AppVersion}";
+        public string PlatformVersionText
+        {
+            get
+            {
+                var p = Device.Platform.ToLowerInvariant() switch
+                {
+                    "macos" => "macOS",
+                    "windows" => "Windows",
+                    "android" => "Android",
+                    _ => string.IsNullOrWhiteSpace(Device.Platform) ? "未知系统" : Device.Platform
+                };
+                if (string.IsNullOrWhiteSpace(Device.AppVersion)) return p;
+                var v = Device.AppVersion.Trim();
+                return v.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? $"{p} · {v}" : $"{p} · v{v}";
+            }
+        }
         public string LastSeenText => $"最后活跃 {FriendlyTime(Device.LastSeenAt)}";
         public string DeviceIdShort => Device.DeviceId;
     }

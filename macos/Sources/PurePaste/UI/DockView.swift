@@ -21,10 +21,13 @@ final class DockUIState: ObservableObject {
     @Published var copiedChipValue: String?
 }
 
-/// 原生可自动聚焦 NSTextField（完美支持直输文字搜索 + 中文 IME 组合输入）。
+/// 原生常驻 NSTextField（面板唤出即持有 firstResponder，零拦截零重放直通 macOS 中文 IME 首键组合输入）。
 struct FocusableSearchField: NSViewRepresentable {
     @Binding var text: String
+    let isSearchOpen: Bool
     let focusToken: Int
+    let onRegister: (NSTextField) -> Void
+    let onInputStarted: () -> Void
     let onTextChange: () -> Void
 
     func makeNSView(context: Context) -> NSTextField {
@@ -35,25 +38,40 @@ struct FocusableSearchField: NSViewRepresentable {
         tf.focusRingType = .none
         tf.font = .systemFont(ofSize: 13)
         tf.delegate = context.coordinator
-        DispatchQueue.main.async {
-            tf.window?.makeFirstResponder(tf)
-            if let editor = tf.currentEditor() {
-                editor.selectedRange = NSRange(location: tf.stringValue.utf16.count, length: 0)
-            }
-        }
+        onRegister(tf)
         return tf
     }
 
     func updateNSView(_ nsView: NSTextField, context: Context) {
-        if nsView.stringValue != text {
+        context.coordinator.parent = self
+        onRegister(nsView)
+
+        let editor = nsView.currentEditor() as? NSTextView
+        let isComposing = editor?.hasMarkedText() ?? false
+
+        // 搜索栏从展开切回关闭时，显式结束残留的拼音组合态并清空文本，同时保留 firstResponder 供下次首键直输。
+        if context.coordinator.wasSearchOpen && !isSearchOpen {
+            if isComposing {
+                editor?.unmarkText()
+            }
+            if !nsView.stringValue.isEmpty {
+                nsView.stringValue = ""
+            }
+        } else if !isComposing && nsView.stringValue != text {
             nsView.stringValue = text
         }
+        context.coordinator.wasSearchOpen = isSearchOpen
+
         if context.coordinator.lastFocusToken != focusToken {
             context.coordinator.lastFocusToken = focusToken
             DispatchQueue.main.async {
-                nsView.window?.makeFirstResponder(nsView)
-                if let editor = nsView.currentEditor() {
-                    editor.selectedRange = NSRange(location: nsView.stringValue.utf16.count, length: 0)
+                guard let win = nsView.window, win.isVisible else { return }
+                if win.firstResponder !== nsView.currentEditor() {
+                    win.makeFirstResponder(nsView)
+                }
+                if let ed = nsView.currentEditor(),
+                   !((ed as? NSTextView)?.hasMarkedText() ?? false) {
+                    ed.selectedRange = NSRange(location: nsView.stringValue.utf16.count, length: 0)
                 }
             }
         }
@@ -64,12 +82,22 @@ struct FocusableSearchField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: FocusableSearchField
         var lastFocusToken: Int = -1
+        var wasSearchOpen: Bool = false
         init(parent: FocusableSearchField) { self.parent = parent }
 
         func controlTextDidChange(_ obj: Notification) {
             guard let tf = obj.object as? NSTextField else { return }
-            parent.text = tf.stringValue
-            parent.onTextChange()
+            let isComposing = (tf.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+            if isComposing || !tf.stringValue.isEmpty {
+                parent.onInputStarted()
+            }
+            // 中文拼音组合态期间不回写 SwiftUI Binding，避免触发 updateNSView 打断输入法候选取词。
+            if !isComposing {
+                if parent.text != tf.stringValue {
+                    parent.text = tf.stringValue
+                }
+                parent.onTextChange()
+            }
         }
     }
 }
@@ -215,40 +243,7 @@ public struct DockView: View {
                 Spacer()
             }
 
-            if vm.searchOpen {
-                HStack(spacing: 8) {
-                    HStack(spacing: 6) {
-                        LucideIcon(.search, size: 13.5, strokeWidth: 1.85)
-                            .foregroundStyle(.secondary)
-                        FocusableSearchField(text: $vm.keyword, focusToken: vm.searchFocusToken) {
-                            vm.scheduleDebouncedSearch()
-                        }
-                        if !vm.keyword.isEmpty {
-                            Button {
-                                vm.keyword = ""
-                                vm.displayLimit = 100
-                                vm.reloadItems()
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .frame(width: 264)
-                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.78), in: Capsule())
-                    .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 1))
-
-                    Button("取消") { vm.closeSearch() }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                .offset(y: 1)
-            } else {
+            if !vm.searchOpen {
                 // 居中极简画板胶囊栏（1:1 复刻 EcoPaste HeaderDesktopBar 图标/字号/字重与间距）
                 HStack(spacing: 8) {
                     Button { vm.openSearch(initialText: nil) } label: {
@@ -418,6 +413,51 @@ public struct DockView: View {
                 }
                 .offset(y: 1)
             }
+
+            // 常驻原位搜索栏：未展开时透明且穿透点击，面板唤出即持有 firstResponder，确保首键原生直通中文 IME。
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    LucideIcon(.search, size: 13.5, strokeWidth: 1.85)
+                        .foregroundStyle(.secondary)
+                    FocusableSearchField(
+                        text: $vm.keyword,
+                        isSearchOpen: vm.searchOpen,
+                        focusToken: vm.searchFocusToken,
+                        onRegister: { vm.panelController.registerSearchField($0) },
+                        onInputStarted: {
+                            if !vm.searchOpen { vm.searchOpen = true }
+                        },
+                        onTextChange: {
+                            vm.scheduleDebouncedSearch()
+                        }
+                    )
+                    if !vm.keyword.isEmpty {
+                        Button {
+                            vm.keyword = ""
+                            vm.displayLimit = 100
+                            vm.reloadItems()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .frame(width: 264)
+                .background(Color(nsColor: .controlBackgroundColor).opacity(0.78), in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+
+                Button("取消") { vm.closeSearch() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .offset(y: 1)
+            .opacity(vm.searchOpen ? 1 : 0)
+            .allowsHitTesting(vm.searchOpen)
 
             HStack(spacing: 4) {
                 Spacer()

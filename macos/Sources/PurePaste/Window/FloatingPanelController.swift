@@ -23,6 +23,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private static let rememberedFrameKey = "purepaste_remembered_dock_frame_v1"
 
     private var panel: NSPanel?
+    private weak var searchTextField: NSTextField?
     private var previewPanel: NSPanel?
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
@@ -391,6 +392,21 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         onDismissPopovers?()
     }
 
+    public func registerSearchField(_ field: NSTextField) {
+        searchTextField = field
+    }
+
+    public func focusSearchField(selectEnd: Bool = true) {
+        guard let panel, panel.isVisible, let tf = searchTextField, tf.window === panel else { return }
+        if panel.firstResponder !== tf.currentEditor() {
+            panel.makeFirstResponder(tf)
+        }
+        if selectEnd, let editor = tf.currentEditor(),
+           !((editor as? NSTextView)?.hasMarkedText() ?? false) {
+            editor.selectedRange = NSRange(location: tf.stringValue.utf16.count, length: 0)
+        }
+    }
+
     public func togglePanel(positionMode: WindowPositionMode) {
         guard let panel else { return }
         if panel.isVisible {
@@ -406,9 +422,13 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         currentPositionMode = positionMode
         onPanelOpening?()
         positionPanel(panel, mode: positionMode)
-        if let cv = panel.contentView { panel.makeFirstResponder(cv) }
         panel.orderFrontRegardless()
         panel.makeKey()
+        if let tf = searchTextField, tf.window === panel {
+            panel.makeFirstResponder(tf)
+        } else if let cv = panel.contentView {
+            panel.makeFirstResponder(cv)
+        }
     }
 
     public func hidePanelIfUnpinned() {

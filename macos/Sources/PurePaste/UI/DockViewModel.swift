@@ -184,6 +184,9 @@ public final class AppViewModel: ObservableObject {
             }
             if self.settings.searchDefaultFocus {
                 self.openSearch(initialText: nil)
+            } else {
+                // 保持隐形搜索框处于 firstResponder，确保任意首键原生直通中文输入法。
+                self.searchFocusToken += 1
             }
         }
         panel.onTogglePanel = { [weak self] in
@@ -578,6 +581,7 @@ public final class AppViewModel: ObservableObject {
             keyword += initialText
             reloadItems()
         }
+        panelController.focusSearchField()
         searchFocusToken += 1
     }
 
@@ -744,12 +748,18 @@ public final class AppViewModel: ObservableObject {
             return false
         }
 
+        // 未展开搜索栏时吞掉裸 Backspace/Delete，避免空隐藏输入框触发系统提示音。
+        if (keyCode == 51 || keyCode == 117) && mods.isEmpty {
+            return true
+        }
+
+        // 可打印字符不再拦截硬拼，同步确保常驻原生 NSTextField 持有焦点后直接放行给 AppKit / 系统中文 IME。
         if !mods.contains(.control) && !mods.contains(.option),
            let typed = event.characters,
            !typed.isEmpty,
            typed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) && $0 != " " }) {
-            openSearch(initialText: typed)
-            return true
+            panelController.focusSearchField()
+            return false
         }
 
         return false

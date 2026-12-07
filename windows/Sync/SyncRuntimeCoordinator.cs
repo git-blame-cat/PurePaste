@@ -91,6 +91,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     public int LocalPort => _lanServer?.Port ?? 0;
     public bool HubConfigured => _hub is not null;
     public bool IsHubConnected => _hub?.IsConnected == true;
+    public string? HubServerVersion => _hub?.LastServerVersion;
     public int OnlinePeerCount => _peerDirectory.OnlineCount;
     public IReadOnlySet<string> OnlinePeerIds => _peerDirectory.OnlinePeerIds();
 
@@ -125,6 +126,13 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
         _hub?.ForceReconnect();
         DisposePeerClients();
         Signal();
+    }
+
+    public void ReconnectHubOnly()
+    {
+        _hubEpochStale = false;
+        _hub?.ForceReconnect();
+        SignalHub();
     }
 
     public Task<HubTokenHandoff?> ReadHubTokenHandoffAsync(CancellationToken ct = default) =>

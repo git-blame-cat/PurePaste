@@ -9,7 +9,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>PurePaste</AssemblyName>
     <RootNamespace>PurePaste</RootNamespace>
-    <Version>3.0.4</Version>
+    <Version>3.0.5</Version>
     <ApplicationIcon>Resources\PurePaste.ico</ApplicationIcon>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>

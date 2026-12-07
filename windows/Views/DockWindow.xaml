@@ -155,7 +155,7 @@
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
-                        <Button Style="{StaticResource IconButtonStyle}" ToolTip="管理自定义分组（Ctrl+N）" Click="ManageGroups_Click" Margin="2,0">
+                        <Button Style="{StaticResource IconButtonStyle}" ToolTip="管理自定义分组（Ctrl+N）" ToolTipService.InitialShowDelay="650" Click="ManageGroups_Click" Margin="2,0">
                             <local:LucideIcon Glyph="Plus" Size="14" />
                         </Button>
                     </StackPanel>
@@ -164,22 +164,22 @@
                 <!-- Right: Filter / Sync / Transfer / Pin / More -->
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock x:Name="ResultCount" VerticalAlignment="Center" FontSize="11.5" Opacity="0.6" Margin="0,0,8,0" />
-                    <Button x:Name="FilterMenuBtn" Style="{StaticResource IconButtonStyle}" ToolTip="来源筛选与排序" Click="FilterMenu_Click" Margin="1,0">
+                    <Button x:Name="FilterMenuBtn" Style="{StaticResource IconButtonStyle}" ToolTip="来源筛选与排序" ToolTipService.InitialShowDelay="650" Click="FilterMenu_Click" Margin="1,0">
                         <local:LucideIcon Glyph="ListFilter" Size="14" />
                     </Button>
-                    <Button Style="{StaticResource IconButtonStyle}" ToolTip="局域网状态与设备" Click="LanStatusButton_Click" Margin="1,0">
-                        <local:LucideIcon Glyph="Wifi" Size="14" />
+                    <Button Style="{StaticResource IconButtonStyle}" ToolTip="局域网同步状态" ToolTipService.InitialShowDelay="650" Click="LanStatusButton_Click" Margin="1,0">
+                        <local:LucideIcon x:Name="LanStatusIcon" Glyph="Wifi" Size="14" />
                     </Button>
-                    <Button Style="{StaticResource IconButtonStyle}" ToolTip="Hub 状态与云端记录" Click="CloudStatusButton_Click" Margin="1,0">
-                        <local:LucideIcon Glyph="Cloud" Size="14" />
+                    <Button Style="{StaticResource IconButtonStyle}" ToolTip="云端同步状态" ToolTipService.InitialShowDelay="650" Click="CloudStatusButton_Click" Margin="1,0">
+                        <local:LucideIcon x:Name="CloudStatusIcon" Glyph="Cloud" Size="14" />
                     </Button>
-                    <Button Style="{StaticResource IconButtonStyle}" ToolTip="传输中心" Click="TransfersButton_Click" Margin="1,0">
+                    <Button Style="{StaticResource IconButtonStyle}" ToolTip="传输中心" ToolTipService.InitialShowDelay="650" Click="TransfersButton_Click" Margin="1,0">
                         <local:LucideIcon Glyph="ArrowUpDown" Size="14" />
                     </Button>
-                    <Button x:Name="PinButton" Style="{StaticResource IconButtonStyle}" ToolTip="窗口置顶（Ctrl+P）" Click="PinButton_Click" Margin="1,0">
+                    <Button x:Name="PinButton" Style="{StaticResource IconButtonStyle}" ToolTip="窗口置顶（Ctrl+P）" ToolTipService.InitialShowDelay="650" Click="PinButton_Click" Margin="1,0">
                         <local:LucideIcon Glyph="Pin" Size="14" />
                     </Button>
-                    <Button x:Name="MoreMenuBtn" Style="{StaticResource IconButtonStyle}" ToolTip="设置与快捷键" Click="MoreMenu_Click" Margin="1,0">
+                    <Button x:Name="MoreMenuBtn" Style="{StaticResource IconButtonStyle}" ToolTip="设置与快捷键" ToolTipService.InitialShowDelay="650" Click="MoreMenu_Click" Margin="1,0">
                         <local:LucideIcon Glyph="MoreHorizontal" Size="14" />
                     </Button>
                 </StackPanel>

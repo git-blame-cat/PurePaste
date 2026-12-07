@@ -792,21 +792,21 @@ public partial class SettingsWindow : Window
             }
             else
             {
-                StylePill(LanStatusPill, LanStatusPillText, "○ 局域网 0 台在线", Color.FromArgb(0x20, 0x02, 0x84, 0xC7), Color.FromRgb(0x02, 0x84, 0xC7));
+                StylePill(LanStatusPill, LanStatusPillText, "○ 局域网 0 台在线", Color.FromArgb(0x20, 0x80, 0x80, 0x80), Color.FromRgb(0x6B, 0x72, 0x80));
             }
 
-            // Go Hub 实时状态徽章
+            // 云端实时状态徽章
             if (!_app.CurrentSettings.HubEnabled || string.IsNullOrWhiteSpace(_app.CurrentSettings.HubUrl))
             {
-                StylePill(HubStatusPill, HubStatusPillText, "○ Go Hub 未配置", Color.FromArgb(0x20, 0x80, 0x80, 0x80), Color.FromRgb(0x6B, 0x72, 0x80));
+                StylePill(HubStatusPill, HubStatusPillText, "○ 云端未启用", Color.FromArgb(0x20, 0x80, 0x80, 0x80), Color.FromRgb(0x6B, 0x72, 0x80));
             }
             else if (_app.IsHubConnected)
             {
-                StylePill(HubStatusPill, HubStatusPillText, "● Go Hub 已连接", Color.FromArgb(0x22, 0x16, 0xA3, 0x4A), Color.FromRgb(0x16, 0xA3, 0x4A));
+                StylePill(HubStatusPill, HubStatusPillText, "● 云端已连接", Color.FromArgb(0x22, 0x16, 0xA3, 0x4A), Color.FromRgb(0x16, 0xA3, 0x4A));
             }
             else
             {
-                StylePill(HubStatusPill, HubStatusPillText, "◐ Go Hub 连接中 / 待验证", Color.FromArgb(0x22, 0xD9, 0x77, 0x06), Color.FromRgb(0xD9, 0x77, 0x06));
+                StylePill(HubStatusPill, HubStatusPillText, "◐ 云端重连中", Color.FromArgb(0x22, 0xD9, 0x77, 0x06), Color.FromRgb(0xD9, 0x77, 0x06));
             }
         }
         catch { }

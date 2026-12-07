@@ -536,7 +536,9 @@ public partial class DockWindow : Window
         Closed += OnClosed;
         Loaded += async (_, _) =>
         {
+            AppHost.SyncStatusUpdated += OnSyncStatusUpdated;
             UpdateScopePills();
+            UpdateSyncToolbarIcons();
             await ReloadFiltersAsync();
             await ReloadAsync();
         };
@@ -544,12 +546,46 @@ public partial class DockWindow : Window
 
     private App AppHost => (App)Application.Current;
 
+    private void OnSyncStatusUpdated()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.BeginInvoke(UpdateSyncToolbarIcons);
+            return;
+        }
+        UpdateSyncToolbarIcons();
+    }
+
+    private void UpdateSyncToolbarIcons()
+    {
+        var lanEnabled = _settings.LanEnabled;
+        var hasLanOnline = lanEnabled && AppHost.OnlinePeerCount > 0;
+        LanStatusIcon.Glyph = lanEnabled ? "Wifi" : "WifiOff";
+        LanStatusIcon.IconBrush = hasLanOnline ? CreateFrozenBrush(Color.FromRgb(0x22, 0xC5, 0x5E)) : null;
+
+        var cloudConfigured = _settings.HubEnabled && !string.IsNullOrWhiteSpace(_settings.HubUrl);
+        CloudStatusIcon.Glyph = cloudConfigured ? "Cloud" : "CloudOff";
+        CloudStatusIcon.IconBrush = !cloudConfigured
+            ? null
+            : AppHost.IsHubConnected
+                ? CreateFrozenBrush(Color.FromRgb(0x22, 0xC5, 0x5E))
+                : CreateFrozenBrush(Color.FromRgb(0x16, 0x77, 0xFF));
+    }
+
+    private static Brush CreateFrozenBrush(Color color)
+    {
+        var b = new SolidColorBrush(color);
+        b.Freeze();
+        return b;
+    }
+
     public void ApplySettings(RuntimeSettings settings)
     {
         _settings = settings;
         _sort = settings.DefaultSort;
         ShowInTaskbar = settings.ShowTaskbarIcon;
         _shortcuts?.Configure(settings);
+        UpdateSyncToolbarIcons();
         ScheduleReload();
     }
 
@@ -675,6 +711,7 @@ public partial class DockWindow : Window
     private void OnClosed(object? sender, EventArgs e)
     {
         UninstallOutsideClickHook();
+        AppHost.SyncStatusUpdated -= OnSyncStatusUpdated;
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         CloseHoverPreview();
         _shortcuts?.Dispose();

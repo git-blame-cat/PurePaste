@@ -48,6 +48,7 @@ public partial class App : Application
     public WindowsUpdateClient UpdateClient { get; private set; } = null!;
     public bool HubConfigured => _runtime?.HubConfigured == true;
     public bool IsHubConnected => _runtime?.IsHubConnected == true;
+    public string? HubServerVersion => _runtime?.HubServerVersion;
     public int LocalPort => _runtime?.LocalPort ?? 0;
     public int OnlinePeerCount => _runtime?.OnlinePeerCount ?? 0;
     public IReadOnlySet<string> OnlinePeerIds => _runtime?.OnlinePeerIds ?? (IReadOnlySet<string>)new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -570,6 +571,7 @@ public partial class App : Application
     public Task ShowPreviewAsync(string id, Window owner) => ManagementWindows.ShowPreviewAsync(this, id, owner);
     public void SignalSync() => _runtime?.Signal();
     public void ForceReconnect() => _runtime?.ForceReconnect();
+    public void ReconnectHubOnly() => _runtime?.ReconnectHubOnly();
     public void RefreshDock() => _dockWindow?.ScheduleReload();
 
     public void SaveDockHeight(double height)
