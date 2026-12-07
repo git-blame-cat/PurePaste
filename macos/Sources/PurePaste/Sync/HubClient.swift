@@ -40,23 +40,124 @@ private final class HubSPKIPinDelegate: NSObject, URLSessionDelegate, @unchecked
     }
 }
 
-private final class HubBinaryActivityDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private let queue = DispatchQueue(label: "com.purepaste.hub-chunk-watchdog")
-    private var timer: DispatchSourceTimer?
-    private var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
-    private var response: HTTPURLResponse?
-    private var buffer = Data()
-    private var finished = false
-    private weak var session: URLSession?
-    private let activityTimeout: TimeInterval
-    private let maximumBytes: Int
-    private let tlsSpkiPin: String?
+/// 单连接池复用 + 单任务 30s 活跃看门狗的 Hub 二进制分块会话（彻底消除逐块新建/销毁 URLSession 导致的冷 TLS 握手与 TCP 慢启动）。
+private final class HubTransferSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private final class Entry: @unchecked Sendable {
+        let activityTimeout: TimeInterval
+        let maximumBytes: Int
+        let onBytesSent: (@Sendable (Int64) -> Void)?
+        let onBytesReceived: (@Sendable (Int64) -> Void)?
+        var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+        var response: HTTPURLResponse?
+        var buffer = Data()
+        var timer: DispatchSourceTimer?
+        var finished = false
 
-    init(activityTimeout: TimeInterval = 30, maximumBytes: Int = ProtocolV3.blobChunkBytes + 64, tlsSpkiPin: String? = nil) {
-        self.activityTimeout = activityTimeout
-        self.maximumBytes = maximumBytes
+        init(
+            activityTimeout: TimeInterval,
+            maximumBytes: Int,
+            onBytesSent: (@Sendable (Int64) -> Void)?,
+            onBytesReceived: (@Sendable (Int64) -> Void)?
+        ) {
+            self.activityTimeout = activityTimeout
+            self.maximumBytes = maximumBytes
+            self.onBytesSent = onBytesSent
+            self.onBytesReceived = onBytesReceived
+        }
+    }
+
+    private let lock = NSLock()
+    private let watchdogQueue = DispatchQueue(label: "com.purepaste.hub-chunk-watchdog")
+    private let tlsSpkiPin: String?
+    private var entries: [Int: Entry] = [:]
+    private var session: URLSession!
+
+    init(tlsSpkiPin: String?) {
         self.tlsSpkiPin = tlsSpkiPin
+        super.init()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.timeoutIntervalForRequest = .greatestFiniteMagnitude
+        cfg.timeoutIntervalForResource = .greatestFiniteMagnitude
+        self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+    }
+
+    func invalidate() {
+        let pending = lock.withLock { () -> [Entry] in
+            let list = Array(entries.values)
+            entries.removeAll()
+            return list
+        }
+        for entry in pending {
+            completeEntry(entry, result: .failure(CancellationError()))
+        }
+        session.invalidateAndCancel()
+    }
+
+    func run(
+        _ request: URLRequest,
+        activityTimeout: TimeInterval = 30,
+        maximumBytes: Int = ProtocolV3.blobChunkBytes + 64,
+        onBytesSent: (@Sendable (Int64) -> Void)? = nil,
+        onBytesReceived: (@Sendable (Int64) -> Void)? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
+        let task = session.dataTask(with: request)
+        let taskId = task.taskIdentifier
+        let entry = Entry(
+            activityTimeout: activityTimeout,
+            maximumBytes: maximumBytes,
+            onBytesSent: onBytesSent,
+            onBytesReceived: onBytesReceived
+        )
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.withLock {
+                    entry.continuation = cont
+                    entries[taskId] = entry
+                }
+                resetWatchdog(taskId: taskId, task: task, entry: entry)
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+            if let removed = lock.withLock({ entries.removeValue(forKey: taskId) }) {
+                completeEntry(removed, result: .failure(CancellationError()))
+            }
+        }
+    }
+
+    private func resetWatchdog(taskId: Int, task: URLSessionTask, entry: Entry) {
+        watchdogQueue.async { [weak self] in
+            guard let self else { return }
+            let active = self.lock.withLock { !entry.finished }
+            guard active else { return }
+            entry.timer?.cancel()
+            let t = DispatchSource.makeTimerSource(queue: self.watchdogQueue)
+            t.schedule(deadline: .now() + entry.activityTimeout)
+            t.setEventHandler { [weak self] in
+                task.cancel()
+                if let removed = self?.lock.withLock({ self?.entries.removeValue(forKey: taskId) }) {
+                    self?.completeEntry(removed, result: .failure(URLError(.timedOut)))
+                }
+            }
+            entry.timer = t
+            t.resume()
+        }
+    }
+
+    private func completeEntry(_ entry: Entry, result: Result<(Data, HTTPURLResponse), Error>) {
+        let cont = lock.withLock { () -> CheckedContinuation<(Data, HTTPURLResponse), Error>? in
+            guard !entry.finished else { return nil }
+            entry.finished = true
+            let c = entry.continuation
+            entry.continuation = nil
+            return c
+        }
+        watchdogQueue.async {
+            entry.timer?.cancel()
+            entry.timer = nil
+        }
+        cont?.resume(with: result)
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -64,74 +165,66 @@ private final class HubBinaryActivityDelegate: NSObject, URLSessionDataDelegate,
         completionHandler(disp, cred)
     }
 
-    func run(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        try await withCheckedThrowingContinuation { cont in
-            self.continuation = cont
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = .greatestFiniteMagnitude
-            cfg.timeoutIntervalForResource = .greatestFiniteMagnitude
-            let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-            self.session = s
-            resetWatchdog()
-            s.dataTask(with: request).resume()
-        }
-    }
-
-    private func resetWatchdog() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.timer?.cancel()
-            let t = DispatchSource.makeTimerSource(queue: self.queue)
-            t.schedule(deadline: .now() + self.activityTimeout)
-            t.setEventHandler { [weak self] in self?.finish(.failure(URLError(.timedOut))) }
-            self.timer = t
-            t.resume()
-        }
-    }
-
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse else {
-            completionHandler(.cancel); finish(.failure(HubClientError.invalidResponse)); return
+        let taskId = dataTask.taskIdentifier
+        guard let entry = lock.withLock({ entries[taskId] }) else {
+            completionHandler(.cancel)
+            return
         }
-        lock.withLock { self.response = http }
-        resetWatchdog()
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            _ = lock.withLock { entries.removeValue(forKey: taskId) }
+            completeEntry(entry, result: .failure(HubClientError.invalidResponse))
+            return
+        }
+        lock.withLock { entry.response = http }
+        resetWatchdog(taskId: taskId, task: dataTask, entry: entry)
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !data.isEmpty else { return }
-        let overflow = lock.withLock { () -> Bool in
-            guard !finished else { return false }
-            guard buffer.count + data.count <= maximumBytes else { return true }
-            buffer.append(data)
-            return false
+        let taskId = dataTask.taskIdentifier
+        let state = lock.withLock { () -> (Entry?, Bool) in
+            guard let entry = entries[taskId], !entry.finished else { return (nil, false) }
+            guard entry.buffer.count + data.count <= entry.maximumBytes else {
+                entries.removeValue(forKey: taskId)
+                return (entry, true)
+            }
+            entry.buffer.append(data)
+            return (entry, false)
         }
-        if overflow { finish(.failure(ProtocolV3Error.payloadTooLarge)); dataTask.cancel(); return }
-        resetWatchdog()
+        guard let entry = state.0 else { return }
+        if state.1 {
+            dataTask.cancel()
+            completeEntry(entry, result: .failure(ProtocolV3Error.payloadTooLarge))
+            return
+        }
+        resetWatchdog(taskId: taskId, task: dataTask, entry: entry)
+        entry.onBytesReceived?(Int64(data.count))
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
-        if bytesSent > 0 { resetWatchdog() }
+        guard bytesSent > 0 else { return }
+        let taskId = task.taskIdentifier
+        guard let entry = lock.withLock({ entries[taskId] }) else { return }
+        resetWatchdog(taskId: taskId, task: task, entry: entry)
+        entry.onBytesSent?(bytesSent)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error { finish(.failure(error)); return }
-        guard let http = lock.withLock({ response }) else { finish(.failure(HubClientError.invalidResponse)); return }
-        let data = lock.withLock { buffer }
-        finish(.success((data, http)))
-    }
-
-    private func finish(_ result: Result<(Data, HTTPURLResponse), Error>) {
-        let cont = lock.withLock { () -> CheckedContinuation<(Data, HTTPURLResponse), Error>? in
-            guard !finished else { return nil }
-            finished = true
-            let c = continuation; continuation = nil
-            return c
+        let taskId = task.taskIdentifier
+        guard let entry = lock.withLock({ entries.removeValue(forKey: taskId) }) else { return }
+        if let error {
+            completeEntry(entry, result: .failure(error))
+            return
         }
-        guard let cont else { return }
-        queue.async { [weak self] in self?.timer?.cancel(); self?.timer = nil }
-        session?.invalidateAndCancel()
-        cont.resume(with: result)
+        let payload = lock.withLock { (entry.buffer, entry.response) }
+        guard let http = payload.1 else {
+            completeEntry(entry, result: .failure(HubClientError.invalidResponse))
+            return
+        }
+        completeEntry(entry, result: .success((payload.0, http)))
     }
 }
 
@@ -333,6 +426,7 @@ actor HubClient {
     private let token: String
     private let tlsSpkiPin: String?
     private let session: URLSession
+    private let transferSession: HubTransferSession
     private var webSocket: URLSessionWebSocketTask?
     private var pingTask: Task<Void, Never>?
     private var generation: UInt64 = 0
@@ -355,6 +449,7 @@ actor HubClient {
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 60
         self.session = URLSession(configuration: cfg, delegate: HubSPKIPinDelegate(expectedPin: self.tlsSpkiPin), delegateQueue: nil)
+        self.transferSession = HubTransferSession(tlsSpkiPin: self.tlsSpkiPin)
     }
 
     private func cancelWebSocket() {
@@ -367,6 +462,7 @@ actor HubClient {
     func disconnect() {
         cancelWebSocket()
         session.invalidateAndCancel()
+        transferSession.invalidate()
     }
 
     private func applyProtocolHeaders(to req: inout URLRequest, auth: Bool) {
@@ -530,24 +626,38 @@ actor HubClient {
         throw HubClientError.http(http.statusCode, "head_blob_failed")
     }
 
-    func putBlobChunk(blobId: String, index: Int, chunkCount: Int, ciphertext: Data, sha256Hex: String) async throws {
+    func putBlobChunk(
+        blobId: String,
+        index: Int,
+        chunkCount: Int,
+        ciphertext: Data,
+        sha256Hex: String,
+        onBytesSent: (@Sendable (Int64) -> Void)? = nil
+    ) async throws {
         var req = try makeRequest(path: "/v3/blobs/\(blobId)/chunks/\(index)", method: "PUT")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue("\(chunkCount)", forHTTPHeaderField: "X-Chunk-Count")
         req.setValue("\(ciphertext.count)", forHTTPHeaderField: "X-Chunk-Length")
         req.setValue(sha256Hex, forHTTPHeaderField: "X-Chunk-Sha256")
         req.httpBody = ciphertext
-        let delegate = HubBinaryActivityDelegate(activityTimeout: 30, maximumBytes: 64 * 1024, tlsSpkiPin: tlsSpkiPin)
-        let (data, http) = try await delegate.run(req)
+        let (data, http) = try await transferSession.run(req, activityTimeout: 30, maximumBytes: 64 * 1024, onBytesSent: onBytesSent)
         guard (200...299).contains(http.statusCode) else {
             throw parseHTTPError(status: http.statusCode, data: data)
         }
     }
 
-    func getBlobChunk(blobId: String, index: Int) async throws -> (Data, String) {
+    func getBlobChunk(
+        blobId: String,
+        index: Int,
+        onBytesReceived: (@Sendable (Int64) -> Void)? = nil
+    ) async throws -> (Data, String) {
         let req = try makeRequest(path: "/v3/blobs/\(blobId)/chunks/\(index)", method: "GET")
-        let delegate = HubBinaryActivityDelegate(activityTimeout: 30, maximumBytes: ProtocolV3.blobChunkBytes + 64, tlsSpkiPin: tlsSpkiPin)
-        let (data, http) = try await delegate.run(req)
+        let (data, http) = try await transferSession.run(
+            req,
+            activityTimeout: 30,
+            maximumBytes: ProtocolV3.blobChunkBytes + 64,
+            onBytesReceived: onBytesReceived
+        )
         guard http.statusCode == 200 else {
             throw parseHTTPError(status: http.statusCode, data: data)
         }

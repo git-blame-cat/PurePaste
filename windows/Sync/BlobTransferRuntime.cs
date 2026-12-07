@@ -19,9 +19,49 @@ public sealed record DownloadedBlobChunk(byte[] Bytes, int DeclaredLength, strin
 /// </summary>
 public sealed class BlobTransferRuntime
 {
+    /// <summary>0.5s 滑动窗口实时速率计（零性能开销，消除从 t=0 全程平均导致的两端偏差与迟钝响应）。</summary>
+    private sealed class SlidingSpeedMeter(long windowMs = 500)
+    {
+        private readonly Queue<(long TimeMs, long Bytes)> _samples = new(16);
+        private (long TimeMs, long Bytes) _last;
+        private bool _started;
+
+        public long Sample(long nowMs, long totalBytes)
+        {
+            if (!_started)
+            {
+                _started = true;
+                _last = (nowMs, 0);
+                _samples.Enqueue(_last);
+            }
+            if (nowMs - _last.TimeMs >= 40)
+            {
+                _last = (nowMs, totalBytes);
+                _samples.Enqueue(_last);
+            }
+            while (_samples.Count >= 2)
+            {
+                var first = _samples.Peek();
+                // 检查队首的下一个采样是否已超过 windowMs，仅保留紧贴窗口左边界的锚点
+                using var e = _samples.GetEnumerator();
+                e.MoveNext();
+                e.MoveNext();
+                if (nowMs - e.Current.TimeMs >= windowMs) _samples.Dequeue();
+                else break;
+            }
+            var anchor = _samples.Peek();
+            var dtMs = nowMs - anchor.TimeMs;
+            if (dtMs < 50) return 0;
+            var delta = Math.Max(0, totalBytes - anchor.Bytes);
+            return (long)(delta / (dtMs / 1000.0));
+        }
+    }
+
     private sealed class LanServeTracker
     {
+        public readonly HashSet<int> StartedChunks = [];
         public readonly HashSet<int> ServedChunks = [];
+        public readonly SlidingSpeedMeter Speed = new();
         public long ServedBytes;
         public long LastPublishMs = -1000;
         public long LastActivityMs;
@@ -158,33 +198,47 @@ public sealed class BlobTransferRuntime
         return ms.ToArray();
     }
 
-    /// 对端开始拉取分块时调用：若检测到重头拉取 chunk 0 且已有旧账，立即清零重新计时，避免取消后重下进度错位。
+    /// 对端开始拉取分块时调用：仅当 chunk 0 已被服务过或空闲超 1s（真正重头重下）才重置，避免 4 路并发乱序到达把进度清零。
     public void BeginLanChunkServe(SyncItemBlobRecord blob, int chunkIndex)
     {
         if (blob.Optional) return;
         lock (_lanServeLock)
         {
-            if (chunkIndex == 0 && _lanServeTrackers.TryGetValue(blob.SyncKey, out var existing) && existing.ServedBytes > 0)
+            if (_lanServeTrackers.TryGetValue(blob.SyncKey, out var existing))
             {
-                existing.CleanupCts?.Cancel();
-                existing.CleanupCts?.Dispose();
-                _lanServeTrackers[blob.SyncKey] = new LanServeTracker();
+                var isGenuineRestart = chunkIndex == 0
+                    && (existing.StartedChunks.Contains(0) || existing.Watch.ElapsedMilliseconds - existing.LastActivityMs >= 1000);
+                if (isGenuineRestart)
+                {
+                    existing.CleanupCts?.Cancel();
+                    existing.CleanupCts?.Dispose();
+                    var fresh = new LanServeTracker();
+                    fresh.StartedChunks.Add(chunkIndex);
+                    _lanServeTrackers[blob.SyncKey] = fresh;
+                }
+                else
+                {
+                    existing.StartedChunks.Add(chunkIndex);
+                    existing.LastActivityMs = existing.Watch.ElapsedMilliseconds;
+                }
             }
-            else if (!_lanServeTrackers.ContainsKey(blob.SyncKey))
+            else
             {
-                _lanServeTrackers[blob.SyncKey] = new LanServeTracker();
+                var fresh = new LanServeTracker();
+                fresh.StartedChunks.Add(chunkIndex);
+                _lanServeTrackers[blob.SyncKey] = fresh;
             }
         }
     }
 
-    /// LAN 服务端流式推进发送进度（120ms 节流，每文件仅启动 1 个看门狗循环避免按 64 KiB 重复分配 CTS/Task）。
+    /// LAN 服务端流式推进发送进度（单层 120ms 节流 + 0.5s 滑动窗口实时测速，每文件仅启动 1 个看门狗循环）。
     public void RecordLanBytesWritten(SyncItemBlobRecord blob, int chunkIndex, long plainDelta, bool chunkFinished)
     {
         if (blob.Optional) return;
         var transferId = $"lan-serve:{blob.BlobId}";
         int doneCount;
         long servedBytes;
-        long bps;
+        long bps = 0;
         bool shouldPublish;
         CancellationTokenSource? startWatchdogCts = null;
         LanServeTracker tracker;
@@ -193,6 +247,7 @@ public sealed class BlobTransferRuntime
             if (!_lanServeTrackers.TryGetValue(blob.SyncKey, out tracker!))
             {
                 tracker = new LanServeTracker();
+                tracker.StartedChunks.Add(chunkIndex);
                 _lanServeTrackers[blob.SyncKey] = tracker;
             }
             if (plainDelta > 0)
@@ -205,9 +260,12 @@ public sealed class BlobTransferRuntime
             var isDone = doneCount >= blob.ChunkCount || servedBytes >= blob.PlaintextBytes;
             tracker.LastActivityMs = nowMs;
             tracker.IdleTimeoutMs = isDone ? 1200 : 4000;
-            shouldPublish = isDone || chunkFinished || nowMs - tracker.LastPublishMs >= 120;
-            if (shouldPublish) tracker.LastPublishMs = nowMs;
-            bps = (long)(servedBytes / Math.Max(0.05, nowMs / 1000.0));
+            shouldPublish = isDone || nowMs - tracker.LastPublishMs >= 120;
+            if (shouldPublish)
+            {
+                tracker.LastPublishMs = nowMs;
+                bps = tracker.Speed.Sample(nowMs, servedBytes);
+            }
             if (!tracker.WatchdogRunning)
             {
                 tracker.WatchdogRunning = true;
@@ -364,8 +422,9 @@ public sealed class BlobTransferRuntime
         private readonly HashSet<int> _done = [];
         private readonly object _gate = new();
         private readonly Stopwatch _watch = Stopwatch.StartNew();
+        private readonly SlidingSpeedMeter _speed = new();
         private long _transferredRun;
-        private long _lastPublishMs;
+        private long _lastPublishMs = -1000;
 
         public int DoneCount { get { lock (_gate) return _done.Count; } }
 
@@ -393,19 +452,37 @@ public sealed class BlobTransferRuntime
             var prevMs = Interlocked.Read(ref _lastPublishMs);
             if (nowMs - prevMs >= 120 && Interlocked.CompareExchange(ref _lastPublishMs, nowMs, prevMs) == prevMs)
             {
-                var bps = (long)(runBytes / Math.Max(0.05, nowMs / 1000.0));
-                owner.Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, direction, sourceKind, "running", blob.PlaintextBytes, DoneCount, blob.ChunkCount, BytesPerSecond: bps, DoneBytes: Math.Min(blob.PlaintextBytes, initialBytes + runBytes)));
+                long bps;
+                int doneCount;
+                lock (_gate) { bps = _speed.Sample(nowMs, runBytes); doneCount = _done.Count; }
+                owner.Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, direction, sourceKind, "running", blob.PlaintextBytes, doneCount, blob.ChunkCount, BytesPerSecond: bps, DoneBytes: Math.Min(blob.PlaintextBytes, initialBytes + runBytes)));
             }
         }
 
         public void MarkChunkDone(int idx)
         {
             int countDone;
-            lock (_gate) { _done.Add(idx); countDone = _done.Count; }
-            if (!emitUpdates) return;
+            long bps;
+            var nowMs = _watch.ElapsedMilliseconds;
             var curRun = Interlocked.Read(ref _transferredRun);
-            var bps = (long)(curRun / Math.Max(0.05, _watch.Elapsed.TotalSeconds));
-            owner.Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, direction, sourceKind, "running", blob.PlaintextBytes, countDone, blob.ChunkCount, BytesPerSecond: bps, DoneBytes: Math.Min(blob.PlaintextBytes, initialBytes + curRun)));
+            var shouldEmit = false;
+            lock (_gate)
+            {
+                _done.Add(idx);
+                countDone = _done.Count;
+                if (emitUpdates && (countDone >= blob.ChunkCount || nowMs - Interlocked.Read(ref _lastPublishMs) >= 120))
+                {
+                    Interlocked.Exchange(ref _lastPublishMs, nowMs);
+                    bps = _speed.Sample(nowMs, curRun);
+                    shouldEmit = true;
+                }
+                else
+                {
+                    bps = 0;
+                }
+            }
+            if (shouldEmit)
+                owner.Publish(new LiveTransferState(transferId, blob.SyncKey, blob.BlobId, direction, sourceKind, "running", blob.PlaintextBytes, countDone, blob.ChunkCount, BytesPerSecond: bps, DoneBytes: Math.Min(blob.PlaintextBytes, initialBytes + curRun)));
         }
 
         public void PublishCompleted()
@@ -442,6 +519,53 @@ public sealed class BlobTransferRuntime
             ? _store.SetOptionalBlobLocalAvailableAsync(blob.BlobId, publishedPath, ct)
             : _store.SetBlobLocalAvailableAsync(blob.SyncKey, blob.BlobId, publishedPath, ct);
 
+    private static bool IsTransientChunkError(Exception ex, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return false;
+        if (ex is OperationCanceledException) return true; // HttpClient 单块超时（非外部主动取消）
+        if (ex is IOException && ex is not FileNotFoundException && ex is not InvalidDataException) return true;
+        if (ex is HttpRequestException hre)
+        {
+            if (hre.StatusCode is null) return true;
+            var code = (int)hre.StatusCode.Value;
+            return code is 408 or 409 or 429 or >= 500;
+        }
+        return false;
+    }
+
+    /// <summary>单块瞬时网络/5xx/409 conflict 最多重试 2 次（300ms / 600ms），按块高水位防重试重复记账。</summary>
+    private static async Task<T> WithChunkRetryAsync<T>(
+        Action<int> onDelta,
+        Func<Action<int>, Task<T>> action,
+        CancellationToken ct)
+    {
+        var highWater = 0;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var attemptBytes = 0;
+            try
+            {
+                return await action(n =>
+                {
+                    if (n <= 0) return;
+                    attemptBytes += n;
+                    if (attemptBytes > highWater)
+                    {
+                        var diff = attemptBytes - highWater;
+                        highWater = attemptBytes;
+                        onDelta(diff);
+                    }
+                });
+            }
+            catch (Exception ex) when (attempt < 2 && IsTransientChunkError(ex, ct))
+            {
+                await Task.Delay(300 * (attempt + 1), ct);
+            }
+        }
+        throw new InvalidOperationException("unreachable");
+    }
+
     public async Task<long> UploadBlobToHubAsync(SyncItemBlobRecord blob, string spaceId, long keyEpoch, DerivedKeys keys, HubClient hub, CancellationToken ct)
     {
         var transferId = $"upload:{blob.BlobId}";
@@ -463,13 +587,17 @@ public sealed class BlobTransferRuntime
             tracker.PublishStart();
 
             var manifests = new BlobChunkManifest[blob.ChunkCount];
-            await RunChunkWorkersAsync(blob.ChunkCount, maxConcurrency: 2, async (idx, workerCt) =>
+            await RunChunkWorkersAsync(blob.ChunkCount, maxConcurrency: 4, async (idx, workerCt) =>
             {
                 var (cipher, sha) = SealChunkZeroCopy(blob, idx, spaceId, keyEpoch, keys);
                 manifests[idx] = new BlobChunkManifest(idx, cipher.Length, sha);
                 if (!tracker.IsDone(idx))
                 {
-                    await hub.PutBlobChunkAsync(blob.BlobId, idx, blob.ChunkCount, cipher, sha, tracker.ReportBytes, workerCt);
+                    await WithChunkRetryAsync(tracker.ReportBytes, async reportDelta =>
+                    {
+                        await hub.PutBlobChunkAsync(blob.BlobId, idx, blob.ChunkCount, cipher, sha, reportDelta, workerCt);
+                        return true;
+                    }, workerCt);
                     tracker.MarkChunkDone(idx);
                 }
             }, token);
@@ -520,10 +648,10 @@ public sealed class BlobTransferRuntime
             await using (var fs = new FileStream(tempFile, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.SequentialScan))
             {
                 var writeLock = new object();
-                await RunChunkWorkersAsync(blob.ChunkCount, maxConcurrency: sourceKind == "lan" ? 4 : 2, async (idx, workerCt) =>
+                await RunChunkWorkersAsync(blob.ChunkCount, maxConcurrency: 4, async (idx, workerCt) =>
                 {
                     var expectedPlainLen = (int)Math.Max(0, Math.Min(blob.ChunkSize, blob.PlaintextBytes - (long)idx * blob.ChunkSize));
-                    var chunk = await fetchChunk(idx, tracker.ReportBytes, workerCt);
+                    var chunk = await WithChunkRetryAsync(tracker.ReportBytes, reportDelta => fetchChunk(idx, reportDelta, workerCt), workerCt);
                     if (chunk.Bytes.Length != chunk.DeclaredLength) throw new InvalidDataException("chunk_length_mismatch");
                     if (chunk.DeclaredSha256.Length == 64 && SyncCrypto.Sha256Hex(chunk.Bytes) != chunk.DeclaredSha256)
                         throw new InvalidDataException("chunk_sha256_mismatch");

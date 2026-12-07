@@ -176,6 +176,10 @@ private enum NativeTLSFactory {
 
         let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
         params.allowLocalEndpointReuse = true
+        // 锁定原生 IPv4 监听，避开 macOS Network.framework 双栈 ::ffff: 映射路径导致的吞吐限速
+        if let ipOptions = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+            ipOptions.version = .v4
+        }
         return params
     }
 
@@ -228,7 +232,7 @@ private enum NativeTLSFactory {
 
 // MARK: - 有背压缓冲异步 NWConnection 字节流 + HTTP/1.1 Keep-Alive 编解码
 
-private enum HTTPStreamError: Error {
+enum HTTPStreamError: Error {
     case closed
     case malformedHeader
     case payloadTooLarge
@@ -266,7 +270,7 @@ private final class NWByteStream: @unchecked Sendable {
             throw CancellationError()
         }
         return try await withCheckedThrowingContinuation { cont in
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 524_288) { data, _, isComplete, error in
                 if let error {
                     cont.resume(throwing: error)
                     return
@@ -302,7 +306,7 @@ private final class NWByteStream: @unchecked Sendable {
         }
     }
 
-    private func readExact(_ count: Int) async throws -> Data {
+    private func readExact(_ count: Int, onBytesReceived: (@Sendable (Int) -> Void)? = nil) async throws -> Data {
         guard count > 0 else { return Data() }
         var out = Data()
         out.reserveCapacity(count)
@@ -310,6 +314,7 @@ private final class NWByteStream: @unchecked Sendable {
             let take = min(count, buffer.count)
             out.append(buffer.prefix(take))
             buffer.removeFirst(take)
+            onBytesReceived?(take)
         }
         while out.count < count {
             let chunk = try await receiveChunk()
@@ -317,15 +322,17 @@ private final class NWByteStream: @unchecked Sendable {
             let remaining = count - out.count
             if chunk.count <= remaining {
                 out.append(chunk)
+                onBytesReceived?(chunk.count)
             } else {
                 out.append(chunk.prefix(remaining))
                 buffer.append(chunk.suffix(chunk.count - remaining))
+                onBytesReceived?(remaining)
             }
         }
         return out
     }
 
-    private func readChunkedBody(maxBytes: Int) async throws -> Data {
+    private func readChunkedBody(maxBytes: Int, onBytesReceived: (@Sendable (Int) -> Void)? = nil) async throws -> Data {
         let crlf = Data("\r\n".utf8)
         var body = Data()
         while true {
@@ -348,7 +355,7 @@ private final class NWByteStream: @unchecked Sendable {
             if body.count + chunkSize > maxBytes {
                 throw HTTPStreamError.payloadTooLarge
             }
-            let piece = try await readExact(chunkSize)
+            let piece = try await readExact(chunkSize, onBytesReceived: onBytesReceived)
             body.append(piece)
             let sep = try await readExact(2)
             guard sep == crlf else { throw HTTPStreamError.malformedHeader }
@@ -399,7 +406,11 @@ private final class NWByteStream: @unchecked Sendable {
         return (head, contentLength > 0 ? try await readExact(contentLength) : Data(), false)
     }
 
-    func readHTTPResponse(forMethod method: HTTPMethod, maxBodyBytes: Int = 16 * 1024 * 1024) async throws -> (status: HTTPResponseStatus, headers: HTTPHeaders, body: Data) {
+    func readHTTPResponse(
+        forMethod method: HTTPMethod,
+        maxBodyBytes: Int = 16 * 1024 * 1024,
+        onBytesReceived: (@Sendable (Int) -> Void)? = nil
+    ) async throws -> (status: HTTPResponseStatus, headers: HTTPHeaders, body: Data) {
         let (statusLine, headers) = try await readHTTPHead()
         let parts = statusLine.split(separator: " ", maxSplits: 2)
         guard parts.count >= 2, let code = UInt(parts[1]) else {
@@ -413,23 +424,25 @@ private final class NWByteStream: @unchecked Sendable {
         }
         let transferEncoding = headers.first(name: "Transfer-Encoding")?.lowercased() ?? ""
         if transferEncoding.contains("chunked") {
-            return (status, headers, try await readChunkedBody(maxBytes: maxBodyBytes))
+            return (status, headers, try await readChunkedBody(maxBytes: maxBodyBytes, onBytesReceived: onBytesReceived))
         }
         if let lenStr = headers.first(name: "Content-Length"),
            let contentLength = Int(lenStr.trimmingCharacters(in: .whitespaces)),
            contentLength >= 0 {
             if contentLength > maxBodyBytes { throw HTTPStreamError.payloadTooLarge }
-            return (status, headers, contentLength > 0 ? try await readExact(contentLength) : Data())
+            return (status, headers, contentLength > 0 ? try await readExact(contentLength, onBytesReceived: onBytesReceived) : Data())
         }
         // 无 Content-Length 且非 chunked：读到对端关闭
         var body = buffer
         buffer.removeAll(keepingCapacity: false)
+        if !body.isEmpty { onBytesReceived?(body.count) }
         while true {
             do {
                 let chunk = try await receiveChunk()
                 if !chunk.isEmpty {
                     if body.count + chunk.count > maxBodyBytes { throw HTTPStreamError.payloadTooLarge }
                     body.append(chunk)
+                    onBytesReceived?(chunk.count)
                 }
             } catch HTTPStreamError.closed {
                 break
@@ -454,10 +467,10 @@ private final class NWByteStream: @unchecked Sendable {
         }
     }
 
-    /// 逐片 64 KiB 背压写出，避免大块传输缓冲膨胀，并在每片真正写出到内核后回调 onBytesWritten。
+    /// 逐片 512 KiB 背压写出，兼顾 4 MiB 块级背压/进度回调与高速 Wi-Fi 满速吞吐。
     func sendBodyWithBackpressure(_ body: Data, onBytesWritten: (@Sendable (Int) -> Void)?) async throws {
         guard !body.isEmpty else { return }
-        let sliceSize = 65_536
+        let sliceSize = 524_288
         if body.count <= sliceSize {
             try await sendData(body)
             onBytesWritten?(body.count)
@@ -1180,7 +1193,8 @@ final class LANHTTPClient: @unchecked Sendable {
         pathAndQuery: String,
         headers: [(String, String)],
         body: Data = Data(),
-        timeoutSeconds: Int64 = 30
+        timeoutSeconds: Int64 = 30,
+        onBytesReceived: (@Sendable (Int) -> Void)? = nil
     ) async throws -> LANHTTPResponse {
         let poolKey: PoolKey? = if let peerId, let pinnedSPKI, !pinnedSPKI.isEmpty {
             PoolKey(peerId: peerId.lowercased(), endpointDescription: String(describing: endpoint), pinnedSPKI: pinnedSPKI)
@@ -1195,7 +1209,8 @@ final class LANHTTPClient: @unchecked Sendable {
                     stream: pooled.stream, peerPin: pooled.peerPin,
                     peerId: peerId, poolKey: poolKey,
                     method: method, pathAndQuery: pathAndQuery,
-                    headers: headers, body: body, timeoutSeconds: timeoutSeconds
+                    headers: headers, body: body, timeoutSeconds: timeoutSeconds,
+                    onBytesReceived: onBytesReceived
                 )
             } catch is CancellationError {
                 pooled.stream.close()
@@ -1210,7 +1225,8 @@ final class LANHTTPClient: @unchecked Sendable {
             stream: stream, peerPin: peerPin,
             peerId: peerId, poolKey: poolKey,
             method: method, pathAndQuery: pathAndQuery,
-            headers: headers, body: body, timeoutSeconds: timeoutSeconds
+            headers: headers, body: body, timeoutSeconds: timeoutSeconds,
+            onBytesReceived: onBytesReceived
         )
     }
 
@@ -1223,7 +1239,8 @@ final class LANHTTPClient: @unchecked Sendable {
         pathAndQuery: String,
         headers: [(String, String)],
         body: Data,
-        timeoutSeconds: Int64
+        timeoutSeconds: Int64,
+        onBytesReceived: (@Sendable (Int) -> Void)?
     ) async throws -> LANHTTPResponse {
         let handle = ActiveHandle(stream: stream)
         let handleId = ObjectIdentifier(handle)
@@ -1263,7 +1280,7 @@ final class LANHTTPClient: @unchecked Sendable {
                 if !body.isEmpty {
                     try await stream.sendBodyWithBackpressure(body, onBytesWritten: nil)
                 }
-                let (status, respHeaders, respBody) = try await stream.readHTTPResponse(forMethod: method)
+                let (status, respHeaders, respBody) = try await stream.readHTTPResponse(forMethod: method, onBytesReceived: onBytesReceived)
                 let resp = LANHTTPResponse(
                     status: status,
                     headers: respHeaders,

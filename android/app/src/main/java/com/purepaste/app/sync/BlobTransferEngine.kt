@@ -80,12 +80,39 @@ class BlobTransferEngine(
         }
     }
 
+    /** 0.5s 滑动窗口实时速率计（零性能开销，消除从 t=0 全程平均导致的两端偏差与迟钝响应）。 */
+    private class SlidingSpeedMeter(private val windowNs: Long = 500_000_000L) {
+        private val samples = ArrayDeque<Pair<Long, Long>>(16)
+        private var started = false
+
+        fun sample(nowNs: Long, totalBytes: Long): Long {
+            if (!started) {
+                started = true
+                samples.addLast(nowNs to 0L)
+            }
+            val last = samples.lastOrNull()
+            if (last != null && nowNs - last.first < 40_000_000L) {
+                samples.removeLast()
+            }
+            samples.addLast(nowNs to totalBytes)
+            while (samples.size >= 2 && nowNs - samples[1].first >= windowNs) {
+                samples.removeFirst()
+            }
+            val anchor = samples.firstOrNull() ?: return 0L
+            val dtNs = nowNs - anchor.first
+            if (dtNs < 50_000_000L) return 0L
+            val delta = maxOf(0L, totalBytes - anchor.second)
+            return (delta / (dtNs / 1_000_000_000.0)).toLong()
+        }
+    }
+
     private data class LanServeTracker(
+        val startedChunks: MutableSet<Int>,
         val servedChunks: MutableSet<Int>,
         var servedBytes: Long,
-        val startedAtNs: Long,
+        val speed: SlidingSpeedMeter = SlidingSpeedMeter(),
         var lastPublishNs: Long = 0L,
-        var lastActivityNs: Long = startedAtNs,
+        var lastActivityNs: Long = System.nanoTime(),
         var idleTimeoutMs: Long = 4_000L,
         var cleanupJob: Job? = null,
     )
@@ -140,33 +167,39 @@ class BlobTransferEngine(
         transfersMutable.value = activeMap.values.sortedByDescending { it.updatedAtMs }.take(50)
     }
 
-    /** 对端开始拉取分块时调用：检测到重头拉取 chunk 0 且已有旧账时重置，避免取消后重下进度错位。 */
+    /** 对端开始拉取分块时调用：仅当 chunk 0 已被服务过或空闲超 1s（真正重头重下）才重置，避免 4 路并发乱序到达把进度清零。 */
     fun beginLanChunkServe(blob: SyncItemBlobDetail, chunkIndex: Int) {
         if (blob.optional) return
         val nowNs = System.nanoTime()
         synchronized(lanServeLock) {
             val existing = lanServeTrackers[blob.syncKey]
-            if (chunkIndex == 0 && existing != null && existing.servedBytes > 0L) {
-                existing.cleanupJob?.cancel()
-                lanServeTrackers[blob.syncKey] = LanServeTracker(HashSet(), 0L, nowNs)
-            } else if (existing == null) {
-                lanServeTrackers[blob.syncKey] = LanServeTracker(HashSet(), 0L, nowNs)
+            if (existing != null) {
+                val isGenuineRestart = chunkIndex == 0 && (0 in existing.startedChunks || nowNs - existing.lastActivityNs >= 1_000_000_000L)
+                if (isGenuineRestart) {
+                    existing.cleanupJob?.cancel()
+                    lanServeTrackers[blob.syncKey] = LanServeTracker(mutableSetOf(chunkIndex), HashSet(), 0L, lastActivityNs = nowNs)
+                } else {
+                    existing.startedChunks.add(chunkIndex)
+                    existing.lastActivityNs = nowNs
+                }
+            } else {
+                lanServeTrackers[blob.syncKey] = LanServeTracker(mutableSetOf(chunkIndex), HashSet(), 0L, lastActivityNs = nowNs)
             }
         }
     }
 
-    /** LAN 服务端流式推进发送进度（120ms 节流，每文件仅启动 1 个看门狗协程避免按 64 KiB 重复 cancel/launch）。 */
+    /** LAN 服务端流式推进发送进度（单层 120ms 节流 + 0.5s 滑动窗口实时测速，每文件仅启动 1 个看门狗协程）。 */
     fun recordLanBytesWritten(blob: SyncItemBlobDetail, chunkIndex: Int, plainDelta: Long, chunkFinished: Boolean) {
         if (blob.optional) return
         val nowNs = System.nanoTime()
         val transferId = "lan-serve:${blob.blobId}"
         val doneCount: Int
         val servedBytes: Long
-        val bps: Long
+        var bps = 0L
         val shouldPublish: Boolean
         synchronized(lanServeLock) {
             val tracker = lanServeTrackers.getOrPut(blob.syncKey) {
-                LanServeTracker(HashSet(), 0L, nowNs)
+                LanServeTracker(mutableSetOf(chunkIndex), HashSet(), 0L, lastActivityNs = nowNs)
             }
             if (plainDelta > 0L) {
                 tracker.servedBytes = minOf(blob.plaintextBytes, tracker.servedBytes + plainDelta)
@@ -179,10 +212,11 @@ class BlobTransferEngine(
             val isDone = doneCount >= blob.chunkCount || servedBytes >= blob.plaintextBytes
             tracker.lastActivityNs = nowNs
             tracker.idleTimeoutMs = if (isDone) 1_200L else 4_000L
-            shouldPublish = isDone || chunkFinished || (nowNs - tracker.lastPublishNs >= 120_000_000L)
-            if (shouldPublish) tracker.lastPublishNs = nowNs
-            val elapsedSec = ((nowNs - tracker.startedAtNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-            bps = (servedBytes / elapsedSec).toLong()
+            shouldPublish = isDone || (nowNs - tracker.lastPublishNs >= 120_000_000L)
+            if (shouldPublish) {
+                tracker.lastPublishNs = nowNs
+                bps = tracker.speed.sample(nowNs, servedBytes)
+            }
             if (tracker.cleanupJob == null) {
                 val captured = tracker
                 tracker.cleanupJob = lanServeScope.launch {
@@ -259,9 +293,9 @@ class BlobTransferEngine(
     ) {
         private val lock = Any()
         private val done = initialDone.toMutableSet()
-        private val startedAtNs = System.nanoTime()
+        private val speed = SlidingSpeedMeter()
         private val streamedBytes = AtomicLong(0L)
-        private val lastPublishNs = AtomicLong(startedAtNs)
+        private val lastPublishNs = AtomicLong(0L)
 
         fun start(job: Job?) {
             if (!enabled) return
@@ -283,7 +317,12 @@ class BlobTransferEngine(
 
         fun onChunkDone(idx: Int) {
             val countDone = synchronized(lock) { done.add(idx); done.size }
-            if (enabled) publishRunning(System.nanoTime(), streamedBytes.get(), countDone)
+            if (!enabled) return
+            val nowNs = System.nanoTime()
+            if (countDone >= blob.chunkCount || nowNs - lastPublishNs.get() >= 120_000_000L) {
+                lastPublishNs.set(nowNs)
+                publishRunning(nowNs, streamedBytes.get(), countDone)
+            }
         }
 
         fun onCompleted() {
@@ -309,8 +348,7 @@ class BlobTransferEngine(
         }
 
         private fun publishRunning(nowNs: Long, runBytes: Long, countDone: Int) {
-            val sec = ((nowNs - startedAtNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-            val bps = (runBytes / sec).toLong()
+            val bps = synchronized(lock) { speed.sample(nowNs, runBytes) }
             val shownBytes = minOf(blob.plaintextBytes, initialBytes + runBytes)
             publish(LiveTransferState(transferId, blob.syncKey, blob.blobId, direction, sourceKind, "running", blob.plaintextBytes, countDone, blob.chunkCount, bytesPerSecond = bps, doneBytes = shownBytes))
         }
@@ -445,7 +483,42 @@ class BlobTransferEngine(
         return envelope to ProtocolCrypto.sha256Hex(envelope)
     }
 
-    /** 零拷贝上传 Blob 到 Hub（HEAD 断点续传 + 2 路并发 + complete），返回 complete 推进后的 latest_seq。 */
+    private fun isTransientChunkError(err: Throwable): Boolean {
+        if (err is CancellationException) return false
+        if (err is java.io.IOException) return true
+        val code = (err as? ProtocolFailure)?.code ?: return false
+        val status = code.substringAfterLast('_').toIntOrNull() ?: return false
+        return status == 408 || status == 409 || status == 429 || status in 500..599
+    }
+
+    /** 单块瞬时网络/5xx/409 conflict 最多重试 2 次（300ms / 600ms），按块高水位防重试重复记账。 */
+    private suspend fun <T> withChunkRetry(
+        onDelta: (Int) -> Unit,
+        block: suspend ((Int) -> Unit) -> T,
+    ): T {
+        var highWater = 0
+        for (attempt in 0..2) {
+            var attemptBytes = 0
+            try {
+                return block { n ->
+                    if (n > 0) {
+                        attemptBytes += n
+                        if (attemptBytes > highWater) {
+                            val diff = attemptBytes - highWater
+                            highWater = attemptBytes
+                            onDelta(diff)
+                        }
+                    }
+                }
+            } catch (err: Throwable) {
+                if (attempt == 2 || !isTransientChunkError(err)) throw err
+                delay(300L * (attempt + 1))
+            }
+        }
+        error("unreachable")
+    }
+
+    /** 零拷贝上传 Blob 到 Hub（HEAD 断点续传 + 4 路并发 + 单块瞬断重试 + complete），返回 complete 推进后的 latest_seq。 */
     suspend fun uploadBlobToHub(blob: SyncItemBlobDetail, keys: DerivedKeys, hub: HubClient): Long = withContext(Dispatchers.IO) {
         val (alreadyComplete, uploadedSet) = hub.headBlob(blob.blobId)
         if (alreadyComplete) {
@@ -455,7 +528,7 @@ class BlobTransferEngine(
         val initialBytes = minOf(blob.plaintextBytes, uploadedSet.size.toLong() * blob.chunkSize.toLong())
         val tracker = TransferProgressTracker("upload:${blob.blobId}", blob, "upload", "hub", enabled = true, initialBytes = initialBytes, initialDone = uploadedSet)
         val manifests = arrayOfNulls<BlobChunkManifest>(blob.chunkCount)
-        val sem = Semaphore(2)
+        val sem = Semaphore(4)
         val curJob = currentCoroutineContext()[Job]
         tracker.start(curJob)
         try {
@@ -466,12 +539,14 @@ class BlobTransferEngine(
                             val (cipher, sha) = sealChunkZeroCopy(blob, idx, keys)
                             manifests[idx] = BlobChunkManifest(idx, cipher.size, sha)
                             if (!tracker.isChunkDone(idx)) {
-                                hub.putBlobChunk(
-                                    blobId = blob.blobId, index = idx, chunkCount = blob.chunkCount,
-                                    bytes = cipher, sha256 = sha,
-                                    onCallCreated = { call -> trackCall(blob.syncKey, call) },
-                                    onBytesWritten = tracker::onDelta,
-                                )
+                                withChunkRetry(tracker::onDelta) { reportDelta ->
+                                    hub.putBlobChunk(
+                                        blobId = blob.blobId, index = idx, chunkCount = blob.chunkCount,
+                                        bytes = cipher, sha256 = sha,
+                                        onCallCreated = { call -> trackCall(blob.syncKey, call) },
+                                        onBytesWritten = reportDelta,
+                                    )
+                                }
                                 tracker.onChunkDone(idx)
                             }
                         }
@@ -505,7 +580,7 @@ class BlobTransferEngine(
         val curJob = currentCoroutineContext()[Job]
         tracker.start(curJob)
 
-        val sem = Semaphore(if (sourceKind == "lan") 4 else 2)
+        val sem = Semaphore(4)
         val fullDigest = MessageDigest.getInstance("SHA-256")
         val pendingChunks = TreeMap<Int, ByteArray>()
         var nextWriteIdx = 0
@@ -516,7 +591,9 @@ class BlobTransferEngine(
                     async {
                         sem.withPermit {
                             val expectedPlainLen = minOf(blob.chunkSize.toLong(), blob.plaintextBytes - idx.toLong() * blob.chunkSize.toLong()).coerceAtLeast(0L).toInt()
-                            val chunk = fetchChunk(idx, tracker::onDelta)
+                            val chunk = withChunkRetry(tracker::onDelta) { reportDelta ->
+                                fetchChunk(idx, reportDelta)
+                            }
                             require(chunk.bytes.size == chunk.declaredLength) { "chunk_length_mismatch" }
                             if (chunk.declaredSha256.length == 64) {
                                 require(ProtocolCrypto.sha256Hex(chunk.bytes) == chunk.declaredSha256) { "chunk_sha256_mismatch" }

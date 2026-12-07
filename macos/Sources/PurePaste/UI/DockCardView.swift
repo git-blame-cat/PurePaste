@@ -739,7 +739,7 @@ struct SleekTransferBar: View {
                         )
                     )
                     .frame(width: max(clamped > 0 ? height : 0, geo.size.width * clamped))
-                    .animation(.easeOut(duration: 0.22), value: clamped)
+                    .animation(.easeOut(duration: 0.10), value: clamped)
             }
         }
         .frame(height: height)

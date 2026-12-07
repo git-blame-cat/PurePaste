@@ -639,47 +639,37 @@ extension SyncEngine {
                     try svc.readEncryptedChunk(blob: blob, index: idx, keys: derivedKeys)
                 }.value
                 let chunkPlain = min(Int64(blob.chunkSize), max(0, blob.plaintextBytes - Int64(idx) * Int64(blob.chunkSize)))
-                await svc.beginLanChunkServe(blob: blob, chunkIndex: idx)
-                let cipherTotal = max(1, cipher.count)
-                final class ChunkMeter: @unchecked Sendable {
+                svc.beginLanChunkServe(blob: blob, chunkIndex: idx)
+                let cipherTotal = max(1, Int64(cipher.count))
+                // 仅按比例将已写密文字节映射为明文增量，同步直报 BlobTransferService（单一 120ms 节流，零多余 Task 排队）
+                final class PlainRatioMapper: @unchecked Sendable {
                     private let lock = NSLock()
-                    private var accountedPlain: Int64 = 0
                     private var writtenCipher: Int64 = 0
-                    private var pendingEmitPlain: Int64 = 0
-                    private var lastEmitUptime: TimeInterval = 0
+                    private var accountedPlain: Int64 = 0
                     let plainTotal: Int64
                     let cipherTotal: Int64
                     init(plainTotal: Int64, cipherTotal: Int64) {
                         self.plainTotal = plainTotal
                         self.cipherTotal = cipherTotal
                     }
-                    /// 120ms 合并节流后再返回增量，避免每写出 64 KiB 都向 Actor 派发独立 Task。
-                    func onCipherWritten(_ delta: Int) -> Int64 {
+                    func advance(_ delta: Int) -> Int64 {
                         lock.withLock {
                             writtenCipher = min(cipherTotal, writtenCipher + Int64(delta))
                             let targetPlain = (writtenCipher * plainTotal) / cipherTotal
                             let step = max(0, targetPlain - accountedPlain)
                             accountedPlain += step
-                            pendingEmitPlain += step
-                            let now = ProcessInfo.processInfo.systemUptime
-                            guard pendingEmitPlain > 0 && now - lastEmitUptime >= 0.12 else { return 0 }
-                            lastEmitUptime = now
-                            let out = pendingEmitPlain
-                            pendingEmitPlain = 0
-                            return out
+                            return step
                         }
                     }
-                    func finishRemainder() -> Int64 {
+                    func remainder() -> Int64 {
                         lock.withLock {
                             let rem = max(0, plainTotal - accountedPlain)
                             accountedPlain = plainTotal
-                            let out = pendingEmitPlain + rem
-                            pendingEmitPlain = 0
-                            return out
+                            return rem
                         }
                     }
                 }
-                let meter = ChunkMeter(plainTotal: chunkPlain, cipherTotal: Int64(cipherTotal))
+                let mapper = PlainRatioMapper(plainTotal: chunkPlain, cipherTotal: cipherTotal)
                 return .binary(
                     status: .ok, contentType: "application/octet-stream",
                     headers: [
@@ -689,13 +679,12 @@ extension SyncEngine {
                     ],
                     body: cipher,
                     afterSend: {
-                        let rem = meter.finishRemainder()
-                        Task { await svc.recordLanBytesWritten(blob: blob, chunkIndex: idx, plainDelta: rem, chunkFinished: true) }
+                        svc.recordLanBytesWritten(blob: blob, chunkIndex: idx, plainDelta: mapper.remainder(), chunkFinished: true)
                     },
                     onBytesWritten: { delta in
-                        let plainStep = meter.onCipherWritten(delta)
-                        if plainStep > 0 {
-                            Task { await svc.recordLanBytesWritten(blob: blob, chunkIndex: idx, plainDelta: plainStep, chunkFinished: false) }
+                        let step = mapper.advance(delta)
+                        if step > 0 {
+                            svc.recordLanBytesWritten(blob: blob, chunkIndex: idx, plainDelta: step, chunkFinished: false)
                         }
                     }
                 )

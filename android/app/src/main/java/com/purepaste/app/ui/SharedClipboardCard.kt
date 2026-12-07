@@ -1,6 +1,8 @@
 package com.purepaste.app.ui
 
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.DocumentsContract
 import android.util.LruCache
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -52,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.purepaste.app.R
 import com.purepaste.app.platform.PurePastePreferences
+import com.purepaste.app.platform.SafFileHelper
 import com.purepaste.app.storage.ClipboardListItem
 import com.purepaste.app.sync.CardSyncAction
 import com.purepaste.app.sync.CardSyncStatus
@@ -199,19 +202,21 @@ fun SharedClipboardCard(
             else -> null
         }
     }
-    val isExternalUri = item.localState == "external" && item.primaryBlobLocalPath?.startsWith("content://") == true
+    val externalUriStr = item.primaryBlobLocalPath?.takeIf { item.localState == "external" && it.startsWith("content://") }
     val localResourceAvailable by produceState(
-        initialValue = item.blobLocalAvailable || isExternalUri,
+        initialValue = item.blobLocalAvailable || externalUriStr != null,
         key1 = item.kind,
         key2 = directLocalPath,
-        key3 = isExternalUri,
+        key3 = externalUriStr,
     ) {
-        if (item.kind != "files" || isExternalUri) {
-            value = item.blobLocalAvailable || isExternalUri
-        } else if (directLocalPath.isNullOrBlank()) {
-            value = false
-        } else {
-            value = withContext(Dispatchers.IO) { File(directLocalPath).exists() }
+        value = when {
+            item.kind != "files" -> item.blobLocalAvailable || externalUriStr != null
+            externalUriStr != null -> withContext(Dispatchers.IO) {
+                val uri = Uri.parse(externalUriStr)
+                SafFileHelper.isExternalUriReadable(context, uri, DocumentsContract.isTreeUri(uri))
+            }
+            directLocalPath.isNullOrBlank() -> false
+            else -> withContext(Dispatchers.IO) { File(directLocalPath).exists() }
         }
     }
     val thumbBitmap = rememberCachedBitmap(thumbPath, refreshKey = item.sourceRevision)
