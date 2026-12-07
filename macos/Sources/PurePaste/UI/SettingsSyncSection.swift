@@ -60,22 +60,19 @@ extension SettingsView {
                             ? .secondary
                             : (sync.lanPeers.isEmpty ? .blue : .green)
                     )
-                    StatusPill(
-                        text: !hubConfigured ? "Go Hub 未配置" : {
-                            switch sync.hubConnectionState {
-                            case .connected: return "Go Hub 已连接"
-                            case .connecting: return "Go Hub 连接中"
-                            case .disconnected: return "Go Hub 重连中"
-                            }
-                        }(),
-                        color: !hubConfigured ? .secondary : {
-                            switch sync.hubConnectionState {
-                            case .connected: return .green
-                            case .connecting: return .blue
-                            case .disconnected: return .orange
-                            }
-                        }()
-                    )
+                    let hubPillText: String = switch (hubConfigured, sync.hubConnectionState) {
+                    case (false, _): "Go Hub 未配置"
+                    case (true, .connected): "Go Hub 已连接"
+                    case (true, .connecting): "Go Hub 连接中"
+                    case (true, .disconnected): "Go Hub 重连中"
+                    }
+                    let hubPillColor: Color = switch (hubConfigured, sync.hubConnectionState) {
+                    case (false, _): .secondary
+                    case (true, .connected): .green
+                    case (true, .connecting): .blue
+                    case (true, .disconnected): .orange
+                    }
+                    StatusPill(text: hubPillText, color: hubPillColor)
                     Spacer()
                 }
 

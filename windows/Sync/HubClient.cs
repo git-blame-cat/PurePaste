@@ -475,7 +475,7 @@ public sealed class HubClient : IAsyncDisposable
                     throw new DeviceRevokedException();
             }
         }
-        _connected = false;
+        SetConnectionState(HubConnectionState.Disconnected);
     }
 
     private static string? TryGetErrorHeader(HttpResponseMessage response) =>

@@ -435,27 +435,24 @@ struct DockCloudPopoverView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Text("云端同步").font(.system(size: 13.5, weight: .semibold))
-                let cloudBadgeText: String = !cloudConfigured ? "未启用" : {
-                    switch sync.hubConnectionState {
-                    case .connected: return "已连接"
-                    case .connecting: return "连接中"
-                    case .disconnected: return "重连中"
-                    }
-                }()
-                let cloudBadgeBg: Color = !cloudConfigured ? Color.secondary : {
-                    switch sync.hubConnectionState {
-                    case .connected: return Color(hex: "#22C55E")
-                    case .connecting: return Color(hex: "#007AFF")
-                    case .disconnected: return Color(hex: "#F59E0B")
-                    }
-                }()
-                let cloudBadgeFg: Color = !cloudConfigured ? .secondary : {
-                    switch sync.hubConnectionState {
-                    case .connected: return Color(hex: "#16A34A")
-                    case .connecting: return Color(hex: "#007AFF")
-                    case .disconnected: return Color(hex: "#D97706")
-                    }
-                }()
+                let cloudBadgeText: String = switch (cloudConfigured, sync.hubConnectionState) {
+                case (false, _): "未启用"
+                case (true, .connected): "已连接"
+                case (true, .connecting): "连接中"
+                case (true, .disconnected): "重连中"
+                }
+                let cloudBadgeBg: Color = switch (cloudConfigured, sync.hubConnectionState) {
+                case (false, _): .secondary
+                case (true, .connected): Color(hex: "#22C55E")
+                case (true, .connecting): Color(hex: "#007AFF")
+                case (true, .disconnected): Color(hex: "#F59E0B")
+                }
+                let cloudBadgeFg: Color = switch (cloudConfigured, sync.hubConnectionState) {
+                case (false, _): .secondary
+                case (true, .connected): Color(hex: "#16A34A")
+                case (true, .connecting): Color(hex: "#007AFF")
+                case (true, .disconnected): Color(hex: "#D97706")
+                }
                 Text(cloudBadgeText)
                     .font(.system(size: 10.5, weight: .medium))
                     .padding(.horizontal, 6)
