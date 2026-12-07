@@ -688,6 +688,29 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             NSWorkspace.shared.open(url)
         }
     }
+
+    /// 通过读取系统受完全磁盘访问保护的个人数据目录判断授权状态（静默探测，不会触发权限弹窗）。
+    public static func isFullDiskAccessGranted() -> Bool {
+        let home = NSHomeDirectory()
+        let protectedDirs = [
+            "\(home)/Library/Safari",
+            "\(home)/Library/Messages",
+            "\(home)/Library/Mail"
+        ]
+        let fm = FileManager.default
+        for dir in protectedDirs where fm.fileExists(atPath: dir) {
+            if (try? fm.contentsOfDirectory(atPath: dir)) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
 }
 
 private final class NonActivatingClipboardPanel: NSPanel {

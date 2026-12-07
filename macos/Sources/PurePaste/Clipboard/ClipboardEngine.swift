@@ -171,20 +171,27 @@ public final class ClipboardEngine: ObservableObject {
         let fileURLs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
         let imageSnapshot = pb.data(forType: .png).map { ImageSnapshot(data: $0) }
             ?? pb.data(forType: .tiff).map { ImageSnapshot(data: $0) }
+            ?? pb.data(forType: NSPasteboard.PasteboardType(UTType.jpeg.identifier)).map { ImageSnapshot(data: $0) }
+            ?? pb.data(forType: NSPasteboard.PasteboardType(UTType.heic.identifier)).map { ImageSnapshot(data: $0) }
         let plainText = pb.string(forType: .string)
         let htmlData = pb.data(forType: .html)
         let rtfData = pb.data(forType: .rtf)
+        let imageWithinLimit = imageSnapshot.map { settings.maxImageMB == 0 || $0.data.count <= settings.maxImageMB * 1_048_576 } ?? false
 
         for kind in settings.orderedCaptureKinds {
             switch kind {
             case .files where settings.captureFiles:
                 if let fileURLs, !fileURLs.isEmpty {
+                    // 微信/QQ/Safari/备忘录等复制图片时会同时写入指向沙盒/临时目录的 fileURL 与内存图像数据；
+                    // 优先按 .image 直接采集剪贴板像素，避免触发跨 App 容器 TCC 拦截及临时文件过期失效。
+                    if settings.captureImage && imageWithinLimit && Self.shouldPreferPasteboardImageOverFileURLs(fileURLs) {
+                        continue
+                    }
                     captureFiles(urls: fileURLs, isSystemSensitive: hasSystemSensitiveMarker, app: appRecord, settings: settings)
                     return
                 }
             case .image where settings.captureImage:
-                if let imageSnapshot,
-                   settings.maxImageMB == 0 || imageSnapshot.data.count <= settings.maxImageMB * 1_048_576 {
+                if let imageSnapshot, imageWithinLimit {
                     captureImage(snapshot: imageSnapshot, isSystemSensitive: hasSystemSensitiveMarker, app: appRecord, settings: settings)
                     return
                 }
@@ -441,6 +448,33 @@ public final class ClipboardEngine: ObservableObject {
         db.scheduleCleanupIfNeeded(settings: settings)
         if settings.copySound { playCopySound() }
         onItemCaptured?(item)
+    }
+
+    /// 判断 fileURLs 是否为其他 App 沙盒容器或系统临时目录中的单张图片（纯路径判定，不触碰文件系统/TCC）。
+    private static func shouldPreferPasteboardImageOverFileURLs(_ urls: [URL]) -> Bool {
+        guard urls.count == 1, let url = urls.first, url.isFileURL else { return false }
+        let ext = url.pathExtension
+        guard !ext.isEmpty, let utType = UTType(filenameExtension: ext), utType.conforms(to: .image) else {
+            return false
+        }
+        let path = url.standardizedFileURL.path
+        let home = NSHomeDirectory()
+        let sandboxPrefixes = [
+            "\(home)/Library/Containers/",
+            "\(home)/Library/Group Containers/",
+            "\(home)/Library/Caches/",
+            "/var/folders/",
+            "/private/var/folders/",
+            NSTemporaryDirectory()
+        ]
+        if sandboxPrefixes.contains(where: { path.hasPrefix($0) }) {
+            return true
+        }
+        if path.hasPrefix("\(home)/Library/"),
+           path.range(of: "/temp/", options: .caseInsensitive) != nil {
+            return true
+        }
+        return false
     }
 
     // MARK: - Write Back & Simulated Paste

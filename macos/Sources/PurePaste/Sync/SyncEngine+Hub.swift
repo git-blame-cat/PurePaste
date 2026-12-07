@@ -22,7 +22,7 @@ extension SyncEngine {
             Task {
                 do {
                     _ = try await client.fetchHealth()
-                    try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.2", spkiPin: identityPin)
+                    try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.3", spkiPin: identityPin)
                     try await client.connectWebSocket { [weak self] msg in
                         await MainActor.run {
                             guard let self, self.hubGeneration == gen else { return }
@@ -175,7 +175,7 @@ extension SyncEngine {
             let pullWin = SyncPullWindow(afterSeq: readCursor.syncedSeq, beforeSeq: readCursor.catchupBefore, limit: 50)
             let req = HubSyncRequest(
                 spaceId: activeSpaceId, keyEpoch: activeKeyEpoch, deviceId: deviceId,
-                deviceName: deviceName, platform: "macos", appVersion: "3.0.2",
+                deviceName: deviceName, platform: "macos", appVersion: "3.0.3",
                 tlsSpkiSha256: identityPin, spaceResetGeneration: localGen,
                 pushItems: pushItems, pull: pullWin, removedDevices: db.listRemovedPeers()
             )
@@ -287,7 +287,7 @@ extension SyncEngine {
         )
         defer { Task { await client.disconnect() } }
         let health = try await client.fetchHealth()
-        try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.2", spkiPin: identityPin)
+        try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: "3.0.3", spkiPin: identityPin)
         let devices = try await client.fetchDevices()
         for dev in devices.devices {
             applyPeerDeviceNameIfChanged(deviceId: dev.deviceId, name: dev.deviceName)

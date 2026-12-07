@@ -15,6 +15,7 @@ final class SettingsUIState: ObservableObject {
     @Published var copiedHubToken: Bool = false
     @Published var storageDetail: StorageBreakdown?
     @Published var accessibilityTrusted: Bool = false
+    @Published var fullDiskAccessGranted: Bool = false
     @Published var newExcludedAppId: String = ""
     @Published var peerActionFeedback: String = ""
     @Published var peerActionIsError: Bool = false
@@ -375,11 +376,16 @@ public struct SettingsView: View {
                 ui.updateManifestURLInput = vm.settings.updateManifestURL
                 ui.accessKeyInput = sync.currentHubToken()
                 ui.accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted()
+                ui.fullDiskAccessGranted = FloatingPanelController.isFullDiskAccessGranted()
                 localNetworkProbe.refresh()
                 refreshStorage()
                 if router.section == .sync, vm.settings.syncEnabled, vm.settings.lanEnabled {
                     sync.refreshNearbyDevices()
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                ui.accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted()
+                ui.fullDiskAccessGranted = FloatingPanelController.isFullDiskAccessGranted()
             }
             .sheet(isPresented: $ui.showGroupManager) {
                 GroupManagerView(vm: vm)
@@ -532,6 +538,29 @@ public struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("本地网络权限")
                     Text("用于局域网 mDNS 设备发现与满速加密直传")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            LabeledContent {
+                HStack(spacing: 8) {
+                    StatusPill(
+                        text: ui.fullDiskAccessGranted ? "已授权" : "未授权",
+                        color: ui.fullDiskAccessGranted ? .green : .secondary
+                    )
+                    Button("前往设置") { FloatingPanelController.openFullDiskAccessSettings() }
+                        .controlSize(.small)
+                    Button { ui.fullDiskAccessGranted = FloatingPanelController.isFullDiskAccessGranted() } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                    .help("刷新权限状态")
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("完全磁盘访问权限（可选）")
+                    Text("用于直接读取微信等沙盒容器或受保护目录中的复制文件")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
