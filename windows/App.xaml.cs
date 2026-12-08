@@ -318,7 +318,8 @@ public partial class App : Application
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             _dockWindow = new DockWindow(UiStore, _capture, Mutations, _settings, DataRoot);
-            _trayIcon = new TrayIconService(_dockWindow.ShowDock, () => ShowSettings(), ShowTransferCenter, ExitApplication)
+            _dockWindow.EnsureInitialized();
+            _trayIcon = new TrayIconService(() => _dockWindow?.ShowDock(), () => ShowSettings(), ShowTransferCenter, ExitApplication)
             {
                 Visible = _settings.ShowTrayIcon
             };
@@ -368,14 +369,21 @@ public partial class App : Application
 
     private async Task ApplyPairingOutcomeAsync(PairingOutcome outcome, CancellationToken ct)
     {
-        _settings = _settings with
+        var updated = _settings with
         {
             HubUrl = outcome.HubUrl,
             HubTlsSpkiPin = outcome.HubTlsSpkiPin,
             HubEnabled = outcome.HubUrl is not null
         };
-        RuntimeSettingsStore.Save(DataRoot, _settings);
-        if (_runtime is not null) await _runtime.RebuildAsync(_settings, ct);
+        _settings = updated;
+        RuntimeSettingsStore.Save(DataRoot, updated);
+        if (_runtime is not null) await _runtime.RebuildAsync(updated, ct);
+        await Dispatcher.InvokeAsync(() =>
+        {
+            _dockWindow?.ApplySettings(updated);
+            SettingsChanged?.Invoke(updated);
+            SyncStatusUpdated?.Invoke();
+        });
     }
 
     public void ConfirmIncomingPair(string requestId, bool accepted) => _pairing?.ConfirmLocally(requestId, accepted);
@@ -413,11 +421,16 @@ public partial class App : Application
         if (pin is not null) DeviceCertificateStore.RequirePin(pin, "hub_tls_spki_pin");
         var state = await _database.GetSyncStateAsync(ct);
         _vault.Put(state.SpaceId, state.KeyEpoch, "hub_token", Encoding.UTF8.GetBytes(cleanToken));
-        _settings = _settings with { HubUrl = secure.AbsoluteUri, HubTlsSpkiPin = pin, HubEnabled = true };
-        RuntimeSettingsStore.Save(DataRoot, _settings);
-        await RequireRuntime().RebuildHubOnlyAsync(_settings, ct);
-        SettingsChanged?.Invoke(_settings);
-        SyncStatusUpdated?.Invoke();
+        var updated = _settings with { HubUrl = secure.AbsoluteUri, HubTlsSpkiPin = pin, HubEnabled = true };
+        _settings = updated;
+        RuntimeSettingsStore.Save(DataRoot, updated);
+        await RequireRuntime().RebuildHubOnlyAsync(updated, ct);
+        await Dispatcher.InvokeAsync(() =>
+        {
+            _dockWindow?.ApplySettings(updated);
+            SettingsChanged?.Invoke(updated);
+            SyncStatusUpdated?.Invoke();
+        });
     }
 
     public async Task DisableHubAsync(CancellationToken ct = default)
@@ -428,11 +441,16 @@ public partial class App : Application
             if (!string.IsNullOrWhiteSpace(state.SpaceId) && state.KeyEpoch >= 1)
                 _vault.Delete(state.SpaceId, state.KeyEpoch, "hub_token");
         }
-        _settings = _settings with { HubEnabled = false, HubUrl = null, HubTlsSpkiPin = null };
-        RuntimeSettingsStore.Save(DataRoot, _settings);
-        if (_runtime is not null) await _runtime.RebuildHubOnlyAsync(_settings, ct);
-        SettingsChanged?.Invoke(_settings);
-        SyncStatusUpdated?.Invoke();
+        var updated = _settings with { HubEnabled = false, HubUrl = null, HubTlsSpkiPin = null };
+        _settings = updated;
+        RuntimeSettingsStore.Save(DataRoot, updated);
+        if (_runtime is not null) await _runtime.RebuildHubOnlyAsync(updated, ct);
+        await Dispatcher.InvokeAsync(() =>
+        {
+            _dockWindow?.ApplySettings(updated);
+            SettingsChanged?.Invoke(updated);
+            SyncStatusUpdated?.Invoke();
+        });
     }
 
     public async Task LeaveSpaceAsync(CancellationToken ct = default)
@@ -668,10 +686,10 @@ public partial class App : Application
         _dockWindow.ShowDock();
         _ = Dispatcher.BeginInvoke(() => _dockWindow.OpenTransfersPopover());
     }
-    public void ShowCloudStatus() => ShowCloudStatus(_dockWindow?.IsVisible == true ? _dockWindow : null);
+    public void ShowCloudStatus() => ShowCloudStatus(_dockWindow?.IsDockOpen == true ? _dockWindow : null);
     public void ShowCloudStatus(Window? owner) => ManagementWindows.ShowCloudStatus(this, owner);
     public void ShowGroupManager() =>
-        ManagementWindows.ShowGroupManager(this, _dockWindow?.IsVisible == true ? _dockWindow : null);
+        ManagementWindows.ShowGroupManager(this, _dockWindow?.IsDockOpen == true ? _dockWindow : null);
     public void SignalSync() => _runtime?.Signal();
     public void ForceReconnect() => _runtime?.ForceReconnect();
     public void ReconnectHubOnly() => _runtime?.ReconnectHubOnly();

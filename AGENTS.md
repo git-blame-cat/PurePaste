@@ -17,7 +17,7 @@ PurePaste 是面向 **macOS + Windows + Android** 的三端纯原生、本地优
 - **契约先行（Spec-First）**：数据结构、加密格式、同步状态机与 API 变更必须先更新 `spec/`，再同步改 `server/` 与三端客户端。
 - **三端同步改动**：涉及公共功能、同步规则、默认配置、状态语义或交互的改动，必须同步检查并落地到 macOS、Windows、Android 三端（纯单端平台问题除外，需在回复中说明）。
 - **协议与安全不变量**：仅支持 Protocol Suite v3（硬拒绝旧版）；`group_key` / `hub_token` 必须硬件级托管（macOS `vault.enc` / Windows DPAPI / Android Keystore），严禁明文落盘；LAN 强制 HTTPS/mTLS + SPKI Pinning（零明文、零 LAN WS）。
-- **平台窗口红线**：macOS `NSPanel` 保持 `nonactivatingPanel` + `canJoinAllSpaces` + `fullScreenAuxiliary`；Windows 浮窗默认 `WS_EX_NOACTIVATE` 不抢焦点，进入搜索态临时激活以完整支持中文 IME，粘贴前切回原窗口再 `SendInput`；同步架构与状态机细节一律以 `spec/` 与 `docs/` 为准，按需查阅。
+- **平台窗口红线**：macOS `NSPanel` 保持 `nonactivatingPanel` + `canJoinAllSpaces` + `fullScreenAuxiliary`（唤出即 `makeKey()` 交由常驻 `NSTextField` 承接首键中文 IME）；Windows 浮窗对齐 macOS 键盘焦点语义，唤出即常规激活并由常驻 `SearchBox` 零重放直通原生微软拼音，隐藏或粘贴前切回原前台窗口再 `SendInput`；同步架构与状态机细节一律以 `spec/` 与 `docs/` 为准，按需查阅。
 
 ## 提交与发布门禁
 

@@ -3,6 +3,7 @@ using System.Drawing.Imaging;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
 using PixelFormat = System.Drawing.Imaging.PixelFormat;
@@ -37,6 +38,47 @@ public static class LiquidGlassBackdrop
         : Color.FromArgb(0x28, 0x00, 0x00, 0x00));
 
     public static double ShadowOpacity(bool dark) => dark ? 0.50 : 0.20;
+
+    /// <summary>
+    /// 等待 WPF 合成器至少提交指定帧数（默认 2 帧）后再揭幕 DWMWA_CLOAK 窗口，
+    /// 确保新采样的毛玻璃位图已通过 UpdateLayeredWindow 落到 DWM 表面，并附带安全超时兜底避免永不揭幕。
+    /// </summary>
+    public static Task WaitForRenderedFramesAsync(Dispatcher dispatcher, int frames = 2, int timeoutMs = 120)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var remaining = Math.Max(1, frames);
+        DispatcherTimer? guard = null;
+        EventHandler? onRendering = null;
+
+        void Complete()
+        {
+            if (onRendering is not null)
+            {
+                CompositionTarget.Rendering -= onRendering;
+                onRendering = null;
+            }
+            if (guard is not null)
+            {
+                guard.Stop();
+                guard = null;
+            }
+            tcs.TrySetResult();
+        }
+
+        onRendering = (_, _) =>
+        {
+            if (--remaining <= 0) Complete();
+        };
+        guard = new DispatcherTimer(DispatcherPriority.Send, dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(timeoutMs)
+        };
+        guard.Tick += (_, _) => Complete();
+
+        CompositionTarget.Rendering += onRendering;
+        guard.Start();
+        return tcs.Task;
+    }
 
     /// <summary>在窗口弹出前捕获目标屏幕区域并同步完成 3 遍高斯等效预模糊，首帧零闪烁直接呈现最终毛玻璃。</summary>
     public static unsafe BitmapSource? CaptureScreenRegion(

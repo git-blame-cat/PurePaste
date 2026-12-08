@@ -87,95 +87,27 @@ public readonly record struct ParsedShortcut(bool Ctrl, bool Alt, bool Shift, bo
     };
 }
 
-public enum DockKeyboardMode
-{
-    Inactive,
-    Navigation,
-    SearchHandoff,
-    Editing
-}
-
 public sealed partial class GlobalShortcutService : IDisposable
 {
-    private const int MaxHandoffBuffer = 32;
-    private const long HandoffTimeoutMs = 350;
-
     private readonly Action _toggleDock;
     private readonly Action _openSettings;
-    private readonly Action<uint, bool, bool>? _onDockNavigationKey;
-    private readonly Action<long>? _onRequestSearchHandoff;
-    private readonly Action<bool>? _onDockCtrlStateChanged;
     private readonly Win32Native.LowLevelKeyboardProc _callback;
-    private readonly object _handoffLock = new();
-    private readonly List<(ushort Vk, ushort Scan, bool IsKeyUp, bool IsExtended)> _handoffBuffer = [];
     private IntPtr _hook;
     private ParsedShortcut _openShortcut = new(false, true, false, false, 'C');
     private ParsedShortcut _settingsShortcut = new(false, true, false, false, 'X');
     private bool _takeOverWinV;
     private bool _suppressAltMenu;
-    private volatile DockKeyboardMode _dockMode = DockKeyboardMode.Inactive;
-    private long _handoffSessionId;
-    private long _handoffStartedTick;
     private bool _disposed;
 
-    public GlobalShortcutService(
-        Window window,
-        Action toggleDock,
-        Action openSettings,
-        Action<uint, bool, bool>? onDockNavigationKey = null,
-        Action<long>? onRequestSearchHandoff = null,
-        Action<bool>? onDockCtrlStateChanged = null)
+    public GlobalShortcutService(Window window, Action toggleDock, Action openSettings)
     {
         _ = new WindowInteropHelper(window).Handle;
         _toggleDock = toggleDock;
         _openSettings = openSettings;
-        _onDockNavigationKey = onDockNavigationKey;
-        _onRequestSearchHandoff = onRequestSearchHandoff;
-        _onDockCtrlStateChanged = onDockCtrlStateChanged;
         _callback = KeyboardHook;
         _hook = Win32Native.SetWindowsHookEx(Win32Native.WH_KEYBOARD_LL, _callback, IntPtr.Zero, 0);
         if (_hook == IntPtr.Zero)
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-    }
-
-    public void SetDockKeyboardMode(DockKeyboardMode mode)
-    {
-        lock (_handoffLock)
-        {
-            if (mode != DockKeyboardMode.SearchHandoff)
-            {
-                _handoffBuffer.Clear();
-                _handoffSessionId++;
-            }
-            _dockMode = mode;
-        }
-    }
-
-    public bool ConfirmSearchHandoff(long sessionId)
-    {
-        List<(ushort Vk, ushort Scan, bool IsKeyUp, bool IsExtended)> replay;
-        lock (_handoffLock)
-        {
-            if (_dockMode != DockKeyboardMode.SearchHandoff || _handoffSessionId != sessionId)
-                return false;
-            replay = [.. _handoffBuffer];
-            _handoffBuffer.Clear();
-            _dockMode = DockKeyboardMode.Editing;
-        }
-        if (replay.Count > 0)
-            Win32Native.ReplayPhysicalKeys(replay);
-        return true;
-    }
-
-    public void CancelSearchHandoff(long? sessionId = null, DockKeyboardMode fallbackMode = DockKeyboardMode.Navigation)
-    {
-        lock (_handoffLock)
-        {
-            if (sessionId.HasValue && _handoffSessionId != sessionId.Value) return;
-            _handoffBuffer.Clear();
-            if (_dockMode == DockKeyboardMode.SearchHandoff)
-                _dockMode = fallbackMode;
-        }
     }
 
     public void Configure(RuntimeSettings settings)
@@ -193,35 +125,17 @@ public sealed partial class GlobalShortcutService : IDisposable
         var message = wParam.ToInt32();
         var data = Marshal.PtrToStructure<Win32Native.KBDLLHOOKSTRUCT>(lParam);
 
-        // 放行本应用焦点交接重放的物理按键，避免递归捕获
-        if (data.ExtraInfo == Win32Native.ReplayExtraInfoTag)
-            return Win32Native.CallNextHookEx(_hook, code, wParam, lParam);
-
-        var isKeyUp = message is Win32Native.WM_KEYUP or Win32Native.WM_SYSKEYUP;
-        var isKeyDown = message is Win32Native.WM_KEYDOWN or Win32Native.WM_SYSKEYDOWN;
-
-        if (isKeyUp)
+        if (message is Win32Native.WM_KEYUP or Win32Native.WM_SYSKEYUP)
         {
             if (_suppressAltMenu && data.VkCode is Win32Native.VK_MENU or Win32Native.VK_LMENU or Win32Native.VK_RMENU)
             {
                 _suppressAltMenu = false;
                 Win32Native.SendNeutralKeyMask();
             }
-
-            if (_dockMode == DockKeyboardMode.Navigation
-                && data.VkCode is Win32Native.VK_CONTROL or Win32Native.VK_LCONTROL or Win32Native.VK_RCONTROL)
-            {
-                _onDockCtrlStateChanged?.Invoke(false);
-            }
-            else if (_dockMode == DockKeyboardMode.SearchHandoff)
-            {
-                if (TryBufferHandoffEvent(data, isKeyUp: true))
-                    return (IntPtr)1;
-            }
             return Win32Native.CallNextHookEx(_hook, code, wParam, lParam);
         }
 
-        if (!isKeyDown)
+        if (message is not (Win32Native.WM_KEYDOWN or Win32Native.WM_SYSKEYDOWN))
             return Win32Native.CallNextHookEx(_hook, code, wParam, lParam);
 
         var ctrl = IsPressed(Win32Native.VK_CONTROL);
@@ -249,99 +163,8 @@ public sealed partial class GlobalShortcutService : IDisposable
             return (IntPtr)1;
         }
 
-        var mode = _dockMode;
-        if (mode == DockKeyboardMode.SearchHandoff)
-        {
-            if (data.VkCode == Win32Native.VK_ESCAPE)
-            {
-                CancelSearchHandoff(fallbackMode: DockKeyboardMode.Navigation);
-                if (_onDockNavigationKey is not null)
-                {
-                    Application.Current.Dispatcher.BeginInvoke(() => _onDockNavigationKey(Win32Native.VK_ESCAPE, false, false));
-                    return (IntPtr)1;
-                }
-            }
-            if (TryBufferHandoffEvent(data, isKeyUp: false))
-                return (IntPtr)1;
-        }
-        else if (mode == DockKeyboardMode.Navigation)
-        {
-            if (data.VkCode is Win32Native.VK_CONTROL or Win32Native.VK_LCONTROL or Win32Native.VK_RCONTROL)
-            {
-                _onDockCtrlStateChanged?.Invoke(true);
-                return Win32Native.CallNextHookEx(_hook, code, wParam, lParam);
-            }
-
-            if (_onDockNavigationKey is not null && IsDockNavigationKey(data.VkCode, ctrl, alt, win))
-            {
-                var vk = data.VkCode;
-                Application.Current.Dispatcher.BeginInvoke(() => _onDockNavigationKey(vk, ctrl, shift));
-                return (IntPtr)1;
-            }
-
-            if (_onRequestSearchHandoff is not null && !ctrl && !alt && !win && IsPrintableTextKey(data.VkCode))
-            {
-                long sessionId;
-                lock (_handoffLock)
-                {
-                    _dockMode = DockKeyboardMode.SearchHandoff;
-                    sessionId = ++_handoffSessionId;
-                    _handoffStartedTick = Environment.TickCount64;
-                    _handoffBuffer.Clear();
-                    _handoffBuffer.Add(((ushort)data.VkCode, (ushort)data.ScanCode, false, (data.Flags & Win32Native.LLKHF_EXTENDED) != 0));
-                }
-                Application.Current.Dispatcher.BeginInvoke(() => _onRequestSearchHandoff(sessionId));
-                return (IntPtr)1;
-            }
-        }
-
         return Win32Native.CallNextHookEx(_hook, code, wParam, lParam);
     }
-
-    private bool TryBufferHandoffEvent(Win32Native.KBDLLHOOKSTRUCT data, bool isKeyUp)
-    {
-        lock (_handoffLock)
-        {
-            if (_dockMode != DockKeyboardMode.SearchHandoff) return false;
-            if (Environment.TickCount64 - _handoffStartedTick > HandoffTimeoutMs)
-            {
-                _handoffBuffer.Clear();
-                _dockMode = DockKeyboardMode.Navigation;
-                return false;
-            }
-            if (!IsPrintableTextKey(data.VkCode)
-                && data.VkCode is not (Win32Native.VK_BACK or Win32Native.VK_SPACE or Win32Native.VK_SHIFT or Win32Native.VK_LSHIFT or Win32Native.VK_RSHIFT))
-            {
-                return false;
-            }
-            if (_handoffBuffer.Count < MaxHandoffBuffer)
-                _handoffBuffer.Add(((ushort)data.VkCode, (ushort)data.ScanCode, isKeyUp, (data.Flags & Win32Native.LLKHF_EXTENDED) != 0));
-            return true;
-        }
-    }
-
-    private static bool IsDockNavigationKey(uint vk, bool ctrl, bool alt, bool win)
-    {
-        if (alt || win) return false;
-        if (vk == Win32Native.VK_ESCAPE) return true;
-        if (!ctrl)
-        {
-            return vk is Win32Native.VK_LEFT or Win32Native.VK_RIGHT or Win32Native.VK_UP or Win32Native.VK_DOWN
-                or Win32Native.VK_RETURN or Win32Native.VK_SPACE or Win32Native.VK_DELETE or Win32Native.VK_TAB;
-        }
-        return vk is (>= '0' and <= '9')
-            or 'F' or 'P' or 'K' or 'Q' or 'N' or 'O' or 'M' or 'D' or 'T' or 'C'
-            or Win32Native.VK_RETURN or Win32Native.VK_BACK or Win32Native.VK_OEM_COMMA;
-    }
-
-    private static bool IsPrintableTextKey(uint vk) =>
-        vk is (>= '0' and <= '9')
-            or (>= 'A' and <= 'Z')
-            or (>= 0x60 and <= 0x69) // Numpad 0-9
-            or 0x6A or 0x6B or 0x6D or 0x6E or 0x6F // Numpad * + - . /
-            or (>= 0xBA and <= 0xC0) // ; = , - . / `
-            or (>= 0xDB and <= 0xDF) // [ \ ] '
-            or 0xE2;
 
     private static bool Matches(
         ParsedShortcut shortcut, bool ctrl, bool alt, bool shift, bool win, uint vk) =>

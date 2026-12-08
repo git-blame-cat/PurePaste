@@ -641,8 +641,9 @@ public sealed class LanSyncServer : IAsyncDisposable
                 new { protocol_version = 3, error = new { code = "device_revoked", message = "本机已被移除" } },
                 afterSend: () => { _onLocalDeviceRevoked(); return Task.CompletedTask; });
         }
-        if (req.Acks.Count > 0)
-            await SyncTransportHelpers.ApplyLanAcksAsync(_store, req.Acks, targetId, null, ct);
+        var acksUpdated = req.Acks.Count > 0
+            ? await SyncTransportHelpers.ApplyLanAcksAsync(_store, req.Acks, targetId, _blobs.CompleteLanServe, ct)
+            : 0;
 
         foreach (var push in req.Items)
         {
@@ -700,7 +701,7 @@ public sealed class LanSyncServer : IAsyncDisposable
         Func<Task> afterSend = async () =>
         {
             foreach (var o in mergedOutcomes) await _onRemoteMerged(o);
-            if (peerNameChanged && !anyInboundChanges) _onDataChanged?.Invoke();
+            if ((peerNameChanged || acksUpdated > 0) && !anyInboundChanges) _onDataChanged?.Invoke();
             if (anyInboundChanges) _onWakeSync();
         };
 

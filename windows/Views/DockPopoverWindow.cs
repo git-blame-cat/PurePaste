@@ -38,6 +38,7 @@ public sealed class DockGlassPopupWindow : Window
     private const double ArrowHeight = 11;
 
     private readonly double _cardWidth;
+    private readonly double _maxBodyHeight;
     private readonly bool _dark;
     private readonly bool _nonActivating;
     private readonly Grid _bubbleHost;
@@ -51,6 +52,11 @@ public sealed class DockGlassPopupWindow : Window
     private double _arrowCenterX;
     private bool _showArrow;
     private double? _pinnedBottomY;
+    private double _capturedStripTop;
+    private bool _hasBackdropStrip;
+    private bool _deferInitialReveal;
+    private bool _revealStarted;
+    private bool _closed;
 
     public DockGlassPopupWindow(Window owner, UIElement body, double width, double maxHeight, bool nonActivating = false)
     {
@@ -63,10 +69,11 @@ public sealed class DockGlassPopupWindow : Window
         ShowActivated = !nonActivating;
         Background = Brushes.Transparent;
         _cardWidth = width;
+        _maxBodyHeight = Math.Max(100, maxHeight);
         _arrowCenterX = width / 2.0;
         Width = width + ShadowPadX * 2;
         SizeToContent = SizeToContent.Height;
-        MaxHeight = maxHeight + ShadowPadTop + ShadowPadBottom + ArrowHeight;
+        MaxHeight = _maxBodyHeight + ShadowPadTop + ShadowPadBottom + ArrowHeight;
         _nonActivating = nonActivating;
 
         _dark = WindowMaterialService.IsDarkMode();
@@ -97,16 +104,18 @@ public sealed class DockGlassPopupWindow : Window
             IsHitTestVisible = false
         };
 
-        // 3. 气泡正文内容区（底部预留箭头高度，避免正文压入小箭头）
+        // 3. 气泡正文内容区（作为唯一高度驱动源，不锁死父容器 Height，支持异步加载与切 Tab 自由伸缩）
         _contentWrap = new Border
         {
             Width = width,
+            MinHeight = 80,
+            MaxHeight = _maxBodyHeight,
             VerticalAlignment = VerticalAlignment.Top,
             Padding = new Thickness(14, 12, 14, 12),
             Child = body
         };
 
-        // 3.5 内圈 1px 玻璃高光（裁切在气泡内部，呈现 macOS Liquid Glass 边缘亮带）
+        // 3.5 内圈 1px 玻璃高光（置于零布局 Canvas 中，避免 Path 包围盒锁死容器无法缩高）
         _innerHighlightPath = new Path
         {
             Fill = Brushes.Transparent,
@@ -114,14 +123,16 @@ public sealed class DockGlassPopupWindow : Window
             StrokeThickness = 2.0,
             IsHitTestVisible = false
         };
+        var innerHighlightCanvas = new Canvas { IsHitTestVisible = false };
+        innerHighlightCanvas.Children.Add(_innerHighlightPath);
 
         _glassClipHost = new Grid { Width = width };
         _glassClipHost.Children.Add(blurCanvas);
         _glassClipHost.Children.Add(tintLayer);
-        _glassClipHost.Children.Add(_innerHighlightPath);
+        _glassClipHost.Children.Add(innerHighlightCanvas);
         _glassClipHost.Children.Add(_contentWrap);
 
-        // 4. 一体化 0.9px 细腻外轮廓描边（对齐 macOS NSPopover，箭头探入 Dock 顶栏时边界清晰自然）
+        // 4. 一体化 0.9px 细腻外轮廓描边（置于零布局 Canvas，零拼接缝且不干扰高度自适应）
         _borderPath = new Path
         {
             Fill = Brushes.Transparent,
@@ -129,13 +140,15 @@ public sealed class DockGlassPopupWindow : Window
             StrokeThickness = 0.9,
             IsHitTestVisible = false
         };
+        var borderCanvas = new Canvas { IsHitTestVisible = false };
+        borderCanvas.Children.Add(_borderPath);
 
         _bubbleHost = new Grid { Width = width };
         _bubbleHost.Children.Add(_glassClipHost);
-        _bubbleHost.Children.Add(_borderPath);
+        _bubbleHost.Children.Add(borderCanvas);
         _contentWrap.SizeChanged += (_, _) => RebuildBubbleGeometry();
 
-        // 独立底层同形阴影兄弟层：避免 DropShadowEffect 包裹气泡文字/按钮导致 ClearType 字体与图标发糊
+        // 独立底层同形阴影兄弟层：置于零布局 Canvas 中，既杜绝 ClearType 字体发糊，又不阻碍内容动态增减高度
         _shadowPath = new Path
         {
             Fill = UiHelpers.FrozenBrush(_dark ? Color.FromRgb(0x1F, 0x20, 0x24) : Color.FromRgb(0xF5, 0xF7, 0xFA)),
@@ -150,13 +163,15 @@ public sealed class DockGlassPopupWindow : Window
                 RenderingBias = RenderingBias.Quality
             }
         };
+        var shadowCanvas = new Canvas { IsHitTestVisible = false };
+        shadowCanvas.Children.Add(_shadowPath);
 
         var shadowHost = new Grid
         {
             Background = Brushes.Transparent,
             Margin = new Thickness(ShadowPadX, ShadowPadTop, ShadowPadX, ShadowPadBottom)
         };
-        shadowHost.Children.Add(_shadowPath);
+        shadowHost.Children.Add(shadowCanvas);
         shadowHost.Children.Add(_bubbleHost);
 
         var outerHost = new Grid { Background = Brushes.Transparent };
@@ -172,17 +187,56 @@ public sealed class DockGlassPopupWindow : Window
             }
         };
 
+        Closed += (_, _) => _closed = true;
+
         SourceInitialized += (_, _) =>
         {
             _hwnd = new WindowInteropHelper(this).Handle;
-            if (_nonActivating && _hwnd != IntPtr.Zero)
+            if (_hwnd != IntPtr.Zero)
             {
-                var ex = Win32Native.GetWindowLong(_hwnd, Win32Native.GWL_EXSTYLE)
-                    | Win32Native.WS_EX_TOOLWINDOW
-                    | Win32Native.WS_EX_NOACTIVATE;
-                Win32Native.SetWindowLong(_hwnd, Win32Native.GWL_EXSTYLE, ex);
+                Win32Native.SetWindowCloaked(_hwnd, true);
+                if (_nonActivating)
+                {
+                    var ex = Win32Native.GetWindowLong(_hwnd, Win32Native.GWL_EXSTYLE)
+                        | Win32Native.WS_EX_TOOLWINDOW
+                        | Win32Native.WS_EX_NOACTIVATE;
+                    Win32Native.SetWindowLong(_hwnd, Win32Native.GWL_EXSTYLE, ex);
+                }
+            }
+            if (!_deferInitialReveal)
+            {
+                _ = RevealAfterRenderAsync();
+            }
+            else
+            {
+                // 安全兜底：异步内容超时未回填时也必须揭幕，避免气泡永久隐身
+                _ = RevealAfterSafetyDelayAsync(180);
             }
         };
+    }
+
+    /// <summary>标记本气泡首次显示需等待异步内容加载完成后再揭幕（消除空态→撑开跳动）。</summary>
+    public void DeferInitialReveal() => _deferInitialReveal = true;
+
+    /// <summary>异步首屏内容已写入视觉树，等待合成帧就绪后立即揭幕。</summary>
+    public void MarkInitialContentReady() => _ = RevealAfterRenderAsync();
+
+    private async Task RevealAfterSafetyDelayAsync(int timeoutMs)
+    {
+        await Task.Delay(timeoutMs);
+        if (!_closed && !_revealStarted)
+            await RevealAfterRenderAsync();
+    }
+
+    private async Task RevealAfterRenderAsync()
+    {
+        if (_closed || _revealStarted) return;
+        _revealStarted = true;
+        await Dispatcher.Yield(DispatcherPriority.Loaded);
+        if (_closed) return;
+        await LiquidGlassBackdrop.WaitForRenderedFramesAsync(Dispatcher, frames: 2, timeoutMs: 120);
+        if (_closed || _hwnd == IntPtr.Zero) return;
+        Win32Native.SetWindowCloaked(_hwnd, false);
     }
 
     public bool ContainsScreenPoint(int x, int y)
@@ -229,8 +283,14 @@ public sealed class DockGlassPopupWindow : Window
         _arrowCenterX = Math.Clamp(anchorCenterX - cardLeft, CornerRadius + ArrowHalfWidth + 6, cardW - CornerRadius - ArrowHalfWidth - 6);
         RebuildBubbleGeometry(cardBodyH);
 
-        // 在 Show() 前采样目标屏幕区域（外扩 20 DIP 对应 Margin=-20，让边缘高斯模糊自然延续）
-        CaptureBackdropSnapshot(cardLeft - 20, cardTop - 20, cardW + 40, totalH + 40, sx, sy);
+        // 预采一条覆盖最大可伸展高度的背景条：异步内容回填或切换 Tab 向上伸展时零重采、像素严格对齐
+        var maxTotalH = _maxBodyHeight + (_showArrow ? ArrowHeight : 0);
+        var stripTop = _showArrow
+            ? Math.Max(screenBounds.Top, targetBottomY - maxTotalH - 20)
+            : cardTop - 20;
+        var stripBottom = (_showArrow ? targetBottomY : cardTop + maxTotalH) + 20;
+        var stripH = Math.Max(totalH + 40, stripBottom - stripTop);
+        CaptureBackdropStrip(cardLeft - 20, stripTop, cardW + 40, stripH, cardTop, sx, sy);
 
         Left = cardLeft - ShadowPadX;
         Top = cardTop - ShadowPadTop;
@@ -255,7 +315,7 @@ public sealed class DockGlassPopupWindow : Window
         var cardTop = Math.Max(screenBounds.Top + 14, dockVisualTop - cardH - gap);
 
         RebuildBubbleGeometry(cardH);
-        CaptureBackdropSnapshot(cardLeft - 20, cardTop - 20, cardW + 40, cardH + 40, sx, sy);
+        CaptureBackdropStrip(cardLeft - 20, cardTop - 20, cardW + 40, cardH + 40, cardTop, sx, sy);
 
         Left = cardLeft - ShadowPadX;
         Top = cardTop - ShadowPadTop;
@@ -267,19 +327,19 @@ public sealed class DockGlassPopupWindow : Window
         var bodyH = knownBodyHeight ?? (_contentWrap.ActualHeight > 0 ? _contentWrap.ActualHeight : _contentWrap.DesiredSize.Height);
         if (bodyH <= 0) bodyH = 140;
         var totalH = bodyH + (_showArrow ? ArrowHeight : 0);
-        _glassClipHost.Height = totalH;
-        _backdropBlurImage.Width = w + 40;
-        _backdropBlurImage.Height = totalH + 40;
         var geom = BuildBubblePathGeometry(w, bodyH, CornerRadius, _showArrow, _arrowCenterX, ArrowHalfWidth, ArrowHeight);
         _glassClipHost.Clip = geom;
         _shadowPath.Data = geom;
         _innerHighlightPath.Data = geom;
         _borderPath.Data = geom;
-        // 内容高度动态变化（例如切换云端同步 Tab）时锁定底部箭头尖坐标，由气泡向上伸展
+        // 内容高度动态变化（例如异步加载局域网设备或切换云端同步 Tab）时锁定底部箭头尖坐标，向上伸展并同步平移预采背景条
         if (knownBodyHeight is null && _showArrow && _pinnedBottomY is double bottomY)
         {
-            var pinnedTop = bottomY - totalH - ShadowPadTop;
+            var newCardTop = bottomY - totalH;
+            var pinnedTop = newCardTop - ShadowPadTop;
             if (Math.Abs(Top - pinnedTop) > 0.5) Top = pinnedTop;
+            if (_hasBackdropStrip)
+                Canvas.SetTop(_backdropBlurImage, _capturedStripTop - newCardTop);
         }
     }
 
@@ -320,9 +380,22 @@ public sealed class DockGlassPopupWindow : Window
         return g;
     }
 
-    private void CaptureBackdropSnapshot(double dipLeft, double dipTop, double dipWidth, double dipHeight, double sx, double sy)
+    private void CaptureBackdropStrip(
+        double stripLeft, double stripTop, double stripWidth, double stripHeight, double initialCardTop, double sx, double sy)
     {
-        _backdropBlurImage.Source = LiquidGlassBackdrop.CaptureScreenRegion(dipLeft, dipTop, dipWidth, dipHeight, sx, sy);
+        var bmp = LiquidGlassBackdrop.CaptureScreenRegion(stripLeft, stripTop, stripWidth, stripHeight, sx, sy);
+        _backdropBlurImage.Source = bmp;
+        if (bmp is null)
+        {
+            _hasBackdropStrip = false;
+            return;
+        }
+        _capturedStripTop = stripTop;
+        _hasBackdropStrip = true;
+        _backdropBlurImage.Width = stripWidth;
+        _backdropBlurImage.Height = stripHeight;
+        Canvas.SetLeft(_backdropBlurImage, -20);
+        Canvas.SetTop(_backdropBlurImage, stripTop - initialCardTop);
     }
 }
 
@@ -388,6 +461,7 @@ internal static class DockPopovers
         root.Children.Add(scroll);
 
         var popup = new DockGlassPopupWindow(owner, root, width: 356, maxHeight: 430);
+        popup.DeferInitialReveal();
 
         async Task LoadPeersAsync()
         {
@@ -586,7 +660,11 @@ internal static class DockPopovers
 
         reconnectBtn.Click += async (_, _) => { app.ForceReconnect(); await Task.Delay(350); await LoadPeersAsync(); };
         settingsBtn.Click += (_, _) => { popup.Close(); app.ShowSettings(4); };
-        popup.Loaded += async (_, _) => await LoadPeersAsync();
+        popup.Loaded += async (_, _) =>
+        {
+            try { await LoadPeersAsync(); }
+            finally { popup.MarkInitialContentReady(); }
+        };
         return popup;
     }
 

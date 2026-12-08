@@ -447,7 +447,8 @@ public static class DialogSupport
             }
             catch (Exception ex)
             {
-                MessageBox.Show(window, ex.Message, "配对失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                var detail = FormatExceptionDetails(ex);
+                MessageBox.Show(window, detail, "配对失败", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
@@ -500,6 +501,17 @@ public static class DialogSupport
         };
         window.ShowDialog();
         return pairedAny;
+    }
+
+    private static string FormatExceptionDetails(Exception ex)
+    {
+        var parts = new List<string>();
+        for (var cur = ex; cur is not null; cur = cur.InnerException)
+        {
+            if (!string.IsNullOrWhiteSpace(cur.Message) && (parts.Count == 0 || !string.Equals(parts[^1], cur.Message, StringComparison.Ordinal)))
+                parts.Add(cur.Message);
+        }
+        return parts.Count > 0 ? string.Join("\n\n", parts) : ex.ToString();
     }
 
     private static string? TryExtractSpaceIdFromPayload(string value)

@@ -19,6 +19,7 @@ public static partial class Win32Native
     public const int WM_MBUTTONDOWN = 0x0207;
     public const int WM_MOUSEWHEEL = 0x020A;
     public const int WM_MOUSEHWHEEL = 0x020E;
+    public const int WM_IME_SETCONTEXT = 0x0281;
     public const int GWL_EXSTYLE = -20;
     public const int WM_WINDOWPOSCHANGED = 0x0047;
     public const int WM_DPICHANGED = 0x02E0;
@@ -34,6 +35,8 @@ public static partial class Win32Native
     public const uint SWP_FRAMECHANGED = 0x0020;
     public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint SWP_HIDEWINDOW = 0x0080;
+    public const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
+    public const int DWMWA_CLOAK = 13;
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     public const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
     public const int DWMSBT_NONE = 1;
@@ -41,34 +44,15 @@ public static partial class Win32Native
     public const int DWMSBT_TRANSIENTWINDOW = 3;
     public const int WH_KEYBOARD_LL = 13;
     public const int WH_MOUSE_LL = 14;
-    public const uint LLKHF_EXTENDED = 0x01;
-    public const uint LLKHF_INJECTED = 0x10;
     public const uint LLKHF_ALTDOWN = 0x20;
-    public static readonly IntPtr ReplayExtraInfoTag = new(0x5050484E);
-    public const ushort VK_BACK = 0x08;
-    public const ushort VK_TAB = 0x09;
-    public const ushort VK_RETURN = 0x0D;
     public const ushort VK_SHIFT = 0x10;
     public const ushort VK_CONTROL = 0x11;
     public const ushort VK_MENU = 0x12;
-    public const ushort VK_ESCAPE = 0x1B;
-    public const ushort VK_SPACE = 0x20;
-    public const ushort VK_LEFT = 0x25;
-    public const ushort VK_UP = 0x26;
-    public const ushort VK_RIGHT = 0x27;
-    public const ushort VK_DOWN = 0x28;
-    public const ushort VK_DELETE = 0x2E;
-    public const ushort VK_LSHIFT = 0xA0;
-    public const ushort VK_RSHIFT = 0xA1;
-    public const ushort VK_LCONTROL = 0xA2;
-    public const ushort VK_RCONTROL = 0xA3;
-    public const ushort VK_LMENU = 0xA4;
-    public const ushort VK_RMENU = 0xA5;
     public const ushort VK_LWIN = 0x5B;
     public const ushort VK_RWIN = 0x5C;
     public const ushort VK_V = 0x56;
-    public const ushort VK_OEM_COMMA = 0xBC;
-    public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    public const ushort VK_LMENU = 0xA4;
+    public const ushort VK_RMENU = 0xA5;
     public const uint KEYEVENTF_KEYUP = 0x0002;
 
     [LibraryImport("user32.dll", SetLastError = true)]
@@ -331,38 +315,19 @@ public static partial class Win32Native
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     }
 
-    public static void ReplayPhysicalKeys(IReadOnlyList<(ushort Vk, ushort Scan, bool IsKeyUp, bool IsExtended)> events)
-    {
-        if (events.Count == 0) return;
-        var inputs = new INPUT[events.Count];
-        for (var i = 0; i < events.Count; i++)
-        {
-            var (vk, scan, isKeyUp, isExtended) = events[i];
-            var flags = (isKeyUp ? KEYEVENTF_KEYUP : 0u) | (isExtended ? KEYEVENTF_EXTENDEDKEY : 0u);
-            inputs[i] = new INPUT
-            {
-                Type = 1,
-                Data = new InputUnion
-                {
-                    Keyboard = new KEYBDINPUT
-                    {
-                        Vk = vk,
-                        Scan = scan,
-                        Flags = flags,
-                        Time = 0,
-                        ExtraInfo = ReplayExtraInfoTag
-                    }
-                }
-            };
-        }
-        _ = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
-    }
-
     public static void SendNeutralKeyMask()
     {
         // Sends an unassigned VK (0xE8) up event so releasing Alt does not focus the active app's menu bar.
         var inputs = new[] { Key(0xE8, true) };
         _ = SendInput(1, inputs, Marshal.SizeOf<INPUT>());
+    }
+
+    /// <summary>通过 DWMWA_CLOAK 隐身/揭幕顶层窗口：隐身期间 WPF 正常提交分层帧，揭幕瞬间零旧帧或底色闪烁。</summary>
+    public static void SetWindowCloaked(IntPtr hwnd, bool cloaked)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        var value = cloaked ? 1 : 0;
+        _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, ref value, sizeof(int));
     }
 
     public static bool IsCurrentProcessElevated() => IsProcessElevated(GetCurrentProcess());

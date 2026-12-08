@@ -173,17 +173,11 @@ public partial class DockWindow
 
         await WriteClipboardAsync(detail, plain, paths);
         await _mutations.RecordReuseAsync(detail.Id, _settings.UpdateOnReuse);
-        UninstallOutsideClickHook();
-        CloseActivePopover();
-        CloseHoverPreview();
-        Hide();
-        EndEditing(false);
+        HideDock(restoreForeground: false);
 
         if (!await RestoreForegroundAsync(_returnForeground))
         {
-            CaptureDockBackdrop();
-            Show();
-            InstallOutsideClickHook();
+            ShowDock();
             MessageBox.Show(this, "Windows 未能在限定时间内恢复目标窗口焦点，已取消按键注入。", "无法粘贴", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
@@ -208,7 +202,7 @@ public partial class DockWindow
 
     private async Task EditNoteAsync(ClipboardCardModel model, ClipboardDetailRow detail)
     {
-        BeginEditing(SearchBox);
+        Activate();
         var note = DialogSupport.Prompt(this, "备注", "为此条目添加备注：", detail.Note, true);
         if (note is not null
             && await _mutations.UpdateMetadataAsync(
@@ -282,7 +276,7 @@ public partial class DockWindow
         _ = Dispatcher.InvokeAsync(async () =>
         {
             var detail = await _uiStore.GetDetailAsync(model.Id);
-            if (detail is null || _hoverCard != model || !IsVisible || _activePopover is not null) return;
+            if (detail is null || _hoverCard != model || !_isDockOpen || _activePopover is not null) return;
             if (_previewWindow is { IsVisible: true, IsInteractive: true }) return;
             var preview = new DockPreviewWindow(AppHost, this, model.Row, detail, d => WriteClipboardAsync(d, false, false), nonActivating: true);
             _previewWindow = preview;
@@ -306,7 +300,7 @@ public partial class DockWindow
         }
 
         var detail = await _uiStore.GetDetailAsync(model.Id);
-        if (detail is null || !IsVisible) return;
+        if (detail is null || !_isDockOpen) return;
 
         CloseActivePopover();
         var anchor = FindCardAnchorElement(model);
@@ -324,12 +318,11 @@ public partial class DockWindow
             if (ReferenceEquals(_previewWindow, preview))
             {
                 _previewWindow = null;
-                SyncDockKeyboardMode();
+                if (_isDockOpen) FocusSearchBox();
             }
         };
         preview.PositionAboveCard(anchor, GetTargetMonitorBounds(), gap: 10);
         preview.Show();
-        SyncDockKeyboardMode();
     }
 
     internal void StepPreviewSelection(int delta)
@@ -359,7 +352,7 @@ public partial class DockWindow
         {
             try { _previewWindow.Close(); } catch { }
             _previewWindow = null;
-            SyncDockKeyboardMode();
+            if (_isDockOpen) FocusSearchBox();
         }
     }
 
@@ -397,12 +390,11 @@ public partial class DockWindow
             {
                 _activePopover = null;
                 _activePopoverKey = null;
-                SyncDockKeyboardMode();
+                if (_isDockOpen) FocusSearchBox();
             }
         };
         popup.PositionAboveAnchor(anchor, GetTargetMonitorBounds(), gap: 2);
         popup.Show();
-        SyncDockKeyboardMode();
     }
 
     private void ShowCenteredShortcutPopover()
@@ -423,12 +415,11 @@ public partial class DockWindow
             {
                 _activePopover = null;
                 _activePopoverKey = null;
-                SyncDockKeyboardMode();
+                if (_isDockOpen) FocusSearchBox();
             }
         };
         popup.PositionCenteredAboveDock(this, GetTargetMonitorBounds(), gap: 12);
         popup.Show();
-        SyncDockKeyboardMode();
     }
 
     private void CloseActivePopover()
@@ -442,7 +433,7 @@ public partial class DockWindow
         catch { }
         _activePopover = null;
         _activePopoverKey = null;
-        SyncDockKeyboardMode();
+        if (_isDockOpen) FocusSearchBox();
     }
 
     private void SearchToggle_Click(object sender, RoutedEventArgs e)
@@ -453,15 +444,19 @@ public partial class DockWindow
 
     private void ClearSearchText_Click(object sender, RoutedEventArgs e)
     {
+        _isImeComposing = false;
+        _imeCompositionText = string.Empty;
         SearchBox.Clear();
         SearchBox.Focus();
     }
 
     private void CloseSearch_Click(object sender, RoutedEventArgs e)
     {
+        _isImeComposing = false;
+        _imeCompositionText = string.Empty;
         SearchBox.Clear();
         SetSearchOpen(false);
-        EndEditing(false);
+        FocusSearchBox();
     }
 
     private async void ClearActiveFilters_Click(object sender, RoutedEventArgs e)
@@ -723,19 +718,29 @@ public partial class DockWindow
         e.Handled = true;
     }
 
-    private void SearchBox_PreviewMouseDown(object sender, MouseButtonEventArgs e) => BeginEditing(SearchBox);
-    private void SearchBox_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => BeginEditing(SearchBox);
+    private void SearchBox_PreviewMouseDown(object sender, MouseButtonEventArgs e) => FocusSearchBox();
+    private void SearchBox_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) { }
     private async void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
-        _imeCompositionText = string.Empty;
-        SearchClearTextBtn.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Collapsed : Visibility.Visible;
+        if (string.IsNullOrEmpty(SearchBox.Text))
+        {
+            _isImeComposing = false;
+            _imeCompositionText = string.Empty;
+        }
+        var effective = EffectiveSearchText();
+        if (!string.IsNullOrEmpty(effective) && !_searchOpen) SetSearchOpen(true);
+        SearchClearTextBtn.Visibility = string.IsNullOrEmpty(SearchBox.Text) && !_isImeComposing
+            ? Visibility.Collapsed
+            : Visibility.Visible;
         await ReloadAsync(refreshFilters: false);
     }
 
     private void SearchBox_PreviewTextInputUpdate(object sender, TextCompositionEventArgs e)
     {
         var comp = !string.IsNullOrEmpty(e.TextComposition.CompositionText) ? e.TextComposition.CompositionText : e.Text;
-        if (string.Equals(_imeCompositionText, comp, StringComparison.Ordinal)) return;
+        _isImeComposing = !string.IsNullOrEmpty(comp);
+        if (_isImeComposing && !_searchOpen) SetSearchOpen(true);
+        if (string.Equals(_imeCompositionText, comp ?? string.Empty, StringComparison.Ordinal)) return;
         _imeCompositionText = comp ?? string.Empty;
         SearchClearTextBtn.Visibility = string.IsNullOrEmpty(EffectiveSearchText()) ? Visibility.Collapsed : Visibility.Visible;
         ScheduleReload(refreshFilters: false);
@@ -743,19 +748,36 @@ public partial class DockWindow
 
     private void SearchBox_PreviewTextInputCommit(object sender, TextCompositionEventArgs e)
     {
-        if (string.IsNullOrEmpty(_imeCompositionText)) return;
+        var wasComposing = _isImeComposing || !string.IsNullOrEmpty(_imeCompositionText);
+        _isImeComposing = false;
         _imeCompositionText = string.Empty;
+        if (!wasComposing) return;
         ScheduleReload(refreshFilters: false);
     }
 
     private string EffectiveSearchText()
     {
-        var committed = SearchBox.Text ?? string.Empty;
-        if (string.IsNullOrEmpty(_imeCompositionText)) return committed;
-        var comp = _imeCompositionText.Replace("'", string.Empty);
-        if (string.IsNullOrEmpty(comp)) return committed;
-        var caret = Math.Clamp(SearchBox.CaretIndex, 0, committed.Length);
-        return committed.Insert(caret, comp);
+        var raw = SearchBox.Text ?? string.Empty;
+        if (!_isImeComposing) return raw;
+
+        var comp = _imeCompositionText;
+        if (string.IsNullOrEmpty(comp))
+            return raw.Replace("'", string.Empty).Replace("’", string.Empty);
+
+        var cleanComp = comp.Replace("'", string.Empty).Replace("’", string.Empty);
+        // 1. Windows TSF（微软拼音等）会把组合串（含分音符 "'"，如 "hi'd"）直接写入 TextBox.Text：精确替换组合段，不误伤已上屏文本里的真实单引号
+        var idx = raw.IndexOf(comp, StringComparison.Ordinal);
+        if (idx >= 0)
+            return string.Concat(raw.AsSpan(0, idx), cleanComp, raw.AsSpan(idx + comp.Length));
+
+        // 2. 某些情况下 TextBox.Text 已内联写入带分音符文本，但格式与 CompositionText 略有差异：直接剥离分音符防重复拼接
+        var strippedRaw = raw.Replace("'", string.Empty).Replace("’", string.Empty);
+        if (!string.IsNullOrEmpty(cleanComp) && strippedRaw.Contains(cleanComp, StringComparison.Ordinal))
+            return strippedRaw;
+
+        // 3. 兼容未将组合串内联写入 TextBox.Text 的老版 IMM 输入法：按光标位置插入无分音符版本
+        var caret = Math.Clamp(SearchBox.CaretIndex, 0, raw.Length);
+        return raw.Insert(caret, cleanComp);
     }
 
     private async void ScopeButton_Click(object sender, RoutedEventArgs e)
@@ -763,6 +785,7 @@ public partial class DockWindow
         _scope = Convert.ToString(((Button)sender).Tag) ?? "全部";
         _groupId = null;
         UpdateScopePills();
+        FocusSearchBox();
         await ReloadAsync(refreshFilters: false);
     }
 
@@ -770,14 +793,16 @@ public partial class DockWindow
     {
         _groupId = Convert.ToString(((Button)sender).Tag);
         UpdateScopePills();
+        FocusSearchBox();
         await ReloadAsync(refreshFilters: false);
     }
 
     private void PinButton_Click(object sender, RoutedEventArgs e)
     {
         _isPinned = !_isPinned;
-        if (IsVisible) InstallOutsideClickHook();
+        if (_isDockOpen) InstallOutsideClickHook();
         UpdatePinVisual();
+        FocusSearchBox();
     }
 
     internal void OpenTransfersPopover() =>
@@ -936,7 +961,7 @@ public partial class DockWindow
         _hoverTimer.Tick += (_, _) =>
         {
             _hoverTimer?.Stop();
-            if (_hoverCard == model && _hoverCardElement is not null && IsVisible && _activePopover is null)
+            if (_hoverCard == model && _hoverCardElement is not null && _isDockOpen && _activePopover is null)
                 ShowHoverPreview(model, _hoverCardElement);
         };
         _hoverTimer.Start();
@@ -977,100 +1002,11 @@ public partial class DockWindow
     private void Window_Deactivated(object sender, EventArgs e)
     {
         UpdateCtrlLinkState(false);
-        if (_isPinned) return;
+        if (!_isDockOpen || _isRevealing || _isPinned) return;
         if (_activePopover is { IsVisible: true }) return;
         if (_previewWindow is { IsVisible: true, IsInteractive: true }) return;
         if (!OwnedWindows.Cast<Window>().Any(w => w.IsVisible && w != _previewWindow && w != _activePopover))
-            HideDock();
-    }
-
-    /// <summary>无焦点状态下由 GlobalShortcutService 单一 WH_KEYBOARD_LL 派发的导航键处理（与有焦点 Window_PreviewKeyDown 语义完全一致）。</summary>
-    private async void HandleHookNavigationKey(uint vk, bool ctrl, bool shift)
-    {
-        if (!IsVisible) return;
-
-        if (vk == Win32Native.VK_ESCAPE)
-        {
-            if (_activePopover is not null) CloseActivePopover();
-            else if (_previewWindow is not null) CloseHoverPreview();
-            else if (_searchOpen) CloseSearch_Click(this, new RoutedEventArgs());
-            else HideDock();
-            return;
-        }
-
-        if (ctrl)
-        {
-            switch (vk)
-            {
-                case 'F': OpenSearchAndFocus(); return;
-                case 'K': ShowCenteredShortcutPopover(); return;
-                case 'P': PinButton_Click(PinButton, new RoutedEventArgs()); return;
-                case Win32Native.VK_OEM_COMMA: AppHost.ShowSettings(); return;
-                case 'N': CreateGroupPopover_Click(CreateGroupBtn, new RoutedEventArgs()); return;
-                case 'Q':
-                    _scope = _scope == "收藏" ? "全部" : "收藏";
-                    _groupId = null;
-                    UpdateScopePills();
-                    await ReloadAsync(refreshFilters: false, immediate: true);
-                    return;
-                case >= '0' and <= '9':
-                    var idx = vk == '0' ? 9 : (int)(vk - '1');
-                    if (idx < _items.Count) await ExecuteActionAsync("粘贴", _items[idx]);
-                    return;
-                case 'O': await ExecuteActionAsync("打开链接"); return;
-                case 'M': await ExecuteActionAsync("备注"); return;
-                case 'D': await ExecuteActionAsync("收藏"); return;
-                case 'T': await ExecuteActionAsync("置顶"); return;
-                case 'C': await ExecuteActionAsync("复制"); return;
-                case Win32Native.VK_RETURN: await ExecuteActionAsync("纯文本粘贴"); return;
-                case Win32Native.VK_BACK: await ExecuteActionAsync("删除"); return;
-            }
-            return;
-        }
-
-        switch (vk)
-        {
-            case Win32Native.VK_RETURN:
-                await ExecuteActionAsync("粘贴");
-                return;
-            case Win32Native.VK_DELETE:
-                await ExecuteActionAsync("删除");
-                return;
-            case Win32Native.VK_SPACE:
-                if (_settings.SpacePreview && Selected is { } selected)
-                    await OpenInteractivePreviewAsync(selected);
-                return;
-            case Win32Native.VK_LEFT:
-                StepPreviewSelection(-1);
-                return;
-            case Win32Native.VK_RIGHT:
-                StepPreviewSelection(1);
-                return;
-            case Win32Native.VK_UP:
-            case Win32Native.VK_DOWN:
-                var index = Array.IndexOf(Scopes, _scope);
-                _scope = Scopes[(index + (vk == Win32Native.VK_DOWN ? 1 : -1) + Scopes.Length) % Scopes.Length];
-                _groupId = null;
-                UpdateScopePills();
-                await ReloadAsync(refreshFilters: false, immediate: true);
-                return;
-            case Win32Native.VK_TAB:
-                var visibleGroups = _groups.Where(g => !g.IsHidden).ToArray();
-                if (visibleGroups.Length == 0) return;
-                if (_groupId is null)
-                {
-                    _groupId = shift ? visibleGroups[^1].Id : visibleGroups[0].Id;
-                }
-                else
-                {
-                    var gi = Array.FindIndex(visibleGroups, g => g.Id == _groupId);
-                    var next = gi + (shift ? -1 : 1);
-                    _groupId = next < 0 || next >= visibleGroups.Length ? null : visibleGroups[next].Id;
-                }
-                UpdateScopePills();
-                await ReloadAsync(refreshFilters: false, immediate: true);
-                return;
-        }
+            HideDock(restoreForeground: false);
     }
 
     private void Window_PreviewKeyUp(object sender, KeyEventArgs e)
@@ -1078,23 +1014,14 @@ public partial class DockWindow
         UpdateCtrlLinkState(Keyboard.Modifiers.HasFlag(ModifierKeys.Control));
     }
 
-    private void Window_PreviewTextInput(object sender, TextCompositionEventArgs e)
-    {
-        // 非搜索态直接输入可打印文字时自动展开搜索框并切入 IME（对齐 macOS 直通搜索体验）
-        if (_searchOpen || SearchBox.IsKeyboardFocusWithin || _activePopover is not null) return;
-        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control) || Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) return;
-        if (string.IsNullOrEmpty(e.Text) || e.Text.All(ch => char.IsControl(ch) || char.IsWhiteSpace(ch))) return;
-        OpenSearchAndFocus(e.Text);
-        e.Handled = true;
-    }
-
     private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         UpdateCtrlLinkState(Keyboard.Modifiers.HasFlag(ModifierKeys.Control));
-        if (e.Key is Key.ImeProcessed or Key.DeadCharProcessed) return;
+        // 微软拼音/第三方输入法正在组字时，完全放行方向键/空格/回车/Esc/退格给候选框
+        if (e.Key is Key.ImeProcessed or Key.DeadCharProcessed || _isImeComposing) return;
 
-        var inSearch = SearchBox.IsKeyboardFocusWithin;
         var control = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
+        var shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
 
         if (e.Key == Key.Escape)
         {
@@ -1123,9 +1050,17 @@ public partial class DockWindow
                     e.Handled = true;
                     return;
             }
+            if (e.Key is >= Key.D0 and <= Key.D9)
+            {
+                var index = e.Key == Key.D0 ? 9 : e.Key - Key.D1;
+                if (index < _items.Count) await ExecuteActionAsync("粘贴", _items[index]);
+                e.Handled = true;
+                return;
+            }
         }
 
-        if (inSearch)
+        // 搜索栏已展开时：仅拦截 Enter 粘贴，其余编辑键（左右/空格/退格/删除/Ctrl+C/V/A）交还给 SearchBox
+        if (_searchOpen)
         {
             if (e.Key == Key.Enter)
             {
@@ -1135,14 +1070,7 @@ public partial class DockWindow
             return;
         }
 
-        if (control && e.Key is >= Key.D0 and <= Key.D9)
-        {
-            var index = e.Key == Key.D0 ? 9 : e.Key - Key.D1;
-            if (index < _items.Count) await ExecuteActionAsync("粘贴", _items[index]);
-            e.Handled = true;
-            return;
-        }
-
+        // 常态导航（SearchBox 透明常驻持有焦点以接住首键中文 IME，但导航/动作键在此拦截不落入输入框）
         var directAction = (control, e.Key) switch
         {
             (true, Key.O) => "打开链接",
@@ -1168,6 +1096,10 @@ public partial class DockWindow
             await OpenInteractivePreviewAsync(selected);
             e.Handled = true;
         }
+        else if (e.Key == Key.Space)
+        {
+            e.Handled = true;
+        }
         else if (e.Key is Key.Left or Key.Right)
         {
             StepPreviewSelection(e.Key == Key.Right ? 1 : -1);
@@ -1180,6 +1112,26 @@ public partial class DockWindow
             _groupId = null;
             UpdateScopePills();
             await ReloadAsync(refreshFilters: false);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Tab)
+        {
+            var visibleGroups = _groups.Where(g => !g.IsHidden).ToArray();
+            if (visibleGroups.Length > 0)
+            {
+                if (_groupId is null)
+                {
+                    _groupId = shift ? visibleGroups[^1].Id : visibleGroups[0].Id;
+                }
+                else
+                {
+                    var gi = Array.FindIndex(visibleGroups, g => g.Id == _groupId);
+                    var next = gi + (shift ? -1 : 1);
+                    _groupId = next < 0 || next >= visibleGroups.Length ? null : visibleGroups[next].Id;
+                }
+                UpdateScopePills();
+                await ReloadAsync(refreshFilters: false);
+            }
             e.Handled = true;
         }
     }

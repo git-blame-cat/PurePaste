@@ -78,7 +78,17 @@ LAN 统一仅允许 **HTTPS HTTP/1.1 Keep-Alive**（TLS ≥ 1.2，支持时自�
 
 - FTS5 `trigram` 按实际进入 `MATCH` 的 Unicode token 长度判定，任一 token `< 3` 字符则整次查询回退转义 `LIKE`；主列表禁止拉取完整 `content`。
 - 缩略图长边 ≤ 480px、先应用 EXIF/容器方向、按内容版本异步回填并原子提交缓存；来源应用图标走统一 `source_icon` Blob 异步补齐。
-- 平台级硬边界（macOS `NSPanel` 集合行为/休眠恢复/固定签名、Windows IME 焦点交接/无透明窗 DWM Acrylic/UAC/托盘外观、Android 15 `dataSync` 6 小时暂停续传/热点双延迟复查/分享租约/SAF 原子回滚/`FileProvider` APK 直装）全部完整保留并纳入验收。
+- 平台级硬边界（macOS `NSPanel` 集合行为/休眠恢复/固定签名、Windows IME 焦点交接/无焦点浮窗/液态玻璃/UAC/托盘外观、Android 15 `dataSync` 6 小时暂停续传/热点双延迟复查/分享租约/SAF 原子回滚/`FileProvider` APK 直装）全部完整保留并纳入验收。
+
+### 3.6 Windows 浮窗毛玻璃架构与中文 IME 直通选型沉淀
+
+- **中文输入法直通焦点模型（对齐 macOS `makeKey()`）**：
+  - `DockWindow` 唤出时直接常规激活，并由常驻于视觉树的 `SearchBox`（常态 `Opacity=0` 置于顶栏标签下层）持有键盘与 TSF 输入法焦点；常态导航键由 `PreviewKeyDown` 在非组合态直接拦截，任意中文拼音/可打印首键零拦截、零 `SendInput` 重放直通微软拼音候选框，并在组合态下精确剥离 TSF 内联拼音分音符 `'`；收起或粘贴前自动切回原前台窗口 `_returnForeground`。
+- **最终落地方案（方案 A 升级版：单层透明窗常驻不 `Hide()` + CPU 预模糊）**：
+  - `DockWindow` 保持 `AllowsTransparency="True"` 但收起时不调用 `Hide()`（改为 `Opacity=0` + `WS_EX_TRANSPARENT` + 移至虚拟屏幕外），唤出前在屏外完成 1/2 降采样 + 3 遍滑动窗口盒式模糊与 `UpdateLayeredWindow` 栅格化提交后再瞬时移回屏幕并将 `Opacity` 切至 `1`，规避反复 `Hide()/Show()` 拆建分层窗的首帧闪烁；气泡弹窗（`DockGlassPopupWindow`）统一采用自适应高度 + 预采背景条 + `DWMWA_CLOAK` 揭幕；同时将 `DropShadowEffect` 剥离至独立兄弟底板层，确保 Per-Monitor V2 DPI 下 ClearType 文字与矢量图标锐利。
+- **已验证并淘汰的方案 B（WinRT `CompositionGlassHost` / DWM Acrylic，留档避免重复踩坑）**：
+  - **路线 B1（`SetWindowCompositionAttribute` Acrylic + `SetWindowRgn`）**：Win10 19044 拖拽调高严重掉帧且圆角有锯齿，无法画气泡平滑箭头。
+  - **路线 B2（`AllowsTransparency="False"` + `DwmExtendFrameIntoClientArea(-1)` + 伴生 `Windows.UI.Composition` `HostBackdropBrush`）**：在 Win10 19044 LTSC 实测存在三项硬伤——① WPF ClearType 亚像素抗锯齿在扩展玻璃帧上因 Alpha 通道未写入导致卡片正文发花残缺；② Win10 LTSC 下 `HostBackdropBrush` 模糊效果极弱或退化为实白底；③ 需维护 450 行 `unsafe ComWrappers` 与双 HWND Z 序同步且无法统一气泡箭头。故已彻底移除，仅在未来最低版本收敛至 Windows 11 22H2+ 时再行评估。
 
 ---
 

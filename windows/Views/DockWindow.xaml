@@ -13,7 +13,6 @@
         TextOptions.TextFormattingMode="Display"
         PreviewKeyDown="Window_PreviewKeyDown"
         PreviewKeyUp="Window_PreviewKeyUp"
-        PreviewTextInput="Window_PreviewTextInput"
         Deactivated="Window_Deactivated">
     <Window.Resources>
         <!-- EcoPaste / macOS 风格暗色胶囊 Tooltip -->
@@ -398,10 +397,10 @@
                     </Button>
                 </StackPanel>
 
-                <!-- 中央搜索态：原位切换的一体化 264px 无边框圆角胶囊 + 取消 -->
+                <!-- 中央搜索态：常驻可视树（常态 Opacity=0 置于标签栏下层，唤出即持焦点直通原生微软拼音，零重放零首键英文泄露） -->
                 <StackPanel x:Name="SearchBarPanel" Orientation="Horizontal"
                             HorizontalAlignment="Center" VerticalAlignment="Center"
-                            Visibility="Collapsed">
+                            Opacity="0" IsHitTestVisible="False" Panel.ZIndex="-1">
                     <Border x:Name="SearchCapsule" CornerRadius="15"
                             Background="#CCFFFFFF" BorderBrush="#22000000" BorderThickness="1"
                             Padding="10,0,6,0" Height="30" Width="264">
@@ -415,6 +414,7 @@
                                               Opacity="0.52" Margin="0,0,6,0" />
                             <TextBox x:Name="SearchBox" Grid.Column="1"
                                      Style="{StaticResource DockSearchTextBoxStyle}"
+                                     InputMethod.IsInputMethodEnabled="True"
                                      PreviewMouseDown="SearchBox_PreviewMouseDown"
                                      GotKeyboardFocus="SearchBox_GotKeyboardFocus"
                                      TextChanged="SearchBox_TextChanged" />

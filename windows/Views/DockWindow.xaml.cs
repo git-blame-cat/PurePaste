@@ -56,10 +56,14 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private string? _sourceAppId;
     private string _sort;
     private string _imeCompositionText = string.Empty;
+    private bool _isImeComposing;
     private bool _searchOpen;
     private bool _isPinned;
-    private bool _editing;
     private bool _ctrlPressed;
+    private bool _isDockOpen;
+    private bool _hasEverShown;
+    private bool _isRevealing;
+    private int _showEpoch;
     private string? _copiedFeedbackItemId;
     private DispatcherTimer? _copiedFeedbackTimer;
     private double _cardShellWidth = 266;
@@ -67,6 +71,11 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private GlobalShortcutService? _shortcuts;
     private IReadOnlyList<ClipboardGroupRow> _groups = [];
     private IReadOnlyList<SourceApplicationRow> _sources = [];
+
+    public bool IsDockOpen => _isDockOpen;
+
+    /// <summary>提前创建 HWND 以立即挂接全局热键与剪贴板监听（用于后台静默启动）。</summary>
+    public void EnsureInitialized() => _ = new WindowInteropHelper(this).EnsureHandle();
 
     public double CardShellWidth
     {
@@ -158,13 +167,14 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         var warnAmberBrush = UiHelpers.FrozenBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
         var errorRedBrush = UiHelpers.FrozenBrush(Color.FromRgb(0xFF, 0x4D, 0x4F));
 
-        var lanEnabled = _settings.EffectiveLanEnabled;
+        var currentSettings = AppHost.CurrentSettings;
+        var lanEnabled = currentSettings.EffectiveLanEnabled;
         var hasLanOnline = lanEnabled && AppHost.OnlinePeerCount > 0;
         LanStatusIcon.Glyph = lanEnabled ? "Wifi" : "WifiOff";
         LanStatusIcon.IconBrush = hasLanOnline ? okBrush : mutedBrush;
         LanStatusDot.Visibility = Visibility.Collapsed;
 
-        var cloudConfigured = _settings.EffectiveHubEnabled;
+        var cloudConfigured = currentSettings.EffectiveHubEnabled;
         CloudStatusIcon.Glyph = cloudConfigured ? "Cloud" : "CloudOff";
         CloudStatusIcon.IconBrush = !cloudConfigured
             ? mutedBrush
@@ -277,7 +287,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     /// <summary>高频进度回调原地刷新命中卡片的进度条与速率，零 SQLite 重查且不重建 WPF 视觉树。</summary>
     public void UpdateCardTransferProgress(string syncKey)
     {
-        if (!IsVisible || _items.Count == 0) return;
+        if (!_isDockOpen || _items.Count == 0) return;
         var transfer = AppHost.ActiveTransferFor(syncKey);
         foreach (var card in _items)
         {
@@ -288,7 +298,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     public void ToggleVisibility()
     {
-        if (IsVisible) { HideDock(); return; }
+        if (_isDockOpen) { HideDock(); return; }
         ShowDock();
         if (_settings.FocusSearchOnOpen) OpenSearchAndFocus();
     }
@@ -296,19 +306,66 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     public void ShowDock()
     {
         var shouldResetScroll = false;
-        if (!IsVisible)
+        if (!_isDockOpen)
         {
+            var epoch = ++_showEpoch;
+            _isDockOpen = true;
             ApplyOpenSelectionDefaults();
             shouldResetScroll = _settings.ScrollToTopOnOpen;
             CaptureReturnForeground();
-            PositionWindow();
-            EnsureDockGlassClip();
-            CaptureDockBackdrop();
-            Show();
-            SyncDockKeyboardMode();
-            InstallOutsideClickHook();
+            _ = ShowSnapshotBackdropAsync(epoch);
+        }
+        else
+        {
+            ActivateAndFocusSearch();
         }
         _ = ReloadAndOptionallyScrollTopAsync(shouldResetScroll, immediate: true);
+    }
+
+    /// <summary>
+    /// 方案 A 升级版：常驻不 Hide() 分层窗，在屏幕外且 Opacity=0 状态下完成新毛玻璃采样与 WPF 光栅化提交，
+    /// 再一次性切回目标位置与 Opacity=1 并常规激活聚焦 SearchBox，彻底消除 Hide/Show 重建首帧闪烁。
+    /// </summary>
+    private async Task ShowSnapshotBackdropAsync(int epoch)
+    {
+        _isRevealing = true;
+        try
+        {
+            var (targetLeft, targetTop, targetWidth) = ComputeTargetPlacement();
+            Width = targetWidth;
+            EnsureDockGlassClip();
+            CaptureDockBackdropAt(targetLeft, targetTop, targetWidth, Height);
+
+            if (!_hasEverShown)
+            {
+                Opacity = 0;
+                ParkWindowOffScreen();
+                Show();
+                _hasEverShown = true;
+            }
+            else
+            {
+                Opacity = 0;
+            }
+
+            UpdateLayout();
+            await Dispatcher.Yield(DispatcherPriority.Render);
+            if (_showEpoch != epoch || !_isDockOpen) return;
+
+            await LiquidGlassBackdrop.WaitForRenderedFramesAsync(Dispatcher, frames: 2, timeoutMs: 90);
+            if (_showEpoch != epoch || !_isDockOpen) return;
+
+            SetParkedWindowStyles(parked: false);
+            Left = targetLeft;
+            Top = targetTop;
+            Opacity = 1;
+            ActivateAndFocusSearch();
+            InstallOutsideClickHook();
+        }
+        finally
+        {
+            if (_showEpoch == epoch) _isRevealing = false;
+        }
     }
 
     private void EnsureDockGlassClip()
@@ -320,20 +377,25 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         DockGlassClipHost.Clip = clip;
     }
 
-    internal void SyncDockKeyboardMode()
+    private void ActivateAndFocusSearch()
     {
-        if (_shortcuts is null) return;
-        if (!IsVisible)
+        var self = _dockHwnd != IntPtr.Zero ? _dockHwnd : new WindowInteropHelper(this).Handle;
+        if (self != IntPtr.Zero)
+            Win32Native.SetForegroundWindow(self);
+        Activate();
+        FocusSearchBox();
+    }
+
+    internal void FocusSearchBox()
+    {
+        if (!_isDockOpen) return;
+        Dispatcher.BeginInvoke(() =>
         {
-            _shortcuts.SetDockKeyboardMode(DockKeyboardMode.Inactive);
-            return;
-        }
-        if (_editing || _activePopover is { IsVisible: true } || _previewWindow is { IsVisible: true, IsInteractive: true })
-        {
-            _shortcuts.SetDockKeyboardMode(DockKeyboardMode.Editing);
-            return;
-        }
-        _shortcuts.SetDockKeyboardMode(DockKeyboardMode.Navigation);
+            if (!_isDockOpen) return;
+            SearchBox.Focus();
+            Keyboard.Focus(SearchBox);
+            SearchBox.CaretIndex = SearchBox.Text.Length;
+        }, DispatcherPriority.Input);
     }
 
     private void ApplyOpenSelectionDefaults()
@@ -369,7 +431,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private async Task ReloadAndOptionallyScrollTopAsync(bool scrollToTop, bool immediate = false)
     {
         await ReloadAsync(refreshFilters: true, immediate: immediate);
-        if (!scrollToTop || !IsVisible) return;
+        if (!scrollToTop || !_isDockOpen) return;
         if (_items.Count > 0) SelectById(_items[0].Id);
         var scroller = FindDescendant<ScrollViewer>(CardList);
         scroller?.ScrollToHorizontalOffset(0);
@@ -558,26 +620,27 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     {
         var hwnd = new WindowInteropHelper(this).Handle;
         _dockHwnd = hwnd;
-        SetNoActivate(hwnd, true);
+
+        var style = Win32Native.GetWindowLong(hwnd, Win32Native.GWL_EXSTYLE) | Win32Native.WS_EX_TOOLWINDOW;
+        style &= ~Win32Native.WS_EX_NOACTIVATE;
+        Win32Native.SetWindowLong(hwnd, Win32Native.GWL_EXSTYLE, style);
+
+        var noAnim = 1;
+        _ = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_TRANSITIONS_FORCEDISABLED, ref noAnim, sizeof(int));
+
         ApplyChromeTheme();
 
         Win32Native.RegisterClipboardFormat(ClipboardCaptureService.OriginFormat);
         Win32Native.AddClipboardFormatListener(hwnd);
         HwndSource.FromHwnd(hwnd)?.AddHook(WndProc);
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
-        _shortcuts = new GlobalShortcutService(
-            this,
-            ToggleVisibility,
-            AppHost.ShowSettings,
-            HandleHookNavigationKey,
-            BeginSearchHandoff,
-            down => RunOnUi(() => UpdateCtrlLinkState(down)));
+        _shortcuts = new GlobalShortcutService(this, ToggleVisibility, AppHost.ShowSettings);
         _shortcuts.Configure(_settings);
-        PositionWindow();
     }
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _isDockOpen = false;
         UninstallOutsideClickHook();
         CloseActivePopover();
         CloseHoverPreview();
@@ -633,7 +696,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     private void InstallOutsideClickHook()
     {
-        if (!IsVisible || _mouseHook != IntPtr.Zero) return;
+        if (!_isDockOpen || _mouseHook != IntPtr.Zero) return;
         _mouseProc ??= MouseHookCallback;
         _mouseHook = Win32Native.SetWindowsHookEx(Win32Native.WH_MOUSE_LL, _mouseProc, IntPtr.Zero, 0);
     }
@@ -676,7 +739,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     private void CheckOutsideClickAndHide(Win32Native.POINT pt)
     {
-        if (!IsVisible || _isPinned) return;
+        if (!_isDockOpen || _isPinned) return;
 
         var dockHwnd = _dockHwnd != IntPtr.Zero ? _dockHwnd : new WindowInteropHelper(this).Handle;
         if (dockHwnd != IntPtr.Zero && Win32Native.GetWindowRect(dockHwnd, out var dockRect) && IsInsideVisibleDock(dockRect, pt.X, pt.Y))
@@ -757,8 +820,8 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         }
     }
 
-    /// <summary>唤出前采样屏幕底部可拉伸带位图，供 22px 矢量大圆角 GPU 高斯模糊与拖拽调高无缝复用。</summary>
-    private void CaptureDockBackdrop()
+    /// <summary>在目标位置预采屏幕底部可拉伸带位图，供 22px 矢量圆角毛玻璃与拖拽调高无缝复用。</summary>
+    private void CaptureDockBackdropAt(double targetLeft, double targetTop, double targetWidth, double targetHeight)
     {
         if (!WindowMaterialService.IsTransparencyAllowed())
         {
@@ -768,10 +831,10 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         }
         var (sx, sy) = GetEffectiveDpiScale();
         var screenBounds = GetTargetMonitorBounds();
-        var visualLeft = Left + ShadowPadX;
-        var visualTop = Top + ShadowPadTop;
-        var visualW = Math.Max(100, Width - ShadowPadX * 2);
-        var visualH = Math.Max(100, Height - ShadowPadTop - ShadowPadBottom);
+        var visualLeft = targetLeft + ShadowPadX;
+        var visualTop = targetTop + ShadowPadTop;
+        var visualW = Math.Max(100, targetWidth - ShadowPadX * 2);
+        var visualH = Math.Max(100, targetHeight - ShadowPadTop - ShadowPadBottom);
         var visualBottom = visualTop + visualH;
 
         var stripLeft = visualLeft - BackdropBleed;
@@ -794,23 +857,24 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         Canvas.SetTop(DockBackdropBlurImage, stripTop - visualTop);
     }
 
-    private void PositionWindow()
+    private (double left, double top, double width) ComputeTargetPlacement()
     {
         var screenBounds = GetTargetMonitorBounds();
         var visualWidth = Math.Max(680, screenBounds.Width - ShadowPadX * 2);
         if (_settings.WindowPosition == "屏幕居中")
         {
-            Width = Math.Min(Math.Max(900, screenBounds.Width - 120), visualWidth) + ShadowPadX * 2;
-            Left = screenBounds.Left + (screenBounds.Width - Width) / 2;
-            Top = screenBounds.Top + (screenBounds.Height - Height) / 2;
+            var w = Math.Min(Math.Max(900, screenBounds.Width - 120), visualWidth) + ShadowPadX * 2;
+            var l = screenBounds.Left + (screenBounds.Width - w) / 2;
+            var t = screenBounds.Top + (screenBounds.Height - Height) / 2;
+            return (l, t, w);
         }
-        else if (_settings.WindowPosition != "记住上次位置")
+        if (_settings.WindowPosition == "记住上次位置" && _hasEverShown && Left > SystemParameters.VirtualScreenLeft - 500)
         {
-            // 1:1 对齐 macOS Liquid Glass：左右各留 14px、底部浮起 10px，呈现完整四角 22px 悬浮大圆角底栏
-            Width = visualWidth + ShadowPadX * 2;
-            Left = screenBounds.Left;
-            Top = screenBounds.Bottom - Height;
+            return (Left, Top, Width);
         }
+        // 1:1 对齐 macOS Liquid Glass：左右各留 14px、底部浮起 10px，呈现完整四角 22px 悬浮大圆角底栏
+        var totalW = visualWidth + ShadowPadX * 2;
+        return (screenBounds.Left, screenBounds.Bottom - Height, totalW);
     }
 
     internal Rect GetTargetMonitorBounds()
@@ -841,7 +905,9 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     {
         _searchOpen = open;
         HeaderTabsPanel.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
-        SearchBarPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        SearchBarPanel.Opacity = open ? 1.0 : 0.0;
+        SearchBarPanel.IsHitTestVisible = open;
+        System.Windows.Controls.Panel.SetZIndex(SearchBarPanel, open ? 10 : -1);
     }
 
     private void OpenSearchAndFocus(string? initialText = null)
@@ -853,7 +919,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             SearchBox.Text = (SearchBox.Text ?? string.Empty) + initialText;
             SearchBox.CaretIndex = SearchBox.Text.Length;
         }
-        BeginEditing(SearchBox);
+        ActivateAndFocusSearch();
     }
 
     private void ShowCopiedFeedback(string itemId)
@@ -883,83 +949,22 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         foreach (var card in _items) card.SetCtrlLinkActive(ctrlDown);
     }
 
-    private void BeginSearchHandoff(long sessionId)
+    private void ParkWindowOffScreen()
     {
-        if (!IsVisible || _activePopover is { IsVisible: true })
-        {
-            _shortcuts?.CancelSearchHandoff(sessionId, IsVisible ? DockKeyboardMode.Navigation : DockKeyboardMode.Inactive);
-            return;
-        }
-        CloseHoverPreview();
-        SetSearchOpen(true);
-        BeginEditing(SearchBox, skipModeSync: true);
-        _ = ConfirmSearchHandoffWhenFocusedAsync(sessionId);
+        SetParkedWindowStyles(parked: true);
+        Left = SystemParameters.VirtualScreenLeft - Math.Max(Width, 1280) - 2000;
+        Top = SystemParameters.VirtualScreenTop - Math.Max(Height, 720) - 2000;
     }
 
-    private async Task ConfirmSearchHandoffWhenFocusedAsync(long sessionId)
+    private void SetParkedWindowStyles(bool parked)
     {
-        var self = _dockHwnd != IntPtr.Zero ? _dockHwnd : new WindowInteropHelper(this).Handle;
-        for (var attempt = 0; attempt < 8; attempt++)
-        {
-            if (!IsVisible || !_searchOpen)
-            {
-                _shortcuts?.CancelSearchHandoff(sessionId, IsVisible ? DockKeyboardMode.Navigation : DockKeyboardMode.Inactive);
-                return;
-            }
-            if (SearchBox.IsKeyboardFocusWithin && Win32Native.GetForegroundWindow() == self)
-            {
-                _shortcuts?.ConfirmSearchHandoff(sessionId);
-                return;
-            }
-            SearchBox.Focus();
-            Keyboard.Focus(SearchBox);
-            await Task.Delay(15);
-        }
-        _shortcuts?.CancelSearchHandoff(sessionId, IsVisible ? DockKeyboardMode.Editing : DockKeyboardMode.Inactive);
-        SyncDockKeyboardMode();
-    }
-
-    private void BeginEditing(Control target, bool skipModeSync = false)
-    {
-        if (!_editing)
-        {
-            var self = new WindowInteropHelper(this).Handle;
-            var foreground = Win32Native.GetForegroundWindow();
-            if (foreground != IntPtr.Zero && foreground != self) _returnForeground = foreground;
-            SetNoActivate(self, false);
-            Win32Native.SetForegroundWindow(self);
-            Activate();
-            _editing = true;
-            if (!skipModeSync) SyncDockKeyboardMode();
-        }
-        Dispatcher.BeginInvoke(() =>
-        {
-            target.Focus();
-            Keyboard.Focus(target);
-            if (target is TextBox tb) tb.CaretIndex = tb.Text.Length;
-        }, DispatcherPriority.Input);
-    }
-
-    private void EndEditing(bool restoreForeground)
-    {
-        _imeCompositionText = string.Empty;
-        if (!_editing)
-        {
-            SyncDockKeyboardMode();
-            return;
-        }
-        Keyboard.ClearFocus();
-        SetNoActivate(new WindowInteropHelper(this).Handle, true);
-        _editing = false;
-        if (restoreForeground && _returnForeground != IntPtr.Zero)
-            Win32Native.SetForegroundWindow(_returnForeground);
-        SyncDockKeyboardMode();
-    }
-
-    private static void SetNoActivate(IntPtr hwnd, bool enabled)
-    {
+        var hwnd = _dockHwnd != IntPtr.Zero ? _dockHwnd : new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
         var style = Win32Native.GetWindowLong(hwnd, Win32Native.GWL_EXSTYLE) | Win32Native.WS_EX_TOOLWINDOW;
-        style = enabled ? style | Win32Native.WS_EX_NOACTIVATE : style & ~Win32Native.WS_EX_NOACTIVATE;
+        if (parked)
+            style |= Win32Native.WS_EX_TRANSPARENT | Win32Native.WS_EX_NOACTIVATE;
+        else
+            style &= ~(Win32Native.WS_EX_TRANSPARENT | Win32Native.WS_EX_NOACTIVATE);
         Win32Native.SetWindowLong(hwnd, Win32Native.GWL_EXSTYLE, style);
         Win32Native.SetWindowPos(
             hwnd, IntPtr.Zero, 0, 0, 0, 0,
@@ -967,23 +972,32 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             | Win32Native.SWP_NOACTIVATE | Win32Native.SWP_FRAMECHANGED);
     }
 
-    private void HideDock()
+    private void HideDock(bool restoreForeground = true)
     {
-        _shortcuts?.SetDockKeyboardMode(DockKeyboardMode.Inactive);
+        _showEpoch++;
+        _isDockOpen = false;
+        _isRevealing = false;
+        _isImeComposing = false;
+        _imeCompositionText = string.Empty;
         UninstallOutsideClickHook();
         CloseActivePopover();
         CloseHoverPreview();
         UpdateCtrlLinkState(false);
-        Hide();
-        // 收起时主动释放桌面采样位图与 GPU 纹理缓存，避免后台常驻占用内存
+
+        // 常驻不调用 Hide() 拆建分层窗，改为透明 + 穿透 + 移至屏幕外常驻，彻底消除再次唤出首帧闪烁
+        Opacity = 0;
+        ParkWindowOffScreen();
         DockBackdropBlurImage.Source = null;
         _hasBackdropStrip = false;
-        EndEditing(true);
+
         if (_settings.ClearSearchOnHide)
         {
             SearchBox.Clear();
             SetSearchOpen(false);
         }
+
+        if (restoreForeground && _returnForeground != IntPtr.Zero)
+            Win32Native.SetForegroundWindow(_returnForeground);
     }
 
     private ClipboardCardModel? Selected => _items.FirstOrDefault(item => item.IsSelected);
