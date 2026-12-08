@@ -1055,19 +1055,26 @@ struct SettingsView: View {
 
             HStack(spacing: 8) {
                 if let release = updater.available {
-                    Button(updater.isReadyToInstall ? "立即重启更新 (v\(release.version))" : "下载并更新 (v\(release.version))") {
-                        Task { await updater.installAndRelaunch() }
+                    if updater.isDownloading {
+                        Button("取消下载") {
+                            updater.cancelDownload()
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Button(updater.isReadyToInstall ? "立即重启更新 (v\(release.version))" : "下载并更新 (v\(release.version))") {
+                            Task { await updater.installAndRelaunch() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(updater.busy || updater.installing)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(updater.busy || updater.installing)
 
                     Button("跳过此版本") {
                         vm.settings.skippedVersion = release.version
                         updater.applySkippedVersion(release.version)
                     }
                     .controlSize(.small)
-                    .disabled(updater.installing)
+                    .disabled(updater.busy || updater.installing)
                 }
 
                 Button("检查更新") {
@@ -1089,10 +1096,12 @@ struct SettingsView: View {
             }
 
             if let progress = updater.progress {
+                let speed = UpdateClient.formatSpeed(updater.speedBytesPerSecond)
+                let suffix = speed.isEmpty ? "" : " · \(speed)"
                 VStack(alignment: .leading, spacing: 4) {
                     ProgressView(value: progress, total: 1.0)
                         .progressViewStyle(.linear)
-                    Text("正在下载更新… \(Int((progress * 100).rounded()))%")
+                    Text("正在下载更新… \(Int((progress * 100).rounded()))%\(suffix)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

@@ -40,6 +40,13 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 
+data class PreComputedFileHash(
+    val plaintextSha256: String,
+    val chunkHashesJson: String,
+    val plaintextBytes: Long,
+    val chunkCount: Int,
+)
+
 data class CapturedClipboardItem(
     val entity: ClipboardItemEntity,
     val contentFile: File? = null,
@@ -47,6 +54,8 @@ data class CapturedClipboardItem(
     val externalUri: Uri? = null,
     val isZip: Boolean = false,
     val isRelayFile: Boolean = false,
+    val preComputedHash: PreComputedFileHash? = null,
+    val placeholderDraftId: String? = null,
     val sourceApp: ClipboardAppEntity? = null,
     val sourceIconFile: File? = null,
     val quotaLeaseId: String? = null,
@@ -65,6 +74,8 @@ class ClipboardCaptureController(
     private val policy: () -> ClipboardPolicy,
     private val loopGuard: ClipboardLoopGuard,
     private val quotaLeases: ContentQuotaLeaseStore,
+    private val onShareDraftStarted: suspend (ClipboardItemEntity, ClipboardAppEntity?) -> Unit = { _, _ -> },
+    private val onShareDraftAborted: suspend (String) -> Unit = {},
     private val onCaptured: suspend (CapturedClipboardItem) -> Unit,
 ) : ClipboardManager.OnPrimaryClipChangedListener {
     companion object {
@@ -248,54 +259,83 @@ class ClipboardCaptureController(
         val id = UuidV7.create()
         val revision = UuidV7.create()
         val now = ProtocolTime.now()
+        val resolver = appContext.contentResolver
+        val source = sourceApp(sourcePackage)
 
-        // 1. 单文件且支持持久化只读授权（系统 SAF / 文件选择器）时直接零拷贝走 external，零磁盘与零缓存配额占用
-        if (values.size == 1) {
-            val singleUri = values.first()
-            val resolver = appContext.contentResolver
-            val isDirectory = resolver.getType(singleUri) == DocumentsContract.Document.MIME_TYPE_DIR || DocumentsContract.isTreeUri(singleUri)
-            if (!isDirectory && tryPersistableReadGrant(singleUri)) {
-                val hashed = runCatching { hashContentUri(singleUri) }.getOrNull()
-                if (hashed != null) {
-                    val (fileHash, totalBytes) = hashed
-                    val name = safeFileName(queryDisplayName(singleUri), "file-0")
-                    if (loopGuard.shouldSuppressFiles(fileHash, name, capturedAtMs)) return
-                    val syncKey = ProtocolCrypto.filesSyncKey(fileHash)
-                    val types = resolver.getType(singleUri)?.takeIf(String::isNotBlank)
-                    val source = sourceApp(sourcePackage)
-                    val entity = ClipboardItemEntity(
-                        id = id, syncKey = syncKey, kind = "files", sourceAppId = source?.first?.id ?: sourcePackage, sourceRevision = revision,
-                        contentDeviceId = deviceId, contentDeviceName = deviceNameProvider(), updatedByDeviceId = deviceId,
-                        content = JSONArray().put(name).toString(), contentHash = fileHash,
-                        summary = name,
-                        fileTypes = types, sizeBytes = totalBytes, useCount = 1, createdAt = now, updatedAt = now, metaUpdatedAt = now,
-                    )
-                    onCaptured(
-                        CapturedClipboardItem(
-                            entity = entity,
-                            contentFile = null,
-                            sourceUri = singleUri,
-                            externalUri = singleUri,
-                            isZip = false,
-                            isRelayFile = false,
-                            sourceApp = source?.first,
-                            sourceIconFile = source?.second,
-                        ),
-                    )
-                    return
-                }
-            }
-        }
+        // 先用 <5ms 元数据秒建占位卡片（prep_state = pending_content），实现分享即现卡片，后台单遍流式落盘转正
+        val previewNames = values.take(5).mapIndexed { index, uri -> safeFileName(queryDisplayName(uri), "file-$index") }
+        val estimatedSize = if (values.size == 1) queryDisplaySize(values.first()) ?: 0L else 0L
+        val draftEntity = ClipboardItemEntity(
+            id = id,
+            syncKey = "pending-$id",
+            kind = "files",
+            sourceAppId = source?.first?.id ?: sourcePackage,
+            sourceRevision = revision,
+            contentDeviceId = deviceId,
+            contentDeviceName = deviceNameProvider(),
+            updatedByDeviceId = deviceId,
+            content = JSONArray(previewNames).toString(),
+            contentHash = "pending-$id",
+            summary = if (values.size > 1) "${values.size} 个文件" else previewNames.first(),
+            fileTypes = values.mapNotNull(resolver::getType).distinct().joinToString(",").takeIf(String::isNotBlank),
+            sizeBytes = estimatedSize,
+            useCount = 1,
+            createdAt = now,
+            updatedAt = now,
+            metaUpdatedAt = now,
+        )
+        runCatching { onShareDraftStarted(draftEntity, source?.first) }
 
-        // 2. 第三方 App 临时授权 URI 或多文件/文件夹分享：落至独立 share-relay/ 中转目录，不进历史缓存配额，仅校验手机真实剩余存储空间
+        var committed = false
         val staging = File(appContext.cacheDir, "share-import/$id")
         var destination: File? = null
-        var committed = false
         try {
+            // 1. 单文件且支持持久化只读授权（系统 SAF / 文件选择器）时直接 1 遍流式算哈希走 external，零拷贝零配额
+            if (values.size == 1) {
+                val singleUri = values.first()
+                val isDirectory = resolver.getType(singleUri) == DocumentsContract.Document.MIME_TYPE_DIR || DocumentsContract.isTreeUri(singleUri)
+                if (!isDirectory && tryPersistableReadGrant(singleUri)) {
+                    val hashed = runCatching { hashAndChunkContentUri(singleUri) }.getOrNull()
+                    if (hashed != null) {
+                        val name = previewNames.first()
+                        if (loopGuard.shouldSuppressFiles(hashed.plaintextSha256, name, capturedAtMs)) return
+                        val syncKey = ProtocolCrypto.filesSyncKey(hashed.plaintextSha256)
+                        val entity = draftEntity.copy(
+                            syncKey = syncKey,
+                            content = JSONArray().put(name).toString(),
+                            contentHash = hashed.plaintextSha256,
+                            summary = name,
+                            sizeBytes = hashed.plaintextBytes,
+                        )
+                        onCaptured(
+                            CapturedClipboardItem(
+                                entity = entity,
+                                contentFile = null,
+                                sourceUri = singleUri,
+                                externalUri = singleUri,
+                                isZip = false,
+                                isRelayFile = false,
+                                preComputedHash = hashed,
+                                placeholderDraftId = id,
+                                sourceApp = source?.first,
+                                sourceIconFile = source?.second,
+                            ),
+                        )
+                        committed = true
+                        return
+                    }
+                }
+            }
+
+            // 2. 第三方 App 临时授权 URI 或多文件/文件夹分享：落至独立 share-relay/ 中转目录，不进历史缓存配额
             ensureRelayDiskSpace()
             require(staging.mkdirs() || staging.isDirectory) { "share_staging_unavailable" }
             val counters = SnapshotCounters()
-            val snapshots = values.mapIndexed { index, uri -> snapshotUriForRelay(uri, staging, index, counters) }
+            val singleNonDir = values.size == 1 &&
+                resolver.getType(values.first()) != DocumentsContract.Document.MIME_TYPE_DIR &&
+                !DocumentsContract.isTreeUri(values.first())
+            val singleHasher = if (singleNonDir) StreamingChunkHasher() else null
+            val snapshots = values.mapIndexed { index, uri -> snapshotUriForRelay(uri, staging, index, counters, singleHasher) }
             val multiple = snapshots.size > 1 || snapshots.single().isDirectory
             shareRelayRoot.mkdirs()
             val published = File(shareRelayRoot.canonicalFile, "$id-$revision.${if (multiple) "zip" else "blob"}")
@@ -313,6 +353,7 @@ class ClipboardCaptureController(
             } else {
                 java.nio.file.Files.move(snapshots.single().toPath(), published.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
             }
+            val singlePreHash = if (!multiple && singleHasher != null) singleHasher.finish() else null
             val treeHash = if (multiple) {
                 val entries = mutableListOf<FilesTreeManifestEntry>()
                 for (snap in snapshots) {
@@ -333,7 +374,7 @@ class ClipboardCaptureController(
                 }
                 ProtocolCrypto.filesTreeContentHash(entries)
             } else {
-                ProtocolCrypto.sha256File(published)
+                singlePreHash?.plaintextSha256 ?: ProtocolCrypto.sha256File(published)
             }
             val names = JSONArray().apply { snapshots.forEach { put(it.name) } }.toString()
             val namesSignature = snapshots.map { it.name }.sorted().joinToString("\n")
@@ -341,14 +382,12 @@ class ClipboardCaptureController(
                 return
             }
             val syncKey = ProtocolCrypto.filesSyncKey(treeHash)
-            val types = values.mapNotNull(appContext.contentResolver::getType).distinct().joinToString(",").takeIf(String::isNotBlank)
-            val source = sourceApp(sourcePackage)
-            val entity = ClipboardItemEntity(
-                id = id, syncKey = syncKey, kind = "files", sourceAppId = source?.first?.id ?: sourcePackage, sourceRevision = revision,
-                contentDeviceId = deviceId, contentDeviceName = deviceNameProvider(), updatedByDeviceId = deviceId,
-                content = names, contentHash = treeHash,
+            val entity = draftEntity.copy(
+                syncKey = syncKey,
+                content = names,
+                contentHash = treeHash,
                 summary = if (snapshots.size > 1) "${snapshots.size} 个文件" else snapshots.single().name,
-                fileTypes = types, sizeBytes = published.length(), useCount = 1, createdAt = now, updatedAt = now, metaUpdatedAt = now,
+                sizeBytes = published.length(),
             )
             onCaptured(
                 CapturedClipboardItem(
@@ -356,6 +395,8 @@ class ClipboardCaptureController(
                     contentFile = published,
                     isZip = multiple,
                     isRelayFile = true,
+                    preComputedHash = singlePreHash,
+                    placeholderDraftId = id,
                     sourceApp = source?.first,
                     sourceIconFile = source?.second,
                 ),
@@ -363,7 +404,54 @@ class ClipboardCaptureController(
             committed = true
         } finally {
             staging.deleteRecursively()
-            if (!committed) destination?.let { if (it.isDirectory) it.deleteRecursively() else it.delete() }
+            if (!committed) {
+                destination?.let { if (it.isDirectory) it.deleteRecursively() else it.delete() }
+                runCatching { onShareDraftAborted(id) }
+            }
+        }
+    }
+
+    /** 单遍流式计算整文件 SHA-256 与 4 MiB 块级明文 SHA-256，消除拷贝后二次/三次全盘重读。 */
+    private class StreamingChunkHasher {
+        private val chunkSize = 4 * 1024 * 1024
+        private val fullDigest = java.security.MessageDigest.getInstance("SHA-256")
+        private var chunkDigest = java.security.MessageDigest.getInstance("SHA-256")
+        private val chunkHashes = JSONArray()
+        private var inChunk = 0
+        private var totalBytes = 0L
+        private var chunkCount = 0
+
+        fun update(buffer: ByteArray, length: Int) {
+            if (length <= 0) return
+            fullDigest.update(buffer, 0, length)
+            totalBytes += length.toLong()
+            var offset = 0
+            while (offset < length) {
+                val take = minOf(length - offset, chunkSize - inChunk)
+                chunkDigest.update(buffer, offset, take)
+                inChunk += take
+                offset += take
+                if (inChunk >= chunkSize) {
+                    chunkHashes.put(ProtocolCrypto.hex(chunkDigest.digest()))
+                    chunkCount++
+                    chunkDigest = java.security.MessageDigest.getInstance("SHA-256")
+                    inChunk = 0
+                }
+            }
+        }
+
+        fun finish(): PreComputedFileHash {
+            if (inChunk > 0 || chunkCount == 0) {
+                chunkHashes.put(ProtocolCrypto.hex(chunkDigest.digest()))
+                chunkCount++
+                inChunk = 0
+            }
+            return PreComputedFileHash(
+                plaintextSha256 = ProtocolCrypto.hex(fullDigest.digest()),
+                chunkHashesJson = chunkHashes.toString(),
+                plaintextBytes = totalBytes,
+                chunkCount = chunkCount,
+            )
         }
     }
 
@@ -372,22 +460,24 @@ class ClipboardCaptureController(
         true
     }.getOrDefault(false)
 
-    private fun hashContentUri(uri: Uri): Pair<String, Long> {
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-        var total = 0L
+    private fun hashAndChunkContentUri(uri: Uri): PreComputedFileHash {
+        val hasher = StreamingChunkHasher()
         appContext.contentResolver.openInputStream(uri)?.use { input ->
             val buf = ByteArray(128 * 1024)
             while (true) {
                 val n = input.read(buf)
                 if (n < 0) break
-                if (n > 0) {
-                    digest.update(buf, 0, n)
-                    total += n.toLong()
-                }
+                if (n > 0) hasher.update(buf, n)
             }
         } ?: throw IllegalArgumentException("share_uri_unreadable")
-        return ProtocolCrypto.hex(digest.digest()) to total
+        return hasher.finish()
     }
+
+    private fun queryDisplaySize(uri: Uri): Long? = runCatching {
+        appContext.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+            if (it.moveToFirst() && !it.isNull(0)) it.getLong(0).takeIf { s -> s >= 0L } else null
+        }
+    }.getOrNull()
 
     private fun ensureRelayDiskSpace() {
         val usable = appContext.filesDir.usableSpace
@@ -398,13 +488,19 @@ class ClipboardCaptureController(
 
     private data class SnapshotCounters(var entries: Int = 0, var bytes: Long = 0, var lastDiskCheckBytes: Long = 0)
 
-    private fun snapshotUriForRelay(uri: Uri, staging: File, index: Int, counters: SnapshotCounters): File {
+    private fun snapshotUriForRelay(
+        uri: Uri,
+        staging: File,
+        index: Int,
+        counters: SnapshotCounters,
+        singleHasher: StreamingChunkHasher? = null,
+    ): File {
         runCatching { appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         val resolver = appContext.contentResolver
         val isDirectory = resolver.getType(uri) == DocumentsContract.Document.MIME_TYPE_DIR || DocumentsContract.isTreeUri(uri)
         val name = safeFileName(queryDisplayName(uri), "file-$index")
         val target = File(staging, name).let { if (it.exists()) File(staging, "${index.toString().padStart(4, '0')}-$name") else it }
-        if (!isDirectory) { copyUriFileForRelay(uri, target, counters); return target }
+        if (!isDirectory) { copyUriFileForRelay(uri, target, counters, singleHasher); return target }
         require(++counters.entries <= 100_000) { "share_entry_limit" }
         target.mkdirs()
         val rootId = if (DocumentsContract.isTreeUri(uri)) DocumentsContract.getTreeDocumentId(uri) else DocumentsContract.getDocumentId(uri)
@@ -434,7 +530,12 @@ class ClipboardCaptureController(
         } ?: throw IllegalArgumentException("share_directory_unreadable")
     }
 
-    private fun copyUriFileForRelay(uri: Uri, target: File, counters: SnapshotCounters) {
+    private fun copyUriFileForRelay(
+        uri: Uri,
+        target: File,
+        counters: SnapshotCounters,
+        hasher: StreamingChunkHasher? = null,
+    ) {
         require(++counters.entries <= 100_000) { "share_entry_limit" }
         target.parentFile?.mkdirs()
         appContext.contentResolver.openInputStream(uri)?.use { input ->
@@ -443,11 +544,13 @@ class ClipboardCaptureController(
                 while (true) {
                     val count = input.read(buffer)
                     if (count < 0) break
+                    if (count == 0) continue
                     counters.bytes = Math.addExact(counters.bytes, count.toLong())
                     if (counters.bytes - counters.lastDiskCheckBytes >= DISK_CHECK_STEP_BYTES) {
                         ensureRelayDiskSpace()
                         counters.lastDiskCheckBytes = counters.bytes
                     }
+                    hasher?.update(buffer, count)
                     output.write(buffer, 0, count)
                 }
             }

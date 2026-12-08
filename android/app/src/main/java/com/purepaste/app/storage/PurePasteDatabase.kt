@@ -297,6 +297,9 @@ interface SyncDao {
     @Query("DELETE FROM sync_items WHERE sync_key = :syncKey")
     suspend fun deleteSyncItem(syncKey: String): Int
 
+    @Query("SELECT sync_key FROM sync_items WHERE prep_state = 'pending_content' AND sync_key LIKE 'pending-%'")
+    suspend fun listStalePendingDraftSyncKeys(): List<String>
+
     @Query("DELETE FROM sync_items WHERE is_present = 0")
     suspend fun deleteNonPresentSyncItems()
 

@@ -295,8 +295,15 @@ class LanTlsServer(
                     }
                 }
             } else if (response.body.isNotEmpty()) {
-                output.write(response.body)
-                response.onBytesWritten?.invoke(response.body.size)
+                val body = response.body
+                val step = 64 * 1024
+                var offset = 0
+                while (offset < body.size) {
+                    val len = minOf(step, body.size - offset)
+                    output.write(body, offset, len)
+                    offset += len
+                    response.onBytesWritten?.invoke(len)
+                }
             }
         }
         output.flush()

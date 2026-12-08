@@ -46,6 +46,7 @@ import com.purepaste.app.sync.PendingPairing
 import com.purepaste.app.sync.PurePasteRuntime
 import com.purepaste.app.sync.TransferBadgeSummary
 import com.purepaste.app.update.AndroidUpdateManager
+import com.purepaste.app.update.formatUpdateSpeed
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -590,10 +591,11 @@ fun PurePasteApp(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(LucideIcons.Download, null, tint = colors.primary, modifier = Modifier.size(15.dp))
                         Column(modifier = Modifier.weight(1f)) {
+                            val speedSuffix = formatUpdateSpeed(updateState.speedBytesPerSec).let { if (it.isNotEmpty()) " · $it" else "" }
                             Text(
                                 text = when {
                                     updateState.isReadyToInstall -> "新版本 v${bannerRelease.versionName} 已就绪"
-                                    updateState.progress != null -> "正在下载 v${bannerRelease.versionName}… ${(updateState.progress!! * 100f).toInt()}%"
+                                    updateState.progress != null -> "正在下载 v${bannerRelease.versionName}… ${(updateState.progress!! * 100f).toInt()}%$speedSuffix"
                                     else -> "发现新版本 v${bannerRelease.versionName}"
                                 },
                                 fontSize = 12.5.sp,
@@ -617,6 +619,14 @@ fun PurePasteApp(
                                 modifier = Modifier.height(28.dp),
                             ) {
                                 Text(if (updateState.isReadyToInstall) "立即安装" else "更新", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else {
+                            TextButton(
+                                onClick = { updateManager.cancelDownload() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) {
+                                Text("取消", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                         IconButton(

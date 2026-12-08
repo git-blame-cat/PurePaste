@@ -502,7 +502,9 @@ fun SharedClipboardCard(
                                 } else {
                                     val limit = if (compact) 2 else fileItemLimit.coerceIn(1, 5)
                                     val shown = fileNames.take(limit)
-                                    val missingLocal = !item.isRemoteBlobUnready && !localResourceAvailable && fileNames.isNotEmpty()
+                                    val isPreparing = item.prepState == "pending_content"
+                                    val isLocalRelayCleared = item.syncOrigin == "local" && item.localState == "metadata"
+                                    val missingLocal = !item.isRemoteBlobUnready && !isPreparing && !isLocalRelayCleared && !localResourceAvailable && fileNames.isNotEmpty()
                                     Column(
                                         modifier = Modifier.fillMaxSize(),
                                         verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 4.dp),
@@ -537,6 +539,19 @@ fun SharedClipboardCard(
                                         }
                                         Spacer(Modifier.weight(1f, fill = true))
                                         when {
+                                            isPreparing -> {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.12f),
+                                                ) {
+                                                    Text(
+                                                        text = "正在准备文件…",
+                                                        fontSize = 11.sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                    )
+                                                }
+                                            }
                                             liveTransfer != null && liveTransfer.state in setOf("running", "pending") -> {
                                                 InlineTransferProgressRow(transfer = liveTransfer, onCancel = { callbacks.onCancelTransfer(item) })
                                             }

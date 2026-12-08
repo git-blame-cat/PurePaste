@@ -110,13 +110,13 @@ internal class LanSyncRunner(
         var accountedPlain = 0L
         return LanHttpResponse(
             status = 200,
+            body = cipher,
             contentType = "application/octet-stream",
             headers = mapOf(
                 "X-Chunk-Sha256" to sha,
                 "X-Chunk-Length" to cipher.size.toString(),
                 "X-Chunk-Count" to blob.chunkCount.toString(),
             ),
-            streamProvider = { ByteArrayInputStream(cipher) to cipher.size.toLong() },
             onBytesWritten = { delta ->
                 writtenCipher = minOf(cipherTotal, writtenCipher + delta.toLong())
                 val targetPlain = (writtenCipher * chunkPlain) / cipherTotal

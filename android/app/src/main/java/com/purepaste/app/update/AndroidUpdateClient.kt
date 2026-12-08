@@ -12,11 +12,22 @@ import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.platform.PurePastePreferences
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,7 +35,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import org.json.JSONObject
 
@@ -53,16 +67,49 @@ data class AndroidUpdateState(
     val readyApk: File? = null,
     val busy: Boolean = false,
     val progress: Float? = null,
+    val speedBytesPerSec: Long? = null,
     val statusText: String = "点击下方按钮检查是否有新版本",
     val pendingInstallAfterPermission: Boolean = false,
 ) {
     val isReadyToInstall: Boolean get() = available != null && readyApk != null && readyApk.isFile
 }
 
-/** Android 独立更新清单客户端：只接受 v3/HTTPS，下载完成并校验 SHA-256 后缓存并发布到 FileProvider。 */
+fun formatUpdateSpeed(bps: Long?): String {
+    val v = bps ?: return ""
+    if (v <= 0L) return ""
+    return when {
+        v >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB/s", v / (1024.0 * 1024.0))
+        v >= 1024L -> String.format(java.util.Locale.US, "%.0f KB/s", v / 1024.0)
+        else -> "${v} B/s"
+    }
+}
+
+/** Android 独立更新清单客户端：只接受 v3/HTTPS，支持 4 路独立 TCP Range 并发分段下载与 SHA-256 强校验。 */
 class AndroidUpdateClient(private val context: Context) {
-    private val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).build()
+    private val manifestClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    // 锁定 HTTP/1.1 确保 4 路 Range 工人走 4 条独立 TCP 连接，彻底绕开跨境单流 HTTP/2 复用限速
+    private val downloadClient = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
     private val updateDir = File(context.cacheDir, "updates").apply { mkdirs() }
+
+    companion object {
+        private const val MAX_APK_BYTES = 500L * 1024 * 1024
+        private const val RANGE_MIN_TOTAL_BYTES = 2L * 1024 * 1024
+        private const val RANGE_CHUNK_BYTES = 2L * 1024 * 1024
+        private const val RANGE_WORKERS = 4
+        private const val CHUNK_MAX_ATTEMPTS = 3
+        private const val SLOW_CHECK_MIN_ELAPSED_MS = 10_000L
+        private const val SLOW_THRESHOLD_BPS = 48L * 1024L
+    }
 
     fun shouldAutoCheck(preferences: PurePastePreferences): Boolean {
         if (!preferences.boolean(PurePastePreferences.UPDATE_AUTO, true)) return false
@@ -123,7 +170,7 @@ class AndroidUpdateClient(private val context: Context) {
     private suspend fun checkRaw(manifestUrl: String): AndroidRelease = withContext(Dispatchers.IO) {
         val trimmed = manifestUrl.trim()
         require(trimmed.startsWith("https://")) { "update_manifest_https_required" }
-        val text = client.newCall(Request.Builder().url(trimmed).get().build()).execute().use { response ->
+        val text = manifestClient.newCall(Request.Builder().url(trimmed).get().build()).execute().use { response ->
             if (!response.isSuccessful) error("update_manifest_http_${response.code}")
             response.body?.string() ?: error("update_manifest_empty")
         }
@@ -145,51 +192,219 @@ class AndroidUpdateClient(private val context: Context) {
         release
     }
 
-    suspend fun download(release: AndroidRelease, onProgress: (Float) -> Unit): File = withContext(Dispatchers.IO) {
+    private class SpeedTracker {
+        private val samples = ArrayDeque<Pair<Long, Long>>(24)
+        private val lock = Any()
+
+        fun sample(nowMs: Long, totalBytes: Long): Long = synchronized(lock) {
+            if (samples.isEmpty()) {
+                samples.addLast(nowMs to totalBytes)
+                return 0L
+            }
+            val last = samples.last()
+            if (nowMs - last.first >= 120L) {
+                samples.addLast(nowMs to totalBytes)
+            }
+            while (samples.size >= 2 && nowMs - samples[1].first >= 1_500L) {
+                samples.removeFirst()
+            }
+            val anchor = samples.first()
+            val dtMs = nowMs - anchor.first
+            if (dtMs < 150L) return 0L
+            val delta = (totalBytes - anchor.second).coerceAtLeast(0L)
+            (delta * 1000L) / dtMs
+        }
+    }
+
+    private data class ProbeResult(val finalUrl: String, val totalBytes: Long, val supportsRange: Boolean)
+
+    private fun probeRangeSupport(url: String, fallbackSize: Long?, activeCalls: MutableSet<Call>): ProbeResult {
+        val req = Request.Builder().url(url).header("Range", "bytes=0-0").get().build()
+        val call = downloadClient.newCall(req)
+        activeCalls += call
+        try {
+            call.execute().use { resp ->
+                val resolved = resp.request.url.toString()
+                require(resolved.startsWith("https://")) { "update_apk_https_required" }
+                if (resp.code == 206) {
+                    val cr = resp.header("Content-Range").orEmpty()
+                    val parsedTotal = cr.substringAfter('/', "").toLongOrNull()
+                    val total = parsedTotal ?: fallbackSize ?: -1L
+                    return ProbeResult(resolved, total, total > 0L)
+                }
+                if (!resp.isSuccessful) error("update_apk_http_${resp.code}")
+                val cl = resp.body?.contentLength()?.takeIf { it > 0L }
+                val total = fallbackSize ?: cl ?: -1L
+                return ProbeResult(resolved, total, false)
+            }
+        } finally {
+            activeCalls -= call
+        }
+    }
+
+    suspend fun download(release: AndroidRelease, onProgress: (Float, Long) -> Unit): File = withContext(Dispatchers.IO) {
         findVerifiedCachedApk(release)?.let {
-            onProgress(1f)
+            onProgress(1f, 0L)
             return@withContext it
         }
         val target = File(updateDir, "PurePaste-${release.versionName}.apk")
         val temporary = File(updateDir, ".${target.name}.part")
         temporary.delete()
+        val activeCalls = Collections.newSetFromMap(ConcurrentHashMap<Call, Boolean>())
+        val speedTracker = SpeedTracker()
+        val lastEmitMs = AtomicLong(0L)
+        val writtenTotal = AtomicLong(0L)
+
+        fun emitProgress(totalBytes: Long, force: Boolean = false) {
+            if (totalBytes <= 0L) return
+            val now = System.currentTimeMillis()
+            val prev = lastEmitMs.get()
+            if (!force && now - prev < 150L) return
+            if (!force && !lastEmitMs.compareAndSet(prev, now)) return
+            val done = writtenTotal.get().coerceIn(0L, totalBytes)
+            val bps = speedTracker.sample(now, done)
+            onProgress((done.toFloat() / totalBytes).coerceIn(0f, 1f), bps)
+        }
+
         try {
-            client.newCall(Request.Builder().url(release.apkUrl).get().build()).execute().use { response ->
-                if (!response.isSuccessful) error("update_apk_http_${response.code}")
-                val body = response.body ?: error("update_apk_empty")
-                val total = release.size ?: body.contentLength()
-                require(total == -1L || total in 1..(500L * 1024 * 1024)) { "update_apk_size_invalid" }
-                val digest = MessageDigest.getInstance("SHA-256")
-                body.byteStream().use { input ->
-                    FileOutputStream(temporary).use { output ->
-                        val buffer = ByteArray(128 * 1024)
-                        var written = 0L
-                        var lastEmit = 0L
-                        while (true) {
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            written += count
-                            require(written <= 500L * 1024 * 1024) { "update_apk_too_large" }
-                            output.write(buffer, 0, count)
-                            digest.update(buffer, 0, count)
-                            val now = System.currentTimeMillis()
-                            if (total > 0 && now - lastEmit >= 120L) {
-                                lastEmit = now
-                                onProgress((written.toFloat() / total).coerceIn(0f, 1f))
+            val probe = probeRangeSupport(release.apkUrl, release.size, activeCalls)
+            val total = if (probe.totalBytes > 0L) probe.totalBytes else (release.size ?: -1L)
+            require(total == -1L || total in 1..MAX_APK_BYTES) { "update_apk_size_invalid" }
+
+            if (probe.supportsRange && total >= RANGE_MIN_TOTAL_BYTES) {
+                RandomAccessFile(temporary, "rw").use { it.setLength(total) }
+                val chunks = ArrayList<Pair<Long, Long>>()
+                var cursor = 0L
+                while (cursor < total) {
+                    val end = minOf(total - 1L, cursor + RANGE_CHUNK_BYTES - 1L)
+                    chunks += cursor to end
+                    cursor = end + 1L
+                }
+                val nextIndex = AtomicInteger(0)
+                val workerCount = minOf(RANGE_WORKERS, chunks.size)
+                coroutineScope {
+                    (0 until workerCount).map {
+                        async(Dispatchers.IO) {
+                            while (true) {
+                                ensureActive()
+                                val idx = nextIndex.getAndIncrement()
+                                if (idx >= chunks.size) break
+                                val (start, end) = chunks[idx]
+                                val expectedLen = end - start + 1L
+                                var lastErr: Throwable? = null
+                                var succeeded = false
+                                for (attempt in 0 until CHUNK_MAX_ATTEMPTS) {
+                                    ensureActive()
+                                    var attemptWritten = 0L
+                                    val reqBuilder = Request.Builder()
+                                        .url(probe.finalUrl)
+                                        .header("Range", "bytes=$start-$end")
+                                        .get()
+                                    // 重试时强制新建 TCP 连接，避开已限速的慢速跨境连接
+                                    if (attempt > 0) reqBuilder.header("Connection", "close")
+                                    val call = downloadClient.newCall(reqBuilder.build())
+                                    activeCalls += call
+                                    try {
+                                        val startNs = System.nanoTime()
+                                        call.execute().use { resp ->
+                                            if (resp.code != 206) error("update_chunk_http_${resp.code}")
+                                            val body = resp.body ?: error("update_chunk_empty")
+                                            RandomAccessFile(temporary, "rw").use { raf ->
+                                                raf.seek(start)
+                                                body.byteStream().use { input ->
+                                                    val buffer = ByteArray(128 * 1024)
+                                                    while (true) {
+                                                        ensureActive()
+                                                        val n = input.read(buffer)
+                                                        if (n < 0) break
+                                                        if (n == 0) continue
+                                                        raf.write(buffer, 0, n)
+                                                        attemptWritten += n.toLong()
+                                                        writtenTotal.addAndGet(n.toLong())
+                                                        emitProgress(total)
+                                                        // 非末次尝试若长时间跌破 48 KB/s，主动断开换新连接
+                                                        if (attempt + 1 < CHUNK_MAX_ATTEMPTS && attemptWritten < expectedLen / 2) {
+                                                            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                                                            if (elapsedMs >= SLOW_CHECK_MIN_ELAPSED_MS) {
+                                                                val avgBps = (attemptWritten * 1000L) / elapsedMs
+                                                                if (avgBps < SLOW_THRESHOLD_BPS) {
+                                                                    error("update_chunk_too_slow")
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (attemptWritten != expectedLen) error("update_chunk_short_read")
+                                        succeeded = true
+                                        break
+                                    } catch (ce: CancellationException) {
+                                        call.cancel()
+                                        throw ce
+                                    } catch (err: Throwable) {
+                                        call.cancel()
+                                        if (attemptWritten > 0L) {
+                                            writtenTotal.addAndGet(-attemptWritten)
+                                        }
+                                        lastErr = err
+                                    } finally {
+                                        activeCalls -= call
+                                    }
+                                }
+                                if (!succeeded) throw (lastErr ?: IllegalStateException("update_chunk_failed"))
                             }
                         }
-                        output.fd.sync()
-                    }
+                    }.awaitAll()
                 }
+                RandomAccessFile(temporary, "rw").use { it.fd.sync() }
+                emitProgress(total, force = true)
                 if (release.size != null && release.size > 0L && temporary.length() != release.size) {
                     error("update_apk_size_mismatch")
                 }
-                require(digest.digest().joinToString("") { "%02x".format(it) } == release.sha256) { "update_sha256_mismatch" }
+                require(ProtocolCrypto.sha256File(temporary) == release.sha256) { "update_sha256_mismatch" }
+            } else {
+                val call = downloadClient.newCall(Request.Builder().url(probe.finalUrl).get().build())
+                activeCalls += call
+                try {
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) error("update_apk_http_${response.code}")
+                        val body = response.body ?: error("update_apk_empty")
+                        val streamTotal = if (total > 0L) total else body.contentLength()
+                        require(streamTotal == -1L || streamTotal in 1..MAX_APK_BYTES) { "update_apk_size_invalid" }
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        body.byteStream().use { input ->
+                            FileOutputStream(temporary).use { output ->
+                                val buffer = ByteArray(128 * 1024)
+                                var written = 0L
+                                while (true) {
+                                    ensureActive()
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    written += count
+                                    require(written <= MAX_APK_BYTES) { "update_apk_too_large" }
+                                    output.write(buffer, 0, count)
+                                    digest.update(buffer, 0, count)
+                                    writtenTotal.set(written)
+                                    emitProgress(streamTotal)
+                                }
+                                output.fd.sync()
+                            }
+                        }
+                        if (release.size != null && release.size > 0L && temporary.length() != release.size) {
+                            error("update_apk_size_mismatch")
+                        }
+                        require(digest.digest().joinToString("") { "%02x".format(it) } == release.sha256) { "update_sha256_mismatch" }
+                    }
+                } finally {
+                    activeCalls -= call
+                }
             }
             if (target.exists()) target.delete()
             require(temporary.renameTo(target)) { "update_publish_failed" }
             cleanupOldApks(release.versionName)
         } catch (error: Throwable) {
+            activeCalls.toList().forEach { runCatching { it.cancel() } }
             temporary.delete()
             throw error
         }
@@ -223,6 +438,7 @@ class AndroidUpdateManager private constructor(context: Context) {
     private val preferences = PurePastePreferences.get(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
+    @Volatile private var downloadJob: Job? = null
 
     private val _state = MutableStateFlow(AndroidUpdateState())
     val state: StateFlow<AndroidUpdateState> = _state.asStateFlow()
@@ -237,11 +453,30 @@ class AndroidUpdateManager private constructor(context: Context) {
     }
 
     fun downloadAndInstall() {
-        scope.launch {
-            val release = _state.value.available ?: return@launch
+        val cur = _state.value
+        val release = cur.available ?: return
+        if (cur.isReadyToInstall) {
+            val apk = cur.readyApk ?: return
+            scope.launch { launchApkInternal(apk) }
+            return
+        }
+        if (downloadJob?.isActive == true) return
+        downloadJob = scope.launch {
             val apk = ensureDownloadedInternal(release) ?: return@launch
             launchApkInternal(apk)
         }
+    }
+
+    fun cancelDownload() {
+        downloadJob?.cancel()
+        downloadJob = null
+        val rel = _state.value.available
+        _state.value = _state.value.copy(
+            busy = false,
+            progress = null,
+            speedBytesPerSec = null,
+            statusText = if (rel != null) "已取消下载 v${rel.versionName}，可随时重试" else "已取消下载",
+        )
     }
 
     fun resumePendingInstallIfPermitted() {
@@ -321,7 +556,11 @@ class AndroidUpdateManager private constructor(context: Context) {
                     )
                 }
         }
-        shouldWifiPredownload?.let { rel -> ensureDownloadedInternal(rel) }
+        shouldWifiPredownload?.let { rel ->
+            if (downloadJob?.isActive != true) {
+                downloadJob = scope.launch { ensureDownloadedInternal(rel) }
+            }
+        }
     }
 
     private suspend fun ensureDownloadedInternal(release: AndroidRelease): File? = mutex.withLock {
@@ -331,6 +570,7 @@ class AndroidUpdateManager private constructor(context: Context) {
                 readyApk = cached,
                 busy = false,
                 progress = null,
+                speedBytesPerSec = null,
                 statusText = "新版本 v${release.versionName} 已下载就绪，点击即可安装",
             )
             return@withLock cached
@@ -338,30 +578,45 @@ class AndroidUpdateManager private constructor(context: Context) {
         _state.value = _state.value.copy(
             busy = true,
             progress = 0f,
+            speedBytesPerSec = null,
             statusText = "正在下载 v${release.versionName}…",
         )
-        return@withLock runCatching {
-            client.download(release) { pct ->
+        return@withLock try {
+            val apk = client.download(release) { pct, bps ->
+                val speedText = formatUpdateSpeed(bps)
+                val suffix = if (speedText.isNotEmpty()) " · $speedText" else ""
                 _state.value = _state.value.copy(
                     progress = pct,
-                    statusText = "正在下载 v${release.versionName}… ${(pct * 100f).toInt()}%",
+                    speedBytesPerSec = bps.takeIf { it > 0L },
+                    statusText = "正在下载 v${release.versionName}… ${(pct * 100f).toInt()}%$suffix",
                 )
             }
-        }.onSuccess { apk ->
             _state.value = _state.value.copy(
                 available = release,
                 readyApk = apk,
                 busy = false,
                 progress = null,
+                speedBytesPerSec = null,
                 statusText = "新版本 v${release.versionName} 已下载就绪，点击即可安装",
             )
-        }.onFailure { err ->
+            apk
+        } catch (ce: CancellationException) {
             _state.value = _state.value.copy(
                 busy = false,
                 progress = null,
+                speedBytesPerSec = null,
+                statusText = "已取消下载 v${release.versionName}，可随时重试",
+            )
+            throw ce
+        } catch (err: Throwable) {
+            _state.value = _state.value.copy(
+                busy = false,
+                progress = null,
+                speedBytesPerSec = null,
                 statusText = "下载失败：${err.message}",
             )
-        }.getOrNull()
+            null
+        }
     }
 
     private suspend fun launchApkInternal(apk: File) = withContext(Dispatchers.Main) {

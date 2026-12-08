@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 
 struct UpdateManifest: Codable, Sendable, Equatable {
@@ -34,14 +35,28 @@ final class UpdateClient: ObservableObject {
     @Published private(set) var available: UpdateManifest?
     @Published private(set) var downloadedFileURL: URL?
     @Published private(set) var progress: Double?
+    @Published private(set) var speedBytesPerSecond: Int64?
     @Published private(set) var busy = false
     @Published private(set) var installing = false
 
     var isReadyToInstall: Bool { available != nil && downloadedFileURL != nil }
+    var isDownloading: Bool { progress != nil }
     var onUpdateStateChanged: (() -> Void)?
 
     private var automaticTask: Task<Void, Never>?
+    private var activeDownloadTask: Task<URL, Error>?
     private let lastCheckKey = "purepaste_update_last_check_v3"
+
+    static func formatSpeed(_ bps: Int64?) -> String {
+        guard let bps, bps > 0 else { return "" }
+        if bps >= 1_048_576 {
+            return String(format: "%.1f MB/s", Double(bps) / 1_048_576.0)
+        }
+        if bps >= 1_024 {
+            return String(format: "%.0f KB/s", Double(bps) / 1_024.0)
+        }
+        return "\(bps) B/s"
+    }
 
     private static var cacheDirectory: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -162,6 +177,272 @@ final class UpdateClient: ObservableObject {
         onUpdateStateChanged?()
     }
 
+    /// 取消当前进行中的更新下载，立即断开全部并发连接并允许随时重试。
+    func cancelDownload() {
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+    }
+
+    private final class RangeDownloadState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var nextChunkIdx = 0
+        private var writtenBytes: Int64 = 0
+        private var lastEmitNs: UInt64 = 0
+        private var samples: [(UInt64, Int64)] = []
+        let totalBytes: Int64
+
+        init(totalBytes: Int64) {
+            self.totalBytes = totalBytes
+        }
+
+        func takeNextChunk(limit: Int) -> Int? {
+            lock.withLock {
+                guard nextChunkIdx < limit else { return nil }
+                let idx = nextChunkIdx
+                nextChunkIdx += 1
+                return idx
+            }
+        }
+
+        func addBytes(_ delta: Int64, forceEmit: Bool = false) -> (Double, Int64)? {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            return lock.withLock {
+                writtenBytes = max(0, writtenBytes + delta)
+                guard totalBytes > 0 else { return nil }
+                if !forceEmit && nowNs &- lastEmitNs < 150_000_000 {
+                    return nil
+                }
+                lastEmitNs = nowNs
+                samples.append((nowNs, writtenBytes))
+                while samples.count >= 2 && nowNs &- samples[1].0 >= 1_500_000_000 {
+                    samples.removeFirst()
+                }
+                var bps: Int64 = 0
+                if let first = samples.first, nowNs > first.0 {
+                    let dtNs = nowNs &- first.0
+                    if dtNs >= 150_000_000 {
+                        let dBytes = max(0, writtenBytes - first.1)
+                        bps = Int64(Double(dBytes) * 1_000_000_000.0 / Double(dtNs))
+                    }
+                }
+                let ratio = min(1.0, max(0.0, Double(writtenBytes) / Double(totalBytes)))
+                return (ratio, bps)
+            }
+        }
+    }
+
+    nonisolated private static func makeWorkerSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 180
+        cfg.httpMaximumConnectionsPerHost = 1
+        return URLSession(configuration: cfg)
+    }
+
+    nonisolated private static func pwriteAll(fd: Int32, data: Data, offset: Int64) throws {
+        var remaining = data.count
+        var written = 0
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            while remaining > 0 {
+                let res = Darwin.pwrite(fd, base.advanced(by: written), remaining, off_t(offset + Int64(written)))
+                if res < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                written += res
+                remaining -= res
+            }
+        }
+    }
+
+    nonisolated private static func probeRange(
+        url: URL,
+        fallbackSize: Int64?
+    ) async throws -> (finalURL: URL, totalBytes: Int64, supportsRange: Bool) {
+        let session = makeWorkerSession()
+        defer { session.invalidateAndCancel() }
+        var req = URLRequest(url: url)
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        let finalURL = http.url ?? url
+        guard finalURL.scheme?.lowercased() == "https" else { throw URLError(.unsupportedURL) }
+        if http.statusCode == 206 {
+            if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+               let slash = cr.lastIndex(of: "/"),
+               let parsed = Int64(cr[cr.index(after: slash)...]),
+               parsed > 0 {
+                return (finalURL, parsed, true)
+            }
+            let total = fallbackSize ?? -1
+            return (finalURL, total, total > 0)
+        }
+        guard (200...299).contains(http.statusCode) else { throw URLError(.badServerResponse) }
+        let total = fallbackSize ?? (http.expectedContentLength > 0 ? http.expectedContentLength : -1)
+        return (finalURL, total, false)
+    }
+
+    nonisolated private static func downloadPackageOffMain(
+        manifest: UpdateManifest,
+        url: URL,
+        tempFile: URL,
+        onProgress: @escaping @Sendable (Double, Int64) -> Void
+    ) async throws {
+        let probe = try await probeRange(url: url, fallbackSize: manifest.size)
+        let total = probe.totalBytes > 0 ? probe.totalBytes : (manifest.size ?? -1)
+        let rangeMinBytes: Int64 = 2 * 1024 * 1024
+        let chunkSize: Int64 = 2 * 1024 * 1024
+        let workerCount = 4
+        let maxAttempts = 3
+        let slowCheckMinNs: UInt64 = 10_000_000_000
+        let slowThresholdBps: Int64 = 48 * 1024
+
+        if probe.supportsRange && total >= rangeMinBytes {
+            let fd = Darwin.open(tempFile.path, O_CREAT | O_RDWR | O_TRUNC, S_IRUSR | S_IWUSR)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { Darwin.close(fd) }
+            guard Darwin.ftruncate(fd, off_t(total)) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+
+            var builtChunks: [(Int64, Int64)] = []
+            var pos: Int64 = 0
+            while pos < total {
+                let end = min(total - 1, pos + chunkSize - 1)
+                builtChunks.append((pos, end))
+                pos = end + 1
+            }
+            let chunks = builtChunks
+            let state = RangeDownloadState(totalBytes: total)
+            let actualWorkers = min(workerCount, chunks.count)
+            let finalURL = probe.finalURL
+
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for _ in 0..<actualWorkers {
+                    group.addTask {
+                        // 每个 worker 独占独立 URLSession，避免 HTTP/2 多路复用挤在同一条慢速跨境 TCP 上
+                        var session = makeWorkerSession()
+                        defer { session.invalidateAndCancel() }
+                        while let idx = state.takeNextChunk(limit: chunks.count) {
+                            try Task.checkCancellation()
+                            let (start, end) = chunks[idx]
+                            let expectedLen = end - start + 1
+                            var lastError: Error?
+                            var ok = false
+                            for attempt in 0..<maxAttempts {
+                                try Task.checkCancellation()
+                                if attempt > 0 {
+                                    session.invalidateAndCancel()
+                                    session = makeWorkerSession()
+                                }
+                                var attemptWritten: Int64 = 0
+                                do {
+                                    var req = URLRequest(url: finalURL)
+                                    req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                                    let startNs = DispatchTime.now().uptimeNanoseconds
+                                    let (bytes, response) = try await session.bytes(for: req)
+                                    guard let http = response as? HTTPURLResponse, http.statusCode == 206 else {
+                                        throw URLError(.badServerResponse)
+                                    }
+                                    var buffer = Data()
+                                    buffer.reserveCapacity(131_072)
+                                    for try await byte in bytes {
+                                        try Task.checkCancellation()
+                                        buffer.append(byte)
+                                        if buffer.count >= 131_072 {
+                                            try pwriteAll(fd: fd, data: buffer, offset: start + attemptWritten)
+                                            let n = Int64(buffer.count)
+                                            attemptWritten += n
+                                            buffer.removeAll(keepingCapacity: true)
+                                            if let (ratio, bps) = state.addBytes(n) {
+                                                onProgress(ratio, bps)
+                                            }
+                                            if attempt + 1 < maxAttempts && attemptWritten < expectedLen / 2 {
+                                                let elapsedNs = DispatchTime.now().uptimeNanoseconds &- startNs
+                                                if elapsedNs >= slowCheckMinNs {
+                                                    let avgBps = Int64(Double(attemptWritten) * 1_000_000_000.0 / Double(elapsedNs))
+                                                    if avgBps < slowThresholdBps {
+                                                        throw URLError(.timedOut)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !buffer.isEmpty {
+                                        try pwriteAll(fd: fd, data: buffer, offset: start + attemptWritten)
+                                        let n = Int64(buffer.count)
+                                        attemptWritten += n
+                                        if let (ratio, bps) = state.addBytes(n) {
+                                            onProgress(ratio, bps)
+                                        }
+                                    }
+                                    guard attemptWritten == expectedLen else {
+                                        throw URLError(.networkConnectionLost)
+                                    }
+                                    ok = true
+                                    break
+                                } catch is CancellationError {
+                                    throw CancellationError()
+                                } catch {
+                                    if attemptWritten > 0 {
+                                        _ = state.addBytes(-attemptWritten)
+                                    }
+                                    lastError = error
+                                }
+                            }
+                            if !ok {
+                                throw lastError ?? URLError(.cannotLoadFromNetwork)
+                            }
+                        }
+                    }
+                }
+                try await group.waitForAll()
+            }
+            _ = Darwin.fsync(fd)
+            if let (ratio, bps) = state.addBytes(0, forceEmit: true) {
+                onProgress(ratio, bps)
+            }
+        } else {
+            let session = makeWorkerSession()
+            defer { session.invalidateAndCancel() }
+            let (bytes, response) = try await session.bytes(from: probe.finalURL)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                throw URLError(.badServerResponse)
+            }
+            let expectedBytes = total > 0 ? total : (response.expectedContentLength > 0 ? response.expectedContentLength : 0)
+            FileManager.default.createFile(atPath: tempFile.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: tempFile)
+            let state = RangeDownloadState(totalBytes: expectedBytes)
+            var buffer = Data()
+            buffer.reserveCapacity(131_072)
+            do {
+                for try await byte in bytes {
+                    try Task.checkCancellation()
+                    buffer.append(byte)
+                    if buffer.count >= 131_072 {
+                        try handle.write(contentsOf: buffer)
+                        let n = Int64(buffer.count)
+                        buffer.removeAll(keepingCapacity: true)
+                        if let (ratio, bps) = state.addBytes(n) {
+                            onProgress(ratio, bps)
+                        }
+                    }
+                }
+                if !buffer.isEmpty {
+                    try handle.write(contentsOf: buffer)
+                    if let (ratio, bps) = state.addBytes(Int64(buffer.count), forceEmit: true) {
+                        onProgress(ratio, bps)
+                    }
+                }
+                try handle.close()
+            } catch {
+                try? handle.close()
+                throw error
+            }
+        }
+    }
+
     /// 后台下载并校验安装包到缓存目录；若缓存已就绪直接复用。
     @discardableResult
     func downloadIfNeeded() async -> URL? {
@@ -174,9 +455,12 @@ final class UpdateClient: ObservableObject {
         }
         busy = true
         progress = 0
+        speedBytesPerSecond = nil
         defer {
+            activeDownloadTask = nil
             busy = false
             progress = nil
+            speedBytesPerSecond = nil
             onUpdateStateChanged?()
         }
         var temporary: URL?
@@ -184,49 +468,33 @@ final class UpdateClient: ObservableObject {
             try validate(manifest)
             guard let url = URL(string: manifest.url) else { throw URLError(.badURL) }
             status = "正在后台下载 \(manifest.version)…"
-            let (bytes, response) = try await URLSession.shared.bytes(from: url)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                throw URLError(.badServerResponse)
-            }
-            let expectedBytes = manifest.size ?? (response.expectedContentLength > 0 ? response.expectedContentLength : nil)
             let cacheDir = Self.cacheDirectory
             let tempFile = cacheDir.appendingPathComponent(".PurePaste-\(UUID().uuidString).dmg.part")
-            FileManager.default.createFile(atPath: tempFile.path, contents: nil)
             temporary = tempFile
-            let handle = try FileHandle(forWritingTo: tempFile)
-            var downloadedBytes: Int64 = 0
-            var buffer = Data()
-            buffer.reserveCapacity(131_072)
-            var lastProgressReport = Date.distantPast
-            do {
-                for try await byte in bytes {
-                    buffer.append(byte)
-                    if buffer.count >= 131_072 {
-                        try handle.write(contentsOf: buffer)
-                        downloadedBytes += Int64(buffer.count)
-                        buffer.removeAll(keepingCapacity: true)
-                        if let expectedBytes, expectedBytes > 0, Date().timeIntervalSince(lastProgressReport) >= 0.1 {
-                            progress = min(1.0, Double(downloadedBytes) / Double(expectedBytes))
-                            lastProgressReport = Date()
-                        }
+            let version = manifest.version
+
+            let task = Task.detached(priority: .userInitiated) { [weak self] () -> URL in
+                try await Self.downloadPackageOffMain(manifest: manifest, url: url, tempFile: tempFile) { ratio, bps in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.busy else { return }
+                        self.progress = ratio
+                        self.speedBytesPerSecond = bps > 0 ? bps : nil
+                        let speedStr = Self.formatSpeed(bps > 0 ? bps : nil)
+                        let suffix = speedStr.isEmpty ? "" : " · \(speedStr)"
+                        self.status = "正在下载 v\(version)… \(Int((ratio * 100).rounded()))%\(suffix)"
                     }
                 }
-                if !buffer.isEmpty {
-                    try handle.write(contentsOf: buffer)
-                    downloadedBytes += Int64(buffer.count)
-                }
-                try handle.close()
-            } catch {
-                try? handle.close()
-                throw error
+                let values = try tempFile.resourceValues(forKeys: [.fileSizeKey])
+                let actualSize = Int64(values.fileSize ?? -1)
+                if let expected = manifest.size, expected != actualSize { throw UpdateError.sizeMismatch }
+                let digest = try Self.fileSHA256(tempFile)
+                guard digest == manifest.sha256 else { throw UpdateError.digestMismatch }
+                return tempFile
             }
-            progress = 1.0
-            let values = try tempFile.resourceValues(forKeys: [.fileSizeKey])
-            let actualSize = Int64(values.fileSize ?? -1)
-            if let expected = manifest.size, expected != actualSize { throw UpdateError.sizeMismatch }
-            let digest = try await Task.detached(priority: .utility) { try Self.fileSHA256(tempFile) }.value
-            guard digest == manifest.sha256 else { throw UpdateError.digestMismatch }
+            activeDownloadTask = task
+            _ = try await task.value
 
+            progress = 1.0
             let destination = cacheDir.appendingPathComponent(Self.expectedFilename(version: manifest.version))
             try? FileManager.default.removeItem(at: destination)
             try FileManager.default.moveItem(at: tempFile, to: destination)
@@ -234,6 +502,10 @@ final class UpdateClient: ObservableObject {
             downloadedFileURL = destination
             status = "新版本 \(manifest.version) 已就绪，点击即可重启更新"
             return destination
+        } catch is CancellationError {
+            if let temporary { try? FileManager.default.removeItem(at: temporary) }
+            status = "已取消下载 v\(manifest.version)，可随时重试"
+            return nil
         } catch {
             if let temporary { try? FileManager.default.removeItem(at: temporary) }
             status = "下载失败：\(error.localizedDescription)"

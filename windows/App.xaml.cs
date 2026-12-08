@@ -61,7 +61,9 @@ public partial class App : Application
     public string? ReadyUpdateFilePath { get; private set; }
     public bool IsUpdateReady => AvailableUpdate is not null && !string.IsNullOrEmpty(ReadyUpdateFilePath);
     public bool IsUpdateBusy { get; private set; }
+    public bool IsUpdateDownloading => UpdateDownloadPercent is not null;
     public double? UpdateDownloadPercent { get; private set; }
+    private CancellationTokenSource? _updateDownloadCts;
     public string UpdateStatusMessage { get; private set; } = "尚未检查更新";
     public HubConnectionState HubConnectionState => _runtime?.HubConnectionState ?? HubConnectionState.Disconnected;
     public bool IsHubConnected => _runtime?.IsHubConnected == true;
@@ -927,6 +929,8 @@ public partial class App : Application
             return cached;
         }
         if (!await _updateGate.WaitAsync(0, ct)) return ReadyUpdateFilePath;
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _updateDownloadCts = linkedCts;
         try
         {
             IsUpdateBusy = true;
@@ -941,15 +945,22 @@ public partial class App : Application
                 if ((now - lastReport).TotalMilliseconds < 150) return;
                 lastReport = now;
                 UpdateDownloadPercent = value.Percent;
+                var speed = value.FormatSpeed();
+                var suffix = string.IsNullOrEmpty(speed) ? string.Empty : $" · {speed}";
                 UpdateStatusMessage = value.Percent is { } pct
-                    ? $"正在下载 v{update.VersionText}… {pct:F0}%"
-                    : $"正在下载 v{update.VersionText}…";
+                    ? $"正在下载 v{update.VersionText}… {pct:F0}%{suffix}"
+                    : $"正在下载 v{update.VersionText}…{suffix}";
                 NotifyUpdateStateChanged();
             });
-            var file = await UpdateClient.DownloadAsync(update, progress, ct);
+            var file = await UpdateClient.DownloadAsync(update, progress, linkedCts.Token);
             ReadyUpdateFilePath = file;
             UpdateStatusMessage = $"新版本 v{update.VersionText} 已就绪，点击即可重启更新";
             return file;
+        }
+        catch (OperationCanceledException)
+        {
+            UpdateStatusMessage = $"已取消下载 v{update.VersionText}，可随时重试";
+            return null;
         }
         catch (Exception ex)
         {
@@ -958,11 +969,17 @@ public partial class App : Application
         }
         finally
         {
+            if (ReferenceEquals(_updateDownloadCts, linkedCts)) _updateDownloadCts = null;
             IsUpdateBusy = false;
             UpdateDownloadPercent = null;
             NotifyUpdateStateChanged();
             _updateGate.Release();
         }
+    }
+
+    public void CancelUpdateDownload()
+    {
+        try { _updateDownloadCts?.Cancel(); } catch { }
     }
 
     public async Task InstallAvailableUpdateAsync()

@@ -1396,8 +1396,11 @@ public partial class SettingsWindow : Window
         SkipUpdateBtn.Visibility = upd is not null ? Visibility.Visible : Visibility.Collapsed;
         if (upd is not null)
         {
-            InstallUpdateBtn.Content = ready ? $"立即重启更新 (v{upd.VersionText})" : $"下载并更新 (v{upd.VersionText})";
-            InstallUpdateBtn.IsEnabled = !busy;
+            var downloading = _app.IsUpdateDownloading;
+            InstallUpdateBtn.Content = downloading
+                ? "取消下载"
+                : ready ? $"立即重启更新 (v{upd.VersionText})" : $"下载并更新 (v{upd.VersionText})";
+            InstallUpdateBtn.IsEnabled = !busy || downloading;
             SkipUpdateBtn.IsEnabled = !busy;
             UpdateNotesCard.Visibility = string.IsNullOrWhiteSpace(upd.Notes) ? Visibility.Collapsed : Visibility.Visible;
             UpdateNotesText.Text = upd.Notes;
@@ -1438,6 +1441,12 @@ public partial class SettingsWindow : Window
 
     private async void InstallUpdate_Click(object sender, RoutedEventArgs e)
     {
+        if (_app.IsUpdateDownloading)
+        {
+            _app.CancelUpdateDownload();
+            RefreshUpdateUi();
+            return;
+        }
         await _app.InstallAvailableUpdateAsync();
         RefreshUpdateUi();
     }

@@ -1,5 +1,9 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -18,9 +22,17 @@ public sealed record WindowsUpdateInfo(
     bool Prerelease,
     WindowsUpdatePackageKind PackageKind);
 
-public sealed record UpdateDownloadProgress(long ReceivedBytes, long? TotalBytes)
+public sealed record UpdateDownloadProgress(long ReceivedBytes, long? TotalBytes, long BytesPerSecond = 0)
 {
     public double? Percent => TotalBytes > 0 ? ReceivedBytes * 100d / TotalBytes.Value : null;
+
+    public string FormatSpeed() => BytesPerSecond switch
+    {
+        <= 0 => string.Empty,
+        >= 1024L * 1024L => string.Format(CultureInfo.InvariantCulture, "{0:F1} MB/s", BytesPerSecond / (1024.0 * 1024.0)),
+        >= 1024L => string.Format(CultureInfo.InvariantCulture, "{0:F0} KB/s", BytesPerSecond / 1024.0),
+        _ => $"{BytesPerSecond} B/s",
+    };
 }
 
 /// <summary>Windows v3 updater. Installers are handed to the shell; single-file app payloads use an external replacement handoff.</summary>
@@ -34,7 +46,24 @@ public sealed class WindowsUpdateClient
         0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3, 0x6a, 0xae
     ];
 
-    private readonly HttpClient _client = new(new HttpClientHandler { AllowAutoRedirect = true, MaxAutomaticRedirections = 5 }) { Timeout = TimeSpan.FromMinutes(30) };
+    private const long RangeMinTotalBytes = 2L * 1024 * 1024;
+    private const long RangeChunkBytes = 2L * 1024 * 1024;
+    private const int RangeWorkers = 4;
+    private const int ChunkMaxAttempts = 3;
+    private const long SlowCheckMinElapsedMs = 10_000;
+    private const long SlowThresholdBps = 48L * 1024;
+
+    private readonly HttpClient _client = new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = true,
+        MaxAutomaticRedirections = 5,
+        MaxConnectionsPerServer = 8,
+        ConnectTimeout = TimeSpan.FromSeconds(12),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+    })
+    {
+        Timeout = Timeout.InfiniteTimeSpan,
+    };
     private readonly string _downloadDirectory;
 
     public WindowsUpdateClient(string dataRoot)
@@ -124,35 +153,211 @@ public sealed class WindowsUpdateClient
         catch { }
     }
 
+    private sealed class SpeedTracker
+    {
+        private readonly Queue<(long TimeMs, long Bytes)> _samples = new(24);
+        private readonly object _lock = new();
+
+        public long Sample(long nowMs, long totalBytes)
+        {
+            lock (_lock)
+            {
+                if (_samples.Count == 0)
+                {
+                    _samples.Enqueue((nowMs, totalBytes));
+                    return 0;
+                }
+                _samples.Enqueue((nowMs, totalBytes));
+                while (_samples.Count >= 2 && nowMs - _samples.Peek().TimeMs >= 1500)
+                    _samples.Dequeue();
+                var anchor = _samples.Peek();
+                var dtMs = nowMs - anchor.TimeMs;
+                if (dtMs < 150) return 0;
+                var delta = Math.Max(0L, totalBytes - anchor.Bytes);
+                return (delta * 1000L) / dtMs;
+            }
+        }
+    }
+
+    private async Task<(Uri FinalUri, long TotalBytes, bool SupportsRange)> ProbeRangeSupportAsync(Uri sourceUri, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, sourceUri)
+        {
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        req.Headers.Range = new RangeHeaderValue(0, 0);
+        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        probeCts.CancelAfter(TimeSpan.FromSeconds(20));
+        using var resp = await _client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, probeCts.Token);
+        RequireHttpsResponse(resp);
+        var finalUri = resp.RequestMessage?.RequestUri ?? sourceUri;
+        if (resp.StatusCode == HttpStatusCode.PartialContent)
+        {
+            var total = resp.Content.Headers.ContentRange?.Length ?? -1L;
+            return (finalUri, total, total > 0);
+        }
+        resp.EnsureSuccessStatusCode();
+        return (finalUri, resp.Content.Headers.ContentLength ?? -1L, false);
+    }
+
     public async Task<string> DownloadAsync(WindowsUpdateInfo update, IProgress<UpdateDownloadProgress>? progress = null, CancellationToken ct = default)
     {
         if (TryGetVerifiedCachedPackage(update) is { } cached)
             return cached;
         var target = Path.Combine(_downloadDirectory, CacheFileName(update));
         var temporary = target + ".download";
+        var speedTracker = new SpeedTracker();
+        long writtenTotal = 0;
+        long lastReportTicks = 0;
+
+        void ReportProgress(long totalBytes, bool force = false)
+        {
+            var nowMs = Environment.TickCount64;
+            var prev = Interlocked.Read(ref lastReportTicks);
+            if (!force && nowMs - prev < 150) return;
+            if (!force && Interlocked.CompareExchange(ref lastReportTicks, nowMs, prev) != prev) return;
+            var done = Math.Max(0L, Interlocked.Read(ref writtenTotal));
+            var bps = speedTracker.Sample(nowMs, done);
+            progress?.Report(new UpdateDownloadProgress(done, totalBytes > 0 ? totalBytes : null, bps));
+        }
+
         try
         {
-            using (var response = await _client.GetAsync(update.DownloadUri, HttpCompletionOption.ResponseHeadersRead, ct))
+            var (finalUri, totalBytes, supportsRange) = await ProbeRangeSupportAsync(update.DownloadUri, ct);
+
+            if (supportsRange && totalBytes >= RangeMinTotalBytes)
             {
+                var chunks = new List<(long Start, long End)>();
+                for (long pos = 0; pos < totalBytes; pos += RangeChunkBytes)
+                {
+                    var end = Math.Min(totalBytes - 1, pos + RangeChunkBytes - 1);
+                    chunks.Add((pos, end));
+                }
+
+                using (var fileHandle = File.OpenHandle(
+                    temporary, FileMode.Create, FileAccess.Write, FileShare.None,
+                    FileOptions.Asynchronous | FileOptions.RandomAccess, preallocationSize: totalBytes))
+                {
+                    RandomAccess.SetLength(fileHandle, totalBytes);
+                    var nextIdx = -1;
+                    var workerCount = Math.Min(RangeWorkers, chunks.Count);
+                    var workers = Enumerable.Range(0, workerCount).Select(_ => Task.Run(async () =>
+                    {
+                        var buffer = new byte[128 * 1024];
+                        while (true)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            var idx = Interlocked.Increment(ref nextIdx);
+                            if (idx >= chunks.Count) break;
+                            var (start, end) = chunks[idx];
+                            var expectedLen = end - start + 1;
+                            Exception? lastErr = null;
+                            var succeeded = false;
+
+                            for (var attempt = 0; attempt < ChunkMaxAttempts; attempt++)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                long attemptWritten = 0;
+                                try
+                                {
+                                    // 锁定 HTTP/1.1 保证 4 路并发走独立 TCP 连接；重试时强制新连避开限速连接
+                                    using var req = new HttpRequestMessage(HttpMethod.Get, finalUri)
+                                    {
+                                        Version = HttpVersion.Version11,
+                                        VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                                    };
+                                    req.Headers.Range = new RangeHeaderValue(start, end);
+                                    if (attempt > 0) req.Headers.ConnectionClose = true;
+
+                                    using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                    headerCts.CancelAfter(TimeSpan.FromSeconds(20));
+                                    using var resp = await _client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
+                                    RequireHttpsResponse(resp);
+                                    if (resp.StatusCode != HttpStatusCode.PartialContent)
+                                        throw new HttpRequestException($"HTTP {(int)resp.StatusCode}");
+
+                                    await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                                    var sw = Stopwatch.StartNew();
+                                    while (true)
+                                    {
+                                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                        readCts.CancelAfter(TimeSpan.FromSeconds(20));
+                                        var count = await stream.ReadAsync(buffer, readCts.Token);
+                                        if (count == 0) break;
+                                        await RandomAccess.WriteAsync(fileHandle, buffer.AsMemory(0, count), start + attemptWritten, ct);
+                                        attemptWritten += count;
+                                        Interlocked.Add(ref writtenTotal, count);
+                                        ReportProgress(totalBytes);
+
+                                        if (attempt + 1 < ChunkMaxAttempts && attemptWritten < expectedLen / 2 && sw.ElapsedMilliseconds >= SlowCheckMinElapsedMs)
+                                        {
+                                            var avgBps = (attemptWritten * 1000L) / Math.Max(1L, sw.ElapsedMilliseconds);
+                                            if (avgBps < SlowThresholdBps)
+                                                throw new IOException("单段下载过慢，自动换线重试");
+                                        }
+                                    }
+                                    if (attemptWritten != expectedLen)
+                                        throw new IOException("分块读取不完整");
+                                    succeeded = true;
+                                    break;
+                                }
+                                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex)
+                                {
+                                    if (attemptWritten > 0) Interlocked.Add(ref writtenTotal, -attemptWritten);
+                                    lastErr = ex;
+                                }
+                            }
+                            if (!succeeded) throw lastErr ?? new IOException("分块下载失败");
+                        }
+                    }, ct)).ToArray();
+
+                    await Task.WhenAll(workers);
+                    RandomAccess.FlushToDisk(fileHandle);
+                }
+
+                ReportProgress(totalBytes, force: true);
+                await using (var verifyStream = new FileStream(temporary, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, FileOptions.SequentialScan))
+                {
+                    var actual = await SHA256.HashDataAsync(verifyStream, ct);
+                    if (!CryptographicOperations.FixedTimeEquals(actual, Convert.FromHexString(update.Sha256)))
+                        throw new InvalidDataException("更新文件 SHA-256 校验失败。");
+                }
+            }
+            else
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, finalUri)
+                {
+                    Version = HttpVersion.Version11,
+                    VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                };
+                using var response = await _client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
                 RequireHttpsResponse(response);
                 response.EnsureSuccessStatusCode();
+                var streamTotal = response.Content.Headers.ContentLength ?? totalBytes;
                 await using var source = await response.Content.ReadAsStreamAsync(ct);
                 await using var destination = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 var buffer = new byte[128 * 1024];
-                long received = 0;
                 while (true)
                 {
-                    var count = await source.ReadAsync(buffer, ct);
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    readCts.CancelAfter(TimeSpan.FromSeconds(30));
+                    var count = await source.ReadAsync(buffer, readCts.Token);
                     if (count == 0) break;
                     await destination.WriteAsync(buffer.AsMemory(0, count), ct);
                     hash.AppendData(buffer, 0, count);
-                    received += count;
-                    progress?.Report(new UpdateDownloadProgress(received, response.Content.Headers.ContentLength));
+                    Interlocked.Add(ref writtenTotal, count);
+                    ReportProgress(streamTotal);
                 }
                 await destination.FlushAsync(ct);
                 var actual = hash.GetHashAndReset();
-                if (!CryptographicOperations.FixedTimeEquals(actual, Convert.FromHexString(update.Sha256))) throw new InvalidDataException("更新文件 SHA-256 校验失败。");
+                if (!CryptographicOperations.FixedTimeEquals(actual, Convert.FromHexString(update.Sha256)))
+                    throw new InvalidDataException("更新文件 SHA-256 校验失败。");
             }
 
             File.Move(temporary, target, true);

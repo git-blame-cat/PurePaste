@@ -98,6 +98,63 @@ class SyncRepository(
         }
     }
 
+    /** 分享大文件时先秒插 pending_content 占位卡片（不参与同步队列），后台流式准备完成后原子转正。 */
+    suspend fun insertPendingShareDraft(item: ClipboardItemEntity, sourceApp: ClipboardAppEntity? = null) {
+        val now = ProtocolTime.now()
+        val nowMs = System.currentTimeMillis()
+        db.inImmediateTransaction {
+            sourceApp?.let { clipboardDao.upsertApp(it) }
+            item.sourceAppId?.let { appId ->
+                if (clipboardDao.app(appId) == null) {
+                    clipboardDao.upsertApp(ClipboardAppEntity(appId, appId, platform = "android", createdAt = now, updatedAt = now))
+                }
+            }
+            clipboardDao.upsert(item)
+            syncDao.upsertSyncItem(
+                SyncItemEntity(
+                    syncKey = item.syncKey,
+                    entityKind = "item",
+                    itemId = item.id,
+                    itemKey = null,
+                    origin = "local",
+                    isPresent = true,
+                    isSensitive = false,
+                    syncEligible = false,
+                    isProtected = false,
+                    localSeq = 0L,
+                    hubRev = 0L,
+                    payloadUpdatedAtMs = nowMs,
+                    prepState = "pending_content",
+                    prepError = null,
+                    historyBackfill = false,
+                    cloudBlobPolicy = "defer",
+                    localState = "managed",
+                    needsBlobPull = false,
+                    updatedAt = now,
+                ),
+            )
+        }
+    }
+
+    suspend fun removePendingShareDraft(draftId: String) {
+        val pendingKey = "pending-$draftId"
+        db.inImmediateTransaction {
+            syncDao.deleteSyncItem(pendingKey)
+            clipboardDao.deleteBySyncKey(pendingKey)
+        }
+    }
+
+    suspend fun cleanupStalePendingDrafts() {
+        val stale = syncDao.listStalePendingDraftSyncKeys()
+        if (stale.isEmpty()) return
+        db.inImmediateTransaction {
+            stale.forEach { key ->
+                syncDao.deleteSyncItem(key)
+                clipboardDao.deleteBySyncKey(key)
+            }
+        }
+    }
+
     /** 本地采集保存（同内容 UUIDv5 自动去重/HTML富文本无损升级/墓碑复活清元数据）。 */
     suspend fun saveLocalCapture(
         item: ClipboardItemEntity,
@@ -105,6 +162,8 @@ class SyncRepository(
         contentFile: File? = null,
         externalUri: android.net.Uri? = null,
         isZip: Boolean = false,
+        preComputedHash: com.purepaste.app.clipboard.PreComputedFileHash? = null,
+        placeholderDraftId: String? = null,
         sourceIconFile: File? = null,
         allowAutoUpload: Boolean = true,
     ): ClipboardItemEntity {
@@ -113,10 +172,32 @@ class SyncRepository(
         val nowMs = System.currentTimeMillis()
         val targetLocalState = if (externalUri != null) "external" else "managed"
 
-        // 预先在事务外索引大文件/图片/来源图标分块（避免长 I/O 持写锁）
+        // 预先在事务外索引大文件/图片/来源图标分块（单文件分享命中 preComputedHash 时零重读直接建索引）
         val preIndexedBlobs = mutableListOf<SyncItemBlobDetail>()
         if (keys != null) {
-            if (externalUri != null) {
+            if (preComputedHash != null && (externalUri != null || (contentFile != null && contentFile.isFile))) {
+                val role = if (item.kind == "image") "image" else "file"
+                val resolvedPath = externalUri?.toString() ?: contentFile!!.absolutePath
+                val blobId = ProtocolCrypto.blobId(keys.blobIdKey, preComputedHash.plaintextSha256)
+                preIndexedBlobs += SyncItemBlobDetail(
+                    syncKey = item.syncKey,
+                    blobId = blobId,
+                    role = role,
+                    optional = false,
+                    plaintextSha256 = preComputedHash.plaintextSha256,
+                    chunkHashesJson = preComputedHash.chunkHashesJson,
+                    plaintextBytes = preComputedHash.plaintextBytes,
+                    ciphertextBytes = 0L,
+                    chunkSize = BLOB_CHUNK_BYTES,
+                    chunkCount = preComputedHash.chunkCount,
+                    isZip = isZip,
+                    fileName = if (item.kind == "files") item.summary else contentFile?.name,
+                    localPath = resolvedPath,
+                    cloudAvailable = false,
+                    localAvailable = true,
+                    updatedAt = now,
+                )
+            } else if (externalUri != null) {
                 preIndexedBlobs += blobEngine.indexContentUri(
                     syncKey = item.syncKey,
                     uri = externalUri,
@@ -161,6 +242,11 @@ class SyncRepository(
         }
 
         val saved = db.inImmediateTransaction {
+            if (placeholderDraftId != null) {
+                val pendingKey = "pending-$placeholderDraftId"
+                syncDao.deleteSyncItem(pendingKey)
+                clipboardDao.deleteBySyncKey(pendingKey)
+            }
             sourceApp?.let { clipboardDao.upsertApp(it) }
             item.sourceAppId?.let { appId ->
                 if (clipboardDao.app(appId) == null) {

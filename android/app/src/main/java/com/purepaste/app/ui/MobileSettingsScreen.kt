@@ -40,6 +40,7 @@ import com.purepaste.app.service.PurePasteOverlayService
 import com.purepaste.app.sync.DiscoveredPeer
 import com.purepaste.app.sync.PurePasteRuntime
 import com.purepaste.app.update.AndroidUpdateManager
+import com.purepaste.app.update.formatUpdateSpeed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -1079,16 +1080,24 @@ private fun AboutSettingsDetail(
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             val release = updateState.available
             if (release != null) {
+                val isDownloading = updateState.progress != null
+                val speedText = formatUpdateSpeed(updateState.speedBytesPerSec)
                 Button(
-                    onClick = { updateManager.downloadAndInstall() },
-                    enabled = !updateState.busy,
+                    onClick = { if (isDownloading) updateManager.cancelDownload() else updateManager.downloadAndInstall() },
+                    enabled = !updateState.busy || isDownloading,
                     shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isDownloading) MaterialTheme.colorScheme.surfaceVariant else colors.primary,
+                        contentColor = if (isDownloading) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimary,
+                    ),
                     modifier = Modifier.fillMaxWidth().height(40.dp),
                 ) {
                     Text(
                         text = when {
-                            updateState.progress != null -> "正在下载更新… ${(updateState.progress!! * 100f).toInt()}%"
+                            isDownloading -> {
+                                val pctText = "${(updateState.progress!! * 100f).toInt()}%"
+                                if (speedText.isNotEmpty()) "取消下载 ($pctText · $speedText)" else "取消下载 ($pctText)"
+                            }
                             updateState.isReadyToInstall -> "立即安装 v${release.versionName}"
                             else -> "下载并安装 v${release.versionName}"
                         },

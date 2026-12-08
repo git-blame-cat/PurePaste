@@ -222,6 +222,8 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
 
     val clipboard = ClipboardCaptureController(
         context, scope, deviceId, ::resolvedDeviceName, policyStore::load, loopGuard, quotaLeases,
+        onShareDraftStarted = syncRepository::insertPendingShareDraft,
+        onShareDraftAborted = syncRepository::removePendingShareDraft,
     ) { captured ->
         persistCapture(captured)
     }
@@ -499,6 +501,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         }
         scope.launch(Dispatchers.IO) {
             runCatching {
+                syncRepository.cleanupStalePendingDrafts()
                 quotaLeases.reconcile(
                     emptySet(),
                     listOf(File(context.cacheDir, "share-import"), File(context.cacheDir, "clipboard-staging")),
@@ -909,6 +912,8 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             contentFile = captured.contentFile,
             externalUri = captured.externalUri,
             isZip = captured.isZip,
+            preComputedHash = captured.preComputedHash,
+            placeholderDraftId = captured.placeholderDraftId,
             sourceIconFile = captured.sourceIconFile,
             allowAutoUpload = !item.isSensitive || allowSensitive,
         )
@@ -1002,8 +1007,8 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             database.inImmediateTransaction {
                 dao.markPrimaryBlobsLocalUnavailable(syncKey, ts)
                 if (si != null && si.isPresent) {
+                    // 本机分享中转副本回收后保持 remote_file_state=NULL，绝不误标为「远端文件 · 点击下载到本地」
                     dao.upsertSyncItem(si.copy(localState = "metadata", needsBlobPull = false, updatedAt = ts))
-                    database.clipboardDao().updateRemoteFileState(syncKey, "available")
                 }
             }
             reclaimed++

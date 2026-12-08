@@ -351,7 +351,7 @@ data class ClipboardListItem(
         contentDeviceId.equals(localDeviceId, ignoreCase = true)
 
     val isRemoteBlobUnready: Boolean
-        get() = hasRequiredBlob && !blobLocalAvailable && localState != "external"
+        get() = syncOrigin != "local" && hasRequiredBlob && !blobLocalAvailable && localState != "external"
 
     private fun buildStatusInput(
         channelEnabled: Boolean,
