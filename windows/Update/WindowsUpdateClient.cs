@@ -43,6 +43,15 @@ public sealed class WindowsUpdateClient
         Directory.CreateDirectory(_downloadDirectory);
     }
 
+    /// <summary>识别当前运行的是安装器全局部署版（存在 .installed 标记）还是便携独立单文件版。</summary>
+    public static bool IsInstalledDeployment()
+    {
+        var exe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exe)) return false;
+        var dir = Path.GetDirectoryName(exe);
+        return !string.IsNullOrWhiteSpace(dir) && File.Exists(Path.Combine(dir, ".installed"));
+    }
+
     public async Task<WindowsUpdateInfo?> CheckAsync(Uri manifestUri, bool includePrerelease, CancellationToken ct = default)
     {
         if (manifestUri.Scheme != Uri.UriSchemeHttps) throw new ArgumentException("更新清单必须使用 HTTPS。", nameof(manifestUri));
@@ -59,18 +68,34 @@ public sealed class WindowsUpdateClient
         var candidate = ParsedVersion.Parse(versionText, prerelease);
         if (candidate.IsPrerelease && !includePrerelease) return null;
         if (candidate.CompareTo(CurrentVersion()) <= 0) return null;
-        var url = entry.TryGetProperty("download_url", out var download) ? download.GetString() : entry.TryGetProperty("url", out var alias) ? alias.GetString() : null;
+
+        // 按当前部署形态（安装版 / 便携单文件版）从 variants 自动分流匹配更新资产
+        var assetEntry = entry;
+        if (entry.TryGetProperty("variants", out var variants) && variants.ValueKind == JsonValueKind.Object)
+        {
+            var variantKey = IsInstalledDeployment() ? "installer" : "portable";
+            if (variants.TryGetProperty(variantKey, out var selected) && selected.ValueKind == JsonValueKind.Object)
+                assetEntry = selected;
+        }
+
+        var url = assetEntry.TryGetProperty("download_url", out var download) ? download.GetString() : assetEntry.TryGetProperty("url", out var alias) ? alias.GetString() : null;
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || !uri.AbsolutePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Windows 更新下载地址无效。");
-        var hash = RequiredText(entry, "sha256").ToLowerInvariant();
+        var hash = RequiredText(assetEntry, "sha256").ToLowerInvariant();
         if (hash.Length != 64 || hash.Any(character => !Uri.IsHexDigit(character))) throw new InvalidDataException("更新 SHA-256 无效。");
         var notes = entry.TryGetProperty("notes_zh_cn", out var notesValue) ? notesValue.GetString() : entry.TryGetProperty("notes", out var fallback) ? fallback.GetString() : string.Empty;
-        var packageKind = ParsePackageKind(entry);
+        var packageKind = ParsePackageKind(assetEntry);
         return new WindowsUpdateInfo(candidate.Version, versionText, uri, hash, notes ?? string.Empty, candidate.IsPrerelease, packageKind);
+    }
+
+    private string CacheFileName(WindowsUpdateInfo update)
+    {
+        var suffix = update.PackageKind == WindowsUpdatePackageKind.Installer ? "setup" : "portable";
+        return $"PurePaste-{Sanitize(update.VersionText)}-{suffix}.exe";
     }
 
     public string? TryGetVerifiedCachedPackage(WindowsUpdateInfo update)
     {
-        var target = Path.Combine(_downloadDirectory, $"PurePaste-{Sanitize(update.VersionText)}.exe");
+        var target = Path.Combine(_downloadDirectory, CacheFileName(update));
         if (!File.Exists(target)) return null;
         try
         {
@@ -86,12 +111,12 @@ public sealed class WindowsUpdateClient
 
     public void CleanupOldPackages(string? keepVersion)
     {
-        var keepName = string.IsNullOrWhiteSpace(keepVersion) ? null : $"PurePaste-{Sanitize(keepVersion)}.exe";
+        var keepPrefix = string.IsNullOrWhiteSpace(keepVersion) ? null : $"PurePaste-{Sanitize(keepVersion)}";
         try
         {
             foreach (var file in Directory.EnumerateFiles(_downloadDirectory, "PurePaste-*.exe"))
             {
-                if (keepName is not null && string.Equals(Path.GetFileName(file), keepName, StringComparison.OrdinalIgnoreCase))
+                if (keepPrefix is not null && Path.GetFileName(file).StartsWith(keepPrefix, StringComparison.OrdinalIgnoreCase))
                     continue;
                 try { File.Delete(file); } catch { }
             }
@@ -103,7 +128,7 @@ public sealed class WindowsUpdateClient
     {
         if (TryGetVerifiedCachedPackage(update) is { } cached)
             return cached;
-        var target = Path.Combine(_downloadDirectory, $"PurePaste-{Sanitize(update.VersionText)}.exe");
+        var target = Path.Combine(_downloadDirectory, CacheFileName(update));
         var temporary = target + ".download";
         try
         {
@@ -150,8 +175,12 @@ public sealed class WindowsUpdateClient
             : update.PackageKind;
         if (kind == WindowsUpdatePackageKind.Installer)
         {
-            Process.Start(new ProcessStartInfo(executablePath) { UseShellExecute = true });
-            return false;
+            Process.Start(new ProcessStartInfo(executablePath)
+            {
+                Arguments = "/SILENT /CLOSEAPPLICATIONS",
+                UseShellExecute = true
+            });
+            return true;
         }
 
         StartReplacementHandoff(executablePath);

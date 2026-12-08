@@ -29,7 +29,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Skip if version installer already published
+      - name: Skip if version artifacts already published
         id: check
         shell: bash
         env:
@@ -43,19 +43,56 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      - name: Publish single-file win-x64 executable
+      - name: Publish portable self-contained single-file executable
         if: steps.check.outputs.skip != 'true'
         shell: pwsh
         run: >-
           dotnet publish windows/PurePaste.csproj
           -c Release
           -r win-x64
-          --self-contained true
+          -p:SelfContained=true
           -p:PublishSingleFile=true
+          -p:EnableCompressionInSingleFile=true
           -p:Version=${{ steps.check.outputs.version }}
-          -o artifacts/windows/publish
+          -o artifacts/windows/publish-portable
 
-      - name: Generate Windows checksum and update manifest
+      - name: Publish framework-dependent payload for installer
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        run: >-
+          dotnet publish windows/PurePaste.csproj
+          -c Release
+          -r win-x64
+          -p:SelfContained=false
+          -p:PublishSingleFile=false
+          -p:Version=${{ steps.check.outputs.version }}
+          -o artifacts/windows/publish-installer
+
+      - name: Build Inno Setup global installer
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          PUREPASTE_VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path artifacts/windows/release | Out-Null
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) { $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' }
+          if (-not (Test-Path -LiteralPath $iscc)) { throw "Inno Setup 6 ISCC.exe not found." }
+          $srcDir = (Resolve-Path 'artifacts/windows/publish-installer').Path
+          $outDir = (Resolve-Path 'artifacts/windows/release').Path
+          $iconPath = (Resolve-Path 'windows/Resources/PurePaste.ico').Path
+          $baseName = "PurePaste-$env:PUREPASTE_VERSION-win-x64-setup"
+          & $iscc `
+            "/DMyAppVersion=$env:PUREPASTE_VERSION" `
+            "/DSourceDir=$srcDir" `
+            "/DOutputDir=$outDir" `
+            "/DOutputBaseFilename=$baseName" `
+            "/DAppIcon=$iconPath" `
+            windows/installer/PurePaste.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate Windows dual-variant checksums and update manifest
         if: steps.check.outputs.skip != 'true'
         id: manifest
         shell: bash
@@ -65,12 +102,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts/windows/release
-          exe_path="artifacts/windows/release/PurePaste-${PUREPASTE_VERSION}.exe"
-          cp artifacts/windows/publish/PurePaste.exe "$exe_path"
+          setup_path="artifacts/windows/release/PurePaste-${PUREPASTE_VERSION}-win-x64-setup.exe"
+          portable_path="artifacts/windows/release/PurePaste-${PUREPASTE_VERSION}-win-x64-portable.exe"
+          cp artifacts/windows/publish-portable/PurePaste.exe "$portable_path"
           python scripts/ci/publish_client_release.py \
             --action prepare-manifest \
             --platform windows \
-            --asset "$exe_path" \
+            --asset "$setup_path" \
+            --portable-asset "$portable_path" \
             --manifest artifacts/windows/release/windows-update.json
 
       - name: Upload Windows release artifacts
@@ -92,9 +131,11 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           set -euo pipefail
-          exe_path="artifacts/windows/release/PurePaste-${PUREPASTE_VERSION}.exe"
+          setup_path="artifacts/windows/release/PurePaste-${PUREPASTE_VERSION}-win-x64-setup.exe"
+          portable_path="artifacts/windows/release/PurePaste-${PUREPASTE_VERSION}-win-x64-portable.exe"
           python scripts/ci/publish_client_release.py \
             --platform windows \
             --version "$PUREPASTE_VERSION" \
-            --asset "$exe_path" \
+            --asset "$setup_path" \
+            --portable-asset "$portable_path" \
             --manifest artifacts/windows/release/windows-update.json

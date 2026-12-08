@@ -55,12 +55,15 @@ def read_unified_version(version_file: Path = Path("VERSION")) -> tuple[str, int
     return version, major * 10000 + minor * 100 + patch
 
 
-def expected_asset_name(platform: str, version: str) -> str:
+def expected_asset_names(platform: str, version: str) -> list[str]:
     if platform == "macos":
-        return f"PurePaste-{version}-arm64.dmg"
+        return [f"PurePaste-{version}-arm64.dmg"]
     if platform == "windows":
-        return f"PurePaste-{version}.exe"
-    return f"PurePaste-{version}-arm64-v8a.apk"
+        return [
+            f"PurePaste-{version}-win-x64-setup.exe",
+            f"PurePaste-{version}-win-x64-portable.exe",
+        ]
+    return [f"PurePaste-{version}-arm64-v8a.apk"]
 
 
 def ensure_release(tag: str, title: str, *, prerelease: bool = False) -> None:
@@ -236,11 +239,11 @@ def build_release_notes(platform: str, version: str) -> str:
 
 def command_check_skip(platform: str) -> None:
     version, version_code = read_unified_version()
-    asset_name = expected_asset_name(platform, version)
+    asset_names = expected_asset_names(platform, version)
     assets = release_assets(f"v{version}", allow_missing=True) if os.environ.get("GITHUB_REPOSITORY") else {}
-    skip = asset_name in assets
+    skip = all(name in assets for name in asset_names)
     if skip:
-        print(f"v{version} 的 {asset_name} 已发布，跳过重复构建。")
+        print(f"v{version} 的 {', '.join(asset_names)} 已全部发布，跳过重复构建。")
     write_github_outputs(
         skip="true" if skip else "false",
         version=version,
@@ -249,10 +252,17 @@ def command_check_skip(platform: str) -> None:
 
 
 def command_prepare_manifest(
-    platform: str, asset_path: Path, manifest_path: Path | None, variant: str
+    platform: str,
+    asset_path: Path,
+    manifest_path: Path | None,
+    variant: str,
+    portable_asset_path: Path | None = None,
 ) -> None:
     if not asset_path.is_file():
         raise SystemExit(f"待生成清单的安装包不存在：{asset_path}")
+    if platform == "windows" and variant == "release":
+        if portable_asset_path is None or not portable_asset_path.is_file():
+            raise SystemExit(f"Windows 正式版必须提供便携单文件 --portable-asset：{portable_asset_path}")
     version, version_code = read_unified_version()
     parse_semver(version)
 
@@ -280,6 +290,10 @@ def command_prepare_manifest(
                 "pub_date": pub_date,
             }
         elif platform == "windows":
+            assert portable_asset_path is not None
+            portable_digest = sha256(portable_asset_path)
+            portable_size = portable_asset_path.stat().st_size
+            portable_url = f"{server_url}/{repo}/releases/download/v{version}/{portable_asset_path.name}"
             manifest = {
                 "protocol_version": 3,
                 "version": version,
@@ -293,8 +307,23 @@ def command_prepare_manifest(
                     "download_url": download_url,
                     "sha256": digest,
                     "size": size,
+                    "package_type": "installer",
                     "notes_zh_cn": notes,
                     "prerelease": False,
+                    "variants": {
+                        "installer": {
+                            "download_url": download_url,
+                            "sha256": digest,
+                            "size": size,
+                            "package_type": "installer",
+                        },
+                        "portable": {
+                            "download_url": portable_url,
+                            "sha256": portable_digest,
+                            "size": portable_size,
+                            "package_type": "self_contained",
+                        },
+                    },
                 },
             }
         else:
@@ -340,6 +369,8 @@ def command_publish(arguments: argparse.Namespace) -> None:
     for path in (arguments.asset, arguments.manifest):
         if not path.is_file():
             raise SystemExit(f"发布文件不存在：{path}")
+    if arguments.portable_asset is not None and not arguments.portable_asset.is_file():
+        raise SystemExit(f"便携版发布文件不存在：{arguments.portable_asset}")
 
     local_digest = sha256(arguments.asset)
     manifest = json.loads(arguments.manifest.read_text(encoding="utf-8"))
@@ -348,6 +379,13 @@ def command_publish(arguments: argparse.Namespace) -> None:
         raise SystemExit("更新清单中的版本或 SHA-256 与本地发布资产不一致")
     if arguments.platform == "android" and manifest_code != arguments.version_code:
         raise SystemExit("Android 更新清单 version_code 与构建版本不一致")
+    if arguments.portable_asset is not None:
+        portable_digest = sha256(arguments.portable_asset)
+        portable_manifest_digest = (
+            manifest.get("windows", {}).get("variants", {}).get("portable", {}).get("sha256")
+        )
+        if portable_manifest_digest != portable_digest:
+            raise SystemExit("更新清单中的便携版 SHA-256 与本地便携版资产不一致")
 
     version_tag = f"v{arguments.version}"
     ensure_release(version_tag, f"PurePaste {arguments.version}")
@@ -358,6 +396,10 @@ def command_publish(arguments: argparse.Namespace) -> None:
 
         # 修改更新清单前立刻回拉安装包核验，确保远端字节完整可读。
         verify_release_asset(version_tag, arguments.asset, installer_digest, temp)
+
+        if arguments.portable_asset is not None:
+            p_digest = ensure_immutable_release_asset(version_tag, arguments.portable_asset, temp)
+            verify_release_asset(version_tag, arguments.portable_asset, p_digest, temp)
 
         manifest_tag = "updates"
         ensure_release(manifest_tag, "PurePaste 稳定更新清单", prerelease=True)
@@ -421,6 +463,7 @@ def main() -> None:
     parser.add_argument("--version")
     parser.add_argument("--version-code", type=int)
     parser.add_argument("--asset", type=Path)
+    parser.add_argument("--portable-asset", type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--variant", choices=("release", "debug"), default="release")
     arguments = parser.parse_args()
@@ -430,7 +473,13 @@ def main() -> None:
     elif arguments.action == "prepare-manifest":
         if arguments.asset is None:
             raise SystemExit("--action prepare-manifest 必须提供 --asset")
-        command_prepare_manifest(arguments.platform, arguments.asset, arguments.manifest, arguments.variant)
+        command_prepare_manifest(
+            arguments.platform,
+            arguments.asset,
+            arguments.manifest,
+            arguments.variant,
+            arguments.portable_asset,
+        )
     else:
         if not arguments.version or arguments.asset is None or arguments.manifest is None:
             raise SystemExit("发布模式必须提供 --version、--asset 和 --manifest")
