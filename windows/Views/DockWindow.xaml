@@ -7,8 +7,10 @@
         Background="Transparent"
         Topmost="True" ShowInTaskbar="False"
         FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"
-        TextOptions.TextRenderingMode="Grayscale"
-        TextOptions.TextFormattingMode="Ideal"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        TextOptions.TextRenderingMode="Auto"
+        TextOptions.TextFormattingMode="Display"
         PreviewKeyDown="Window_PreviewKeyDown"
         PreviewKeyUp="Window_PreviewKeyUp"
         PreviewTextInput="Window_PreviewTextInput"
@@ -55,17 +57,20 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ContextMenu">
-                        <Border Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="1"
-                                CornerRadius="10"
-                                Padding="4"
-                                Margin="8">
-                            <Border.Effect>
-                                <DropShadowEffect Color="#000000" BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.18" />
-                            </Border.Effect>
-                            <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
-                        </Border>
+                        <Grid Margin="8">
+                            <Border CornerRadius="10" Background="{TemplateBinding Background}" IsHitTestVisible="False">
+                                <Border.Effect>
+                                    <DropShadowEffect Color="#000000" BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.18" />
+                                </Border.Effect>
+                            </Border>
+                            <Border Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="10"
+                                    Padding="4">
+                                <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
+                            </Border>
+                        </Grid>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
@@ -92,14 +97,18 @@
                                 <Popup x:Name="PART_Popup" Placement="Right" HorizontalOffset="2" VerticalOffset="-4"
                                        IsOpen="{TemplateBinding IsSubmenuOpen}" AllowsTransparency="True" Focusable="False"
                                        PopupAnimation="Fade">
-                                    <Border Background="{DynamicResource DockMenuBg}"
-                                            BorderBrush="{DynamicResource DockMenuBorder}"
-                                            BorderThickness="1" CornerRadius="10" Padding="4" Margin="8">
-                                        <Border.Effect>
-                                            <DropShadowEffect Color="#000000" BlurRadius="16" ShadowDepth="4" Direction="270" Opacity="0.18" />
-                                        </Border.Effect>
-                                        <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
-                                    </Border>
+                                    <Grid Margin="8">
+                                        <Border CornerRadius="10" Background="{DynamicResource DockMenuBg}" IsHitTestVisible="False">
+                                            <Border.Effect>
+                                                <DropShadowEffect Color="#000000" BlurRadius="16" ShadowDepth="4" Direction="270" Opacity="0.18" />
+                                            </Border.Effect>
+                                        </Border>
+                                        <Border Background="{DynamicResource DockMenuBg}"
+                                                BorderBrush="{DynamicResource DockMenuBorder}"
+                                                BorderThickness="1" CornerRadius="10" Padding="4">
+                                            <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
+                                        </Border>
+                                    </Grid>
                                 </Popup>
                             </Grid>
                         </Border>
@@ -271,24 +280,20 @@
         </Style>
     </Window.Resources>
 
-    <!-- 1:1 对齐 macOS Liquid Glass：22px 矢量抗锯齿大圆角毛玻璃 + 柔和外部投影 + 双层玻璃描边 -->
-    <Border x:Name="DockShadowHost" Margin="14,14,14,10" Background="Transparent">
-        <Border.Effect>
-            <DropShadowEffect x:Name="DockDropShadow" Color="Black" BlurRadius="24" ShadowDepth="5"
-                              Direction="270" Opacity="0.20" RenderingBias="Quality" />
-        </Border.Effect>
+    <!-- 1:1 对齐 macOS Liquid Glass：独立底层阴影兄弟层（父级零 Effect 彻底杜绝 ClearType 字体与图标发糊）+ 22px 矢量大圆角预模糊毛玻璃 -->
+    <Grid x:Name="DockShadowHost" Margin="14,14,14,10" Background="Transparent">
+        <Border x:Name="DockShadowLayer" CornerRadius="22" Background="#FFF5F7FA" IsHitTestVisible="False">
+            <Border.Effect>
+                <DropShadowEffect x:Name="DockDropShadow" Color="Black" BlurRadius="24" ShadowDepth="5"
+                                  Direction="270" Opacity="0.20" RenderingBias="Quality" />
+            </Border.Effect>
+        </Border>
         <Grid x:Name="DockGlassFrame" SizeChanged="DockGlassFrame_SizeChanged">
-            <!-- 1. 矢量 22px 大圆角裁剪宿主（底层 GPU 缓存高斯模糊 + 柔雾层 + 顶栏与卡片） -->
+            <!-- 1. 矢量 22px 大圆角裁剪宿主（弹出前 CPU 预模糊冻结位图 + 柔雾层 + 顶栏与卡片） -->
             <Grid x:Name="DockGlassClipHost">
                 <Canvas IsHitTestVisible="False">
-                    <Image x:Name="DockBackdropBlurImage" Stretch="Fill" IsHitTestVisible="False">
-                        <Image.CacheMode>
-                            <BitmapCache />
-                        </Image.CacheMode>
-                        <Image.Effect>
-                            <BlurEffect Radius="52" KernelType="Gaussian" RenderingBias="Quality" />
-                        </Image.Effect>
-                    </Image>
+                    <Image x:Name="DockBackdropBlurImage" Stretch="Fill" IsHitTestVisible="False"
+                           RenderOptions.BitmapScalingMode="Linear" />
                 </Canvas>
                 <Border x:Name="DockGlassTintLayer" IsHitTestVisible="False" />
                 <Grid>
@@ -917,5 +922,5 @@
             <!-- 2. 外圈 0.9px 细腻玻璃轮廓描边 -->
             <Border x:Name="DockOuterRim" CornerRadius="22" BorderThickness="0.9" IsHitTestVisible="False" />
         </Grid>
-    </Border>
+    </Grid>
 </Window>

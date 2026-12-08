@@ -5,8 +5,10 @@
         Title="PurePaste 设置" Width="880" Height="680" MinWidth="780" MinHeight="560"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="True"
         FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"
-        TextOptions.TextRenderingMode="Grayscale"
-        TextOptions.TextFormattingMode="Ideal">
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        TextOptions.TextRenderingMode="Auto"
+        TextOptions.TextFormattingMode="Display">
     <Window.Resources>
         <!-- 动态浅/深色 macOS System Settings 调色板（由 ApplySettingsTheme 运行时刷新） -->
         <SolidColorBrush x:Key="MacSidebarBg" Color="#F0F1F4" />

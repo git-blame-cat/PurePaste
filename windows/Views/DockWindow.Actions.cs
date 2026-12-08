@@ -130,17 +130,27 @@ public partial class DockWindow
         if (detail.Kind == "files")
         {
             var files = JsonSerializer.Deserialize<string[]>(detail.Content) ?? [];
-            if (paths) await _capture.WriteTextAsync(string.Join(Environment.NewLine, files), detail.Id, default, detail.IsSensitive);
-            else await _capture.WriteFilesAsync(files);
+            if (paths)
+            {
+                await _capture.WriteTextAsync(string.Join(Environment.NewLine, files), detail.Id, default, detail.IsSensitive);
+            }
+            else
+            {
+                var existing = files.Where(p => File.Exists(p) || Directory.Exists(p)).ToArray();
+                if (existing.Length == 0)
+                    throw new FileNotFoundException("所选本地文件已移动或删除，无法写入剪贴板。");
+                await _capture.WriteFilesAsync(existing);
+            }
             return;
         }
 
         var imagePath = ResolveDataPath(detail.Content);
         if (!File.Exists(imagePath)) throw new FileNotFoundException("图片尚未下载。", imagePath);
-        using var stream = File.OpenRead(imagePath);
+        var rawBytes = await File.ReadAllBytesAsync(imagePath);
+        using var stream = new MemoryStream(rawBytes, writable: false);
         var image = BitmapFrame.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         image.Freeze();
-        await _capture.WriteImageAsync(image, default, detail.IsSensitive);
+        await _capture.WriteImageAsync(image, default, detail.IsSensitive, rawBytes);
     }
 
     private async Task PasteAsync(ClipboardDetailRow detail, bool plain, bool paths)
@@ -311,10 +321,15 @@ public partial class DockWindow
         _previewWindow = preview;
         preview.Closed += (_, _) =>
         {
-            if (ReferenceEquals(_previewWindow, preview)) _previewWindow = null;
+            if (ReferenceEquals(_previewWindow, preview))
+            {
+                _previewWindow = null;
+                SyncDockKeyboardMode();
+            }
         };
         preview.PositionAboveCard(anchor, GetTargetMonitorBounds(), gap: 10);
         preview.Show();
+        SyncDockKeyboardMode();
     }
 
     internal void StepPreviewSelection(int delta)
@@ -344,6 +359,7 @@ public partial class DockWindow
         {
             try { _previewWindow.Close(); } catch { }
             _previewWindow = null;
+            SyncDockKeyboardMode();
         }
     }
 
@@ -381,10 +397,12 @@ public partial class DockWindow
             {
                 _activePopover = null;
                 _activePopoverKey = null;
+                SyncDockKeyboardMode();
             }
         };
         popup.PositionAboveAnchor(anchor, GetTargetMonitorBounds(), gap: 2);
         popup.Show();
+        SyncDockKeyboardMode();
     }
 
     private void ShowCenteredShortcutPopover()
@@ -405,10 +423,12 @@ public partial class DockWindow
             {
                 _activePopover = null;
                 _activePopoverKey = null;
+                SyncDockKeyboardMode();
             }
         };
         popup.PositionCenteredAboveDock(this, GetTargetMonitorBounds(), gap: 12);
         popup.Show();
+        SyncDockKeyboardMode();
     }
 
     private void CloseActivePopover()
@@ -422,6 +442,7 @@ public partial class DockWindow
         catch { }
         _activePopover = null;
         _activePopoverKey = null;
+        SyncDockKeyboardMode();
     }
 
     private void SearchToggle_Click(object sender, RoutedEventArgs e)
@@ -961,6 +982,95 @@ public partial class DockWindow
         if (_previewWindow is { IsVisible: true, IsInteractive: true }) return;
         if (!OwnedWindows.Cast<Window>().Any(w => w.IsVisible && w != _previewWindow && w != _activePopover))
             HideDock();
+    }
+
+    /// <summary>无焦点状态下由 GlobalShortcutService 单一 WH_KEYBOARD_LL 派发的导航键处理（与有焦点 Window_PreviewKeyDown 语义完全一致）。</summary>
+    private async void HandleHookNavigationKey(uint vk, bool ctrl, bool shift)
+    {
+        if (!IsVisible) return;
+
+        if (vk == Win32Native.VK_ESCAPE)
+        {
+            if (_activePopover is not null) CloseActivePopover();
+            else if (_previewWindow is not null) CloseHoverPreview();
+            else if (_searchOpen) CloseSearch_Click(this, new RoutedEventArgs());
+            else HideDock();
+            return;
+        }
+
+        if (ctrl)
+        {
+            switch (vk)
+            {
+                case 'F': OpenSearchAndFocus(); return;
+                case 'K': ShowCenteredShortcutPopover(); return;
+                case 'P': PinButton_Click(PinButton, new RoutedEventArgs()); return;
+                case Win32Native.VK_OEM_COMMA: AppHost.ShowSettings(); return;
+                case 'N': CreateGroupPopover_Click(CreateGroupBtn, new RoutedEventArgs()); return;
+                case 'Q':
+                    _scope = _scope == "收藏" ? "全部" : "收藏";
+                    _groupId = null;
+                    UpdateScopePills();
+                    await ReloadAsync(refreshFilters: false, immediate: true);
+                    return;
+                case >= '0' and <= '9':
+                    var idx = vk == '0' ? 9 : (int)(vk - '1');
+                    if (idx < _items.Count) await ExecuteActionAsync("粘贴", _items[idx]);
+                    return;
+                case 'O': await ExecuteActionAsync("打开链接"); return;
+                case 'M': await ExecuteActionAsync("备注"); return;
+                case 'D': await ExecuteActionAsync("收藏"); return;
+                case 'T': await ExecuteActionAsync("置顶"); return;
+                case 'C': await ExecuteActionAsync("复制"); return;
+                case Win32Native.VK_RETURN: await ExecuteActionAsync("纯文本粘贴"); return;
+                case Win32Native.VK_BACK: await ExecuteActionAsync("删除"); return;
+            }
+            return;
+        }
+
+        switch (vk)
+        {
+            case Win32Native.VK_RETURN:
+                await ExecuteActionAsync("粘贴");
+                return;
+            case Win32Native.VK_DELETE:
+                await ExecuteActionAsync("删除");
+                return;
+            case Win32Native.VK_SPACE:
+                if (_settings.SpacePreview && Selected is { } selected)
+                    await OpenInteractivePreviewAsync(selected);
+                return;
+            case Win32Native.VK_LEFT:
+                StepPreviewSelection(-1);
+                return;
+            case Win32Native.VK_RIGHT:
+                StepPreviewSelection(1);
+                return;
+            case Win32Native.VK_UP:
+            case Win32Native.VK_DOWN:
+                var index = Array.IndexOf(Scopes, _scope);
+                _scope = Scopes[(index + (vk == Win32Native.VK_DOWN ? 1 : -1) + Scopes.Length) % Scopes.Length];
+                _groupId = null;
+                UpdateScopePills();
+                await ReloadAsync(refreshFilters: false, immediate: true);
+                return;
+            case Win32Native.VK_TAB:
+                var visibleGroups = _groups.Where(g => !g.IsHidden).ToArray();
+                if (visibleGroups.Length == 0) return;
+                if (_groupId is null)
+                {
+                    _groupId = shift ? visibleGroups[^1].Id : visibleGroups[0].Id;
+                }
+                else
+                {
+                    var gi = Array.FindIndex(visibleGroups, g => g.Id == _groupId);
+                    var next = gi + (shift ? -1 : 1);
+                    _groupId = next < 0 || next >= visibleGroups.Length ? null : visibleGroups[next].Id;
+                }
+                UpdateScopePills();
+                await ReloadAsync(refreshFilters: false, immediate: true);
+                return;
+        }
     }
 
     private void Window_PreviewKeyUp(object sender, KeyEventArgs e)

@@ -163,11 +163,12 @@ public partial class App : Application
 
             async Task AutoWriteImageAsync(string path, bool isSensitive)
             {
-                using var stream = File.OpenRead(path);
+                var rawBytes = await File.ReadAllBytesAsync(path, _shutdown.Token);
+                using var stream = new MemoryStream(rawBytes, writable: false);
                 var image = BitmapFrame.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
                 image.Freeze();
                 capture!.RegisterInboundCandidate(null, image);
-                await capture.WriteImageAsync(image, _shutdown.Token, isSensitive);
+                await capture.WriteImageAsync(image, _shutdown.Token, isSensitive, rawBytes);
             }
 
             async Task OnAutoWriteItemAsync(ClipboardItemRow item)

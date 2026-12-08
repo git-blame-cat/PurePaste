@@ -41,7 +41,9 @@ public sealed class DockPreviewWindow : Window
     private readonly Func<ClipboardDetailRow, Task> _onCopy;
     private readonly bool _nonActivating;
     private readonly Canvas _stage;
-    private readonly Border _cardShadowHost;
+    private readonly Grid _cardShadowHost;
+    private readonly Border _shadowCardShape;
+    private readonly Border _shadowArrowShape;
     private readonly Grid _cardFrame;
     private readonly Border _cardBody;
     private readonly Border _arrowDiamond;
@@ -86,6 +88,10 @@ public sealed class DockPreviewWindow : Window
         Topmost = true;
         ShowActivated = !nonActivating;
         Background = Brushes.Transparent;
+        UseLayoutRounding = true;
+        SnapsToDevicePixels = true;
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(this, TextRenderingMode.Auto);
         FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
         Foreground = UiHelpers.FrozenBrush(_dark ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x17, 0x17, 0x17));
 
@@ -153,17 +159,26 @@ public sealed class DockPreviewWindow : Window
         _cardFrame = new Grid();
         _cardFrame.Children.Add(_cardBody);
 
-        // 箭头放在 _cardShadowHost 内部的 Canvas 中，与卡片本体一起投射统一阴影
-        var compositeCanvas = new Canvas();
-        compositeCanvas.Children.Add(_cardFrame);
-        compositeCanvas.Children.Add(_arrowDiamond);
-        System.Windows.Controls.Panel.SetZIndex(_cardFrame, 1);
-        System.Windows.Controls.Panel.SetZIndex(_arrowDiamond, 2);
-
-        _cardShadowHost = new Border
+        // 独立底层阴影兄弟层（卡片矩形 + 14×14 箭头同步投射统一阴影，正文层零 Effect 不发糊）
+        _shadowCardShape = new Border
         {
-            Background = Brushes.Transparent,
-            Child = compositeCanvas,
+            CornerRadius = new CornerRadius(CardCornerRadius),
+            Background = surfaceBrush,
+            IsHitTestVisible = false
+        };
+        _shadowArrowShape = new Border
+        {
+            Width = 14,
+            Height = 14,
+            CornerRadius = new CornerRadius(2),
+            Background = surfaceBrush,
+            IsHitTestVisible = false,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = new RotateTransform(45)
+        };
+        var shadowCanvas = new Canvas
+        {
+            IsHitTestVisible = false,
             Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
@@ -174,6 +189,18 @@ public sealed class DockPreviewWindow : Window
                 RenderingBias = RenderingBias.Quality
             }
         };
+        shadowCanvas.Children.Add(_shadowCardShape);
+        shadowCanvas.Children.Add(_shadowArrowShape);
+
+        var compositeCanvas = new Canvas();
+        compositeCanvas.Children.Add(_cardFrame);
+        compositeCanvas.Children.Add(_arrowDiamond);
+        System.Windows.Controls.Panel.SetZIndex(_cardFrame, 1);
+        System.Windows.Controls.Panel.SetZIndex(_arrowDiamond, 2);
+
+        _cardShadowHost = new Grid { Background = Brushes.Transparent };
+        _cardShadowHost.Children.Add(shadowCanvas);
+        _cardShadowHost.Children.Add(compositeCanvas);
 
         _stage = new Canvas { Background = Brushes.Transparent };
         Canvas.SetLeft(_cardShadowHost, ShadowInsetX);
@@ -221,6 +248,8 @@ public sealed class DockPreviewWindow : Window
 
         _cardFrame.Width = _cardWidth;
         _cardFrame.Height = _cardHeight;
+        _shadowCardShape.Width = _cardWidth;
+        _shadowCardShape.Height = _cardHeight;
         _cardShadowHost.Width = _cardWidth;
         _cardShadowHost.Height = _cardHeight + 8;
 
@@ -255,9 +284,13 @@ public sealed class DockPreviewWindow : Window
 
         // 底部菱形箭头跟随锚点中心（限制在圆角安全区内，避免探出 22px 圆角）
         var arrowOffsetX = Math.Clamp(anchorCenterX - cardLeft, 36, _cardWidth - 36);
+        var arrowVis = anchorTop >= cardTop + _cardHeight - 4 ? Visibility.Visible : Visibility.Collapsed;
         Canvas.SetLeft(_arrowDiamond, arrowOffsetX - 7);
         Canvas.SetTop(_arrowDiamond, _cardHeight - 7);
-        _arrowDiamond.Visibility = anchorTop >= cardTop + _cardHeight - 4 ? Visibility.Visible : Visibility.Collapsed;
+        _arrowDiamond.Visibility = arrowVis;
+        Canvas.SetLeft(_shadowArrowShape, arrowOffsetX - 7);
+        Canvas.SetTop(_shadowArrowShape, _cardHeight - 7);
+        _shadowArrowShape.Visibility = arrowVis;
     }
 
     private void ComputePreferredSize(double maxW, double maxH, out double width, out double height)
@@ -717,17 +750,11 @@ public sealed class DockPreviewWindow : Window
                         var frame = new Border
                         {
                             CornerRadius = new CornerRadius(8),
+                            BorderBrush = UiHelpers.FrozenBrush(_dark ? Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x18, 0x00, 0x00, 0x00)),
+                            BorderThickness = new Thickness(0.75),
                             ClipToBounds = true,
                             HorizontalAlignment = HorizontalAlignment.Center,
                             VerticalAlignment = VerticalAlignment.Center,
-                            Effect = new DropShadowEffect
-                            {
-                                Color = Colors.Black,
-                                BlurRadius = 12,
-                                ShadowDepth = 3,
-                                Direction = 270,
-                                Opacity = 0.16
-                            },
                             Child = new System.Windows.Controls.Image
                             {
                                 Source = bmp,

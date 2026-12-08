@@ -215,6 +215,9 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         var primaryText = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x17, 0x17, 0x17));
         Foreground = primaryText;
 
+        DockShadowLayer.Background = UiHelpers.FrozenBrush(dark
+            ? Color.FromRgb(0x1F, 0x20, 0x24)
+            : Color.FromRgb(0xF5, 0xF7, 0xFA));
         DockGlassTintLayer.Background = LiquidGlassBackdrop.TintBrush(dark, allowGlass);
         DockInnerHighlight.BorderBrush = LiquidGlassBackdrop.InnerHighlightBrush(dark);
         DockOuterRim.BorderBrush = LiquidGlassBackdrop.OuterRimBrush(dark);
@@ -299,11 +302,38 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             shouldResetScroll = _settings.ScrollToTopOnOpen;
             CaptureReturnForeground();
             PositionWindow();
+            EnsureDockGlassClip();
             CaptureDockBackdrop();
             Show();
+            SyncDockKeyboardMode();
             InstallOutsideClickHook();
         }
-        _ = ReloadAndOptionallyScrollTopAsync(shouldResetScroll);
+        _ = ReloadAndOptionallyScrollTopAsync(shouldResetScroll, immediate: true);
+    }
+
+    private void EnsureDockGlassClip()
+    {
+        var w = Math.Max(100, Width - ShadowPadX * 2);
+        var h = Math.Max(100, Height - ShadowPadTop - ShadowPadBottom);
+        var clip = new RectangleGeometry(new Rect(0, 0, w, h), DockCornerRadius, DockCornerRadius);
+        clip.Freeze();
+        DockGlassClipHost.Clip = clip;
+    }
+
+    internal void SyncDockKeyboardMode()
+    {
+        if (_shortcuts is null) return;
+        if (!IsVisible)
+        {
+            _shortcuts.SetDockKeyboardMode(DockKeyboardMode.Inactive);
+            return;
+        }
+        if (_editing || _activePopover is { IsVisible: true } || _previewWindow is { IsVisible: true, IsInteractive: true })
+        {
+            _shortcuts.SetDockKeyboardMode(DockKeyboardMode.Editing);
+            return;
+        }
+        _shortcuts.SetDockKeyboardMode(DockKeyboardMode.Navigation);
     }
 
     private void ApplyOpenSelectionDefaults()
@@ -336,16 +366,16 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         UpdateActiveFilterChip();
     }
 
-    private async Task ReloadAndOptionallyScrollTopAsync(bool scrollToTop)
+    private async Task ReloadAndOptionallyScrollTopAsync(bool scrollToTop, bool immediate = false)
     {
-        await ReloadAsync();
+        await ReloadAsync(refreshFilters: true, immediate: immediate);
         if (!scrollToTop || !IsVisible) return;
         if (_items.Count > 0) SelectById(_items[0].Id);
         var scroller = FindDescendant<ScrollViewer>(CardList);
         scroller?.ScrollToHorizontalOffset(0);
     }
 
-    public async Task ReloadAsync(bool refreshFilters = true)
+    public async Task ReloadAsync(bool refreshFilters = true, bool immediate = false)
     {
         _reloadCancellation?.Cancel();
         _reloadCancellation?.Dispose();
@@ -353,7 +383,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         var cancellation = _reloadCancellation.Token;
         try
         {
-            await Task.Delay(50, cancellation);
+            if (!immediate) await Task.Delay(50, cancellation);
             var queryText = EffectiveSearchText();
             var onlinePeers = AppHost.OnlinePeerIds;
             var rows = await _uiStore.QueryCardsAsync(
@@ -535,7 +565,13 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         Win32Native.AddClipboardFormatListener(hwnd);
         HwndSource.FromHwnd(hwnd)?.AddHook(WndProc);
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
-        _shortcuts = new GlobalShortcutService(this, ToggleVisibility, AppHost.ShowSettings);
+        _shortcuts = new GlobalShortcutService(
+            this,
+            ToggleVisibility,
+            AppHost.ShowSettings,
+            HandleHookNavigationKey,
+            BeginSearchHandoff,
+            down => RunOnUi(() => UpdateCtrlLinkState(down)));
         _shortcuts.Configure(_settings);
         PositionWindow();
     }
@@ -847,7 +883,43 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         foreach (var card in _items) card.SetCtrlLinkActive(ctrlDown);
     }
 
-    private void BeginEditing(Control target)
+    private void BeginSearchHandoff(long sessionId)
+    {
+        if (!IsVisible || _activePopover is { IsVisible: true })
+        {
+            _shortcuts?.CancelSearchHandoff(sessionId, IsVisible ? DockKeyboardMode.Navigation : DockKeyboardMode.Inactive);
+            return;
+        }
+        CloseHoverPreview();
+        SetSearchOpen(true);
+        BeginEditing(SearchBox, skipModeSync: true);
+        _ = ConfirmSearchHandoffWhenFocusedAsync(sessionId);
+    }
+
+    private async Task ConfirmSearchHandoffWhenFocusedAsync(long sessionId)
+    {
+        var self = _dockHwnd != IntPtr.Zero ? _dockHwnd : new WindowInteropHelper(this).Handle;
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            if (!IsVisible || !_searchOpen)
+            {
+                _shortcuts?.CancelSearchHandoff(sessionId, IsVisible ? DockKeyboardMode.Navigation : DockKeyboardMode.Inactive);
+                return;
+            }
+            if (SearchBox.IsKeyboardFocusWithin && Win32Native.GetForegroundWindow() == self)
+            {
+                _shortcuts?.ConfirmSearchHandoff(sessionId);
+                return;
+            }
+            SearchBox.Focus();
+            Keyboard.Focus(SearchBox);
+            await Task.Delay(15);
+        }
+        _shortcuts?.CancelSearchHandoff(sessionId, IsVisible ? DockKeyboardMode.Editing : DockKeyboardMode.Inactive);
+        SyncDockKeyboardMode();
+    }
+
+    private void BeginEditing(Control target, bool skipModeSync = false)
     {
         if (!_editing)
         {
@@ -858,6 +930,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             Win32Native.SetForegroundWindow(self);
             Activate();
             _editing = true;
+            if (!skipModeSync) SyncDockKeyboardMode();
         }
         Dispatcher.BeginInvoke(() =>
         {
@@ -870,12 +943,17 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private void EndEditing(bool restoreForeground)
     {
         _imeCompositionText = string.Empty;
-        if (!_editing) return;
+        if (!_editing)
+        {
+            SyncDockKeyboardMode();
+            return;
+        }
         Keyboard.ClearFocus();
         SetNoActivate(new WindowInteropHelper(this).Handle, true);
         _editing = false;
         if (restoreForeground && _returnForeground != IntPtr.Zero)
             Win32Native.SetForegroundWindow(_returnForeground);
+        SyncDockKeyboardMode();
     }
 
     private static void SetNoActivate(IntPtr hwnd, bool enabled)
@@ -891,6 +969,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     private void HideDock()
     {
+        _shortcuts?.SetDockKeyboardMode(DockKeyboardMode.Inactive);
         UninstallOutsideClickHook();
         CloseActivePopover();
         CloseHoverPreview();

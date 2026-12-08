@@ -41,15 +41,34 @@ public static partial class Win32Native
     public const int DWMSBT_TRANSIENTWINDOW = 3;
     public const int WH_KEYBOARD_LL = 13;
     public const int WH_MOUSE_LL = 14;
+    public const uint LLKHF_EXTENDED = 0x01;
+    public const uint LLKHF_INJECTED = 0x10;
     public const uint LLKHF_ALTDOWN = 0x20;
+    public static readonly IntPtr ReplayExtraInfoTag = new(0x5050484E);
+    public const ushort VK_BACK = 0x08;
+    public const ushort VK_TAB = 0x09;
+    public const ushort VK_RETURN = 0x0D;
     public const ushort VK_SHIFT = 0x10;
     public const ushort VK_CONTROL = 0x11;
     public const ushort VK_MENU = 0x12;
+    public const ushort VK_ESCAPE = 0x1B;
+    public const ushort VK_SPACE = 0x20;
+    public const ushort VK_LEFT = 0x25;
+    public const ushort VK_UP = 0x26;
+    public const ushort VK_RIGHT = 0x27;
+    public const ushort VK_DOWN = 0x28;
+    public const ushort VK_DELETE = 0x2E;
+    public const ushort VK_LSHIFT = 0xA0;
+    public const ushort VK_RSHIFT = 0xA1;
+    public const ushort VK_LCONTROL = 0xA2;
+    public const ushort VK_RCONTROL = 0xA3;
     public const ushort VK_LMENU = 0xA4;
     public const ushort VK_RMENU = 0xA5;
     public const ushort VK_LWIN = 0x5B;
     public const ushort VK_RWIN = 0x5C;
     public const ushort VK_V = 0x56;
+    public const ushort VK_OEM_COMMA = 0xBC;
+    public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     public const uint KEYEVENTF_KEYUP = 0x0002;
 
     [LibraryImport("user32.dll", SetLastError = true)]
@@ -310,6 +329,33 @@ public static partial class Win32Native
         };
         if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>()) != (uint)inputs.Length)
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    public static void ReplayPhysicalKeys(IReadOnlyList<(ushort Vk, ushort Scan, bool IsKeyUp, bool IsExtended)> events)
+    {
+        if (events.Count == 0) return;
+        var inputs = new INPUT[events.Count];
+        for (var i = 0; i < events.Count; i++)
+        {
+            var (vk, scan, isKeyUp, isExtended) = events[i];
+            var flags = (isKeyUp ? KEYEVENTF_KEYUP : 0u) | (isExtended ? KEYEVENTF_EXTENDEDKEY : 0u);
+            inputs[i] = new INPUT
+            {
+                Type = 1,
+                Data = new InputUnion
+                {
+                    Keyboard = new KEYBDINPUT
+                    {
+                        Vk = vk,
+                        Scan = scan,
+                        Flags = flags,
+                        Time = 0,
+                        ExtraInfo = ReplayExtraInfoTag
+                    }
+                }
+            };
+        }
+        _ = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
     }
 
     public static void SendNeutralKeyMask()

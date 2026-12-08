@@ -102,19 +102,46 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
     public Task WriteTextAsync(string text, string attributionId, CancellationToken cancellationToken = default, bool isSensitive = false) =>
         WriteDataObjectAsync(data => { data.SetText(text); return (text, null, null, null); }, isSensitive, cancellationToken);
 
-    public Task WriteImageAsync(BitmapSource image, CancellationToken cancellationToken = default, bool isSensitive = false) =>
-        WriteDataObjectAsync(data => { data.SetImage(image); return (null, image, null, null); }, isSensitive, cancellationToken);
+    public Task WriteImageAsync(
+        BitmapSource image,
+        CancellationToken cancellationToken = default,
+        bool isSensitive = false,
+        byte[]? pngBytes = null) =>
+        WriteDataObjectAsync(data =>
+        {
+            var encodedPng = pngBytes is { Length: > 8 } && IsPngHeader(pngBytes)
+                ? pngBytes
+                : EncodePng(image);
+            // 1. 写入标准无损 PNG 流（Antigravity / Electron / Chromium / Office / 微信优先直读，彻底解决 Invalid Media）
+            data.SetData("PNG", new MemoryStream(encodedPng, writable: false), autoConvert: false);
+            // 2. 同时写入白底合成的规范 Bgr32 位图/DIB，兼容画图等传统 Win32 软件并消除 32bpp Alpha 异常
+            data.SetImage(FlattenToOpaqueBgr32(image));
+            return (null, image, null, null);
+        }, isSensitive, cancellationToken);
 
     public Task WriteFilesAsync(string[] files, CancellationToken cancellationToken = default, string? contentHash = null) =>
-        WriteDataObjectAsync(data => { data.SetData(DataFormats.FileDrop, files); return (null, null, contentHash, BuildFilesSignature(files)); }, false, cancellationToken);
+        WriteDataObjectAsync(data =>
+        {
+            data.SetData(DataFormats.FileDrop, files);
+            // 显式附带 Preferred DropEffect = DROPEFFECT_COPY (1)，兼容严格校验拖放效果的 Electron / 办公软件
+            data.SetData("Preferred DropEffect", new MemoryStream([1, 0, 0, 0], writable: false), autoConvert: false);
+            return (null, null, contentHash, BuildFilesSignature(files));
+        }, false, cancellationToken);
 
     public Task WriteRichTextAsync(
         string plainText, string richContent, string subKind, CancellationToken cancellationToken = default, bool isSensitive = false) =>
         WriteDataObjectAsync(data =>
         {
             data.SetText(plainText);
-            var payload = subKind == "html" ? WrapCfHtml(richContent) : richContent;
-            data.SetData(subKind == "html" ? DataFormats.Html : DataFormats.Rtf, payload);
+            if (subKind == "html")
+            {
+                var cfHtmlBytes = Encoding.UTF8.GetBytes(WrapCfHtml(richContent));
+                data.SetData(DataFormats.Html, new MemoryStream(cfHtmlBytes, writable: false), autoConvert: false);
+            }
+            else
+            {
+                data.SetData(DataFormats.Rtf, richContent);
+            }
             return (plainText, null, null, null);
         }, isSensitive, cancellationToken);
 
@@ -220,20 +247,22 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
                 && data.GetData(DataFormats.FileDrop, true) is string[] paths && paths.Length > 0)
                 return new ExtractedClipboard("files", null, null, null, paths, null, systemSensitive, sourcePath, policy);
 
-            if (format == "图片" && policy.CaptureImage
-                && data.GetDataPresent(DataFormats.Bitmap, true)
-                && data.GetData(DataFormats.Bitmap, true) is BitmapSource image)
+            if (format == "图片" && policy.CaptureImage)
             {
-                if (image.CanFreeze && !image.IsFrozen) image.Freeze();
-                return new ExtractedClipboard("image", null, null, null, null, image, systemSensitive, sourcePath, policy);
+                var image = TryExtractImageFromDataObject(data);
+                if (image is not null)
+                {
+                    if (image.CanFreeze && !image.IsFrozen) image.Freeze();
+                    return new ExtractedClipboard("image", null, null, null, null, image, systemSensitive, sourcePath, policy);
+                }
             }
 
             if (format == "HTML" && policy.CaptureHtml && data.GetDataPresent(DataFormats.Html, true))
             {
-                var rawHtml = Convert.ToString(data.GetData(DataFormats.Html, true)) ?? string.Empty;
+                var rawHtml = ReadCfHtmlString(data);
                 var rich = UnwrapCfHtml(rawHtml);
                 var plain = PlainText(data, StripMarkup(rich));
-                if (string.IsNullOrWhiteSpace(plain)) return null;
+                if (string.IsNullOrWhiteSpace(plain)) continue;
                 return new ExtractedClipboard("text", "html", plain, rich, null, null, systemSensitive, sourcePath, policy);
             }
 
@@ -241,7 +270,7 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
             {
                 var rich = Convert.ToString(data.GetData(DataFormats.Rtf, true)) ?? string.Empty;
                 var plain = PlainText(data, StripRtf(rich));
-                if (string.IsNullOrWhiteSpace(plain)) return null;
+                if (string.IsNullOrWhiteSpace(plain)) continue;
                 return new ExtractedClipboard("text", "rtf", plain, rich, null, null, systemSensitive, sourcePath, policy);
             }
 
@@ -627,6 +656,113 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
 
     private static string StripRtf(string rtf) =>
         RtfBraceRegex().Replace(RtfControlRegex().Replace(rtf, " "), "").Trim();
+
+    private static BitmapSource? TryExtractImageFromDataObject(IDataObject data)
+    {
+        // 优先读取原生 PNG 流以无损保留透明通道，再回退到标准 Bitmap
+        if (data.GetDataPresent("PNG", false))
+        {
+            try
+            {
+                var raw = data.GetData("PNG", false);
+                byte[]? bytes = raw switch
+                {
+                    MemoryStream ms => ms.ToArray(),
+                    byte[] arr => arr,
+                    Stream s => ReadAllStreamBytes(s),
+                    _ => null
+                };
+                if (bytes is { Length: > 8 })
+                {
+                    using var ms = new MemoryStream(bytes, writable: false);
+                    var frame = BitmapFrame.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                    if (frame.CanFreeze && !frame.IsFrozen) frame.Freeze();
+                    return frame;
+                }
+            }
+            catch { }
+        }
+
+        if (data.GetDataPresent(DataFormats.Bitmap, true)
+            && data.GetData(DataFormats.Bitmap, true) is BitmapSource bmp)
+        {
+            return bmp;
+        }
+        return null;
+    }
+
+    private static byte[] ReadAllStreamBytes(Stream s)
+    {
+        if (s.CanSeek) s.Position = 0;
+        using var copy = new MemoryStream();
+        s.CopyTo(copy);
+        return copy.ToArray();
+    }
+
+    private static string ReadCfHtmlString(IDataObject data)
+    {
+        try
+        {
+            var raw = data.GetData(DataFormats.Html, false) ?? data.GetData(DataFormats.Html, true);
+            return raw switch
+            {
+                MemoryStream ms => Encoding.UTF8.GetString(ms.ToArray()),
+                byte[] bytes => Encoding.UTF8.GetString(bytes),
+                string s => s,
+                _ => Convert.ToString(raw) ?? string.Empty
+            };
+        }
+        catch
+        {
+            return Convert.ToString(data.GetData(DataFormats.Html, true)) ?? string.Empty;
+        }
+    }
+
+    private static bool IsPngHeader(byte[] bytes) =>
+        bytes.Length >= 8
+        && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
+        && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A;
+
+    /// <summary>将含 Alpha 通道的图片在白底合成为标准 Bgr32，避免 WPF SetImage 导出异常 32bpp DIB 导致第三方软件黑底或解析失败。</summary>
+    private static BitmapSource FlattenToOpaqueBgr32(BitmapSource source)
+    {
+        var w = source.PixelWidth;
+        var h = source.PixelHeight;
+        if (w <= 0 || h <= 0) return source;
+        if (source.Format == System.Windows.Media.PixelFormats.Bgr32 || source.Format == System.Windows.Media.PixelFormats.Bgr24)
+            return source;
+
+        var bgra = source.Format == System.Windows.Media.PixelFormats.Bgra32
+            ? source
+            : new FormatConvertedBitmap(source, System.Windows.Media.PixelFormats.Bgra32, null, 0);
+        var stride = w * 4;
+        var pixels = new byte[stride * h];
+        bgra.CopyPixels(pixels, stride, 0);
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            var a = pixels[i + 3];
+            if (a == 255) continue;
+            if (a == 0)
+            {
+                pixels[i] = 255;
+                pixels[i + 1] = 255;
+                pixels[i + 2] = 255;
+                pixels[i + 3] = 255;
+            }
+            else
+            {
+                var inv = 255 - a;
+                pixels[i] = (byte)((pixels[i] * a + 255 * inv + 127) / 255);
+                pixels[i + 1] = (byte)((pixels[i + 1] * a + 255 * inv + 127) / 255);
+                pixels[i + 2] = (byte)((pixels[i + 2] * a + 255 * inv + 127) / 255);
+                pixels[i + 3] = 255;
+            }
+        }
+        var opaque = BitmapSource.Create(w, h, source.DpiX > 0 ? source.DpiX : 96, source.DpiY > 0 ? source.DpiY : 96,
+            System.Windows.Media.PixelFormats.Bgr32, null, pixels, stride);
+        opaque.Freeze();
+        return opaque;
+    }
 
     private static byte[] EncodePng(BitmapSource image)
     {

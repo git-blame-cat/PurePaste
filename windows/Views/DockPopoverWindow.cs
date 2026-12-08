@@ -42,6 +42,7 @@ public sealed class DockGlassPopupWindow : Window
     private readonly bool _nonActivating;
     private readonly Grid _bubbleHost;
     private readonly Grid _glassClipHost;
+    private readonly Path _shadowPath;
     private readonly Image _backdropBlurImage;
     private readonly Path _innerHighlightPath;
     private readonly Path _borderPath;
@@ -69,22 +70,20 @@ public sealed class DockGlassPopupWindow : Window
         _nonActivating = nonActivating;
 
         _dark = WindowMaterialService.IsDarkMode();
+        UseLayoutRounding = true;
+        SnapsToDevicePixels = true;
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(this, TextRenderingMode.Auto);
         FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
         Foreground = UiHelpers.FrozenBrush(_dark ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x17, 0x17, 0x17));
 
-        // 1. 底层实时采样的桌面画面 + GPU 高斯模糊（与主底栏共享同一 LiquidGlassBackdrop 渲染参数）
+        // 1. 弹出前预模糊的桌面冻结位图（零实时 BlurEffect/BitmapCache 首帧闪烁）
         _backdropBlurImage = new Image
         {
             Stretch = Stretch.Fill,
-            IsHitTestVisible = false,
-            CacheMode = new BitmapCache(),
-            Effect = new BlurEffect
-            {
-                Radius = LiquidGlassBackdrop.BlurRadius,
-                KernelType = KernelType.Gaussian,
-                RenderingBias = RenderingBias.Quality
-            }
+            IsHitTestVisible = false
         };
+        RenderOptions.SetBitmapScalingMode(_backdropBlurImage, BitmapScalingMode.Linear);
         var blurCanvas = new Canvas { IsHitTestVisible = false };
         Canvas.SetLeft(_backdropBlurImage, -20);
         Canvas.SetTop(_backdropBlurImage, -20);
@@ -136,11 +135,11 @@ public sealed class DockGlassPopupWindow : Window
         _bubbleHost.Children.Add(_borderPath);
         _contentWrap.SizeChanged += (_, _) => RebuildBubbleGeometry();
 
-        var shadowHost = new Border
+        // 独立底层同形阴影兄弟层：避免 DropShadowEffect 包裹气泡文字/按钮导致 ClearType 字体与图标发糊
+        _shadowPath = new Path
         {
-            Background = Brushes.Transparent,
-            Margin = new Thickness(ShadowPadX, ShadowPadTop, ShadowPadX, ShadowPadBottom),
-            Child = _bubbleHost,
+            Fill = UiHelpers.FrozenBrush(_dark ? Color.FromRgb(0x1F, 0x20, 0x24) : Color.FromRgb(0xF5, 0xF7, 0xFA)),
+            IsHitTestVisible = false,
             Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
@@ -152,9 +151,26 @@ public sealed class DockGlassPopupWindow : Window
             }
         };
 
+        var shadowHost = new Grid
+        {
+            Background = Brushes.Transparent,
+            Margin = new Thickness(ShadowPadX, ShadowPadTop, ShadowPadX, ShadowPadBottom)
+        };
+        shadowHost.Children.Add(_shadowPath);
+        shadowHost.Children.Add(_bubbleHost);
+
         var outerHost = new Grid { Background = Brushes.Transparent };
         outerHost.Children.Add(shadowHost);
         Content = outerHost;
+
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                Close();
+            }
+        };
 
         SourceInitialized += (_, _) =>
         {
@@ -256,6 +272,7 @@ public sealed class DockGlassPopupWindow : Window
         _backdropBlurImage.Height = totalH + 40;
         var geom = BuildBubblePathGeometry(w, bodyH, CornerRadius, _showArrow, _arrowCenterX, ArrowHalfWidth, ArrowHeight);
         _glassClipHost.Clip = geom;
+        _shadowPath.Data = geom;
         _innerHighlightPath.Data = geom;
         _borderPath.Data = geom;
         // 内容高度动态变化（例如切换云端同步 Tab）时锁定底部箭头尖坐标，由气泡向上伸展

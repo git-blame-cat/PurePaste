@@ -526,7 +526,12 @@ final class ClipboardEngine: ObservableObject {
                 pbItem.setData(Data(), forType: Self.concealedType)
                 pbItem.setData(Data(), forType: Self.transientType)
             }
-            pbItem.setData(data, forType: Self.pasteboardImageType(for: data))
+            let primaryType = Self.pasteboardImageType(for: data)
+            pbItem.setData(data, forType: primaryType)
+            // 非 PNG 图片（如来自 Android 的 WebP/JPEG）额外补写标准 PNG 兜底，兼容 Electron 及旧版应用粘贴
+            if primaryType != .png, let pngFallback = Self.convertImageToPng(data) {
+                pbItem.setData(pngFallback, forType: .png)
+            }
             preparedPBItem = pbItem
             preparedFileURLs = nil
             suppressionText = nil
