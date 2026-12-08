@@ -379,13 +379,50 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         if (_dataDirty || selectionChanged || _items.Count == 0)
         {
             var refreshFilters = _filtersDirty || selectionChanged;
-            _ = ReloadAndOptionallyScrollTopAsync(shouldResetScroll, refreshFilters, immediate: true);
+            await ReloadAndOptionallyScrollTopAsync(shouldResetScroll, refreshFilters, immediate: true);
         }
         else if (shouldResetScroll && _items.Count > 0)
         {
             SelectById(_items[0].Id);
             FindDescendant<ScrollViewer>(CardList)?.ScrollToHorizontalOffset(0);
         }
+
+        if (_showEpoch == epoch && _isDockOpen)
+            _ = ReconcileMissingExternalFilesAsync(epoch);
+    }
+
+    /// <summary>唤出底栏后后台轻量核验已下载外置文件是否存在，用户在资源管理器删掉文件后自动恢复可重新下载态。</summary>
+    private async Task ReconcileMissingExternalFilesAsync(int epoch)
+    {
+        var candidates = _items
+            .Where(c => c.Row.Kind == "files" && c.Row.RemoteFileState is null && c.FileEntries.Count > 0)
+            .Select(c => (
+                c.Row.SyncKey,
+                c.Row.LocalState,
+                CanRedownload: c.Row.SyncOrigin == "remote" || c.Row.BlobCloudAvailable || c.Row.LanConfirmedContent == "complete",
+                Paths: c.FileEntries.Select(e => e.FullPath).ToArray()))
+            .ToArray();
+        if (candidates.Length == 0) return;
+
+        var missingExternalKeys = await Task.Run(() =>
+        {
+            var heal = new List<string>();
+            foreach (var item in candidates)
+            {
+                if (item.LocalState != "external" || !item.CanRedownload) continue;
+                var allMissing = item.Paths.All(p => !File.Exists(p) && !Directory.Exists(p));
+                if (allMissing) heal.Add(item.SyncKey);
+            }
+            return heal;
+        });
+
+        if (missingExternalKeys.Count == 0) return;
+        foreach (var sk in missingExternalKeys)
+        {
+            try { await AppHost.MarkExternalFileMissingAsync(sk); } catch { }
+        }
+        if (_showEpoch == epoch && _isDockOpen)
+            await ReloadAsync(refreshFilters: false, immediate: true);
     }
 
     private void EnsureDockGlassClip()

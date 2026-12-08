@@ -222,6 +222,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
 
     val clipboard = ClipboardCaptureController(
         context, scope, deviceId, ::resolvedDeviceName, policyStore::load, loopGuard, quotaLeases,
+        hasOnlineLanPeer = { peerDirectory.onlinePeerIds.value.isNotEmpty() },
         onShareDraftStarted = syncRepository::insertPendingShareDraft,
         onShareDraftAborted = syncRepository::removePendingShareDraft,
     ) { captured ->
@@ -522,6 +523,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         hub.stop()
         cleanupCoordinator.stop()
         shareRelaySweepJob?.cancel(); shareRelaySweepJob = null
+        LiveShareFdStore.closeAll()
         peerSweepJob?.cancel(); peerSweepJob = null
         peerDirectory.clearAllOnline()
         started = false
@@ -911,6 +913,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             sourceApp = captured.sourceApp,
             contentFile = captured.contentFile,
             externalUri = captured.externalUri,
+            liveFdPath = captured.liveFdPath,
             isZip = captured.isZip,
             preComputedHash = captured.preComputedHash,
             placeholderDraftId = captured.placeholderDraftId,
@@ -946,10 +949,12 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
      */
     private suspend fun cleanupShareRelayFiles(): Int = shareRelayMutex.withLock {
         val relayRoot = File(context.filesDir, "share-relay")
-        if (!relayRoot.exists()) return@withLock 0
-        val relayPrefix = runCatching { relayRoot.canonicalPath + File.separator }.getOrNull() ?: return@withLock 0
+        val relayPrefix = if (relayRoot.exists()) runCatching { relayRoot.canonicalPath + File.separator }.getOrNull() else null
         val dao = database.syncDao()
-        val relayBlobs = dao.listLocalPrimaryBlobsWithPrefix("$relayPrefix%")
+        val relayBlobs = if (relayPrefix != null) dao.listLocalPrimaryBlobsWithPrefix("$relayPrefix%") else emptyList()
+        val liveFdBlobs = dao.listLocalPrimaryBlobsWithPrefix("${LiveShareFdStore.PREFIX}%")
+        if (relayBlobs.isEmpty() && liveFdBlobs.isEmpty() && relayPrefix == null) return@withLock 0
+
         val referencedPaths = relayBlobs.mapNotNull { blob ->
             blob.localPath?.let { p -> runCatching { File(p).canonicalPath }.getOrNull() }
         }.toHashSet()
@@ -964,19 +969,26 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             .mapTo(HashSet()) { it.syncKey }
 
         val nowMs = System.currentTimeMillis()
-        val ttlMs = 24L * 60L * 60L * 1000L
+        val relayTtlMs = 24L * 60L * 60L * 1000L
+        val liveFdTtlMs = 30L * 60L * 1000L
         var reclaimed = 0
 
-        for ((syncKey, blobs) in relayBlobs.groupBy { it.syncKey }) {
-            if (syncKey in activeTransferKeys) continue
+        suspend fun evaluateAndReclaim(syncKey: String, blobs: List<SyncItemBlobDetail>, isLiveFd: Boolean) {
+            if (syncKey in activeTransferKeys) return
             val si = dao.syncItem(syncKey)
             val shouldReclaim = if (si == null || !si.isPresent) {
                 true
+            } else if (isLiveFd && blobs.any { b -> b.localPath == null || LiveShareFdStore.get(b.localPath) == null }) {
+                // 进程重启后遗留的失效内存 fd:// 记录立刻清理
+                true
             } else {
-                val oldestModified = blobs.mapNotNull { b ->
-                    b.localPath?.let { File(it).lastModified().takeIf { lm -> lm > 0L } }
-                }.minOrNull() ?: nowMs
-                val expired = (nowMs - oldestModified) >= ttlMs
+                val oldestCreated = if (isLiveFd) {
+                    blobs.mapNotNull { b -> b.localPath?.let(LiveShareFdStore::createdAtMs) }.minOrNull() ?: 0L
+                } else {
+                    blobs.mapNotNull { b -> b.localPath?.let { File(it).lastModified().takeIf { lm -> lm > 0L } } }.minOrNull() ?: nowMs
+                }
+                val ttl = if (isLiveFd) liveFdTtlMs else relayTtlMs
+                val expired = (nowMs - oldestCreated) >= ttl
                 if (expired) {
                     true
                 } else if (onlineTargetIds.isNotEmpty()) {
@@ -992,34 +1004,47 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                     hubTarget != null && hubTarget.confirmedContent == "complete" && hubTarget.pushedLocalSeq >= si.localSeq
                 }
             }
-            if (!shouldReclaim) continue
+            if (!shouldReclaim) return
 
             val ts = ProtocolTime.now()
             blobs.forEach { b ->
                 val p = b.localPath ?: return@forEach
-                runCatching {
-                    val f = File(p).canonicalFile
-                    if (f.path.startsWith(relayPrefix)) {
-                        if (f.isDirectory) f.deleteRecursively() else f.delete()
+                if (LiveShareFdStore.isLivePath(p)) {
+                    LiveShareFdStore.close(p)
+                } else if (relayPrefix != null) {
+                    runCatching {
+                        val f = File(p).canonicalFile
+                        if (f.path.startsWith(relayPrefix)) {
+                            if (f.isDirectory) f.deleteRecursively() else f.delete()
+                        }
                     }
                 }
             }
             database.inImmediateTransaction {
                 dao.markPrimaryBlobsLocalUnavailable(syncKey, ts)
                 if (si != null && si.isPresent) {
-                    // 本机分享中转副本回收后保持 remote_file_state=NULL，绝不误标为「远端文件 · 点击下载到本地」
+                    // 本机分享中转/零拷贝句柄回收后保持 remote_file_state=NULL，绝不误标为「远端文件 · 点击下载到本地」
                     dao.upsertSyncItem(si.copy(localState = "metadata", needsBlobPull = false, updatedAt = ts))
                 }
             }
             reclaimed++
         }
 
+        for ((syncKey, blobs) in relayBlobs.groupBy { it.syncKey }) {
+            evaluateAndReclaim(syncKey, blobs, isLiveFd = false)
+        }
+        for ((syncKey, blobs) in liveFdBlobs.groupBy { it.syncKey }) {
+            evaluateAndReclaim(syncKey, blobs, isLiveFd = true)
+        }
+
         // 清扫超过 5 分钟且无数据库引用的残留中转文件（防崩溃遗留）
-        val orphanGraceMs = 5L * 60L * 1000L
-        relayRoot.listFiles().orEmpty().forEach { entry ->
-            val canonical = runCatching { entry.canonicalPath }.getOrNull() ?: return@forEach
-            if (canonical !in referencedPaths && (nowMs - entry.lastModified()) >= orphanGraceMs) {
-                runCatching { if (entry.isDirectory) entry.deleteRecursively() else entry.delete() }
+        if (relayPrefix != null) {
+            val orphanGraceMs = 5L * 60L * 1000L
+            relayRoot.listFiles().orEmpty().forEach { entry ->
+                val canonical = runCatching { entry.canonicalPath }.getOrNull() ?: return@forEach
+                if (canonical !in referencedPaths && (nowMs - entry.lastModified()) >= orphanGraceMs) {
+                    runCatching { if (entry.isDirectory) entry.deleteRecursively() else entry.delete() }
+                }
             }
         }
         reclaimed

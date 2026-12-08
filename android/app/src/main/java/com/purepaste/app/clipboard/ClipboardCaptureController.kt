@@ -52,6 +52,7 @@ data class CapturedClipboardItem(
     val contentFile: File? = null,
     val sourceUri: Uri? = null,
     val externalUri: Uri? = null,
+    val liveFdPath: String? = null,
     val isZip: Boolean = false,
     val isRelayFile: Boolean = false,
     val preComputedHash: PreComputedFileHash? = null,
@@ -74,6 +75,7 @@ class ClipboardCaptureController(
     private val policy: () -> ClipboardPolicy,
     private val loopGuard: ClipboardLoopGuard,
     private val quotaLeases: ContentQuotaLeaseStore,
+    private val hasOnlineLanPeer: () -> Boolean = { false },
     private val onShareDraftStarted: suspend (ClipboardItemEntity, ClipboardAppEntity?) -> Unit = { _, _ -> },
     private val onShareDraftAborted: suspend (String) -> Unit = {},
     private val onCaptured: suspend (CapturedClipboardItem) -> Unit,
@@ -289,6 +291,7 @@ class ClipboardCaptureController(
         var committed = false
         val staging = File(appContext.cacheDir, "share-import/$id")
         var destination: File? = null
+        var ownedLiveFdPath: String? = null
         try {
             // 1. 单文件且支持持久化只读授权（系统 SAF / 文件选择器）时直接 1 遍流式算哈希走 external，零拷贝零配额
             if (values.size == 1) {
@@ -323,6 +326,53 @@ class ClipboardCaptureController(
                         )
                         committed = true
                         return
+                    }
+                }
+
+                // 1.5 第三方临时授权单文件 + 当前已有在线局域网对端：持有只读 ParcelFileDescriptor 零拷贝直发（跳过数 GB 闪存拷贝）
+                if (!isDirectory && hasOnlineLanPeer()) {
+                    val pfd = runCatching { resolver.openFileDescriptor(singleUri, "r") }.getOrNull()
+                    if (pfd != null) {
+                        val isReg = runCatching {
+                            android.system.OsConstants.S_ISREG(android.system.Os.fstat(pfd.fileDescriptor).st_mode)
+                        }.getOrDefault(false)
+                        if (isReg) {
+                            val hashed = runCatching { hashAndChunkFileDescriptor(pfd.fileDescriptor) }.getOrNull()
+                            if (hashed != null) {
+                                val name = previewNames.first()
+                                if (loopGuard.shouldSuppressFiles(hashed.plaintextSha256, name, capturedAtMs)) {
+                                    runCatching { pfd.close() }
+                                    return
+                                }
+                                val fdPath = com.purepaste.app.sync.LiveShareFdStore.register(id, pfd)
+                                ownedLiveFdPath = fdPath
+                                val syncKey = ProtocolCrypto.filesSyncKey(hashed.plaintextSha256)
+                                val entity = draftEntity.copy(
+                                    syncKey = syncKey,
+                                    content = JSONArray().put(name).toString(),
+                                    contentHash = hashed.plaintextSha256,
+                                    summary = name,
+                                    sizeBytes = hashed.plaintextBytes,
+                                )
+                                onCaptured(
+                                    CapturedClipboardItem(
+                                        entity = entity,
+                                        contentFile = null,
+                                        sourceUri = singleUri,
+                                        liveFdPath = fdPath,
+                                        isZip = false,
+                                        isRelayFile = true,
+                                        preComputedHash = hashed,
+                                        placeholderDraftId = id,
+                                        sourceApp = source?.first,
+                                        sourceIconFile = source?.second,
+                                    ),
+                                )
+                                committed = true
+                                return
+                            }
+                        }
+                        runCatching { pfd.close() }
                     }
                 }
             }
@@ -405,10 +455,29 @@ class ClipboardCaptureController(
         } finally {
             staging.deleteRecursively()
             if (!committed) {
+                ownedLiveFdPath?.let { com.purepaste.app.sync.LiveShareFdStore.close(it) }
                 destination?.let { if (it.isDirectory) it.deleteRecursively() else it.delete() }
                 runCatching { onShareDraftAborted(id) }
             }
         }
+    }
+
+    private fun hashAndChunkFileDescriptor(fd: java.io.FileDescriptor): PreComputedFileHash {
+        val hasher = StreamingChunkHasher()
+        val buf = ByteArray(256 * 1024)
+        var offset = 0L
+        while (true) {
+            val n = try {
+                android.system.Os.pread(fd, buf, 0, buf.size, offset)
+            } catch (err: android.system.ErrnoException) {
+                if (err.errno == android.system.OsConstants.EINTR) continue
+                throw err
+            }
+            if (n <= 0) break
+            hasher.update(buf, n)
+            offset += n.toLong()
+        }
+        return hasher.finish()
     }
 
     /** 单遍流式计算整文件 SHA-256 与 4 MiB 块级明文 SHA-256，消除拷贝后二次/三次全盘重读。 */

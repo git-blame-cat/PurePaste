@@ -478,7 +478,10 @@ class BlobTransferEngine(
         val length = minOf(blob.chunkSize.toLong(), blob.plaintextBytes - offset).coerceAtLeast(0L).toInt()
         val plain = ByteArray(length)
         if (length > 0) {
-            if (localPath.startsWith("content://")) {
+            if (LiveShareFdStore.isLivePath(localPath)) {
+                val pfd = LiveShareFdStore.get(localPath) ?: throw ProtocolFailure("blob_source_missing")
+                LiveShareFdStore.readFullyPread(pfd.fileDescriptor, plain, offset)
+            } else if (localPath.startsWith("content://")) {
                 val pfd = context.contentResolver.openFileDescriptor(Uri.parse(localPath), "r")
                     ?: throw ProtocolFailure("blob_source_missing")
                 pfd.use { desc ->

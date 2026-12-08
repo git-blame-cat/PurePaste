@@ -32,6 +32,10 @@ object StorageFiles {
     }
 
     fun cleanupManagedPath(filesRoot: File?, path: String) {
+        if (com.purepaste.app.sync.LiveShareFdStore.isLivePath(path)) {
+            com.purepaste.app.sync.LiveShareFdStore.close(path)
+            return
+        }
         val root = filesRoot ?: return
         runCatching {
             val target = File(path).canonicalFile

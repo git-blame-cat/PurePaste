@@ -161,6 +161,7 @@ class SyncRepository(
         sourceApp: ClipboardAppEntity? = null,
         contentFile: File? = null,
         externalUri: android.net.Uri? = null,
+        liveFdPath: String? = null,
         isZip: Boolean = false,
         preComputedHash: com.purepaste.app.clipboard.PreComputedFileHash? = null,
         placeholderDraftId: String? = null,
@@ -175,9 +176,9 @@ class SyncRepository(
         // 预先在事务外索引大文件/图片/来源图标分块（单文件分享命中 preComputedHash 时零重读直接建索引）
         val preIndexedBlobs = mutableListOf<SyncItemBlobDetail>()
         if (keys != null) {
-            if (preComputedHash != null && (externalUri != null || (contentFile != null && contentFile.isFile))) {
+            if (preComputedHash != null && (externalUri != null || liveFdPath != null || (contentFile != null && contentFile.isFile))) {
                 val role = if (item.kind == "image") "image" else "file"
-                val resolvedPath = externalUri?.toString() ?: contentFile!!.absolutePath
+                val resolvedPath = externalUri?.toString() ?: liveFdPath ?: contentFile!!.absolutePath
                 val blobId = ProtocolCrypto.blobId(keys.blobIdKey, preComputedHash.plaintextSha256)
                 preIndexedBlobs += SyncItemBlobDetail(
                     syncKey = item.syncKey,
@@ -336,6 +337,15 @@ class SyncRepository(
             }
 
             syncDao.upsertSyncItem(nextSync)
+            val newPrimaryPath = preIndexedBlobs.firstOrNull { !it.optional }?.localPath
+            if (newPrimaryPath != null) {
+                syncDao.blobsForItem(finalEntity.syncKey).forEach { oldBlob ->
+                    val oldPath = oldBlob.localPath
+                    if (!oldBlob.optional && oldPath != null && oldPath != newPrimaryPath && LiveShareFdStore.isLivePath(oldPath)) {
+                        LiveShareFdStore.close(oldPath)
+                    }
+                }
+            }
             preIndexedBlobs.forEach { upsertBlobDetailInTx(it, authoritativeCloud = false) }
             finalEntity
         }

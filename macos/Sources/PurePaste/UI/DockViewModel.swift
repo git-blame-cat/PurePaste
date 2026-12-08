@@ -317,7 +317,7 @@ final class AppViewModel: ObservableObject {
                 groups: [ClipboardGroup]?,
                 apps: [ClipboardAppRecord]?
             ) in
-                let fetched = database.queryItems(
+                var fetched = database.queryItems(
                     tab: tab,
                     groupId: groupId,
                     sourceAppId: sourceAppId,
@@ -326,6 +326,30 @@ final class AppViewModel: ObservableObject {
                     limit: limit,
                     onlinePeerIds: onlinePeers
                 )
+                // 后台轻量核验已下载外置文件是否被用户在访达中删除：有远端源时自动恢复可重新下载态
+                var healedAny = false
+                for item in fetched where item.kind == .files
+                    && item.remoteFileState == nil
+                    && item.syncFacts.localState == "external"
+                    && item.syncFacts.hasRequiredBlob
+                    && (item.syncFacts.origin == "remote" || item.syncFacts.cloudBlobAvailable || item.syncFacts.lanConfirmedContent == "complete")
+                {
+                    if !item.verifiedFileEntries.isEmpty && item.verifiedFileEntries.allSatisfy({ !$0.exists }) {
+                        database.markExternalFileMissing(syncKey: item.syncKey)
+                        healedAny = true
+                    }
+                }
+                if healedAny {
+                    fetched = database.queryItems(
+                        tab: tab,
+                        groupId: groupId,
+                        sourceAppId: sourceAppId,
+                        keyword: kw,
+                        sort: currentSort,
+                        limit: limit,
+                        onlinePeerIds: onlinePeers
+                    )
+                }
                 let count = database.countItems(
                     tab: tab, groupId: groupId,
                     sourceAppId: sourceAppId, keyword: kw
