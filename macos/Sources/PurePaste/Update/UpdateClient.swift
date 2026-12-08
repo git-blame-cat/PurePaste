@@ -21,6 +21,54 @@ struct UpdateManifest: Codable, Sendable, Equatable {
     }
 }
 
+private final class RangeDownloadState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextChunkIdx = 0
+    private var writtenBytes: Int64 = 0
+    private var lastEmitNs: UInt64 = 0
+    private var samples: [(UInt64, Int64)] = []
+    let totalBytes: Int64
+
+    init(totalBytes: Int64) {
+        self.totalBytes = totalBytes
+    }
+
+    func takeNextChunk(limit: Int) -> Int? {
+        lock.withLock {
+            guard nextChunkIdx < limit else { return nil }
+            let idx = nextChunkIdx
+            nextChunkIdx += 1
+            return idx
+        }
+    }
+
+    func addBytes(_ delta: Int64, forceEmit: Bool = false) -> (Double, Int64)? {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        return lock.withLock {
+            writtenBytes = max(0, writtenBytes + delta)
+            guard totalBytes > 0 else { return nil }
+            if !forceEmit && nowNs &- lastEmitNs < 150_000_000 {
+                return nil
+            }
+            lastEmitNs = nowNs
+            samples.append((nowNs, writtenBytes))
+            while samples.count >= 2 && nowNs &- samples[1].0 >= 1_500_000_000 {
+                samples.removeFirst()
+            }
+            var bps: Int64 = 0
+            if let first = samples.first, nowNs > first.0 {
+                let dtNs = nowNs &- first.0
+                if dtNs >= 150_000_000 {
+                    let dBytes = max(0, writtenBytes - first.1)
+                    bps = Int64(Double(dBytes) * 1_000_000_000.0 / Double(dtNs))
+                }
+            }
+            let ratio = min(1.0, max(0.0, Double(writtenBytes) / Double(totalBytes)))
+            return (ratio, bps)
+        }
+    }
+}
+
 @MainActor
 final class UpdateClient: ObservableObject {
     static var currentAppVersion: String {
@@ -47,7 +95,7 @@ final class UpdateClient: ObservableObject {
     private var activeDownloadTask: Task<URL, Error>?
     private let lastCheckKey = "purepaste_update_last_check_v3"
 
-    static func formatSpeed(_ bps: Int64?) -> String {
+    nonisolated static func formatSpeed(_ bps: Int64?) -> String {
         guard let bps, bps > 0 else { return "" }
         if bps >= 1_048_576 {
             return String(format: "%.1f MB/s", Double(bps) / 1_048_576.0)
@@ -183,54 +231,6 @@ final class UpdateClient: ObservableObject {
         activeDownloadTask = nil
     }
 
-    private final class RangeDownloadState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var nextChunkIdx = 0
-        private var writtenBytes: Int64 = 0
-        private var lastEmitNs: UInt64 = 0
-        private var samples: [(UInt64, Int64)] = []
-        let totalBytes: Int64
-
-        init(totalBytes: Int64) {
-            self.totalBytes = totalBytes
-        }
-
-        func takeNextChunk(limit: Int) -> Int? {
-            lock.withLock {
-                guard nextChunkIdx < limit else { return nil }
-                let idx = nextChunkIdx
-                nextChunkIdx += 1
-                return idx
-            }
-        }
-
-        func addBytes(_ delta: Int64, forceEmit: Bool = false) -> (Double, Int64)? {
-            let nowNs = DispatchTime.now().uptimeNanoseconds
-            return lock.withLock {
-                writtenBytes = max(0, writtenBytes + delta)
-                guard totalBytes > 0 else { return nil }
-                if !forceEmit && nowNs &- lastEmitNs < 150_000_000 {
-                    return nil
-                }
-                lastEmitNs = nowNs
-                samples.append((nowNs, writtenBytes))
-                while samples.count >= 2 && nowNs &- samples[1].0 >= 1_500_000_000 {
-                    samples.removeFirst()
-                }
-                var bps: Int64 = 0
-                if let first = samples.first, nowNs > first.0 {
-                    let dtNs = nowNs &- first.0
-                    if dtNs >= 150_000_000 {
-                        let dBytes = max(0, writtenBytes - first.1)
-                        bps = Int64(Double(dBytes) * 1_000_000_000.0 / Double(dtNs))
-                    }
-                }
-                let ratio = min(1.0, max(0.0, Double(writtenBytes) / Double(totalBytes)))
-                return (ratio, bps)
-            }
-        }
-    }
-
     nonisolated private static func makeWorkerSession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
@@ -299,7 +299,7 @@ final class UpdateClient: ObservableObject {
         let slowThresholdBps: Int64 = 48 * 1024
 
         if probe.supportsRange && total >= rangeMinBytes {
-            let fd = Darwin.open(tempFile.path, O_CREAT | O_RDWR | O_TRUNC, S_IRUSR | S_IWUSR)
+            let fd = Darwin.open(tempFile.path, O_CREAT | O_RDWR | O_TRUNC, 0o600)
             guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             defer { Darwin.close(fd) }
             guard Darwin.ftruncate(fd, off_t(total)) == 0 else {
@@ -475,13 +475,13 @@ final class UpdateClient: ObservableObject {
 
             let task = Task.detached(priority: .userInitiated) { [weak self] () -> URL in
                 try await Self.downloadPackageOffMain(manifest: manifest, url: url, tempFile: tempFile) { ratio, bps in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.busy else { return }
-                        self.progress = ratio
-                        self.speedBytesPerSecond = bps > 0 ? bps : nil
+                    Task { @MainActor in
+                        guard let strongSelf = self, strongSelf.busy else { return }
+                        strongSelf.progress = ratio
+                        strongSelf.speedBytesPerSecond = bps > 0 ? bps : nil
                         let speedStr = Self.formatSpeed(bps > 0 ? bps : nil)
                         let suffix = speedStr.isEmpty ? "" : " · \(speedStr)"
-                        self.status = "正在下载 v\(version)… \(Int((ratio * 100).rounded()))%\(suffix)"
+                        strongSelf.status = "正在下载 v\(version)… \(Int((ratio * 100).rounded()))%\(suffix)"
                     }
                 }
                 let values = try tempFile.resourceValues(forKeys: [.fileSizeKey])
