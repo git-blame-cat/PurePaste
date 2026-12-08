@@ -44,7 +44,9 @@ data class CapturedClipboardItem(
     val entity: ClipboardItemEntity,
     val contentFile: File? = null,
     val sourceUri: Uri? = null,
+    val externalUri: Uri? = null,
     val isZip: Boolean = false,
+    val isRelayFile: Boolean = false,
     val sourceApp: ClipboardAppEntity? = null,
     val sourceIconFile: File? = null,
     val quotaLeaseId: String? = null,
@@ -68,12 +70,15 @@ class ClipboardCaptureController(
     companion object {
         private const val TAG = "PurePasteCapture"
         const val ORIGIN_EXTRA = "com.purepaste.origin"
+        private const val RELAY_MIN_FREE_DISK_BYTES = 500L * 1024 * 1024
+        private const val DISK_CHECK_STEP_BYTES = 4L * 1024 * 1024
     }
 
     private val appContext = context.applicationContext
     private val clipboard = appContext.getSystemService(ClipboardManager::class.java)
     private val prefs = PurePastePreferences.get(appContext)
     private val contentRoot = File(appContext.filesDir, "clipboard-content").apply { mkdirs() }
+    private val shareRelayRoot = File(appContext.filesDir, "share-relay").apply { mkdirs() }
     private val sourceAppCache = ConcurrentHashMap<String, Pair<ClipboardAppEntity, File>>()
 
     @Volatile private var running = false
@@ -243,37 +248,71 @@ class ClipboardCaptureController(
         val id = UuidV7.create()
         val revision = UuidV7.create()
         val now = ProtocolTime.now()
-        val leaseId = UuidV7.create()
+
+        // 1. 单文件且支持持久化只读授权（系统 SAF / 文件选择器）时直接零拷贝走 external，零磁盘与零缓存配额占用
+        if (values.size == 1) {
+            val singleUri = values.first()
+            val resolver = appContext.contentResolver
+            val isDirectory = resolver.getType(singleUri) == DocumentsContract.Document.MIME_TYPE_DIR || DocumentsContract.isTreeUri(singleUri)
+            if (!isDirectory && tryPersistableReadGrant(singleUri)) {
+                val hashed = runCatching { hashContentUri(singleUri) }.getOrNull()
+                if (hashed != null) {
+                    val (fileHash, totalBytes) = hashed
+                    val name = safeFileName(queryDisplayName(singleUri), "file-0")
+                    if (loopGuard.shouldSuppressFiles(fileHash, name, capturedAtMs)) return
+                    val syncKey = ProtocolCrypto.filesSyncKey(fileHash)
+                    val types = resolver.getType(singleUri)?.takeIf(String::isNotBlank)
+                    val source = sourceApp(sourcePackage)
+                    val entity = ClipboardItemEntity(
+                        id = id, syncKey = syncKey, kind = "files", sourceAppId = source?.first?.id ?: sourcePackage, sourceRevision = revision,
+                        contentDeviceId = deviceId, contentDeviceName = deviceNameProvider(), updatedByDeviceId = deviceId,
+                        content = JSONArray().put(name).toString(), contentHash = fileHash,
+                        summary = name,
+                        fileTypes = types, sizeBytes = totalBytes, useCount = 1, createdAt = now, updatedAt = now, metaUpdatedAt = now,
+                    )
+                    onCaptured(
+                        CapturedClipboardItem(
+                            entity = entity,
+                            contentFile = null,
+                            sourceUri = singleUri,
+                            externalUri = singleUri,
+                            isZip = false,
+                            isRelayFile = false,
+                            sourceApp = source?.first,
+                            sourceIconFile = source?.second,
+                        ),
+                    )
+                    return
+                }
+            }
+        }
+
+        // 2. 第三方 App 临时授权 URI 或多文件/文件夹分享：落至独立 share-relay/ 中转目录，不进历史缓存配额，仅校验手机真实剩余存储空间
         val staging = File(appContext.cacheDir, "share-import/$id")
         var destination: File? = null
         var committed = false
-        var leaseStarted = false
         try {
-            quotaLeases.begin(leaseId)
-            leaseStarted = true
+            ensureRelayDiskSpace()
             require(staging.mkdirs() || staging.isDirectory) { "share_staging_unavailable" }
             val counters = SnapshotCounters()
-            val snapshots = values.mapIndexed { index, uri -> snapshotUri(uri, staging, index, counters, leaseId) }
+            val snapshots = values.mapIndexed { index, uri -> snapshotUriForRelay(uri, staging, index, counters) }
             val multiple = snapshots.size > 1 || snapshots.single().isDirectory
-            val published = File(contentRoot, "$id-$revision.${if (multiple) "zip" else "blob"}")
+            shareRelayRoot.mkdirs()
+            val published = File(shareRelayRoot.canonicalFile, "$id-$revision.${if (multiple) "zip" else "blob"}")
             destination = published
-            quotaLeases.preparePublish(leaseId, published, multiple)
             if (multiple) {
                 val zipSnapshot = File(staging, ".snapshot.zip")
-                var reservedZipBytes = 0L
+                var lastCheckedZipBytes = 0L
                 SafeZip.create(snapshots, staging, zipSnapshot) { zipBytes ->
-                    val unit = 4L * 1024 * 1024
-                    val required = ((zipBytes + unit - 1) / unit) * unit
-                    if (required > reservedZipBytes) {
-                        quotaLeases.reserve(leaseId, Math.addExact(counters.bytes, required))
-                        reservedZipBytes = required
+                    if (zipBytes - lastCheckedZipBytes >= DISK_CHECK_STEP_BYTES) {
+                        ensureRelayDiskSpace()
+                        lastCheckedZipBytes = zipBytes
                     }
                 }
                 java.nio.file.Files.move(zipSnapshot.toPath(), published.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
             } else {
                 java.nio.file.Files.move(snapshots.single().toPath(), published.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
             }
-            quotaLeases.commit(leaseId, published, multiple)
             val treeHash = if (multiple) {
                 val entries = mutableListOf<FilesTreeManifestEntry>()
                 for (snap in snapshots) {
@@ -311,32 +350,69 @@ class ClipboardCaptureController(
                 summary = if (snapshots.size > 1) "${snapshots.size} 个文件" else snapshots.single().name,
                 fileTypes = types, sizeBytes = published.length(), useCount = 1, createdAt = now, updatedAt = now, metaUpdatedAt = now,
             )
-            onCaptured(CapturedClipboardItem(entity, published, isZip = multiple, sourceApp = source?.first, sourceIconFile = source?.second, quotaLeaseId = leaseId))
+            onCaptured(
+                CapturedClipboardItem(
+                    entity = entity,
+                    contentFile = published,
+                    isZip = multiple,
+                    isRelayFile = true,
+                    sourceApp = source?.first,
+                    sourceIconFile = source?.second,
+                ),
+            )
             committed = true
         } finally {
             staging.deleteRecursively()
             if (!committed) destination?.let { if (it.isDirectory) it.deleteRecursively() else it.delete() }
-            if (leaseStarted) quotaLeases.release(leaseId)
         }
     }
 
-    private data class SnapshotCounters(var entries: Int = 0, var bytes: Long = 0)
+    private fun tryPersistableReadGrant(uri: Uri): Boolean = runCatching {
+        appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        true
+    }.getOrDefault(false)
 
-    private fun snapshotUri(uri: Uri, staging: File, index: Int, counters: SnapshotCounters, leaseId: String): File {
+    private fun hashContentUri(uri: Uri): Pair<String, Long> {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var total = 0L
+        appContext.contentResolver.openInputStream(uri)?.use { input ->
+            val buf = ByteArray(128 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n > 0) {
+                    digest.update(buf, 0, n)
+                    total += n.toLong()
+                }
+            }
+        } ?: throw IllegalArgumentException("share_uri_unreadable")
+        return ProtocolCrypto.hex(digest.digest()) to total
+    }
+
+    private fun ensureRelayDiskSpace() {
+        val usable = appContext.filesDir.usableSpace
+        if (usable > 0L && usable < RELAY_MIN_FREE_DISK_BYTES) {
+            throw IllegalArgumentException("share_disk_space_low")
+        }
+    }
+
+    private data class SnapshotCounters(var entries: Int = 0, var bytes: Long = 0, var lastDiskCheckBytes: Long = 0)
+
+    private fun snapshotUriForRelay(uri: Uri, staging: File, index: Int, counters: SnapshotCounters): File {
         runCatching { appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         val resolver = appContext.contentResolver
         val isDirectory = resolver.getType(uri) == DocumentsContract.Document.MIME_TYPE_DIR || DocumentsContract.isTreeUri(uri)
         val name = safeFileName(queryDisplayName(uri), "file-$index")
         val target = File(staging, name).let { if (it.exists()) File(staging, "${index.toString().padStart(4, '0')}-$name") else it }
-        if (!isDirectory) { copyUriFile(uri, target, counters, leaseId); return target }
+        if (!isDirectory) { copyUriFileForRelay(uri, target, counters); return target }
         require(++counters.entries <= 100_000) { "share_entry_limit" }
         target.mkdirs()
         val rootId = if (DocumentsContract.isTreeUri(uri)) DocumentsContract.getTreeDocumentId(uri) else DocumentsContract.getDocumentId(uri)
-        snapshotDocumentChildren(uri, rootId, target, counters, leaseId)
+        snapshotDocumentChildrenForRelay(uri, rootId, target, counters)
         return target
     }
 
-    private fun snapshotDocumentChildren(treeUri: Uri, parentDocumentId: String, directory: File, counters: SnapshotCounters, leaseId: String) {
+    private fun snapshotDocumentChildrenForRelay(treeUri: Uri, parentDocumentId: String, directory: File, counters: SnapshotCounters) {
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocumentId)
         val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE)
         appContext.contentResolver.query(children, columns, null, null, null)?.use { cursor ->
@@ -352,13 +428,13 @@ class ClipboardCaptureController(
                 if (cursor.getString(mimeCol) == DocumentsContract.Document.MIME_TYPE_DIR) {
                     require(++counters.entries <= 100_000) { "share_entry_limit" }
                     target.mkdirs()
-                    snapshotDocumentChildren(treeUri, docId, target, counters, leaseId)
-                } else copyUriFile(child, target, counters, leaseId)
+                    snapshotDocumentChildrenForRelay(treeUri, docId, target, counters)
+                } else copyUriFileForRelay(child, target, counters)
             }
         } ?: throw IllegalArgumentException("share_directory_unreadable")
     }
 
-    private fun copyUriFile(uri: Uri, target: File, counters: SnapshotCounters, leaseId: String) {
+    private fun copyUriFileForRelay(uri: Uri, target: File, counters: SnapshotCounters) {
         require(++counters.entries <= 100_000) { "share_entry_limit" }
         target.parentFile?.mkdirs()
         appContext.contentResolver.openInputStream(uri)?.use { input ->
@@ -368,7 +444,10 @@ class ClipboardCaptureController(
                     val count = input.read(buffer)
                     if (count < 0) break
                     counters.bytes = Math.addExact(counters.bytes, count.toLong())
-                    quotaLeases.reserve(leaseId, counters.bytes)
+                    if (counters.bytes - counters.lastDiskCheckBytes >= DISK_CHECK_STEP_BYTES) {
+                        ensureRelayDiskSpace()
+                        counters.lastDiskCheckBytes = counters.bytes
+                    }
                     output.write(buffer, 0, count)
                 }
             }

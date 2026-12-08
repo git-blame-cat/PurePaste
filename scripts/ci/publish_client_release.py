@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 
 SEMVER = re.compile(
@@ -151,17 +152,34 @@ def download_release_asset(tag: str, name: str, directory: Path) -> Path:
 
 
 def verify_release_asset(
-    tag: str, path: Path, expected_digest: str, directory: Path
+    tag: str, path: Path, expected_digest: str, directory: Path, *, attempts: int = 5
 ) -> None:
-    if path.name not in release_assets(tag):
-        raise SystemExit(f"远端 Release 缺少预期资产：{tag}/{path.name}")
-    remote_path = download_release_asset(tag, path.name, directory)
-    remote_digest = sha256(remote_path)
-    if remote_digest != expected_digest:
-        raise SystemExit(
-            f"远端资产 SHA-256 不一致：{tag}/{path.name} "
-            f"local={expected_digest} remote={remote_digest}"
-        )
+    last_error: str | None = None
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            if path.name not in release_assets(tag):
+                last_error = f"远端 Release 缺少预期资产：{tag}/{path.name}"
+            else:
+                remote_path = download_release_asset(tag, path.name, directory)
+                remote_digest = sha256(remote_path)
+                if remote_digest == expected_digest:
+                    return
+                last_error = (
+                    f"远端资产 SHA-256 不一致：{tag}/{path.name} "
+                    f"local={expected_digest} remote={remote_digest}"
+                )
+        except (subprocess.CalledProcessError, SystemExit) as error:
+            last_error = str(error)
+
+        if attempt < attempts:
+            delay = min(1.5 * attempt, 5.0)
+            print(
+                f"回拉校验 {tag}/{path.name} 第 {attempt}/{attempts} 次未命中"
+                f"（{last_error}），{delay:.1f}s 后重试..."
+            )
+            time.sleep(delay)
+
+    raise SystemExit(last_error or f"远端资产校验失败：{tag}/{path.name}")
 
 
 def ensure_immutable_release_asset(tag: str, path: Path, directory: Path) -> str:

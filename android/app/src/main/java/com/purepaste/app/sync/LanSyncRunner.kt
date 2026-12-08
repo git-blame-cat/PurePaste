@@ -17,6 +17,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 
@@ -39,6 +40,7 @@ internal class LanSyncRunner(
     private val wakeHub: () -> Unit,
     private val wakeLan: () -> Unit,
     private val wakeBlobs: () -> Unit,
+    private val onShareRelaySweep: () -> Unit = {},
 ) {
     private val peerSyncLocks = ConcurrentHashMap<String, Mutex>()
 
@@ -73,6 +75,7 @@ internal class LanSyncRunner(
             }
         }
         completedSyncKeys.forEach { blobEngine.completeLanServe(it) }
+        if (completedSyncKeys.isNotEmpty()) onShareRelaySweep()
         val body = JSONObject().put("protocol_version", 3).put("accepted", ackReq.acks.size).toString().toByteArray(Charsets.UTF_8)
         return LanHttpResponse(200, body)
     }
@@ -192,6 +195,7 @@ internal class LanSyncRunner(
                 }
             }
             inboundCompleted.forEach { blobEngine.completeLanServe(it) }
+            if (inboundCompleted.isNotEmpty()) onShareRelaySweep()
         }
 
         val autoDownLimit = autoDownloadLimitBytesProvider()
@@ -416,6 +420,7 @@ internal class LanSyncRunner(
                     database.syncDao().updatePeerDeviceName(peer.deviceId, respPeerName)
                 }
                 val pushByItemKey = toPush.associateBy { it.itemKey ?: ProtocolCrypto.itemKey(it.syncKey, keys.itemKeySecret) }
+                var anyCompleteAck = false
                 database.inImmediateTransaction {
                     val dao = database.syncDao()
                     val ts = ProtocolTime.now()
@@ -437,6 +442,7 @@ internal class LanSyncRunner(
                                 updatedAt = ts,
                             ),
                         )
+                        if (ack.confirmedContent == "complete") anyCompleteAck = true
                     }
                     for (t in pendingAckTargets) {
                         dao.target(t.syncKey, targetId)?.let { cur ->
@@ -444,6 +450,7 @@ internal class LanSyncRunner(
                         }
                     }
                 }
+                if (anyCompleteAck) onShareRelaySweep()
 
                 val merged = mutableListOf<RemoteMergeOutcome>()
                 for (pulled in resp.pullItems) {
@@ -534,6 +541,7 @@ internal class LanSyncRunner(
         val wires = mutableListOf<T>()
         val sidecarMeta = mutableListOf<LanSidecarBlobMeta>()
         val sidecarBytes = mutableListOf<ByteArray>()
+        val seenSidecarIds = HashSet<String>()
         var sidecarBudget = 0
         for (si in items) {
             val payload = database.syncDao().payload(si.syncKey) ?: continue
@@ -541,12 +549,15 @@ internal class LanSyncRunner(
             val blobs = if (payload.sealedDeleted) emptyList() else database.syncDao().blobsForItem(si.syncKey)
             wires += buildWire(si, itemKey, payload, blobs)
             for (blob in blobs) {
+                val blobKey = blob.blobId.lowercase()
+                if (blobKey in seenSidecarIds) continue
                 val eligibleSidecar = blob.localAvailable && blob.chunkCount == 1 &&
                     ((blob.role == "image" && blob.plaintextBytes <= INLINE_BLOB_LIMIT_BYTES) || blob.role == "source_icon")
                 if (eligibleSidecar && sidecarBudget + blob.plaintextBytes.toInt() + 128 <= LAN_BUNDLE_MAX_BLOB_BYTES) {
                     runCatching {
                         val (cipher, sha) = blobEngine.sealChunkZeroCopy(blob, 0, keys)
                         if (sidecarBudget + cipher.size <= LAN_BUNDLE_MAX_BLOB_BYTES) {
+                            seenSidecarIds += blobKey
                             sidecarMeta += LanSidecarBlobMeta(blob.blobId, blob.chunkCount, cipher.size, sha)
                             sidecarBytes += cipher
                             sidecarBudget += cipher.size
@@ -565,12 +576,25 @@ internal class LanSyncRunner(
         keys: DerivedKeys,
     ): Set<String> {
         val readySyncKeys = mutableSetOf<String>()
+        val seenBlobIds = HashSet<String>()
         metas.zip(rawBlobs).forEach { (meta, cipherBytes) ->
+            if (!seenBlobIds.add(meta.blobId.lowercase())) return@forEach
             runCatching {
                 require(ProtocolCrypto.sha256Hex(cipherBytes) == meta.chunkSha256.lowercase()) { "sidecar_chunk_sha_mismatch" }
+                var optionalDone = false
                 for (blob in database.syncDao().blobsByBlobId(meta.blobId)) {
+                    val path = blob.localPath
+                    if (blob.localAvailable && !path.isNullOrBlank() && File(path).exists()) {
+                        continue
+                    }
+                    if (blob.optional) {
+                        if (optionalDone) continue
+                        blobEngine.ingestSidecarBlob(blob, cipherBytes, keys)
+                        optionalDone = true
+                        continue
+                    }
                     blobEngine.ingestSidecarBlob(blob, cipherBytes, keys)
-                    if (!blob.optional) readySyncKeys += blob.syncKey
+                    readySyncKeys += blob.syncKey
                 }
             }
         }

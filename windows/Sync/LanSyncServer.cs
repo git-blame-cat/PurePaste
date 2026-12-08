@@ -730,6 +730,7 @@ public sealed class LanSyncServer : IAsyncDisposable
         var wires = new List<TWire>(items.Count);
         var meta = new List<LanSidecarBlobMeta>();
         var blobs = new List<byte[]>();
+        var seenSidecarIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var budget = 0;
 
         foreach (var si in items)
@@ -742,17 +743,18 @@ public sealed class LanSyncServer : IAsyncDisposable
             var reqIds = itemBlobs.Where(b => !b.Optional).Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray();
             var availIds = itemBlobs.Where(b => b.LocalAvailable).Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray();
             wires.Add(createWire(si, payload, itemKey, allIds, reqIds, availIds));
-            CollectSidecars(itemBlobs, spaceId, keyEpoch, keys, meta, blobs, ref budget);
+            CollectSidecars(itemBlobs, spaceId, keyEpoch, keys, meta, blobs, seenSidecarIds, ref budget);
         }
         return (wires, meta, blobs);
     }
 
     private void CollectSidecars(
         IReadOnlyList<SyncItemBlobRecord> itemBlobs, string spaceId, long keyEpoch, DerivedKeys keys,
-        List<LanSidecarBlobMeta> meta, List<byte[]> blobs, ref int budget)
+        List<LanSidecarBlobMeta> meta, List<byte[]> blobs, HashSet<string> seenSidecarIds, ref int budget)
     {
         foreach (var b in itemBlobs)
         {
+            if (seenSidecarIds.Contains(b.BlobId)) continue;
             var eligible = b.LocalAvailable && b.ChunkCount == 1
                 && ((b.Role == "image" && b.PlaintextBytes <= ProtocolV3Constants.InlineBlobLimitBytes) || b.Role == "source_icon");
             if (eligible && budget + b.PlaintextBytes + 128 <= ProtocolV3Constants.LanBundleMaxBlobBytes)
@@ -762,6 +764,7 @@ public sealed class LanSyncServer : IAsyncDisposable
                     var (cipher, sha) = _blobs.SealChunkZeroCopy(b, 0, spaceId, keyEpoch, keys);
                     if (budget + cipher.Length <= ProtocolV3Constants.LanBundleMaxBlobBytes)
                     {
+                        seenSidecarIds.Add(b.BlobId);
                         meta.Add(new LanSidecarBlobMeta(b.BlobId, b.ChunkCount, cipher.Length, sha));
                         blobs.Add(cipher);
                         budget += cipher.Length;

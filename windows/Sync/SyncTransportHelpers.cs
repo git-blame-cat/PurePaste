@@ -75,19 +75,35 @@ internal static class SyncTransportHelpers
         string spaceId, long keyEpoch, DerivedKeys keys, CancellationToken ct)
     {
         var readyPrimaryKeys = new HashSet<string>(StringComparer.Ordinal);
+        var seenBlobIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var count = Math.Min(metas.Count, ciphers.Count);
         for (var i = 0; i < count; i++)
         {
             var meta = metas[i];
+            if (!seenBlobIds.Add(meta.BlobId)) continue;
             var cipher = ciphers[i];
             try
             {
                 if (SyncCrypto.Sha256Hex(cipher) != meta.ChunkSha256.ToLowerInvariant()) continue;
-                foreach (var blob in await store.BlobsByBlobIdAsync(meta.BlobId, ct))
+                var allRefs = await store.BlobsByBlobIdAsync(meta.BlobId, ct);
+                if (allRefs.Count == 0) continue;
+
+                // 跳过已落盘的重复 sidecar，并对可选共享图标（source_icon）仅落盘并批量回填一次，彻底消除 O(N×M) 写放大
+                var optionalDone = false;
+                foreach (var blob in allRefs)
                 {
+                    if (blob.LocalAvailable && !string.IsNullOrWhiteSpace(blob.LocalPath) && File.Exists(blob.LocalPath))
+                        continue;
+                    if (blob.Optional)
+                    {
+                        if (optionalDone) continue;
+                        await blobs.IngestSidecarBlobAsync(blob, cipher, spaceId, keyEpoch, keys, ct);
+                        optionalDone = true;
+                        continue;
+                    }
                     await blobs.IngestSidecarBlobAsync(blob, cipher, spaceId, keyEpoch, keys, ct);
                     // 仅主内容 Blob（optional == false）触发就绪与自动写回，隔离 source_icon 避免误覆写剪贴板
-                    if (!blob.Optional) readyPrimaryKeys.Add(blob.SyncKey);
+                    readyPrimaryKeys.Add(blob.SyncKey);
                 }
             }
             catch { }

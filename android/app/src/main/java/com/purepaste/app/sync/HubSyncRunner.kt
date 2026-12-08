@@ -34,6 +34,7 @@ internal class HubSyncRunner(
     private val wakeHub: () -> Unit,
     private val wakeLan: () -> Unit,
     private val wakeBlobs: () -> Unit,
+    private val onShareRelaySweep: () -> Unit = {},
 ) {
     private val hubSyncMutex = Mutex()
     @Volatile private var lastObservedRemovedAtMs: Long = 0L
@@ -234,6 +235,7 @@ internal class HubSyncRunner(
                             updatedAt = ts,
                         ),
                     )
+                    if (confirmed == "complete") onShareRelaySweep()
                 }
                 for (rej in resp.rejected) {
                     val (si, _) = pushByItemKey[rej.itemKey] ?: continue
@@ -389,15 +391,18 @@ internal class HubSyncRunner(
                 }
             }
         }
+        var anyHubCompleted = false
         for (syncKey in touchedSyncKeys) {
             val reqBlobs = database.syncDao().blobsForItem(syncKey).filter { !it.optional }
             if (reqBlobs.isNotEmpty() && reqBlobs.all { it.cloudAvailable }) {
                 val old = database.syncDao().target(syncKey, "hub")
                 if (old != null && old.confirmedContent != "complete") {
                     database.syncDao().upsertTarget(old.copy(confirmedContent = "complete", lastError = null, updatedAt = ProtocolTime.now()))
+                    anyHubCompleted = true
                 }
             }
         }
+        if (anyHubCompleted) onShareRelaySweep()
     }
 
     companion object {

@@ -387,7 +387,7 @@ class BlobTransferEngine(
         }
         val plainSha = ProtocolCrypto.hex(fullDigest.digest())
         val blobId = ProtocolCrypto.blobId(keys.blobIdKey, plainSha)
-        SyncItemBlobDetail(
+        return@withContext SyncItemBlobDetail(
             syncKey = syncKey,
             blobId = blobId,
             role = role,
@@ -401,6 +401,69 @@ class BlobTransferEngine(
             isZip = isZip,
             fileName = fileName ?: file.name,
             localPath = file.absolutePath,
+            cloudAvailable = false,
+            localAvailable = true,
+            updatedAt = ProtocolTime.now(),
+        )
+    }
+
+    /** 流式扫描可持久化 SAF content:// 外置单文件计算整文件与 4 MiB 块级明文 SHA-256（零本地拷贝、零缓存配额占用）。 */
+    suspend fun indexContentUri(
+        syncKey: String,
+        uri: Uri,
+        role: String,
+        optional: Boolean,
+        isZip: Boolean,
+        fileName: String?,
+        keys: DerivedKeys,
+    ): SyncItemBlobDetail = withContext(Dispatchers.IO) {
+        val fullDigest = MessageDigest.getInstance("SHA-256")
+        val chunkHashes = JSONArray()
+        var totalBytes = 0L
+        var chunkCount = 0
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalArgumentException("share_uri_unreadable")
+        input.use { stream ->
+            val buf = ByteArray(128 * 1024)
+            var chunkDigest = MessageDigest.getInstance("SHA-256")
+            var inChunk = 0
+            while (true) {
+                val maxRead = minOf(buf.size, BLOB_CHUNK_BYTES - inChunk)
+                val n = stream.read(buf, 0, maxRead)
+                if (n < 0) break
+                if (n == 0) continue
+                fullDigest.update(buf, 0, n)
+                chunkDigest.update(buf, 0, n)
+                totalBytes += n.toLong()
+                inChunk += n
+                if (inChunk >= BLOB_CHUNK_BYTES) {
+                    chunkHashes.put(ProtocolCrypto.hex(chunkDigest.digest()))
+                    chunkCount++
+                    chunkDigest = MessageDigest.getInstance("SHA-256")
+                    inChunk = 0
+                }
+            }
+            if (inChunk > 0 || chunkCount == 0) {
+                chunkHashes.put(ProtocolCrypto.hex(chunkDigest.digest()))
+                chunkCount++
+            }
+        }
+        val plainSha = ProtocolCrypto.hex(fullDigest.digest())
+        val blobId = ProtocolCrypto.blobId(keys.blobIdKey, plainSha)
+        SyncItemBlobDetail(
+            syncKey = syncKey,
+            blobId = blobId,
+            role = role,
+            optional = optional,
+            plaintextSha256 = plainSha,
+            chunkHashesJson = chunkHashes.toString(),
+            plaintextBytes = totalBytes,
+            ciphertextBytes = 0L,
+            chunkSize = BLOB_CHUNK_BYTES,
+            chunkCount = chunkCount,
+            isZip = isZip,
+            fileName = fileName,
+            localPath = uri.toString(),
             cloudAvailable = false,
             localAvailable = true,
             updatedAt = ProtocolTime.now(),

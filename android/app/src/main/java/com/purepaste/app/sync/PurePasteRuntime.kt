@@ -28,6 +28,7 @@ import com.purepaste.app.storage.PurePasteDatabase
 import com.purepaste.app.storage.SyncItemBlobDetail
 import com.purepaste.app.storage.SyncStateEntity
 import com.purepaste.app.storage.ThumbnailStore
+import com.purepaste.app.storage.inImmediateTransaction
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -228,8 +229,14 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     val incomingPairApprovals: StateFlow<List<PairingEngine.ApprovalRequest>>
         get() = pairing.incomingApprovals
 
+    private val shareRelayMutex = Mutex()
+    @Volatile private var shareRelaySweepJob: Job? = null
+
     init {
-        cleanupCoordinator = StorageCleanupCoordinator(context, scope, uiPreferences, clipboardRepository, cloudPreviewCacheDir)
+        cleanupCoordinator = StorageCleanupCoordinator(
+            context, scope, uiPreferences, clipboardRepository, cloudPreviewCacheDir,
+            onRelayCleanup = ::cleanupShareRelayFiles,
+        )
 
         hub = HubClient(
             scope = scope,
@@ -373,6 +380,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             wakeHub = ::wakeHub,
             wakeLan = ::wakeLan,
             wakeBlobs = ::wakeBlobs,
+            onShareRelaySweep = ::scheduleShareRelayCleanup,
         )
 
         lanRunner = LanSyncRunner(
@@ -393,6 +401,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             wakeHub = ::wakeHub,
             wakeLan = ::wakeLan,
             wakeBlobs = ::wakeBlobs,
+            onShareRelaySweep = ::scheduleShareRelayCleanup,
         )
 
         pairing = PairingEngine(
@@ -509,6 +518,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         stopSyncLoops()
         hub.stop()
         cleanupCoordinator.stop()
+        shareRelaySweepJob?.cancel(); shareRelaySweepJob = null
         peerSweepJob?.cancel(); peerSweepJob = null
         peerDirectory.clearAllOnline()
         started = false
@@ -897,6 +907,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             item = item,
             sourceApp = captured.sourceApp,
             contentFile = captured.contentFile,
+            externalUri = captured.externalUri,
             isZip = captured.isZip,
             sourceIconFile = captured.sourceIconFile,
             allowAutoUpload = !item.isSensitive || allowSensitive,
@@ -906,8 +917,107 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             val uri = captured.contentFile?.let(Uri::fromFile) ?: captured.sourceUri
             if (uri != null) runCatching { thumbnailStore.ensureImageThumbnail(saved, uri) }
         }
-        scheduleCleanup(addedBytes = saved.sizeBytes)
+        // 外置零拷贝文件与独立 share-relay/ 分享中转文件不计入历史缓存配额
+        if (captured.externalUri == null && !captured.isRelayFile) {
+            scheduleCleanup(addedBytes = saved.sizeBytes)
+        }
         wakeAll()
+    }
+
+    private fun scheduleShareRelayCleanup() {
+        val existing = shareRelaySweepJob
+        if (existing != null && existing.isActive) return
+        shareRelaySweepJob = scope.launch(Dispatchers.IO) {
+            delay(500L)
+            runCatching { cleanupShareRelayFiles() }
+        }
+    }
+
+    /**
+     * 回收独立 share-relay/ 分享中转临时文件（绝不计入本地缓存配额）：
+     * - 有在线局域网设备时优先级最高：仅当全部当前在线对端都确认 complete 才回收（绝不因云端完成提前删除）；
+     * - 当前无在线局域网设备时：再判断云端 hub 是否已确认 complete；
+     * - 超过 24 小时兜底自动回收，并清扫未被引用的孤立残留文件。
+     */
+    private suspend fun cleanupShareRelayFiles(): Int = shareRelayMutex.withLock {
+        val relayRoot = File(context.filesDir, "share-relay")
+        if (!relayRoot.exists()) return@withLock 0
+        val relayPrefix = runCatching { relayRoot.canonicalPath + File.separator }.getOrNull() ?: return@withLock 0
+        val dao = database.syncDao()
+        val relayBlobs = dao.listLocalPrimaryBlobsWithPrefix("$relayPrefix%")
+        val referencedPaths = relayBlobs.mapNotNull { blob ->
+            blob.localPath?.let { p -> runCatching { File(p).canonicalPath }.getOrNull() }
+        }.toHashSet()
+
+        val activePeerIds = dao.activePeers().mapTo(HashSet()) { it.deviceId.lowercase() }
+        val onlineTargetIds = peerDirectory.onlinePeerIds.value.mapNotNull { id ->
+            val low = id.lowercase()
+            if (low in activePeerIds) "peer:$low" else null
+        }
+        val activeTransferKeys = blobEngine.transfers.value
+            .filter { it.state == "running" || it.state == "pending" }
+            .mapTo(HashSet()) { it.syncKey }
+
+        val nowMs = System.currentTimeMillis()
+        val ttlMs = 24L * 60L * 60L * 1000L
+        var reclaimed = 0
+
+        for ((syncKey, blobs) in relayBlobs.groupBy { it.syncKey }) {
+            if (syncKey in activeTransferKeys) continue
+            val si = dao.syncItem(syncKey)
+            val shouldReclaim = if (si == null || !si.isPresent) {
+                true
+            } else {
+                val oldestModified = blobs.mapNotNull { b ->
+                    b.localPath?.let { File(it).lastModified().takeIf { lm -> lm > 0L } }
+                }.minOrNull() ?: nowMs
+                val expired = (nowMs - oldestModified) >= ttlMs
+                if (expired) {
+                    true
+                } else if (onlineTargetIds.isNotEmpty()) {
+                    // 在线局域网设备优先级最高：只判断全部在线对端是否收齐
+                    val targetsById = dao.targetsForItem(syncKey).associateBy { it.targetId }
+                    onlineTargetIds.all { tid ->
+                        val t = targetsById[tid]
+                        t != null && t.confirmedContent == "complete" && t.pushedLocalSeq >= si.localSeq
+                    }
+                } else {
+                    // 无在线局域网设备时再以云端 complete 为准
+                    val hubTarget = dao.target(syncKey, "hub")
+                    hubTarget != null && hubTarget.confirmedContent == "complete" && hubTarget.pushedLocalSeq >= si.localSeq
+                }
+            }
+            if (!shouldReclaim) continue
+
+            val ts = ProtocolTime.now()
+            blobs.forEach { b ->
+                val p = b.localPath ?: return@forEach
+                runCatching {
+                    val f = File(p).canonicalFile
+                    if (f.path.startsWith(relayPrefix)) {
+                        if (f.isDirectory) f.deleteRecursively() else f.delete()
+                    }
+                }
+            }
+            database.inImmediateTransaction {
+                dao.markPrimaryBlobsLocalUnavailable(syncKey, ts)
+                if (si != null && si.isPresent) {
+                    dao.upsertSyncItem(si.copy(localState = "metadata", needsBlobPull = false, updatedAt = ts))
+                    database.clipboardDao().updateRemoteFileState(syncKey, "available")
+                }
+            }
+            reclaimed++
+        }
+
+        // 清扫超过 5 分钟且无数据库引用的残留中转文件（防崩溃遗留）
+        val orphanGraceMs = 5L * 60L * 1000L
+        relayRoot.listFiles().orEmpty().forEach { entry ->
+            val canonical = runCatching { entry.canonicalPath }.getOrNull() ?: return@forEach
+            if (canonical !in referencedPaths && (nowMs - entry.lastModified()) >= orphanGraceMs) {
+                runCatching { if (entry.isDirectory) entry.deleteRecursively() else entry.delete() }
+            }
+        }
+        reclaimed
     }
 
     private suspend fun handleLanRequest(request: LanHttpRequest, peer: AuthenticatedPeer?): LanHttpResponse {

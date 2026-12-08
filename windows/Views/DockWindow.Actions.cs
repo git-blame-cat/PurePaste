@@ -732,6 +732,7 @@ public partial class DockWindow
         SearchClearTextBtn.Visibility = string.IsNullOrEmpty(SearchBox.Text) && !_isImeComposing
             ? Visibility.Collapsed
             : Visibility.Visible;
+        _dataDirty = true;
         await ReloadAsync(refreshFilters: false);
     }
 

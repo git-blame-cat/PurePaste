@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using PurePaste.Storage;
 
@@ -145,21 +146,21 @@ public sealed partial class GlobalShortcutService : IDisposable
 
         if (_takeOverWinV && win && !ctrl && !alt && !shift && data.VkCode == Win32Native.VK_V)
         {
-            Application.Current.Dispatcher.BeginInvoke(_toggleDock);
+            Application.Current.Dispatcher.BeginInvoke(_toggleDock, DispatcherPriority.Send);
             return (IntPtr)1;
         }
 
         if (Matches(_openShortcut, ctrl, alt, shift, win, data.VkCode))
         {
             if (alt) _suppressAltMenu = true;
-            Application.Current.Dispatcher.BeginInvoke(_toggleDock);
+            Application.Current.Dispatcher.BeginInvoke(_toggleDock, DispatcherPriority.Send);
             return (IntPtr)1;
         }
 
         if (Matches(_settingsShortcut, ctrl, alt, shift, win, data.VkCode))
         {
             if (alt) _suppressAltMenu = true;
-            Application.Current.Dispatcher.BeginInvoke(_openSettings);
+            Application.Current.Dispatcher.BeginInvoke(_openSettings, DispatcherPriority.Send);
             return (IntPtr)1;
         }
 

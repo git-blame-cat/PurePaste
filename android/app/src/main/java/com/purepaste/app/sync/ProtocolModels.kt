@@ -386,7 +386,7 @@ object CardStatusProjection {
             return CardStatusOutput(CardSyncStatus.IDLE, CardSyncAction.NONE, "局域网：来源设备暂不在线")
         }
         if (!input.hasOnlinePeer) {
-            if (input.confirmedContent == "complete" && input.pushedUpToDate && (!input.hasRequiredBlob || localReady)) {
+            if (input.confirmedContent == "complete" && input.pushedUpToDate && (input.origin == "local" || !input.hasRequiredBlob || localReady)) {
                 return CardStatusOutput(CardSyncStatus.COMPLETE, CardSyncAction.NONE, "局域网：已同步到对端")
             }
             if (input.confirmedContent == "metadata") {

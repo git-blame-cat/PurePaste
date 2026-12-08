@@ -91,6 +91,7 @@ class PurePasteApplication : Application() {
     fun reportImportFailure(error: Throwable) {
         importFeedbackMutable.value = when (error.message) {
             "share_quota_exceeded" -> "导入失败：存储配额不足"
+            "share_disk_space_low" -> "导入失败：手机可用存储空间不足"
             "share_uri_unreadable", "share_directory_unreadable" -> "导入失败：文件权限已失效或不可读取"
             "share_entry_limit" -> "导入失败：文件数量超过上限"
             else -> "导入失败：${error.message?.take(120) ?: "无法读取分享内容"}"

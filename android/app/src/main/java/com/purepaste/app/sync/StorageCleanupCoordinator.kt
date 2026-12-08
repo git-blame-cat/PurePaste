@@ -22,6 +22,7 @@ internal class StorageCleanupCoordinator(
     private val uiPreferences: SharedPreferences,
     private val clipboardRepository: ClipboardRepository,
     private val cloudPreviewCacheDir: File,
+    private val onRelayCleanup: suspend () -> Int = { 0 },
 ) {
     private val cleanupMutex = Mutex()
     private val scheduleLock = Any()
@@ -98,6 +99,7 @@ internal class StorageCleanupCoordinator(
     }
 
     suspend fun cleanupAccordingToPreferences(limit: Int = 100, forceMeasure: Boolean = true): Int = cleanupMutex.withLock {
+        runCatching { onRelayCleanup() }
         val unit = uiPreferences.getString("retention_unit", "forever")
         var removed = 0
         if (unit != "forever") {

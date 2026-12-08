@@ -440,12 +440,21 @@ interface SyncDao {
     @Query("UPDATE sync_item_blobs SET local_available = 0, local_path = NULL, updated_at = :now WHERE sync_key = :syncKey")
     suspend fun markItemBlobsLocalUnavailable(syncKey: String, now: String): Int
 
+    @Query("UPDATE sync_item_blobs SET local_available = 0, local_path = NULL, updated_at = :now WHERE sync_key = :syncKey AND optional = 0")
+    suspend fun markPrimaryBlobsLocalUnavailable(syncKey: String, now: String): Int
+
+    @Query("$BLOB_DETAIL_SELECT WHERE b.optional = 0 AND b.local_available = 1 AND b.local_path LIKE :prefix")
+    suspend fun listLocalPrimaryBlobsWithPrefix(prefix: String): List<SyncItemBlobDetail>
+
     // --- sync_item_targets ---
     @Upsert
     suspend fun upsertTarget(target: SyncItemTargetEntity)
 
     @Query("SELECT * FROM sync_item_targets WHERE sync_key = :syncKey AND target_id = :targetId LIMIT 1")
     suspend fun target(syncKey: String, targetId: String): SyncItemTargetEntity?
+
+    @Query("SELECT * FROM sync_item_targets WHERE sync_key = :syncKey")
+    suspend fun targetsForItem(syncKey: String): List<SyncItemTargetEntity>
 
     @Query("SELECT * FROM sync_item_targets WHERE target_id LIKE 'peer:%'")
     fun observePeerTargets(): Flow<List<SyncItemTargetEntity>>

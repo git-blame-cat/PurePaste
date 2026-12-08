@@ -103,6 +103,7 @@ class SyncRepository(
         item: ClipboardItemEntity,
         sourceApp: ClipboardAppEntity? = null,
         contentFile: File? = null,
+        externalUri: android.net.Uri? = null,
         isZip: Boolean = false,
         sourceIconFile: File? = null,
         allowAutoUpload: Boolean = true,
@@ -110,11 +111,22 @@ class SyncRepository(
         val keys = currentKeys()
         val now = ProtocolTime.now()
         val nowMs = System.currentTimeMillis()
+        val targetLocalState = if (externalUri != null) "external" else "managed"
 
         // 预先在事务外索引大文件/图片/来源图标分块（避免长 I/O 持写锁）
         val preIndexedBlobs = mutableListOf<SyncItemBlobDetail>()
         if (keys != null) {
-            if (contentFile != null && contentFile.isFile) {
+            if (externalUri != null) {
+                preIndexedBlobs += blobEngine.indexContentUri(
+                    syncKey = item.syncKey,
+                    uri = externalUri,
+                    role = "file",
+                    optional = false,
+                    isZip = false,
+                    fileName = item.summary,
+                    keys = keys,
+                )
+            } else if (contentFile != null && contentFile.isFile) {
                 val role = if (item.kind == "image") "image" else "file"
                 preIndexedBlobs += blobEngine.indexLocalFile(
                     syncKey = item.syncKey,
@@ -193,7 +205,7 @@ class SyncRepository(
                     prepError = null,
                     historyBackfill = false,
                     cloudBlobPolicy = if (existingSync.cloudBlobPolicy == "requested") "requested" else cloudPolicy,
-                    localState = "managed",
+                    localState = targetLocalState,
                     updatedAt = now,
                 )
             } else {
@@ -231,7 +243,7 @@ class SyncRepository(
                     prepError = null,
                     historyBackfill = false,
                     cloudBlobPolicy = cloudPolicy,
-                    localState = "managed",
+                    localState = targetLocalState,
                     needsBlobPull = false,
                     updatedAt = now,
                 )
