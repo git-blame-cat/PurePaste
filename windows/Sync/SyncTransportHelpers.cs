@@ -105,10 +105,14 @@ internal static class SyncTransportHelpers
             var si = await store.GetSyncItemByItemKeyAsync(ack.ItemKey, ct);
             if (si is null) continue;
             var old = await store.GetTargetAsync(si.SyncKey, targetId, ct);
+            var nextPushedSeq = ack.ConfirmedContent == "complete"
+                ? Math.Max(old?.PushedLocalSeq ?? 0, si.LocalSeq)
+                : (old?.PushedLocalSeq ?? 0);
             await store.UpsertTargetAsync((old ?? new SyncItemTargetRecord(
-                si.SyncKey, targetId, ack.ConfirmedContent, si.LocalSeq, 0, false, null, 0, null, ts)) with
+                si.SyncKey, targetId, ack.ConfirmedContent, nextPushedSeq, 0, false, null, 0, null, ts)) with
             {
                 ConfirmedContent = ack.ConfirmedContent,
+                PushedLocalSeq = nextPushedSeq,
                 PendingCompleteAck = false,
                 LastError = null,
                 UpdatedAt = ts,

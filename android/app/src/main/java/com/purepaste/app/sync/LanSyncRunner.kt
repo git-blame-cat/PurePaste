@@ -53,9 +53,15 @@ internal class LanSyncRunner(
             for (ack in ackReq.acks) {
                 val si = dao.syncItemByItemKey(ack.itemKey) ?: continue
                 val old = dao.target(si.syncKey, targetId)
+                val nextPushedSeq = if (ack.confirmedContent == "complete") {
+                    maxOf(old?.pushedLocalSeq ?: 0L, si.localSeq)
+                } else {
+                    old?.pushedLocalSeq ?: 0L
+                }
                 dao.upsertTarget(
                     (old ?: SyncItemTargetEntity(si.syncKey, targetId, updatedAt = ts)).copy(
                         confirmedContent = ack.confirmedContent,
+                        pushedLocalSeq = nextPushedSeq,
                         pendingCompleteAck = false,
                         lastError = null,
                         updatedAt = ts,
@@ -160,21 +166,32 @@ internal class LanSyncRunner(
         }
         if (req.acks.isNotEmpty()) {
             val ts = ProtocolTime.now()
+            val inboundCompleted = mutableListOf<String>()
             database.inImmediateTransaction {
                 val dao = database.syncDao()
                 for (ack in req.acks) {
                     val si = dao.syncItemByItemKey(ack.itemKey) ?: continue
                     val old = dao.target(si.syncKey, targetId)
+                    val nextPushedSeq = if (ack.confirmedContent == "complete") {
+                        maxOf(old?.pushedLocalSeq ?: 0L, si.localSeq)
+                    } else {
+                        old?.pushedLocalSeq ?: 0L
+                    }
                     dao.upsertTarget(
                         (old ?: SyncItemTargetEntity(si.syncKey, targetId, updatedAt = ts)).copy(
                             confirmedContent = ack.confirmedContent,
+                            pushedLocalSeq = nextPushedSeq,
                             pendingCompleteAck = false,
                             lastError = null,
                             updatedAt = ts,
                         ),
                     )
+                    if (ack.confirmedContent == "complete") {
+                        inboundCompleted += si.syncKey
+                    }
                 }
             }
+            inboundCompleted.forEach { blobEngine.completeLanServe(it) }
         }
 
         val autoDownLimit = autoDownloadLimitBytesProvider()
