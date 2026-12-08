@@ -281,13 +281,12 @@
             <!-- 1. 矢量 22px 大圆角裁剪宿主（底层 GPU 缓存高斯模糊 + 柔雾层 + 顶栏与卡片） -->
             <Grid x:Name="DockGlassClipHost">
                 <Canvas IsHitTestVisible="False">
-                    <Image x:Name="DockBackdropBlurImage" Stretch="Fill" IsHitTestVisible="False"
-                           RenderOptions.BitmapScalingMode="LowQuality">
+                    <Image x:Name="DockBackdropBlurImage" Stretch="Fill" IsHitTestVisible="False">
                         <Image.CacheMode>
                             <BitmapCache />
                         </Image.CacheMode>
                         <Image.Effect>
-                            <BlurEffect Radius="52" KernelType="Gaussian" RenderingBias="Performance" />
+                            <BlurEffect Radius="52" KernelType="Gaussian" RenderingBias="Quality" />
                         </Image.Effect>
                     </Image>
                 </Canvas>

@@ -82,7 +82,7 @@ public sealed class DockGlassPopupWindow : Window
             {
                 Radius = LiquidGlassBackdrop.BlurRadius,
                 KernelType = KernelType.Gaussian,
-                RenderingBias = RenderingBias.Performance
+                RenderingBias = RenderingBias.Quality
             }
         };
         var blurCanvas = new Canvas { IsHitTestVisible = false };
