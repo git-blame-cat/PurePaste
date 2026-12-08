@@ -19,7 +19,12 @@ using PurePaste.Sync;
 
 namespace PurePaste.Views;
 
-public sealed record CardActionModel(string Name, Geometry IconGeometry, Brush? IconBrush, bool IsFilled = false);
+public sealed record CardActionModel(
+    string Name,
+    Geometry IconGeometry,
+    Brush? IconBrush,
+    Brush? HoverIconBrush = null,
+    bool IsFilled = false);
 
 public sealed record FileEntryModel(
     string Name,
@@ -416,11 +421,16 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".tif", ".tiff"
     };
 
-    private static readonly Brush DangerBrush = UiHelpers.FrozenBrush(Color.FromRgb(0xEF, 0x44, 0x44));
+    private static readonly Brush DangerBrush = UiHelpers.FrozenBrush(Color.FromRgb(0xFF, 0x4D, 0x4F));
+    private static readonly Brush SuccessBrush = UiHelpers.FrozenBrush(Color.FromRgb(0x52, 0xC4, 0x1A));
     private static readonly Brush AmberBrush = UiHelpers.FrozenBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
     private static readonly Brush AccentBlueBrush = UiHelpers.FrozenBrush(Color.FromRgb(0x16, 0x77, 0xFF));
-    private static readonly Brush LightCardBg = UiHelpers.FrozenBrush(Color.FromRgb(0xFF, 0xFF, 0xFF));
-    private static readonly Brush DarkCardBg = UiHelpers.FrozenBrush(Color.FromRgb(0x26, 0x26, 0x26));
+    private static readonly Brush MutedActionLight = UiHelpers.FrozenBrush(Color.FromArgb(0x73, 0x17, 0x17, 0x17));
+    private static readonly Brush MutedActionDark = UiHelpers.FrozenBrush(Color.FromArgb(0x78, 0xFF, 0xFF, 0xFF));
+    private static readonly Brush HoverActionLight = UiHelpers.FrozenBrush(Color.FromArgb(0xD9, 0x17, 0x17, 0x17));
+    private static readonly Brush HoverActionDark = UiHelpers.FrozenBrush(Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF));
+    private static readonly Brush LightCardBg = UiHelpers.FrozenBrush(Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF));
+    private static readonly Brush DarkCardBg = UiHelpers.FrozenBrush(Color.FromArgb(0xE6, 0x24, 0x25, 0x29));
     private static readonly Brush LightCheckerboard = CreateCheckerboard(Color.FromRgb(0xF4, 0xF4, 0xF5), Color.FromRgb(0xFF, 0xFF, 0xFF));
     private static readonly Brush DarkCheckerboard = CreateCheckerboard(Color.FromRgb(0x2B, 0x2B, 0x30), Color.FromRgb(0x23, 0x23, 0x27));
     private static readonly Brush LightBodyText = UiHelpers.FrozenBrush(Color.FromRgb(0x17, 0x17, 0x17));
@@ -430,7 +440,8 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     [
         nameof(IsLiveDownloading), nameof(IsLiveTransferring), nameof(CanCancelTransfer),
         nameof(ActiveTransferProgress), nameof(ActiveTransferLeftText), nameof(ActiveTransferRightText),
-        nameof(ActiveTransferVisibility), nameof(CanCancelTransferVisibility), nameof(RemoteActionVisibility),
+        nameof(ActiveTransferVisibility), nameof(ImageOverlayTransferVisibility), nameof(InlineTransferVisibility),
+        nameof(CanCancelTransferVisibility), nameof(RemoteActionVisibility),
         nameof(LanStatus), nameof(LanBadgeBrush), nameof(LanTooltip), nameof(LanClickable), nameof(LanCursor),
         nameof(HubStatus), nameof(HubBadgeBrush), nameof(HubTooltip), nameof(HubClickable), nameof(HubCursor),
     ];
@@ -438,6 +449,8 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     private bool _isSelected;
     private bool _isHovered;
     private bool _isFooterHovered;
+    private bool _isCopiedFeedback;
+    private bool _isCtrlLinkActive;
     private int _index;
     private BitmapImage? _sourceAppIcon;
     private BitmapImage? _thumbnailImage;
@@ -491,8 +504,18 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     public string FullMetaTooltip { get; }
     public string UseCountLabel => $"{Row.UseCount} ·";
     public string UseCountTooltip => $"已使用 {Row.UseCount} 次";
-    public string AccentStart => Row.AccentStart ?? "#2563EB";
-    public string AccentEnd => Row.AccentEnd ?? "#1D4ED8";
+    public string AccentStart => Row.AccentStart ?? Row.Kind switch
+    {
+        "image" => "#0D9488",
+        "files" => "#EA580C",
+        _ => "#2563EB"
+    };
+    public string AccentEnd => Row.AccentEnd ?? Row.Kind switch
+    {
+        "image" => "#14B8A6",
+        "files" => "#F97316",
+        _ => "#3B82F6"
+    };
     public Brush AccentStartBrush { get; }
     public Brush CardBodyBackground => (Row.Kind == "image" || _isSingleImageFile)
         ? (_isDark ? DarkCheckerboard : LightCheckerboard)
@@ -523,6 +546,8 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
             _thumbnailImage = value;
             Changed();
             Changed(nameof(ImageVisibility));
+            Changed(nameof(ImageOverlayTransferVisibility));
+            Changed(nameof(InlineTransferVisibility));
             Changed(nameof(FilesListVisibility));
             Changed(nameof(TextVisibility));
         }
@@ -570,6 +595,12 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     public string ActiveTransferLeftText { get; private set; } = string.Empty;
     public string ActiveTransferRightText { get; private set; } = string.Empty;
     public Visibility ActiveTransferVisibility => IsLiveTransferring ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility ImageOverlayTransferVisibility => IsLiveTransferring && ImageVisibility == Visibility.Visible
+        ? Visibility.Visible
+        : Visibility.Collapsed;
+    public Visibility InlineTransferVisibility => IsLiveTransferring && ImageVisibility != Visibility.Visible
+        ? Visibility.Visible
+        : Visibility.Collapsed;
     public Visibility CanCancelTransferVisibility => CanCancelTransfer ? Visibility.Visible : Visibility.Collapsed;
     public string RemoteActionText => Row.RemoteFileState == "failed"
         ? "下载失败 · 点击重试"
@@ -584,13 +615,25 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         ? Visibility.Collapsed
         : Visibility.Visible;
 
-    public IReadOnlyList<CardActionModel> Actions { get; }
+    public IReadOnlyList<CardActionModel> Actions { get; private set; } = [];
     public bool AlwaysShowActions { get; }
     public Visibility ActionsVisibility => _isFooterHovered || AlwaysShowActions ? Visibility.Visible : Visibility.Collapsed;
     public Visibility ShortcutHintVisibility => _index < 10 && (!_isFooterHovered || AlwaysShowActions)
         ? Visibility.Visible
         : Visibility.Collapsed;
     public string ShortcutHintNumber => _index == 9 ? "0" : (_index + 1).ToString(CultureInfo.InvariantCulture);
+
+    public bool IsActionableLink => Row.Kind == "text"
+        && Row.SubKind is "url" or "email"
+        && !(Row.IsSensitive && _settings.RedactSecrets);
+
+    public bool IsCtrlLinkActive => _isCtrlLinkActive && IsActionableLink;
+    public System.Windows.Input.Cursor LinkCursor => IsCtrlLinkActive ? System.Windows.Input.Cursors.Hand : System.Windows.Input.Cursors.Arrow;
+    public string? LinkTooltip => !IsCtrlLinkActive
+        ? null
+        : Row.SubKind == "email" ? "按住 Ctrl 点击写邮件" : "按住 Ctrl 点击打开链接";
+
+    public bool IsHovered => _isHovered;
 
     public int Index
     {
@@ -740,19 +783,52 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
             ColorSwatchBrush = CssSwatchParser.TryParseBrush(row.Summary);
 
         AlwaysShowActions = settings.AlwaysShowCardActions;
+        RebuildActions();
+    }
+
+    private void RebuildActions()
+    {
+        var muted = _isDark ? MutedActionDark : MutedActionLight;
+        var hoverNormal = _isDark ? HoverActionDark : HoverActionLight;
         Actions =
         [
-            new("复制", LucideIcons.Copy, null),
-            new("收藏", LucideIcons.Star, row.IsFavorite ? AmberBrush : null, IsFilled: row.IsFavorite),
-            new("置顶", LucideIcons.Pin, row.IsPinned ? AccentBlueBrush : null),
-            new("删除", LucideIcons.Trash2, DangerBrush),
+            new("复制", _isCopiedFeedback ? LucideIcons.CircleCheck : LucideIcons.Copy,
+                _isCopiedFeedback ? SuccessBrush : muted,
+                _isCopiedFeedback ? SuccessBrush : hoverNormal),
+            new("收藏", LucideIcons.Star,
+                Row.IsFavorite ? AmberBrush : muted,
+                Row.IsFavorite ? AmberBrush : hoverNormal,
+                IsFilled: Row.IsFavorite),
+            new("置顶", LucideIcons.Pin,
+                Row.IsPinned ? AccentBlueBrush : muted,
+                Row.IsPinned ? AccentBlueBrush : hoverNormal),
+            new("删除", LucideIcons.Trash2, muted, DangerBrush),
         ];
+    }
+
+    public void SetCopiedFeedback(bool value)
+    {
+        if (_isCopiedFeedback == value) return;
+        _isCopiedFeedback = value;
+        RebuildActions();
+        Changed(nameof(Actions));
+    }
+
+    public void SetCtrlLinkActive(bool ctrlDown)
+    {
+        var next = ctrlDown && IsActionableLink;
+        if (_isCtrlLinkActive == next) return;
+        _isCtrlLinkActive = next;
+        Changed(nameof(IsCtrlLinkActive));
+        Changed(nameof(LinkCursor));
+        Changed(nameof(LinkTooltip));
     }
 
     public void SetHovered(bool value)
     {
         if (_isHovered == value) return;
         _isHovered = value;
+        Changed(nameof(IsHovered));
         if (HasNote && _settings.ShowOriginalPreview)
         {
             Changed(nameof(NoteViewVisibility));
@@ -847,13 +923,13 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     private void Changed([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 
-    private static Brush BadgeBrush(CardSyncStatus status) => UiHelpers.FrozenBrush(status switch
+    private Brush BadgeBrush(CardSyncStatus status) => UiHelpers.FrozenBrush(status switch
     {
-        CardSyncStatus.Complete => Color.FromRgb(0x52, 0xC4, 0x1A),
+        CardSyncStatus.Complete => _isDark ? Color.FromRgb(0x49, 0xAA, 0x19) : Color.FromRgb(0x52, 0xC4, 0x1A),
         CardSyncStatus.Partial or CardSyncStatus.Metadata or CardSyncStatus.Syncing => Color.FromRgb(0x16, 0x77, 0xFF),
-        CardSyncStatus.Queued => Color.FromRgb(0x8C, 0x8C, 0x8C),
+        CardSyncStatus.Queued => _isDark ? Color.FromArgb(0xA6, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0xA6, 0x17, 0x17, 0x17),
         CardSyncStatus.Error => Color.FromRgb(0xFF, 0x4D, 0x4F),
-        _ => Color.FromArgb(0x73, 0x80, 0x80, 0x80)
+        _ => _isDark ? Color.FromArgb(0x73, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x73, 0x17, 0x17, 0x17)
     });
 
     public void ApplyLiveTransfer(LiveTransferState? liveTransfer, bool notify)
@@ -882,7 +958,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         var lanActive = liveTransfer is { SourceKind: "lan" } ? liveTransfer : null;
         var hubActive = liveTransfer is { SourceKind: "hub" } ? liveTransfer : null;
         var baseInput = new CardStatusInput(
-            ChannelEnabled: _settings.LanEnabled,
+            ChannelEnabled: _settings.EffectiveLanEnabled,
             IsEligible: eligible,
             HasOnlinePeer: _hasOnlineLanPeer,
             PrepState: Row.PrepState,
@@ -903,7 +979,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         LanStatus = CardStatusProjection.ProjectLan(baseInput);
         HubStatus = CardStatusProjection.ProjectHub(baseInput with
         {
-            ChannelEnabled = _settings.HubEnabled && !string.IsNullOrWhiteSpace(_settings.HubUrl),
+            ChannelEnabled = _settings.EffectiveHubEnabled,
             HasOnlinePeer = true,
             PushedUpToDate = Row.HubPushedUpToDate,
             ConfirmedContent = Row.HubConfirmedContent,

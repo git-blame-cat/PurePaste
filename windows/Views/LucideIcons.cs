@@ -46,6 +46,7 @@ public static class LucideIcons
     public static readonly Geometry ChevronUp = Freeze("M18 15l-6-6l-6 6");
     public static readonly Geometry ChevronDown = Freeze("M6 9l6 6l6-6");
     public static readonly Geometry Check = Freeze("M20 6L9 17l-5-5");
+    public static readonly Geometry CircleCheck = Freeze("M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20z M9 12l2 2l4-4");
     public static readonly Geometry AlertTriangle = Freeze("M21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3z M12 9v4 M12 17h0.01");
     public static readonly Geometry Monitor = Freeze("M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M8 21h8 M12 17v4");
     public static readonly Geometry Smartphone = Freeze("M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M12 18h0.01");
@@ -61,6 +62,12 @@ public static class LucideIcons
     public static readonly Geometry Link = Freeze("M10 13a5 5 0 0 0 7.54 0.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-0.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71");
     public static readonly Geometry Palette = Freeze("M12 22a1 1 0 0 1 0-20a10 9 0 0 1 10 9a5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l0.3 0.4a1.75 1.75 0 0 1-1.4 2.8z");
     public static readonly Geometry ArrowDownCircle = Freeze("M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20z M12 8v8 M8 12l4 4l4-4");
+    public static readonly Geometry Zap = Freeze("M4 14a1 1 0 0 1-0.78-1.63l9.9-10.2a0.5 0.5 0 0 1 0.86 0.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 0.78 1.63l-9.9 10.2a0.5 0.5 0 0 1-0.86-0.46l1.92-6.02A1 1 0 0 0 11 14z");
+    public static readonly Geometry ArrowUp = Freeze("M5 12l7-7l7 7 M12 19V5");
+    public static readonly Geometry ArrowDown = Freeze("M12 5v14 M19 12l-7 7l-7-7");
+    public static readonly Geometry ShieldAlert = Freeze("M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-0.67-0.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z M12 8v4 M12 16h0.01");
+    public static readonly Geometry Code = Freeze("M16 18l6-6l-6-6 M8 6l-6 6l6 6");
+    public static readonly Geometry File = Freeze("M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z M14 2v4a2 2 0 0 0 2 2h4");
 
     private static Geometry Freeze(string data)
     {
@@ -103,6 +110,7 @@ public static class LucideIcons
         "ChevronUp" => ChevronUp,
         "ChevronDown" => ChevronDown,
         "Check" => Check,
+        "CircleCheck" => CircleCheck,
         "AlertTriangle" => AlertTriangle,
         "Monitor" => Monitor,
         "Smartphone" => Smartphone,
@@ -116,6 +124,12 @@ public static class LucideIcons
         "Link" => Link,
         "Palette" => Palette,
         "ArrowDownCircle" => ArrowDownCircle,
+        "Zap" => Zap,
+        "ArrowUp" => ArrowUp,
+        "ArrowDown" => ArrowDown,
+        "ShieldAlert" => ShieldAlert,
+        "Code" => Code,
+        "File" => File,
         _ => Copy,
     };
 }

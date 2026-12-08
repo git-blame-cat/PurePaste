@@ -35,6 +35,7 @@ public partial class DockWindow
                 await WriteClipboardAsync(detail, action == "复制纯文本" || _settings.CopyPlain, false);
                 await _mutations.RecordReuseAsync(detail.Id, _settings.UpdateOnReuse);
                 PlayCopySound();
+                ShowCopiedFeedback(model.Id);
                 if (_settings.CopyThenHideWindow) HideDock();
                 else ScheduleReload();
                 break;
@@ -59,7 +60,7 @@ public partial class DockWindow
                 break;
 
             case "预览":
-                await AppHost.ShowPreviewAsync(detail.Id, this);
+                await OpenInteractivePreviewAsync(model);
                 break;
 
             case "打开链接":
@@ -166,13 +167,12 @@ public partial class DockWindow
         CloseActivePopover();
         CloseHoverPreview();
         Hide();
-        _glassHost?.SyncGeometryAndZOrder();
         EndEditing(false);
 
         if (!await RestoreForegroundAsync(_returnForeground))
         {
+            CaptureDockBackdrop();
             Show();
-            _glassHost?.SyncGeometryAndZOrder();
             InstallOutsideClickHook();
             MessageBox.Show(this, "Windows 未能在限定时间内恢复目标窗口焦点，已取消按键注入。", "无法粘贴", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
@@ -217,7 +217,10 @@ public partial class DockWindow
             MessageBox.Show(this, "当前删除保护策略不允许删除该条目。", "删除保护", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
-        if ((_settings.ConfirmDelete || model.Row.IsFavorite || model.Row.IsPinned)
+        var needConfirm = (model.Row.IsFavorite && _settings.DeleteFavoriteConfirm)
+            || (model.Row.IsPinned && _settings.DeletePinnedConfirm)
+            || (!model.Row.IsFavorite && !model.Row.IsPinned && _settings.ConfirmDelete);
+        if (needConfirm
             && MessageBox.Show(this, "确定删除此条剪贴板记录吗？", "确认删除", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
         {
             return;
@@ -264,26 +267,100 @@ public partial class DockWindow
 
     private void ShowHoverPreview(ClipboardCardModel model, FrameworkElement anchor)
     {
+        if (_previewWindow is { IsVisible: true, IsInteractive: true }) return;
         CloseHoverPreview();
         _ = Dispatcher.InvokeAsync(async () =>
         {
             var detail = await _uiStore.GetDetailAsync(model.Id);
-            if (detail is null || _hoverCard != model || !IsVisible) return;
-            var preview = DockPopovers.CreateCardHoverPreview(AppHost, detail, this);
-            _hoverPreviewPopup = preview;
+            if (detail is null || _hoverCard != model || !IsVisible || _activePopover is not null) return;
+            if (_previewWindow is { IsVisible: true, IsInteractive: true }) return;
+            var preview = new DockPreviewWindow(AppHost, this, model.Row, detail, d => WriteClipboardAsync(d, false, false), nonActivating: true);
+            _previewWindow = preview;
+            preview.Closed += (_, _) =>
+            {
+                if (ReferenceEquals(_previewWindow, preview)) _previewWindow = null;
+            };
+            preview.PositionAboveCard(anchor, GetTargetMonitorBounds(), gap: 10);
             preview.Show();
-            preview.PositionAboveAnchor(anchor, GetTargetMonitorBounds(), gap: 12);
         });
+    }
+
+    internal async Task OpenInteractivePreviewAsync(ClipboardCardModel model)
+    {
+        // 对齐 macOS：同一张卡再次按 Space 切换关闭预览
+        if (_previewWindow is { IsVisible: true, IsInteractive: true } existing
+            && string.Equals(existing.CurrentItemId, model.Id, StringComparison.Ordinal))
+        {
+            CloseHoverPreview();
+            return;
+        }
+
+        var detail = await _uiStore.GetDetailAsync(model.Id);
+        if (detail is null || !IsVisible) return;
+
+        CloseActivePopover();
+        var anchor = FindCardAnchorElement(model);
+        if (_previewWindow is { IsVisible: true, IsInteractive: true } active)
+        {
+            active.UpdateDetail(model.Row, detail, anchor, GetTargetMonitorBounds());
+            return;
+        }
+
+        CloseHoverPreview();
+        var preview = new DockPreviewWindow(AppHost, this, model.Row, detail, d => WriteClipboardAsync(d, false, false), nonActivating: false);
+        _previewWindow = preview;
+        preview.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_previewWindow, preview)) _previewWindow = null;
+        };
+        preview.PositionAboveCard(anchor, GetTargetMonitorBounds(), gap: 10);
+        preview.Show();
+    }
+
+    internal void StepPreviewSelection(int delta)
+    {
+        MoveSelection(delta);
+        if (_previewWindow is not { IsVisible: true, IsInteractive: true } || Selected is not { } selected) return;
+        _ = Dispatcher.InvokeAsync(async () =>
+        {
+            var detail = await _uiStore.GetDetailAsync(selected.Id);
+            if (detail is null || _previewWindow is not { IsVisible: true, IsInteractive: true }) return;
+            _previewWindow.UpdateDetail(selected.Row, detail, FindCardAnchorElement(selected), GetTargetMonitorBounds());
+        });
+    }
+
+    private FrameworkElement? FindCardAnchorElement(ClipboardCardModel model)
+    {
+        if (CardList.ItemContainerGenerator.ContainerFromItem(model) is FrameworkElement container)
+            return container;
+        return null;
     }
 
     private void CloseHoverPreview()
     {
         _hoverTimer?.Stop();
-        if (_hoverPreviewPopup is not null)
+        _hoverCloseTimer?.Stop();
+        if (_previewWindow is not null)
         {
-            try { _hoverPreviewPopup.Close(); } catch { }
-            _hoverPreviewPopup = null;
+            try { _previewWindow.Close(); } catch { }
+            _previewWindow = null;
         }
+    }
+
+    private void ScheduleCloseNonInteractivePreview()
+    {
+        if (_previewWindow is not { IsVisible: true, IsInteractive: false }) return;
+        _hoverCloseTimer?.Stop();
+        _hoverCloseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
+        _hoverCloseTimer.Tick += (_, _) =>
+        {
+            _hoverCloseTimer?.Stop();
+            if (_previewWindow is not { IsVisible: true, IsInteractive: false }) return;
+            if (Win32Native.GetCursorPos(out var pt) && _previewWindow.ContainsScreenPoint(pt.X, pt.Y))
+                return;
+            CloseHoverPreview();
+        };
+        _hoverCloseTimer.Start();
     }
 
     private void ToggleAnchoredPopover(string key, FrameworkElement anchor, Func<DockGlassPopupWindow> factory)
@@ -306,8 +383,8 @@ public partial class DockWindow
                 _activePopoverKey = null;
             }
         };
+        popup.PositionAboveAnchor(anchor, GetTargetMonitorBounds(), gap: 2);
         popup.Show();
-        popup.PositionAboveAnchor(anchor, GetTargetMonitorBounds(), gap: 10);
     }
 
     private void ShowCenteredShortcutPopover()
@@ -330,14 +407,19 @@ public partial class DockWindow
                 _activePopoverKey = null;
             }
         };
-        popup.Show();
         popup.PositionCenteredAboveDock(this, GetTargetMonitorBounds(), gap: 12);
+        popup.Show();
     }
 
     private void CloseActivePopover()
     {
         if (_activePopover is null) return;
-        try { _activePopover.Close(); } catch { }
+        try
+        {
+            _activePopover.Hide();
+            _activePopover.Close();
+        }
+        catch { }
         _activePopover = null;
         _activePopoverKey = null;
     }
@@ -542,6 +624,22 @@ public partial class DockWindow
                     mi.Visibility = model.Row.Kind == "files" || model.Row.SubKind == "path"
                         ? Visibility.Visible : Visibility.Collapsed;
                     break;
+                case "收藏":
+                    mi.Header = model.Row.IsFavorite ? "取消收藏 (Ctrl+D)" : "收藏 (Ctrl+D)";
+                    break;
+                case "置顶":
+                    mi.Header = model.Row.IsPinned ? "取消置顶 (Ctrl+T)" : "置顶 (Ctrl+T)";
+                    break;
+                case "备注":
+                    mi.Header = model.HasNote ? "编辑备注 (Ctrl+M)" : "添加备注 (Ctrl+M)";
+                    break;
+                case "删除":
+                    var canDelete = (!model.Row.IsPinned || _settings.DeletePinnedItems)
+                        && (!model.Row.IsFavorite
+                            || (_settings.DeleteFavoriteItems
+                                && (!_settings.DeleteFavoriteItemsOnlyInFavoriteGroup || _scope == "收藏")));
+                    mi.Visibility = canDelete ? Visibility.Visible : Visibility.Collapsed;
+                    break;
                 case "__move_group__":
                     mi.Items.Clear();
                     var visibleGroups = _groups.Where(g => !g.IsHidden).ToArray();
@@ -590,11 +688,17 @@ public partial class DockWindow
         menu.Items.Add(item);
     }
 
-    private void CardList_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    private void ScrollCardStripBy(double offsetDelta)
     {
         var scroller = FindDescendant<ScrollViewer>(CardList);
-        if (scroller is null) return;
-        scroller.ScrollToHorizontalOffset(scroller.HorizontalOffset - e.Delta * 0.9);
+        if (scroller is null || scroller.ScrollableWidth <= 0) return;
+        var next = Math.Clamp(scroller.HorizontalOffset + offsetDelta, 0, scroller.ScrollableWidth);
+        scroller.ScrollToHorizontalOffset(next);
+    }
+
+    private void CardList_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        ScrollCardStripBy(-e.Delta * 0.9);
         e.Handled = true;
     }
 
@@ -651,13 +755,14 @@ public partial class DockWindow
     private void PinButton_Click(object sender, RoutedEventArgs e)
     {
         _isPinned = !_isPinned;
-        if (_isPinned) UninstallOutsideClickHook();
-        else if (IsVisible) InstallOutsideClickHook();
+        if (IsVisible) InstallOutsideClickHook();
         UpdatePinVisual();
     }
 
-    private void TransfersButton_Click(object sender, RoutedEventArgs e) =>
+    internal void OpenTransfersPopover() =>
         ToggleAnchoredPopover("transfers", TransfersBtn, () => DockPopovers.CreateTransfersPopover(AppHost, this));
+
+    private void TransfersButton_Click(object sender, RoutedEventArgs e) => OpenTransfersPopover();
 
     private void LanStatusButton_Click(object sender, RoutedEventArgs e) =>
         ToggleAnchoredPopover("lan", LanStatusBtn, () => DockPopovers.CreateLanPopover(AppHost, this));
@@ -771,6 +876,13 @@ public partial class DockWindow
     {
         if (sender is not Border { DataContext: ClipboardCardModel model }) return;
         SelectById(model.Id);
+        // 按住 Ctrl 点击 URL/Email 卡片直接外部打开，不触发粘贴/复制
+        if ((_ctrlPressed || Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) && model.IsActionableLink)
+        {
+            e.Handled = true;
+            _ = ExecuteActionAsync(model.Row.SubKind == "email" ? "发邮件" : "打开链接", model);
+            return;
+        }
         var trigger = (_settings.ClickAction.StartsWith("单击", StringComparison.Ordinal) && e.ClickCount == 1)
             || (_settings.ClickAction.StartsWith("双击", StringComparison.Ordinal) && e.ClickCount == 2);
         if (trigger)
@@ -814,7 +926,8 @@ public partial class DockWindow
         if (sender is Border { DataContext: ClipboardCardModel model }) model.SetHovered(false);
         _hoverCard = null;
         _hoverCardElement = null;
-        CloseHoverPreview();
+        _hoverTimer?.Stop();
+        ScheduleCloseNonInteractivePreview();
     }
 
     private void CardFooter_MouseEnter(object sender, MouseEventArgs e)
@@ -834,22 +947,40 @@ public partial class DockWindow
         var bottom = Top + Height;
         Height = Math.Clamp(Height - e.VerticalChange, MinHeight, MaxHeight);
         Top = bottom - Height;
-        _glassHost?.SyncGeometryAndZOrder();
+        UpdateBackdropOffsetForResize();
     }
 
     private void HeightThumb_DragCompleted(object sender, DragCompletedEventArgs e) =>
-        AppHost.SaveDockHeight(Height);
+        AppHost.SaveDockHeight(Height - ShadowPadTop - ShadowPadBottom);
 
     private void Window_Deactivated(object sender, EventArgs e)
     {
+        UpdateCtrlLinkState(false);
         if (_isPinned) return;
         if (_activePopover is { IsVisible: true }) return;
-        if (!OwnedWindows.Cast<Window>().Any(w => w.IsVisible && w != _hoverPreviewPopup && w != _activePopover))
+        if (_previewWindow is { IsVisible: true, IsInteractive: true }) return;
+        if (!OwnedWindows.Cast<Window>().Any(w => w.IsVisible && w != _previewWindow && w != _activePopover))
             HideDock();
+    }
+
+    private void Window_PreviewKeyUp(object sender, KeyEventArgs e)
+    {
+        UpdateCtrlLinkState(Keyboard.Modifiers.HasFlag(ModifierKeys.Control));
+    }
+
+    private void Window_PreviewTextInput(object sender, TextCompositionEventArgs e)
+    {
+        // 非搜索态直接输入可打印文字时自动展开搜索框并切入 IME（对齐 macOS 直通搜索体验）
+        if (_searchOpen || SearchBox.IsKeyboardFocusWithin || _activePopover is not null) return;
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control) || Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) return;
+        if (string.IsNullOrEmpty(e.Text) || e.Text.All(ch => char.IsControl(ch) || char.IsWhiteSpace(ch))) return;
+        OpenSearchAndFocus(e.Text);
+        e.Handled = true;
     }
 
     private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        UpdateCtrlLinkState(Keyboard.Modifiers.HasFlag(ModifierKeys.Control));
         if (e.Key is Key.ImeProcessed or Key.DeadCharProcessed) return;
 
         var inSearch = SearchBox.IsKeyboardFocusWithin;
@@ -858,7 +989,7 @@ public partial class DockWindow
         if (e.Key == Key.Escape)
         {
             if (_activePopover is not null) CloseActivePopover();
-            else if (_hoverPreviewPopup is not null) CloseHoverPreview();
+            else if (_previewWindow is not null) CloseHoverPreview();
             else if (_searchOpen) CloseSearch_Click(sender, e);
             else HideDock();
             e.Handled = true;
@@ -924,12 +1055,12 @@ public partial class DockWindow
 
         if (e.Key == Key.Space && _settings.SpacePreview && Selected is { } selected)
         {
-            await AppHost.ShowPreviewAsync(selected.Id, this);
+            await OpenInteractivePreviewAsync(selected);
             e.Handled = true;
         }
         else if (e.Key is Key.Left or Key.Right)
         {
-            MoveSelection(e.Key == Key.Right ? 1 : -1);
+            StepPreviewSelection(e.Key == Key.Right ? 1 : -1);
             e.Handled = true;
         }
         else if (e.Key is Key.Up or Key.Down)

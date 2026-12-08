@@ -270,7 +270,7 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
             var now = Rfc3339Milliseconds.Now();
             var sourceAppId = NormalizeWindowsSourceAppId(item.SourcePath);
             var sourceAppName = string.IsNullOrWhiteSpace(item.SourcePath) ? null : Path.GetFileNameWithoutExtension(item.SourcePath);
-            var (iconPath, iconHash) = TryExtractExeIcon(item.SourcePath);
+            var (iconPath, iconHash, accentStart, accentEnd) = AppIconAccentExtractor.ExtractIconAndAccent(item.SourcePath, _iconRoot);
 
             if (item.Kind == "text")
             {
@@ -288,7 +288,8 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
                     "text", item.SubKind, content, item.RichContent, contentHash,
                     null, null, Summarize(content), content, null, utf8.LongLength, null, null,
                     sourceAppId, sourceAppName, iconPath, iconHash, null, false,
-                    _deviceId, _deviceName, sensitive, revision, id, syncKey, now);
+                    _deviceId, _deviceName, sensitive, revision, id, syncKey, now,
+                    SourceAccentStart: accentStart, SourceAccentEnd: accentEnd);
                 await _onCapture(draft);
                 return;
             }
@@ -327,7 +328,8 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
                         fingerprint.HashHex, Convert.ToBase64String(fingerprint.GraySamples),
                         $"图片 {width}×{height}", null, null, png.LongLength, width, height,
                         sourceAppId, sourceAppName, iconPath, iconHash, target, false,
-                        _deviceId, _deviceName, item.SystemSensitive, revision, id, syncKey, now);
+                        _deviceId, _deviceName, item.SystemSensitive, revision, id, syncKey, now,
+                        SourceAccentStart: accentStart, SourceAccentEnd: accentEnd);
                     await _onCapture(draft);
                     if (lease is not null && _quota is not null)
                     {
@@ -373,7 +375,8 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
                         "files", null, content, null, pendingHash,
                         null, null, summary, search, fileTypes, quickSize, null, null,
                         sourceAppId, sourceAppName, iconPath, iconHash, null, !singleFile,
-                        _deviceId, _deviceName, item.SystemSensitive, revision, id, draftSyncKey, now, IsPendingContent: true);
+                        _deviceId, _deviceName, item.SystemSensitive, revision, id, draftSyncKey, now,
+                        IsPendingContent: true, SourceAccentStart: accentStart, SourceAccentEnd: accentEnd);
                     await _onCapture(pendingDraft);
                 }
 
@@ -442,7 +445,8 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
                         "files", null, content, null, contentHash,
                         null, null, summary, search, fileTypes, size, null, null,
                         sourceAppId, sourceAppName, iconPath, iconHash, localBlobPath, isZip,
-                        _deviceId, _deviceName, item.SystemSensitive, revision, id, syncKey, now);
+                        _deviceId, _deviceName, item.SystemSensitive, revision, id, syncKey, now,
+                        SourceAccentStart: accentStart, SourceAccentEnd: accentEnd);
                     if (draftSyncKey is not null && _onUpgradeDraft is not null)
                         await _onUpgradeDraft(draftSyncKey, draft);
                     else
@@ -469,25 +473,6 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
             }
         }
         catch { }
-    }
-
-    private (string? Path, string? Hash) TryExtractExeIcon(string? exePath)
-    {
-        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath)) return (null, null);
-        try
-        {
-            using var icon = System.Drawing.Icon.ExtractAssociatedIcon(exePath);
-            if (icon is null) return (null, null);
-            using var bmp = icon.ToBitmap();
-            using var ms = new MemoryStream();
-            bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-            var bytes = ms.ToArray();
-            var hash = SyncCrypto.Sha256Hex(bytes);
-            var target = Path.Combine(_iconRoot, hash + ".png");
-            if (!File.Exists(target)) File.WriteAllBytes(target, bytes);
-            return (target, hash);
-        }
-        catch { return (null, null); }
     }
 
     private static async Task<string> HashFileAsync(string path)

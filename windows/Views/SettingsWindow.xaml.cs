@@ -1,10 +1,13 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using PurePaste.Platform;
@@ -13,12 +16,17 @@ using PurePaste.Sync;
 using PurePaste.Update;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
+using Path = System.IO.Path;
 
 namespace PurePaste.Views;
 
 public partial class SettingsWindow : Window
 {
     private static readonly string[] AllCaptureOrderItems = ["文件", "图片", "HTML", "RTF", "纯文本"];
+    private static readonly string[] PageTitles =
+    [
+        "通用与快捷键", "采集与隐私", "内容与交互", "窗口与存储", "多端同步", "更新与关于"
+    ];
 
     private readonly App _app;
     private readonly WindowsUiStore _store;
@@ -30,6 +38,7 @@ public partial class SettingsWindow : Window
     private Button? _recordingTarget;
     private List<string> _captureOrder = [];
     private List<string> _ignoredApps = [];
+    private IReadOnlyList<SourceApplicationRow> _recentSources = [];
 
     public SettingsWindow(App app, WindowsUiStore store, RuntimeSettings settings, int initialPage = 0)
     {
@@ -37,7 +46,6 @@ public partial class SettingsWindow : Window
         _store = store;
         _settings = settings;
         InitializeComponent();
-        WindowMaterialService.AttachMica(this);
 
         _debounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
         _debounceTimer.Tick += async (_, _) =>
@@ -46,8 +54,11 @@ public partial class SettingsWindow : Window
             await CommitImmediateSettingsAsync();
         };
 
+        ApplySettingsTheme();
         LoadSettings(settings);
 
+        SourceInitialized += (_, _) => ApplyWindowTitleBarTheme();
+        SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         _app.SyncStatusUpdated += OnAppSyncStatusUpdated;
         _app.SettingsChanged += OnAppSettingsChanged;
         _app.UpdateStateChanged += OnAppUpdateStateChanged;
@@ -55,6 +66,7 @@ public partial class SettingsWindow : Window
         Closed += (_, _) =>
         {
             _debounceTimer.Stop();
+            SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             _app.SyncStatusUpdated -= OnAppSyncStatusUpdated;
             _app.SettingsChanged -= OnAppSettingsChanged;
             _app.UpdateStateChanged -= OnAppUpdateStateChanged;
@@ -65,6 +77,8 @@ public partial class SettingsWindow : Window
             SelectPage(initialPage);
             RefreshUpdateUi();
             HubToken.Text = await _app.ReadCurrentHubTokenAsync();
+            await RefreshGroupsMetaAsync();
+            await RefreshRecentSourceAppsAsync();
             await RefreshSyncOverviewAsync();
             await RefreshHubTokenHandoffAsync();
             await RefreshStorageAsync();
@@ -73,7 +87,46 @@ public partial class SettingsWindow : Window
 
     public void SelectPage(int index)
     {
-        NavRail.SelectedIndex = Math.Clamp(index, 0, 5);
+        NavRail.SelectedIndex = Math.Clamp(index, 0, PageTitles.Length - 1);
+    }
+
+    private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle)
+            Dispatcher.BeginInvoke(() =>
+            {
+                ApplySettingsTheme();
+                ApplyWindowTitleBarTheme();
+                _ = RefreshSyncOverviewAsync();
+            });
+    }
+
+    private void ApplyWindowTitleBarTheme()
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        var darkValue = WindowMaterialService.IsDarkMode() ? 1 : 0;
+        _ = Win32Native.DwmSetWindowAttribute(hwnd, Win32Native.DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkValue, sizeof(int));
+    }
+
+    private void ApplySettingsTheme()
+    {
+        var dark = WindowMaterialService.IsDarkMode();
+        Resources["MacSidebarBg"] = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0x1D, 0x1E, 0x22) : Color.FromRgb(0xEF, 0xF0, 0xF4));
+        Resources["MacDetailBg"] = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0x17, 0x18, 0x1B) : Color.FromRgb(0xF5, 0xF5, 0xF7));
+        Resources["MacCardBg"] = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0x23, 0x24, 0x28) : Color.FromRgb(0xFF, 0xFF, 0xFF));
+        Resources["MacCardBorder"] = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x14, 0x00, 0x00, 0x00));
+        Resources["MacDividerBrush"] = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x10, 0x00, 0x00, 0x00));
+        Resources["MacPrimaryText"] = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0xF5, 0xF5, 0xF7) : Color.FromRgb(0x1D, 0x1D, 0x1F));
+        Resources["MacSecondaryText"] = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0x98, 0x98, 0x9D) : Color.FromRgb(0x6E, 0x6E, 0x73));
+        Resources["MacNavHoverBg"] = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x0E, 0x00, 0x00, 0x00));
+        Resources["MacControlBg"] = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0x2C, 0x2D, 0x32) : Color.FromRgb(0xFF, 0xFF, 0xFF));
+        Resources["MacControlHoverBg"] = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0x36, 0x37, 0x3D) : Color.FromRgb(0xF3, 0xF4, 0xF6));
+        Resources["MacControlBorder"] = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x22, 0x00, 0x00, 0x00));
+        Resources["MacSwitchOffBg"] = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0x47, 0x48, 0x4E) : Color.FromRgb(0xD1, 0xD5, 0xDB));
+        Resources["MacChipBg"] = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x0F, 0x00, 0x00, 0x00));
+        Background = (Brush)Resources["MacDetailBg"];
+        Foreground = (Brush)Resources["MacPrimaryText"];
     }
 
     private void OnAppUpdateStateChanged()
@@ -97,10 +150,12 @@ public partial class SettingsWindow : Window
             _loading = true;
             try
             {
+                SyncEnabled.IsChecked = updated.SyncEnabled;
                 LanEnabled.IsChecked = updated.LanEnabled;
                 HubEnabled.IsChecked = updated.HubEnabled;
                 HubUrl.Text = updated.HubUrl ?? string.Empty;
                 HubTlsSpkiPin.Text = updated.HubTlsSpkiPin ?? string.Empty;
+                UpdateDependentControlStates();
             }
             finally { _loading = false; }
             await RefreshSyncOverviewAsync();
@@ -127,9 +182,13 @@ public partial class SettingsWindow : Window
         var idx = Math.Clamp(NavRail.SelectedIndex, 0, pages.Length - 1);
         for (var i = 0; i < pages.Length; i++)
             pages[i].Visibility = i == idx ? Visibility.Visible : Visibility.Collapsed;
+        PageHeaderTitle.Text = PageTitles[idx];
+        SyncToolbarActions.Visibility = idx == 4 ? Visibility.Visible : Visibility.Collapsed;
         ContentScroller.ScrollToHome();
-        if (idx == 4) _ = RefreshSyncOverviewAsync();
+        if (idx == 1) _ = RefreshRecentSourceAppsAsync();
+        if (idx == 2 || idx == 3) _ = RefreshGroupsMetaAsync();
         if (idx == 3) _ = RefreshStorageAsync();
+        if (idx == 4) _ = RefreshSyncOverviewAsync();
     }
 
     private void LoadSettings(RuntimeSettings value)
@@ -137,13 +196,15 @@ public partial class SettingsWindow : Window
         _loading = true;
         try
         {
+            var ver = Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "3.0.22";
+            SidebarVersionText.Text = $"v{ver}";
+            VersionText.Text = $"v{ver} · Windows x64";
+            DataDirPathText.Text = _app.DataRoot;
+
             RunAtStartup.IsChecked = value.RunAtStartup;
             RunAsAdmin.IsChecked = value.RunAsAdmin;
             ShowTrayIcon.IsChecked = value.ShowTrayIcon;
             ShowTaskbarIcon.IsChecked = value.ShowTaskbarIcon;
-            Select(WindowPosition, value.WindowPosition);
-            FocusSearch.IsChecked = value.FocusSearchOnOpen;
-            ClearSearch.IsChecked = value.ClearSearchOnHide;
 
             _openShortcutValue = value.OpenShortcut;
             _settingsShortcutValue = value.SettingsShortcut;
@@ -159,7 +220,6 @@ public partial class SettingsWindow : Window
             TextLimitMb.Text = value.TextLimitMb.ToString();
             ImageLimitMb.Text = value.ImageLimitMb.ToString();
 
-            // 确保采集顺序始终包含全部 5 种格式
             _captureOrder = value.CaptureOrder
                 .Where(x => AllCaptureOrderItems.Contains(x, StringComparer.Ordinal))
                 .Distinct(StringComparer.Ordinal)
@@ -171,8 +231,6 @@ public partial class SettingsWindow : Window
             IgnorePasswordManagers.IsChecked = value.IgnorePasswordManagers;
             CollectSecrets.IsChecked = value.CollectSecrets;
             RedactSecrets.IsChecked = value.RedactSecrets;
-            SyncSensitive.IsChecked = value.SyncSensitive;
-            SyncSensitiveOnSyncTab.IsChecked = value.SyncSensitive;
 
             _ignoredApps = value.IgnoredApplications
                 .Where(x => !string.IsNullOrWhiteSpace(x))
@@ -181,39 +239,51 @@ public partial class SettingsWindow : Window
                 .ToList();
             BindIgnoredApps();
 
-            Select(ClickAction, value.ClickAction);
-            Select(MiddleClick, value.MiddleClickAction);
+            SelectByContent(ClickAction, value.ClickAction);
+            SelectByContent(MiddleClick, value.MiddleClickAction);
             CopyPlain.IsChecked = value.CopyPlain;
             CopyThenHide.IsChecked = value.CopyThenHideWindow;
             PastePlain.IsChecked = value.PastePlain;
             PasteFilesAsPath.IsChecked = value.PasteFilesAsPath;
-            CopySound.IsChecked = value.CopySound;
-            HoverPreview.IsChecked = value.HoverPreview;
-            Select(HoverDelay, value.HoverPreviewDelayMs.ToString());
-            SpacePreview.IsChecked = value.SpacePreview;
-            OriginalPreview.IsChecked = value.ShowOriginalPreview;
             AutoFavorite.IsChecked = value.AutoFavorite;
             UpdateOnReuse.IsChecked = value.UpdateOnReuse;
+            CopySound.IsChecked = value.CopySound;
+
+            HoverPreview.IsChecked = value.HoverPreview;
+            SelectByTagOrContent(HoverDelay, value.HoverPreviewDelayMs.ToString());
+            SpacePreview.IsChecked = value.SpacePreview;
+            OriginalPreview.IsChecked = value.ShowOriginalPreview;
             AlwaysActions.IsChecked = value.AlwaysShowCardActions;
             FileItemLimit.Text = value.FileCardItemLimit.ToString();
-            Select(DefaultSort, value.DefaultSort);
 
             ConfirmDelete.IsChecked = value.ConfirmDelete;
             DeleteFavorites.IsChecked = value.DeleteFavoriteItems;
+            DeleteFavoriteConfirm.IsChecked = value.DeleteFavoriteConfirm;
             FavoriteScopeOnly.IsChecked = value.DeleteFavoriteItemsOnlyInFavoriteGroup;
             DeletePinned.IsChecked = value.DeletePinnedItems;
+            DeletePinnedConfirm.IsChecked = value.DeletePinnedConfirm;
+
+            SelectByContent(WindowPosition, value.WindowPosition);
+            ScrollToTopOnOpen.IsChecked = value.ScrollToTopOnOpen;
+            FocusSearch.IsChecked = value.FocusSearchOnOpen;
+            ClearSearch.IsChecked = value.ClearSearchOnHide;
+            SelectByContent(DefaultSort, value.DefaultSort);
+            SelectByTagOrContent(SelectRangeOnOpen, value.SelectRangeOnOpen);
+            SelectByTagOrContent(SelectCategoryOnOpen, value.SelectCategoryOnOpen);
 
             RetentionValue.Text = value.RetentionValue.ToString();
-            Select(RetentionUnit, value.RetentionUnit);
+            SelectByContent(RetentionUnit, value.RetentionUnit);
             MaxCount.Text = value.MaxCount.ToString();
             QuotaMb.Text = (value.LocalQuotaBytes / 1024L / 1024L).ToString();
             TriggerPercent.Text = value.QuotaTriggerPercent.ToString("0.##");
             TargetPercent.Text = value.QuotaTargetPercent.ToString("0.##");
 
             DeviceNameBox.Text = _app.Identity.DeviceName;
+            SyncEnabled.IsChecked = value.SyncEnabled;
             LanEnabled.IsChecked = value.LanEnabled;
             HubEnabled.IsChecked = value.HubEnabled;
             AutoWriteClipboard.IsChecked = value.AutoWriteClipboard;
+            SyncSensitive.IsChecked = value.SyncSensitive;
             AutoUploadMb.Text = value.AutoUploadMb.ToString();
             AutoDownloadMb.Text = value.AutoDownloadMb.ToString();
             HubUrl.Text = value.HubUrl ?? string.Empty;
@@ -221,8 +291,7 @@ public partial class SettingsWindow : Window
 
             AutoCheckUpdates.IsChecked = value.AutoCheckUpdates;
             AutoDownloadUpdates.IsChecked = value.AutoDownloadUpdates;
-            Select(UpdateFrequency, value.UpdateFrequency);
-            VersionText.Text = $"版本 {Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "3.0.0"} · Windows 原生 (.NET 10)";
+            SelectByTagOrContent(UpdateFrequency, value.UpdateFrequency);
 
             UpdateDependentControlStates();
         }
@@ -235,11 +304,47 @@ public partial class SettingsWindow : Window
     private void UpdateDependentControlStates()
     {
         HoverDelay.IsEnabled = HoverPreview.IsChecked == true;
-        FavoriteScopeOnly.IsEnabled = DeleteFavorites.IsChecked == true;
-        RetentionValue.IsEnabled = !string.Equals(Selected(RetentionUnit), "永久", StringComparison.Ordinal);
+
+        var favDeletable = DeleteFavorites.IsChecked == true;
+        DeleteFavoriteConfirm.IsEnabled = favDeletable;
+        FavoriteScopeOnly.IsEnabled = favDeletable;
+        DeletePinnedConfirm.IsEnabled = DeletePinned.IsChecked == true;
+
+        var rangeFav = string.Equals(SelectedTagOrContent(SelectRangeOnOpen), "favorite", StringComparison.Ordinal);
+        SelectCategoryOnOpen.IsEnabled = !rangeFav;
+        SelectGroupOnOpen.IsEnabled = !rangeFav;
+
+        var unit = SelectedContent(RetentionUnit);
+        var isForever = string.Equals(unit, "永久", StringComparison.Ordinal);
+        RetentionValueRow.Visibility = isForever ? Visibility.Collapsed : Visibility.Visible;
+        RetentionUnitSuffix.Text = unit;
+
         var hasQuota = int.TryParse(QuotaMb.Text.Trim(), out var quotaMb) && quotaMb > 0;
         TriggerPercent.IsEnabled = hasQuota;
         TargetPercent.IsEnabled = hasQuota;
+
+        var syncOn = SyncEnabled.IsChecked == true;
+        var lanOn = syncOn && LanEnabled.IsChecked == true;
+        LanEnabled.IsEnabled = syncOn;
+        AutoWriteClipboard.IsEnabled = syncOn;
+        SyncSensitive.IsEnabled = syncOn;
+        ShowQrPairBtn.IsEnabled = lanOn;
+        JoinPairBtn.IsEnabled = lanOn;
+        ToolbarScanNearbyBtn.IsEnabled = lanOn;
+        ToolbarReconnectBtn.IsEnabled = syncOn;
+
+        HubEnabled.IsEnabled = syncOn;
+        HubConfigPanel.Visibility = HubEnabled.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        AutoUploadMb.IsEnabled = syncOn;
+        AutoDownloadMb.IsEnabled = syncOn;
+        var hasHubUrl = !string.IsNullOrWhiteSpace(HubUrl.Text);
+        ViewCloudBtn.IsEnabled = syncOn && HubEnabled.IsChecked == true && hasHubUrl;
+        ResetCloudSpaceBtn.IsEnabled = hasHubUrl;
+
+        SyncSensitiveSubtitle.Text = CollectSecrets.IsChecked == true
+            ? "默认按本机配置控制敏感文本是否跨端同步；开启后不追溯历史敏感条目"
+            : "当前已在「采集与隐私」中关闭收录敏感内容，仅在手动标记或开启收录后生效";
+
         UpdateFrequency.IsEnabled = AutoCheckUpdates.IsChecked == true;
         AutoDownloadUpdates.IsEnabled = AutoCheckUpdates.IsChecked == true;
     }
@@ -247,8 +352,9 @@ public partial class SettingsWindow : Window
     private void ShowSaveStatus(string message, bool isError = false)
     {
         SaveStatusText.Text = message;
-        SaveStatusIcon.Glyph = isError ? "AlertTriangle" : "Check";
-        SaveStatusIcon.IconBrush = UiHelpers.FrozenBrush(isError ? Color.FromRgb(0xDC, 0x26, 0x26) : Color.FromRgb(0x16, 0xA3, 0x4A));
+        SaveStatusText.Foreground = isError
+            ? UiHelpers.FrozenBrush(Color.FromRgb(0xFF, 0x3B, 0x30))
+            : (Brush)Resources["MacSecondaryText"];
     }
 
     private bool TryBuildSettingsFromUi(out RuntimeSettings result, out string? error)
@@ -257,38 +363,44 @@ public partial class SettingsWindow : Window
         error = null;
         StorageValidationText.Visibility = Visibility.Collapsed;
 
-        if (!TryInt(TextLimitMb, 0, 1024, "文本上限 MB", out var textLimitMb, out error)
-            || !TryInt(ImageLimitMb, 0, 10240, "图片上限 MB", out var imageLimitMb, out error)
+        var unit = SelectedContent(RetentionUnit);
+        if (!string.Equals(unit, "永久", StringComparison.Ordinal)
+            && (!int.TryParse(RetentionValue.Text.Trim(), out var rvCheck) || rvCheck <= 0))
+        {
+            var suggested = unit switch { "小时" => 24, "天" => 30, "周" => 4, "月" => 3, _ => 30 };
+            RetentionValue.Text = suggested.ToString();
+        }
+
+        if (!TryInt(TextLimitMb, 0, 1024, "文本最大收录体积", out var textLimitMb, out error)
+            || !TryInt(ImageLimitMb, 0, 10240, "图片最大收录体积", out var imageLimitMb, out error)
             || !TryInt(FileItemLimit, 1, 100, "文件卡片条数", out var fileItemLimit, out error)
             || !TryInt(RetentionValue, 0, 100000, "保留时长", out var retentionValue, out error)
-            || !TryInt(MaxCount, 0, 10_000_000, "最大条数", out var maxCount, out error)
-            || !TryInt(QuotaMb, 0, int.MaxValue, "最大空间 MB", out var quotaMb, out error)
-            || !TryDouble(TriggerPercent, 10, 100, "配额触发阈值 %", out var trigger, out error)
-            || !TryDouble(TargetPercent, 5, 100, "配额清理目标 %", out var target, out error)
-            || !TryInt(AutoUploadMb, 0, 102400, "自动上传阈值 MB", out var autoUploadMb, out error)
-            || !TryInt(AutoDownloadMb, 0, 102400, "自动下载阈值 MB", out var autoDownloadMb, out error))
+            || !TryInt(MaxCount, 0, 10_000_000, "历史最大条数", out var maxCount, out error)
+            || !TryInt(QuotaMb, 0, int.MaxValue, "最大本地存储", out var quotaMb, out error)
+            || !TryDouble(TriggerPercent, 10, 100, "触发自动清理水位", out var trigger, out error)
+            || !TryDouble(TargetPercent, 5, 100, "自动清理目标水位", out var target, out error)
+            || !TryInt(AutoUploadMb, 0, 102400, "自动上传阈值", out var autoUploadMb, out error)
+            || !TryInt(AutoDownloadMb, 0, 102400, "自动下载阈值", out var autoDownloadMb, out error))
         {
             return false;
         }
 
         if (target >= trigger)
         {
-            error = "清理目标百分比必须小于触发百分比。";
+            error = "自动清理目标水位必须小于触发水位。";
             StorageValidationText.Text = error;
             StorageValidationText.Visibility = Visibility.Visible;
             return false;
         }
 
         var current = _app.CurrentSettings;
+        var selectedGroup = SelectedTagOrContent(SelectGroupOnOpen);
         result = current with
         {
             RunAtStartup = Checked(RunAtStartup),
             RunAsAdmin = Checked(RunAsAdmin),
             ShowTrayIcon = Checked(ShowTrayIcon),
             ShowTaskbarIcon = Checked(ShowTaskbarIcon),
-            WindowPosition = Selected(WindowPosition),
-            FocusSearchOnOpen = Checked(FocusSearch),
-            ClearSearchOnHide = Checked(ClearSearch),
             OpenShortcut = _openShortcutValue,
             SettingsShortcut = _settingsShortcutValue,
             TakeOverWinV = Checked(TakeOverWinV),
@@ -303,16 +415,15 @@ public partial class SettingsWindow : Window
             IgnorePasswordManagers = Checked(IgnorePasswordManagers),
             CollectSecrets = Checked(CollectSecrets),
             RedactSecrets = Checked(RedactSecrets),
-            SyncSensitive = Checked(SyncSensitive),
             IgnoredApplications = _ignoredApps.ToArray(),
-            ClickAction = Selected(ClickAction),
-            MiddleClickAction = Selected(MiddleClick),
+            ClickAction = SelectedContent(ClickAction),
+            MiddleClickAction = SelectedContent(MiddleClick),
             CopyPlain = Checked(CopyPlain),
             CopyThenHideWindow = Checked(CopyThenHide),
             PastePlain = Checked(PastePlain),
             PasteFilesAsPath = Checked(PasteFilesAsPath),
             HoverPreview = Checked(HoverPreview),
-            HoverPreviewDelayMs = int.TryParse(Selected(HoverDelay), out var hd) ? hd : 500,
+            HoverPreviewDelayMs = int.TryParse(SelectedTagOrContent(HoverDelay), out var hd) ? hd : 500,
             SpacePreview = Checked(SpacePreview),
             ShowOriginalPreview = Checked(OriginalPreview),
             AutoFavorite = Checked(AutoFavorite),
@@ -320,24 +431,35 @@ public partial class SettingsWindow : Window
             AlwaysShowCardActions = Checked(AlwaysActions),
             CopySound = Checked(CopySound),
             FileCardItemLimit = fileItemLimit,
-            DefaultSort = Selected(DefaultSort),
             ConfirmDelete = Checked(ConfirmDelete),
             DeleteFavoriteItems = Checked(DeleteFavorites),
+            DeleteFavoriteConfirm = Checked(DeleteFavoriteConfirm),
             DeleteFavoriteItemsOnlyInFavoriteGroup = Checked(FavoriteScopeOnly),
             DeletePinnedItems = Checked(DeletePinned),
+            DeletePinnedConfirm = Checked(DeletePinnedConfirm),
+            WindowPosition = SelectedContent(WindowPosition),
+            ScrollToTopOnOpen = Checked(ScrollToTopOnOpen),
+            FocusSearchOnOpen = Checked(FocusSearch),
+            ClearSearchOnHide = Checked(ClearSearch),
+            DefaultSort = SelectedContent(DefaultSort),
+            SelectRangeOnOpen = SelectedTagOrContent(SelectRangeOnOpen),
+            SelectCategoryOnOpen = SelectedTagOrContent(SelectCategoryOnOpen),
+            SelectGroupOnOpen = string.IsNullOrWhiteSpace(selectedGroup) ? current.SelectGroupOnOpen : selectedGroup,
             RetentionValue = retentionValue,
-            RetentionUnit = Selected(RetentionUnit),
+            RetentionUnit = unit,
             MaxCount = maxCount,
             LocalQuotaBytes = quotaMb == 0 ? 0 : quotaMb * 1024L * 1024L,
             QuotaTriggerPercent = trigger,
             QuotaTargetPercent = target,
+            SyncEnabled = Checked(SyncEnabled),
             LanEnabled = Checked(LanEnabled),
             AutoWriteClipboard = Checked(AutoWriteClipboard),
+            SyncSensitive = Checked(SyncSensitive),
             AutoUploadMb = autoUploadMb,
             AutoDownloadMb = autoDownloadMb,
             AutoCheckUpdates = Checked(AutoCheckUpdates),
             AutoDownloadUpdates = Checked(AutoDownloadUpdates),
-            UpdateFrequency = Selected(UpdateFrequency)
+            UpdateFrequency = SelectedTagOrContent(UpdateFrequency)
         };
         return true;
     }
@@ -407,24 +529,6 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private async void SyncSensitive_Click(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        _loading = true;
-        SyncSensitiveOnSyncTab.IsChecked = SyncSensitive.IsChecked;
-        _loading = false;
-        await CommitImmediateSettingsAsync();
-    }
-
-    private async void SyncSensitiveOnSyncTab_Click(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        _loading = true;
-        SyncSensitive.IsChecked = SyncSensitiveOnSyncTab.IsChecked;
-        _loading = false;
-        await CommitImmediateSettingsAsync();
-    }
-
     // --- Hotkey Recorder ---
 
     private void OpenShortcutRecorder_Click(object sender, RoutedEventArgs e) => BeginShortcutRecording(OpenShortcutRecorder);
@@ -434,7 +538,7 @@ public partial class SettingsWindow : Window
     {
         CancelShortcutRecording();
         _recordingTarget = target;
-        target.Content = "请按下组合键… (Esc 取消)";
+        target.Content = "按下快捷键 (Esc取消)";
         target.Focus();
     }
 
@@ -501,7 +605,7 @@ public partial class SettingsWindow : Window
         if (_recordingTarget == OpenShortcutRecorder) _openShortcutValue = canonical;
         else _settingsShortcutValue = canonical;
 
-        ShortcutHint.Text = "支持 Ctrl / Alt / Shift / Win 组合键；Alt 组合键会自动抑制目标窗口菜单栏焦点。";
+        ShortcutHint.Text = "点击录制按钮后直接按下 Ctrl / Alt / Shift / Win 组合键，按 Esc 取消；Alt 组合键会自动抑制目标窗口菜单栏激活。";
         CancelShortcutRecording();
         await CommitImmediateSettingsAsync();
     }
@@ -531,7 +635,12 @@ public partial class SettingsWindow : Window
     private void BindCaptureOrder()
     {
         CaptureOrderList.ItemsSource = _captureOrder
-            .Select((name, i) => new OrderItemModel(name, i + 1, i > 0, i < _captureOrder.Count - 1))
+            .Select((name, i) => new OrderItemModel(
+                name,
+                $"#{i + 1}",
+                i > 0,
+                i < _captureOrder.Count - 1,
+                i == 0 ? Visibility.Collapsed : Visibility.Visible))
             .ToArray();
     }
 
@@ -555,12 +664,43 @@ public partial class SettingsWindow : Window
         await CommitImmediateSettingsAsync();
     }
 
-    // --- Ignored Apps List ---
+    // --- Ignored Apps & Recent Quick-Add Chips ---
 
     private void BindIgnoredApps()
     {
         IgnoredAppsList.ItemsSource = _ignoredApps.ToArray();
         IgnoredAppsEmptyText.Visibility = _ignoredApps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        BindRecentSourceAppChips();
+    }
+
+    private async Task RefreshRecentSourceAppsAsync()
+    {
+        try
+        {
+            _recentSources = await _store.GetSourceApplicationsAsync();
+            BindRecentSourceAppChips();
+        }
+        catch { }
+    }
+
+    private void BindRecentSourceAppChips()
+    {
+        var selfExe = Path.GetFileName(Environment.ProcessPath ?? string.Empty);
+        var chips = _recentSources
+            .Where(s => !string.IsNullOrWhiteSpace(s.Id)
+                && !string.Equals(s.Id, selfExe, StringComparison.OrdinalIgnoreCase)
+                && !_ignoredApps.Contains(s.Id, StringComparer.OrdinalIgnoreCase))
+            .Take(8)
+            .Select(s => new RecentAppChipModel(s.Id, $"+ {s.Name}"))
+            .ToArray();
+        RecentSourceAppsList.ItemsSource = chips;
+        RecentSourceAppsPanel.Visibility = chips.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async void QuickAddRecentApp_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string appId })
+            await AddIgnoredAppAsync(appId);
     }
 
     private async void AddIgnoredApp_Click(object sender, RoutedEventArgs e) => await AddIgnoredAppAsync(NewIgnoredAppBox.Text);
@@ -607,7 +747,46 @@ public partial class SettingsWindow : Window
         await CommitImmediateSettingsAsync();
     }
 
-    private void ManageGroups_Click(object sender, RoutedEventArgs e) => ManagementWindows.ShowGroupManager(_app, this);
+    // --- Groups Meta ---
+
+    private async Task RefreshGroupsMetaAsync()
+    {
+        try
+        {
+            var groups = await _store.GetGroupsAsync();
+            var visible = groups.Where(g => !g.IsHidden).ToArray();
+            GroupSummarySubtitle.Text = groups.Count == 0
+                ? "当前无自定义分组，可创建并按主题归类剪贴板内容"
+                : $"当前共 {groups.Count} 个分组（{visible.Length} 个显示中）";
+
+            var wasLoading = _loading;
+            _loading = true;
+            try
+            {
+                SelectGroupOnOpen.Items.Clear();
+                SelectGroupOnOpen.Items.Add(new ComboBoxItem { Content = "保持上次分组", Tag = "preserve" });
+                SelectGroupOnOpen.Items.Add(new ComboBoxItem { Content = "不指定分组", Tag = "all" });
+                foreach (var g in visible)
+                    SelectGroupOnOpen.Items.Add(new ComboBoxItem { Content = g.Name, Tag = g.Id });
+
+                var target = _app.CurrentSettings.SelectGroupOnOpen;
+                if (target != "preserve" && target != "all" && !visible.Any(g => g.Id == target))
+                    SelectGroupOnOpen.Items.Add(new ComboBoxItem { Content = "已删除或已隐藏的分组", Tag = target });
+                SelectByTagOrContent(SelectGroupOnOpen, target);
+            }
+            finally
+            {
+                _loading = wasLoading;
+            }
+        }
+        catch { }
+    }
+
+    private async void ManageGroups_Click(object sender, RoutedEventArgs e)
+    {
+        ManagementWindows.ShowGroupManager(_app, this);
+        await RefreshGroupsMetaAsync();
+    }
 
     // --- Onboarding & Reset ---
 
@@ -622,8 +801,8 @@ public partial class SettingsWindow : Window
     {
         if (MessageBox.Show(
                 this,
-                "确定将所有偏好设置恢复为默认值吗？\n\n这不会删除剪贴板历史记录、已配对设备或同步空间密钥。",
-                "恢复默认偏好设置",
+                "仅恢复设置项与窗口高度，不删除剪贴板历史、同步收据或密钥。",
+                "重置设置",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning) != MessageBoxResult.Yes)
             return;
@@ -644,20 +823,38 @@ public partial class SettingsWindow : Window
         ShowSaveStatus("已恢复默认设置");
     }
 
-    // --- Storage ---
+    // --- Storage (1:1 macOS 5-color breakdown bar) ---
 
-    private async void RefreshStorage_Click(object sender, RoutedEventArgs e) => await RefreshStorageAsync();
+    private async void CleanExpired_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _app.RunExpirationCleanupNowAsync();
+            await RefreshStorageAsync();
+            CacheCleanupFeedback.Text = "已按当前保留策略与配额执行一次清理检查。";
+            CacheCleanupFeedback.Visibility = Visibility.Visible;
+        }
+        catch (Exception ex) { Error(ex.Message); }
+    }
 
     private async void CleanCaches_Click(object sender, RoutedEventArgs e)
     {
+        CleanCachesBtn.IsEnabled = false;
+        CleanCachesBtn.Content = "正在清理…";
         try
         {
             var count = await _store.CleanLocalCachesAsync();
             BitmapMemoryCache.Invalidate();
             await RefreshStorageAsync();
-            MessageBox.Show(this, $"已清理 {count} 个缩略图或应用图标缓存文件。", "清理完成", MessageBoxButton.OK, MessageBoxImage.Information);
+            CacheCleanupFeedback.Text = $"已清理 {count} 个缓存文件；原图、文件与数据库保持完整。";
+            CacheCleanupFeedback.Visibility = Visibility.Visible;
         }
         catch (Exception ex) { Error(ex.Message); }
+        finally
+        {
+            CleanCachesBtn.Content = "清理可再生成缓存";
+            CleanCachesBtn.IsEnabled = true;
+        }
     }
 
     private void OpenData_Click(object sender, RoutedEventArgs e) => OpenDirectory(_app.DataRoot);
@@ -670,37 +867,92 @@ public partial class SettingsWindow : Window
             var s = await _store.GetStorageSnapshotAsync();
             var settings = _app.CurrentSettings;
             var quota = settings.LocalQuotaBytes;
-            var rawPct = quota > 0 ? s.TotalBytes * 100.0 / quota : 0;
-            StorageBar.Value = quota > 0 ? Math.Min(100, rawPct) : 0;
+            var limitMb = quota / 1024L / 1024L;
+            var rawTotal = s.TotalBytes;
+
             if (quota > 0)
             {
-                var pctText = FormatPercent(rawPct, s.TotalBytes);
-                StoragePercentText.Text = $"已占 {pctText}";
-                var tintColor = rawPct >= 100
-                    ? Color.FromRgb(0xDC, 0x26, 0x26)
-                    : (rawPct >= settings.QuotaTriggerPercent ? Color.FromRgb(0xD9, 0x77, 0x06) : Color.FromRgb(0x25, 0x63, 0xEB));
-                StoragePercentText.Foreground = UiHelpers.FrozenBrush(tintColor);
-                StorageBar.Foreground = UiHelpers.FrozenBrush(tintColor);
+                var pct = rawTotal * 100.0 / quota;
+                var limitText = limitMb >= 1024 && limitMb % 1024 == 0 ? $"{limitMb / 1024} GB" : $"{limitMb} MB";
+                StorageTotalLabel.Text = $"{FormatBytes(rawTotal)} / {limitText}";
+
+                var tint = pct >= 100
+                    ? Color.FromRgb(0xFF, 0x3B, 0x30)
+                    : (pct >= settings.QuotaTriggerPercent ? Color.FromRgb(0xFF, 0x95, 0x00) : Color.FromRgb(0x00, 0x7A, 0xFF));
+                StoragePercentText.Text = FormatPercent(pct, rawTotal);
+                StoragePercentText.Foreground = UiHelpers.FrozenBrush(tint);
+                StoragePercentBadge.Background = UiHelpers.FrozenBrush(Color.FromArgb(0x20, tint.R, tint.G, tint.B));
+                StorageBar.Value = Math.Min(100, pct);
+                StorageBar.Foreground = UiHelpers.FrozenBrush(tint);
+                StorageQuotaHintText.Text = $"已占配额 {FormatPercent(pct, rawTotal)} · 达到 {settings.QuotaTriggerPercent:0.##}% 自动清理至 {settings.QuotaTargetPercent:0.##}%（共 {s.ItemCount} 条记录）";
+                StorageQuotaBarPanel.Visibility = Visibility.Visible;
             }
             else
             {
+                StorageTotalLabel.Text = FormatBytes(rawTotal);
                 StoragePercentText.Text = "不限上限";
-                StoragePercentText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
-                StorageBar.ClearValue(ProgressBar.ForegroundProperty);
+                StoragePercentText.Foreground = (Brush)Resources["MacSecondaryText"];
+                StoragePercentBadge.Background = (Brush)Resources["MacChipBg"];
+                StorageQuotaBarPanel.Visibility = Visibility.Collapsed;
             }
 
-            string Share(long bytes) => s.TotalBytes > 0 ? $" ({FormatPercent(bytes * 100.0 / s.TotalBytes, bytes)})" : string.Empty;
-            var quotaLabel = quota > 0
-                ? $" / 配额 {FormatBytes(quota)}（已占 {FormatPercent(rawPct, s.TotalBytes)} · 达到 {settings.QuotaTriggerPercent:0.##}% 自动清理至 {settings.QuotaTargetPercent:0.##}%）"
-                : "（未设空间上限）";
-            StorageDetails.Text =
-                $"共 {s.ItemCount} 条记录 · 已占用 {FormatBytes(s.TotalBytes)}{quotaLabel}\n" +
-                $"数据库 {FormatBytes(s.DatabaseBytes)}{Share(s.DatabaseBytes)} · 内容 {FormatBytes(s.ContentBytes)}{Share(s.ContentBytes)} · 缩略图 {FormatBytes(s.ThumbnailBytes)}{Share(s.ThumbnailBytes)} · 云端预览 {FormatBytes(s.CloudPreviewBytes)}{Share(s.CloudPreviewBytes)} · 图标 {FormatBytes(s.AppIconBytes)}{Share(s.AppIconBytes)}";
+            // 1:1 macOS 五色分段占比条形图
+            var segments = new (string Name, long Bytes, Color Color)[]
+            {
+                ("数据库", s.DatabaseBytes, Color.FromRgb(0x00, 0x7A, 0xFF)),
+                ("图片与文件", s.ContentBytes, Color.FromRgb(0x34, 0xC7, 0x59)),
+                ("缩略图", s.ThumbnailBytes, Color.FromRgb(0x30, 0xB0, 0xC7)),
+                ("云端缓存", s.CloudPreviewBytes, Color.FromRgb(0xFF, 0x95, 0x00)),
+                ("应用图标", s.AppIconBytes, Color.FromRgb(0xAF, 0x52, 0xDE)),
+            };
+
+            StorageSegmentGrid.Children.Clear();
+            StorageSegmentGrid.ColumnDefinitions.Clear();
+            StorageLegendPanel.Children.Clear();
+
+            var nonEmpty = segments.Where(seg => seg.Bytes > 0).ToArray();
+            if (nonEmpty.Length > 0 && rawTotal > 0)
+            {
+                for (var i = 0; i < nonEmpty.Length; i++)
+                {
+                    StorageSegmentGrid.ColumnDefinitions.Add(new ColumnDefinition
+                    {
+                        Width = new GridLength(Math.Max(0.015, (double)nonEmpty[i].Bytes / rawTotal), GridUnitType.Star)
+                    });
+                    var bar = new Border
+                    {
+                        Background = UiHelpers.FrozenBrush(nonEmpty[i].Color),
+                        CornerRadius = new CornerRadius(2),
+                        Margin = new Thickness(i == 0 ? 0 : 1, 0, 0, 0)
+                    };
+                    Grid.SetColumn(bar, i);
+                    StorageSegmentGrid.Children.Add(bar);
+                }
+            }
+
+            foreach (var seg in segments)
+            {
+                var share = rawTotal > 0 ? $" ({FormatPercent(seg.Bytes * 100.0 / rawTotal, seg.Bytes)})" : string.Empty;
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 14, 4) };
+                row.Children.Add(new Ellipse
+                {
+                    Width = 7,
+                    Height = 7,
+                    Fill = UiHelpers.FrozenBrush(seg.Color),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 5, 0)
+                });
+                row.Children.Add(new TextBlock
+                {
+                    Text = $"{seg.Name} {FormatBytes(seg.Bytes)}{share}",
+                    FontSize = 11,
+                    Foreground = (Brush)Resources["MacSecondaryText"],
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                StorageLegendPanel.Children.Add(row);
+            }
         }
-        catch (Exception ex)
-        {
-            StorageDetails.Text = "统计失败：" + ex.Message;
-        }
+        catch { }
     }
 
     private static string FormatPercent(double percent, long bytes)
@@ -711,15 +963,16 @@ public partial class SettingsWindow : Window
         return $"{Math.Round(percent):0}%";
     }
 
-    // --- Sync Hero Card, LAN & Hub ---
+    // --- Sync Hero, Embedded Peers & Go Hub ---
 
     private async Task RefreshSyncOverviewAsync()
     {
         try
         {
+            var settings = _app.CurrentSettings;
             var state = await _app.GetSyncStateAsync();
             var peers = await _store.GetPeersAsync();
-            var activePaired = peers.Count(p => !p.IsRevoked);
+            var onlineIds = _app.OnlinePeerIds;
             var onlineLan = _app.OnlinePeerCount;
             var port = _app.LocalPort;
 
@@ -727,55 +980,105 @@ public partial class SettingsWindow : Window
             HeroSpaceName.Text = spaceTitle;
             if (!SpaceNameBox.IsKeyboardFocusWithin) SpaceNameBox.Text = spaceTitle;
             HeroEpochBadge.Text = $"Epoch #{state.KeyEpoch}";
-            HeroLanPortText.Text = _app.CurrentSettings.LanEnabled && port > 0 ? $"LAN :{port}" : "LAN 未监听";
-            HeroSpaceIdBox.Text = state.SpaceId;
-            RotateKeyBtn.Content = $"轮换空间密钥 (Epoch #{state.KeyEpoch})";
+            HeroSpaceIdText.Text = state.SpaceId;
+            RotateKeyTitle.Text = $"轮换空间密钥（Epoch #{state.KeyEpoch}）";
 
-            PairedPeersSummary.Text = $"已配对 {activePaired} 台设备 · 当前在线 {onlineLan} 台";
+            var devShort = _app.Identity.DeviceId.Length > 8 ? _app.Identity.DeviceId[..8] : _app.Identity.DeviceId;
+            var pinShort = _app.LocalTlsSpkiPin.Length > 12 ? _app.LocalTlsSpkiPin[..12] : _app.LocalTlsSpkiPin;
+            HeroDeviceMetaText.Text = $"本机 ID {devShort} · 端口 {port} · TLS {pinShort}…";
 
-            // 局域网实时状态徽章
-            if (!_app.CurrentSettings.LanEnabled)
-            {
-                StylePill(LanStatusPill, LanStatusPillText, "局域网 已关闭", Color.FromArgb(0x20, 0x80, 0x80, 0x80), Color.FromRgb(0x6B, 0x72, 0x80));
-            }
+            HeroSyncGlyph.Glyph = settings.SyncEnabled ? "Wifi" : "WifiOff";
+            HeroSyncIconBadge.Background = settings.SyncEnabled
+                ? new LinearGradientBrush(Color.FromRgb(0x1C, 0x92, 0xFF), Color.FromRgb(0x00, 0x72, 0xE6), 90)
+                : UiHelpers.FrozenBrush(Color.FromRgb(0x8E, 0x8E, 0x93));
+
+            // 局域网状态胶囊
+            if (!settings.SyncEnabled)
+                StylePill(LanStatusPill, LanStatusPillText, "同步已关闭", Color.FromArgb(0x20, 0x80, 0x80, 0x80), Color.FromRgb(0x6E, 0x6E, 0x73));
+            else if (!settings.LanEnabled)
+                StylePill(LanStatusPill, LanStatusPillText, "局域网已关闭", Color.FromArgb(0x20, 0x80, 0x80, 0x80), Color.FromRgb(0x6E, 0x6E, 0x73));
             else if (onlineLan > 0)
-            {
-                StylePill(LanStatusPill, LanStatusPillText, $"● 局域网 {onlineLan} 台在线", Color.FromArgb(0x22, 0x16, 0xA3, 0x4A), Color.FromRgb(0x16, 0xA3, 0x4A));
-            }
+                StylePill(LanStatusPill, LanStatusPillText, $"● 局域网 {onlineLan} 台在线", Color.FromArgb(0x20, 0x24, 0xB4, 0x4E), Color.FromRgb(0x1E, 0x9E, 0x42));
             else
-            {
-                StylePill(LanStatusPill, LanStatusPillText, "○ 局域网 0 台在线", Color.FromArgb(0x20, 0x80, 0x80, 0x80), Color.FromRgb(0x6B, 0x72, 0x80));
-            }
+                StylePill(LanStatusPill, LanStatusPillText, "● 局域网 0 台在线", Color.FromArgb(0x1F, 0x00, 0x7A, 0xFF), Color.FromRgb(0x00, 0x7A, 0xFF));
 
-            // 云端实时状态徽章
-            if (!_app.CurrentSettings.HubEnabled || string.IsNullOrWhiteSpace(_app.CurrentSettings.HubUrl))
-            {
-                StylePill(HubStatusPill, HubStatusPillText, "○ 云端未启用", Color.FromArgb(0x20, 0x80, 0x80, 0x80), Color.FromRgb(0x6B, 0x72, 0x80));
-            }
+            // Go Hub 状态胶囊
+            if (!settings.EffectiveHubEnabled)
+                StylePill(HubStatusPill, HubStatusPillText, "Go Hub 未配置", Color.FromArgb(0x20, 0x80, 0x80, 0x80), Color.FromRgb(0x6E, 0x6E, 0x73));
             else if (_app.HubConnectionState == HubConnectionState.Connected)
-            {
-                StylePill(HubStatusPill, HubStatusPillText, "● 云端已连接", Color.FromArgb(0x22, 0x16, 0xA3, 0x4A), Color.FromRgb(0x16, 0xA3, 0x4A));
-            }
+                StylePill(HubStatusPill, HubStatusPillText, "● Go Hub 已连接", Color.FromArgb(0x20, 0x24, 0xB4, 0x4E), Color.FromRgb(0x1E, 0x9E, 0x42));
             else if (_app.HubConnectionState == HubConnectionState.Connecting)
-            {
-                StylePill(HubStatusPill, HubStatusPillText, "◐ 云端连接中", Color.FromArgb(0x22, 0x16, 0x77, 0xFF), Color.FromRgb(0x16, 0x77, 0xFF));
-            }
+                StylePill(HubStatusPill, HubStatusPillText, "● Go Hub 连接中", Color.FromArgb(0x1F, 0x00, 0x7A, 0xFF), Color.FromRgb(0x00, 0x7A, 0xFF));
             else
+                StylePill(HubStatusPill, HubStatusPillText, "● Go Hub 重连中", Color.FromArgb(0x22, 0xFF, 0x95, 0x00), Color.FromRgb(0xD9, 0x77, 0x06));
+
+            // 页内已配对设备列表
+            var canLan = settings.EffectiveLanEnabled;
+            var pairedModels = peers.Select((p, idx) =>
             {
-                StylePill(HubStatusPill, HubStatusPillText, "◐ 云端重连中", Color.FromArgb(0x22, 0xD9, 0x77, 0x06), Color.FromRgb(0xD9, 0x77, 0x06));
-            }
+                var online = !p.IsRevoked && onlineIds.Contains(p.DeviceId);
+                var statusColor = p.IsRevoked
+                    ? Color.FromRgb(0xFF, 0x3B, 0x30)
+                    : (online ? Color.FromRgb(0x1E, 0x9E, 0x42) : Color.FromRgb(0x6E, 0x6E, 0x73));
+                var endpoint = !string.IsNullOrWhiteSpace(p.Host) && p.Port is > 0 ? $" · {p.Host}:{p.Port}" : string.Empty;
+                return new PairedPeerItemModel(
+                    DeviceId: p.DeviceId,
+                    DeviceName: p.DeviceName,
+                    PlatformGlyph: PlatformGlyph(p.Platform),
+                    IconBrush: UiHelpers.FrozenBrush(statusColor),
+                    StatusText: p.IsRevoked ? "已撤销" : (online ? "在线" : "离线"),
+                    BadgeBg: UiHelpers.FrozenBrush(Color.FromArgb(0x1F, statusColor.R, statusColor.G, statusColor.B)),
+                    BadgeFg: UiHelpers.FrozenBrush(statusColor),
+                    DetailText: FormatPlatformName(p.Platform) + endpoint,
+                    ActiveButtonsVisibility: p.IsRevoked ? Visibility.Collapsed : Visibility.Visible,
+                    RestoreButtonVisibility: p.IsRevoked ? Visibility.Visible : Visibility.Collapsed,
+                    CanReconnect: canLan,
+                    DividerVisibility: idx == 0 ? Visibility.Collapsed : Visibility.Visible);
+            }).ToArray();
+
+            PairedPeersList.ItemsSource = pairedModels;
+            PairedPeersEmptyText.Visibility = pairedModels.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+            // 页内附近未配对设备列表
+            var nearby = _app.GetNearbyPeers()
+                .Where(d => !string.Equals(d.SpaceId, state.SpaceId, StringComparison.OrdinalIgnoreCase))
+                .Select((d, idx) => new NearbyPeerItemModel(
+                    d.Name,
+                    PlatformGlyph(d.Platform),
+                    $"{FormatPlatformName(d.Platform)} · 端口 {d.Port}",
+                    idx == 0 ? Visibility.Collapsed : Visibility.Visible))
+                .ToArray();
+            NearbyPeersList.ItemsSource = nearby;
+            NearbyPeersSection.Visibility = nearby.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
         catch { }
     }
 
-    private async void CopySpaceId_Click(object sender, RoutedEventArgs e)
+    private async void ScanNearby_Click(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(HeroSpaceIdBox.Text)) return;
+        ToolbarScanNearbyBtn.IsEnabled = false;
+        ToolbarScanNearbyText.Text = "扫描中…";
         try
         {
-            await _app.CopyTextWithOriginAsync(HeroSpaceIdBox.Text, "space-id-copy");
+            _app.ForceReconnect();
+            await Task.Delay(700);
+            await RefreshSyncOverviewAsync();
+        }
+        finally
+        {
+            ToolbarScanNearbyText.Text = "扫描附近设备";
+            UpdateDependentControlStates();
+        }
+    }
+
+    private async void CopySpaceId_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(HeroSpaceIdText.Text)) return;
+        try
+        {
+            await _app.CopyTextWithOriginAsync(HeroSpaceIdText.Text, "space-id-copy");
             CopySpaceIdBtn.Content = "✓ 已复制";
-            await Task.Delay(1500);
+            await Task.Delay(1600);
             CopySpaceIdBtn.Content = "复制";
         }
         catch (Exception ex) { Error(ex.Message); }
@@ -789,16 +1092,10 @@ public partial class SettingsWindow : Window
             var saved = await _app.UpdateSpaceNameAsync(SpaceNameBox.Text);
             SpaceNameBox.Text = saved;
             HeroSpaceName.Text = saved;
-            ShowInlineFeedback(SpaceNameFeedback, $"✓ 同步空间名称已更新为“{saved}”", isError: false);
+            ShowInlineFeedback(SpaceNameFeedback, $"已保存空间名称「{saved}」", isError: false);
         }
-        catch (Exception ex)
-        {
-            ShowInlineFeedback(SpaceNameFeedback, ex.Message, isError: true);
-        }
-        finally
-        {
-            SaveSpaceNameBtn.IsEnabled = true;
-        }
+        catch (Exception ex) { ShowInlineFeedback(SpaceNameFeedback, ex.Message, isError: true); }
+        finally { SaveSpaceNameBtn.IsEnabled = true; }
     }
 
     private async void SaveDeviceName_Click(object sender, RoutedEventArgs e)
@@ -808,29 +1105,27 @@ public partial class SettingsWindow : Window
         {
             await _app.UpdateDeviceNameAsync(DeviceNameBox.Text);
             DeviceNameBox.Text = _app.Identity.DeviceName;
-            ShowInlineFeedback(DeviceNameFeedback, $"✓ 设备名称已更新为“{_app.Identity.DeviceName}”", isError: false);
+            ShowInlineFeedback(DeviceNameFeedback, $"已保存设备名称「{_app.Identity.DeviceName}」", isError: false);
             await RefreshSyncOverviewAsync();
         }
-        catch (Exception ex)
-        {
-            ShowInlineFeedback(DeviceNameFeedback, ex.Message, isError: true);
-        }
-        finally
-        {
-            SaveDeviceNameBtn.IsEnabled = true;
-        }
+        catch (Exception ex) { ShowInlineFeedback(DeviceNameFeedback, ex.Message, isError: true); }
+        finally { SaveDeviceNameBtn.IsEnabled = true; }
     }
 
     private async void ForceReconnect_Click(object sender, RoutedEventArgs e)
     {
         _app.ForceReconnect();
-        ShowSaveStatus("已触发局域网与 Hub 重连");
+        ShowSaveStatus("已触发局域网与 Go Hub 重连");
         await RefreshSyncOverviewAsync();
     }
 
-    private async void OpenPairingDialog_Click(object sender, RoutedEventArgs e)
+    private async void OpenQrPairing_Click(object sender, RoutedEventArgs e) => await OpenPairingDialogAsync(0);
+    private async void OpenJoinPairing_Click(object sender, RoutedEventArgs e) => await OpenPairingDialogAsync(1);
+    private async void JoinNearbyPeer_Click(object sender, RoutedEventArgs e) => await OpenPairingDialogAsync(1);
+
+    private async Task OpenPairingDialogAsync(int initialTab)
     {
-        var paired = DialogSupport.ShowPairingDialog(_app, _store, this);
+        var paired = DialogSupport.ShowPairingDialog(_app, _store, this, initialTab);
         if (paired)
         {
             _settings = _app.CurrentSettings;
@@ -840,59 +1135,80 @@ public partial class SettingsWindow : Window
         await RefreshSyncOverviewAsync();
     }
 
-    private void PeerManager_Click(object sender, RoutedEventArgs e) => _app.ShowLanStatus(this);
-    private void TransferCenter_Click(object sender, RoutedEventArgs e) => ManagementWindows.ShowTransferCenter(_app, this);
+    private async void ReconnectPeer_Click(object sender, RoutedEventArgs e)
+    {
+        _app.ForceReconnect();
+        ShowInlineFeedback(PeerActionFeedback, "已触发局域网设备重连。", isError: false);
+        await RefreshSyncOverviewAsync();
+    }
+
+    private async void RevokePeer_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string deviceId }) return;
+        try
+        {
+            await _app.RevokePeerAsync(deviceId);
+            ShowInlineFeedback(PeerActionFeedback, "已撤销该设备同步权限，建议在下方轮换空间密钥以彻底隔离历史密钥。", isError: false);
+            await RefreshSyncOverviewAsync();
+        }
+        catch (Exception ex) { ShowInlineFeedback(PeerActionFeedback, "撤销失败：" + ex.Message, isError: true); }
+    }
+
+    private async void RestorePeer_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string deviceId }) return;
+        try
+        {
+            await _app.RestorePeerAsync(deviceId);
+            ShowInlineFeedback(PeerActionFeedback, "已恢复该设备的同步权限。", isError: false);
+            await RefreshSyncOverviewAsync();
+        }
+        catch (Exception ex) { ShowInlineFeedback(PeerActionFeedback, "恢复失败：" + ex.Message, isError: true); }
+    }
 
     private async void HubEnabled_Click(object sender, RoutedEventArgs e)
     {
         if (_loading) return;
+        UpdateDependentControlStates();
         var wantEnabled = HubEnabled.IsChecked == true;
         if (!wantEnabled)
         {
             var next = _app.CurrentSettings with { HubEnabled = false };
             await _app.ApplySettingsAsync(next);
             _settings = next;
-            ShowInlineFeedback(HubFeedbackText, "已暂停 Go Hub 中转（局域网直连不受影响）。", isError: false);
+            ShowInlineFeedback(HubFeedbackText, "已关闭 Go Hub 中转（局域网直连保持在线）。", isError: false);
             await RefreshSyncOverviewAsync();
             return;
         }
 
-        // 若已填好地址与 Token，打开开关直接尝试连接；否则提示点击「保存并连接」
         var url = EmptyToNull(HubUrl.Text);
         var token = HubToken.Text.Trim();
         if (url is not null && token.Length > 0 && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps)
-        {
-            await SaveAndConnectHubAsync();
-        }
+            await SaveAndTestHubAsync();
         else
-        {
-            ShowInlineFeedback(HubFeedbackText, "请填写 Hub HTTPS 地址与 hub_token 后点击「保存并连接」。", isError: false);
-        }
+            ShowInlineFeedback(HubFeedbackText, "请填写 Hub 地址与访问凭证后点击「保存并测试连接」。", isError: false);
     }
 
     private async void CopyHubToken_Click(object sender, RoutedEventArgs e)
     {
         var token = HubToken.Text.Trim();
-        if (string.IsNullOrEmpty(token))
-        {
-            ShowInlineFeedback(HubFeedbackText, "当前尚未填写 hub_token。", isError: true);
-            return;
-        }
+        if (string.IsNullOrEmpty(token)) return;
         try
         {
             await _app.CopyHubTokenAsync(token);
             CopyHubTokenBtn.Content = "✓ 已复制";
-            await Task.Delay(1500);
+            await Task.Delay(1600);
             CopyHubTokenBtn.Content = "复制";
         }
         catch (Exception ex) { Error(ex.Message); }
     }
 
-    private async void SaveHub_Click(object sender, RoutedEventArgs e) => await SaveAndConnectHubAsync();
+    private async void SaveHub_Click(object sender, RoutedEventArgs e) => await SaveAndTestHubAsync();
 
-    private async Task SaveAndConnectHubAsync()
+    private async Task SaveAndTestHubAsync()
     {
         SaveHubBtn.IsEnabled = false;
+        SaveHubBtn.Content = "正在测试…";
         try
         {
             var url = EmptyToNull(HubUrl.Text) ?? throw new InvalidDataException("请填写 Hub HTTPS 地址。");
@@ -905,18 +1221,22 @@ public partial class SettingsWindow : Window
 
             var pin = EmptyToNull(HubTlsSpkiPin.Text);
             if (pin is not null && !DeviceCertificateStore.IsCanonicalPin(pin, out _))
-                throw new InvalidDataException("Hub 证书指纹格式无效（需 32 字节 Base64URL SPKI 指纹）。");
+                throw new InvalidDataException("证书指纹格式无效（需 32 字节 Base64URL SPKI 指纹）。");
 
-            // 仅正交重建 Hub 连接，绝不中断局域网服务，且永不清空 HubToken.Text！
             await _app.ConfigureHubAsync(uri, cleanToken, pin);
             _loading = true;
             HubEnabled.IsChecked = true;
             _loading = false;
             _settings = _app.CurrentSettings;
+            UpdateDependentControlStates();
 
             var health = await _app.ValidateHubHealthAsync();
+            var devices = await _app.ListHubDevicesAsync();
+            var used = FormatBytes(devices.HubStatus?.UsedBytes ?? 0);
+            var maxBytes = FormatBytes(Math.Max(health.Quota?.MaxBytes ?? 0, devices.HubStatus?.MaxBytes ?? 0));
+            var deviceCount = devices.Devices?.Count ?? 0;
             var verText = string.IsNullOrWhiteSpace(health.ServerVersion) ? $"协议 v{health.ProtocolVersion}" : $"服务端 v{health.ServerVersion}";
-            ShowInlineFeedback(HubFeedbackText, $"✓ 已保存并连接云端同步（{verText}，局域网直连未中断）。", isError: false);
+            ShowInlineFeedback(HubFeedbackText, $"连接成功：{verText} · 已登记设备 {deviceCount} 台 · 已用 {used} / {maxBytes}", isError: false);
             await RefreshSyncOverviewAsync();
         }
         catch (Exception ex)
@@ -925,25 +1245,8 @@ public partial class SettingsWindow : Window
         }
         finally
         {
+            SaveHubBtn.Content = "保存并测试连接";
             SaveHubBtn.IsEnabled = true;
-        }
-    }
-
-    private async void TestHub_Click(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            var cleanToken = HubToken.Text.Trim();
-            if (cleanToken.Length > 0 && Uri.TryCreate(HubUrl.Text.Trim(), UriKind.Absolute, out var uri))
-                await _app.ConfigureHubAsync(uri, cleanToken, EmptyToNull(HubTlsSpkiPin.Text));
-            var health = await _app.ValidateHubHealthAsync();
-            var verText = string.IsNullOrWhiteSpace(health.ServerVersion) ? $"协议 v{health.ProtocolVersion}" : $"服务端 v{health.ServerVersion}";
-            ShowInlineFeedback(HubFeedbackText, $"✓ 云端连接正常（{verText}）。", isError: false);
-            await RefreshSyncOverviewAsync();
-        }
-        catch (Exception ex)
-        {
-            ShowInlineFeedback(HubFeedbackText, "测试失败：" + ex.Message, isError: true);
         }
     }
 
@@ -953,7 +1256,7 @@ public partial class SettingsWindow : Window
     {
         if (MessageBox.Show(
                 this,
-                "确定断开自建 Go Hub 吗？\n\n断开后将清除本机保存的 Hub 地址与访问凭证，但不会删除本机或云端已有历史，局域网直连不受影响。",
+                "确定断开自建 Go Hub 吗？断开后将清除本机保存的 Hub 地址与凭证，局域网直连保持在线。",
                 "断开 Go Hub",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning) != MessageBoxResult.Yes)
@@ -969,7 +1272,8 @@ public partial class SettingsWindow : Window
             HubToken.Text = string.Empty;
             _loading = false;
             _settings = _app.CurrentSettings;
-            ShowInlineFeedback(HubFeedbackText, "已断开 Go Hub 连接（局域网直连未中断）。", isError: false);
+            UpdateDependentControlStates();
+            ShowInlineFeedback(HubFeedbackText, "已断开 Go Hub（局域网直连保持在线）。", isError: false);
             await RefreshSyncOverviewAsync();
         }
         catch (Exception ex) { Error(ex.Message); }
@@ -979,8 +1283,8 @@ public partial class SettingsWindow : Window
     {
         if (MessageBox.Show(
                 this,
-                "将通过 POST /lan/v3/key-rotate 向所有已配对局域网设备分发新密钥，并在已配置 Hub 时执行 Epoch Cutover 清空旧纪元密文，随后原子切换本机密钥纪元。继续吗？",
-                "轮换空间密钥",
+                "将把当前同步空间密钥升级至下一代次。\n\n若已配置 Go Hub，将先原子清空云端旧代次密文再提交本机；在线局域网设备会立即接收新密钥，离线设备上线后自动补发。",
+                "确认轮换空间密钥",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning) != MessageBoxResult.Yes)
             return;
@@ -992,7 +1296,7 @@ public partial class SettingsWindow : Window
             await RefreshSyncOverviewAsync();
             MessageBox.Show(
                 this,
-                $"密钥轮换完成，当前纪元：Epoch #{epoch}。" + (handoff is null ? string.Empty : "\n\n新 Hub Token 已受 DPAPI 保护并显示为待交接，请复制后更新 Hub 配置。"),
+                $"密钥轮换完成，当前纪元：Epoch #{epoch}。" + (handoff is null ? string.Empty : "\n\n新 Hub Token 已保存并显示为待交接，请复制后更新 Hub 配置。"),
                 "轮换完成", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex) { Error(ex.Message); }
@@ -1002,7 +1306,7 @@ public partial class SettingsWindow : Window
     {
         if (MessageBox.Show(
                 this,
-                "此操作将立即清空 Go Hub 上当前空间的全部密文记录与分块文件。\n\n• 不会删除本机或任何设备的本地历史；\n• 已清空的旧历史不会自动重新推回云端，仅后续新记录或手动点上传的卡片会同步到云端。\n\n确定继续吗？",
+                "此操作会立即物理删除 Go Hub 上当前空间的全部云端记录与附件密文。本机已保存的本地历史不会被删除，且旧历史不会自动重新上传到云端。",
                 "清空云端空间数据（第 1 步确认）",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning) != MessageBoxResult.Yes)
@@ -1019,7 +1323,7 @@ public partial class SettingsWindow : Window
         try
         {
             await _app.ResetCloudSpaceAsync();
-            MessageBox.Show(this, "云端空间数据已清空，所有客户端已同步重置云端状态。", "清空完成", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(this, "已清空云端历史与附件；本机历史不受影响，后续新复制内容将正常同步。", "清空完成", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex) { Error(ex.Message); }
     }
@@ -1028,7 +1332,7 @@ public partial class SettingsWindow : Window
     {
         if (MessageBox.Show(
                 this,
-                "确定离开当前同步空间吗？\n\n• 本机所有剪贴板历史将 100% 保留；\n• 将清除旧空间的密钥、已配对设备与 Hub 配置，并为本机创建一个全新的独立本地空间（Epoch #1）。",
+                "将断开当前同步空间与所有已配对设备，并自动生成新的独立同步空间；本地已收录的剪贴板历史不会被删除。",
                 "离开当前同步空间",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning) != MessageBoxResult.Yes)
@@ -1042,7 +1346,7 @@ public partial class SettingsWindow : Window
             HubToken.Text = await _app.ReadCurrentHubTokenAsync();
             await RefreshHubTokenHandoffAsync();
             await RefreshSyncOverviewAsync();
-            MessageBox.Show(this, "已离开原同步空间，并已在本机创建全新独立本地空间。", "已离开空间", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(this, "已离开旧空间并创建全新本地空间，本地剪贴板历史已完整保留。", "已离开空间", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex) { Error(ex.Message); }
     }
@@ -1155,6 +1459,16 @@ public partial class SettingsWindow : Window
 
     // --- Helpers ---
 
+    private static string PlatformGlyph(string? platform) => UiHelpers.PlatformToGlyph(platform ?? string.Empty);
+
+    private static string FormatPlatformName(string? platform) => (platform ?? string.Empty).ToLowerInvariant() switch
+    {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "android" => "Android",
+        _ => string.IsNullOrWhiteSpace(platform) ? "未知设备" : platform
+    };
+
     private static void StylePill(Border pill, TextBlock label, string text, Color bg, Color fg)
     {
         pill.Background = UiHelpers.FrozenBrush(bg);
@@ -1165,18 +1479,40 @@ public partial class SettingsWindow : Window
     private static void ShowInlineFeedback(TextBlock target, string text, bool isError)
     {
         target.Text = text;
-        target.Foreground = UiHelpers.FrozenBrush(isError ? Color.FromRgb(0xDC, 0x26, 0x26) : Color.FromRgb(0x16, 0xA3, 0x4A));
+        target.Foreground = UiHelpers.FrozenBrush(isError ? Color.FromRgb(0xFF, 0x3B, 0x30) : Color.FromRgb(0x1E, 0x9E, 0x42));
         target.Visibility = Visibility.Visible;
     }
 
     private static bool Checked(CheckBox box) => box.IsChecked == true;
-    private static string Selected(ComboBox box) => (box.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? box.Text;
 
-    private static void Select(ComboBox box, string value)
+    private static string SelectedContent(ComboBox box) =>
+        (box.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? box.Text;
+
+    private static string SelectedTagOrContent(ComboBox box) =>
+        (box.SelectedItem as ComboBoxItem)?.Tag?.ToString()
+        ?? (box.SelectedItem as ComboBoxItem)?.Content?.ToString()
+        ?? box.Text;
+
+    private static void SelectByContent(ComboBox box, string value)
     {
         foreach (var item in box.Items.OfType<ComboBoxItem>())
         {
             if (string.Equals(item.Content?.ToString(), value, StringComparison.Ordinal))
+            {
+                box.SelectedItem = item;
+                return;
+            }
+        }
+        if (box.Items.Count > 0) box.SelectedIndex = 0;
+    }
+
+    private static void SelectByTagOrContent(ComboBox box, string value)
+    {
+        foreach (var item in box.Items.OfType<ComboBoxItem>())
+        {
+            var tag = item.Tag?.ToString();
+            if (string.Equals(tag, value, StringComparison.Ordinal)
+                || string.Equals(item.Content?.ToString(), value, StringComparison.Ordinal))
             {
                 box.SelectedItem = item;
                 return;
@@ -1208,11 +1544,8 @@ public partial class SettingsWindow : Window
     }
 
     private static string? EmptyToNull(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-
     private static string FormatBytes(long value) => UiHelpers.FormatBytes(value);
-
-    private void Error(string message) =>
-        MessageBox.Show(this, message, "PurePaste", MessageBoxButton.OK, MessageBoxImage.Error);
+    private void Error(string message) => MessageBox.Show(this, message, "PurePaste", MessageBoxButton.OK, MessageBoxImage.Error);
 
     private static void OpenDirectory(string path)
     {
@@ -1220,5 +1553,24 @@ public partial class SettingsWindow : Window
         Process.Start(new ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = true });
     }
 
-    public sealed record OrderItemModel(string Name, int Rank, bool CanMoveUp, bool CanMoveDown);
+    public sealed record OrderItemModel(string Name, string RankLabel, bool CanMoveUp, bool CanMoveDown, Visibility DividerVisibility);
+    public sealed record RecentAppChipModel(string Id, string Label);
+    public sealed record PairedPeerItemModel(
+        string DeviceId,
+        string DeviceName,
+        string PlatformGlyph,
+        Brush IconBrush,
+        string StatusText,
+        Brush BadgeBg,
+        Brush BadgeFg,
+        string DetailText,
+        Visibility ActiveButtonsVisibility,
+        Visibility RestoreButtonVisibility,
+        bool CanReconnect,
+        Visibility DividerVisibility);
+    public sealed record NearbyPeerItemModel(
+        string Name,
+        string PlatformGlyph,
+        string DetailText,
+        Visibility DividerVisibility);
 }

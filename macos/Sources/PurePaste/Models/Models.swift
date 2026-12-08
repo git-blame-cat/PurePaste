@@ -486,7 +486,7 @@ enum ItemActionKind: String, CaseIterable, Sendable, Identifiable {
 
 struct AppSettings: Codable, Sendable, Equatable {
     // 通用
-    var autoStart: Bool = false
+    var autoStart: Bool = true
     var trayIcon: Bool = true
     var dockIcon: Bool = false
 
@@ -503,9 +503,9 @@ struct AppSettings: Codable, Sendable, Equatable {
     var captureOrder: [CaptureKind] = CaptureKind.defaultOrder
     var maxTextMB: Int = 4
     var maxImageMB: Int = 100
-    var excludedAppIds: [String] = ["com.apple.keychainaccess", "com.apple.Passwords"]
+    var excludedAppIds: [String] = []
     var collectSecrets: Bool = true
-    var redactSecrets: Bool = true
+    var redactSecrets: Bool = false
 
     // 内容与交互
     var autoPaste: AutoPasteMode = .doubleClickPaste
@@ -544,21 +544,21 @@ struct AppSettings: Codable, Sendable, Equatable {
     // 历史与存储
     var retention: RetentionPolicy = .init()
     var maxCount: Int = 0 // 0 = 不限
-    var maxStorageMB: Int = 0 // 0 = 不限
+    var maxStorageMB: Int = 1000 // 默认 1000 MB，0 = 不限
     var storageCleanupTriggerPercent: Int = 90
     var storageCleanupTargetPercent: Int = 70
 
     // 多端同步
-    var syncEnabled: Bool = false
+    var syncEnabled: Bool = true
     var lanEnabled: Bool = true
     var cloudEnabled: Bool = false
     var customDeviceName: String = ""
     var hubUrl: String = ""
     var hubTlsSpkiPin: String? = nil
-    var autoWriteClipboard: Bool = false
+    var autoWriteClipboard: Bool = true
     var autoUploadMaxMB: Int = 10
     var autoDownloadMaxMB: Int = 100
-    var syncSensitive: Bool = false
+    var syncSensitive: Bool = true
 
     // 更新
     static let defaultUpdateManifestURL = "https://github.com/git-blame-cat/PurePaste/releases/download/updates/macos-update.json"

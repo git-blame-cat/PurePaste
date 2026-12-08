@@ -188,7 +188,7 @@ public static class DialogSupport
     }
 
     /// <summary>现代 Fluent 配对对话框：本机二维码与配对链接 + 附近局域网设备 + 粘贴导入 + 智能空间冲突检测与 XXX XXX SAS 核验。</summary>
-    public static bool ShowPairingDialog(App app, WindowsUiStore store, Window owner)
+    public static bool ShowPairingDialog(App app, WindowsUiStore store, Window owner, int initialTab = 0)
     {
         var pairedAny = false;
         var window = new Window
@@ -365,6 +365,7 @@ public static class DialogSupport
         joinPanel.Children.Add(nearbyHost);
 
         tabs.Items.Add(new TabItem { Header = "加入其他设备", Content = joinPanel });
+        tabs.SelectedIndex = Math.Clamp(initialTab, 0, Math.Max(0, tabs.Items.Count - 1));
         root.Children.Add(tabs);
         window.Content = root;
 

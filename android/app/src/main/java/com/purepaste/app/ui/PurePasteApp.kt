@@ -286,7 +286,7 @@ fun PurePasteApp(
     var activeGroupId by remember { mutableStateOf<String?>(null) }
     var activeAppId by remember { mutableStateOf<String?>(null) }
     var sortMode by remember(prefGen) { mutableStateOf(preferences.string(PurePastePreferences.DEFAULT_SORT, "recent")) }
-    val redactSecrets = remember(prefGen) { preferences.boolean(PurePastePreferences.REDACT_SECRETS, true) }
+    val redactSecrets = remember(prefGen) { preferences.boolean(PurePastePreferences.REDACT_SECRETS, false) }
     val fileLimit = remember(prefGen) { preferences.int(PurePastePreferences.FILE_CARD_LIMIT, 3).coerceIn(1, 5) }
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { BUILTIN_CLIPBOARD_TABS.size })

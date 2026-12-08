@@ -194,7 +194,7 @@ internal fun MobileSettingsScreen(
                         }
 
                         SettingsSectionCard("数据与同步", colors) {
-                            val overviewMaxStorageMb = remember(prefGen) { preferences.int(PurePastePreferences.MAX_STORAGE_MB, 0).coerceAtLeast(0) }
+                            val overviewMaxStorageMb = remember(prefGen) { preferences.int(PurePastePreferences.MAX_STORAGE_MB, 1000).coerceAtLeast(0) }
                             val overviewStorageBytes = storageDetail.values.sum()
                             val overviewStorageBadge = if (storageDetail.isNotEmpty() && overviewMaxStorageMb > 0) {
                                 val limitBytes = overviewMaxStorageMb.toLong() * 1024L * 1024L
@@ -462,8 +462,8 @@ private fun CaptureSettingsDetail(
         val parsed = captureOrderRaw.split(",").map { it.trim() }.filter { it in base }.distinct()
         parsed + base.filterNot { it in parsed }
     }
-    val collectSecrets = remember(prefGen) { preferences.boolean(PurePastePreferences.COLLECT_SECRETS, false) }
-    val redactSecrets = remember(prefGen) { preferences.boolean(PurePastePreferences.REDACT_SECRETS, true) }
+    val collectSecrets = remember(prefGen) { preferences.boolean(PurePastePreferences.COLLECT_SECRETS, true) }
+    val redactSecrets = remember(prefGen) { preferences.boolean(PurePastePreferences.REDACT_SECRETS, false) }
     var maxTextMb by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.MAX_TEXT_MB, 4)) }
     var maxImageMb by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.MAX_IMAGE_MB, 100)) }
 
@@ -733,7 +733,7 @@ private fun StorageSettingsDetail(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val unit = remember(prefGen) { preferences.string(PurePastePreferences.RETENTION_UNIT, "day") }
+    val unit = remember(prefGen) { preferences.string(PurePastePreferences.RETENTION_UNIT, "forever") }
     val (unitLabel, unitMax, retentionPresets) = remember(unit) {
         when (unit) {
             "hour" -> Triple("小时", 168, listOf(NumericPreset("6 小时", 6), NumericPreset("12 小时", 12), NumericPreset("24 小时", 24), NumericPreset("72 小时", 72), NumericPreset("168 小时", 168)))
@@ -746,9 +746,9 @@ private fun StorageSettingsDetail(
         mutableIntStateOf(preferences.int(PurePastePreferences.RETENTION_VALUE, 30).coerceIn(1, unitMax))
     }
     var maxCount by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.MAX_COUNT, 0).coerceAtLeast(0)) }
-    var maxStorageMb by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.MAX_STORAGE_MB, 0).coerceAtLeast(0)) }
+    var maxStorageMb by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.MAX_STORAGE_MB, 1000).coerceAtLeast(0)) }
     var triggerPct by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.STORAGE_TRIGGER_PERCENT, 90).coerceIn(50, 100)) }
-    var targetPct by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.STORAGE_TARGET_PERCENT, 80).coerceIn(30, triggerPct)) }
+    var targetPct by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.STORAGE_TARGET_PERCENT, 70).coerceIn(30, triggerPct)) }
     var numericDialog by remember { mutableStateOf<NumericDialogRequest?>(null) }
 
     SettingsSectionCard("本地占用明细", colors) {

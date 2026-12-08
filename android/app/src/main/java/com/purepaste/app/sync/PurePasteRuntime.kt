@@ -109,7 +109,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private val secrets = KeystoreSecretStore(context)
     private val tlsIdentity = TlsIdentityStore(context)
     private val quotaLeases = ContentQuotaLeaseStore(context, contentRoot) {
-        uiPreferences.getInt("max_storage_mb", 0).takeIf { it > 0 }?.toLong()?.times(1024L * 1024L)
+        uiPreferences.getInt("max_storage_mb", 1000).takeIf { it > 0 }?.toLong()?.times(1024L * 1024L)
             ?: 20L * 1024L * 1024L * 1024L
     }
     private val blobEngine = BlobTransferEngine(context, database, context.filesDir)

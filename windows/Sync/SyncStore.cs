@@ -156,7 +156,7 @@ public sealed partial class SyncStore
             {
                 await UpsertAppTxAsync(c, tx, draft.SourceAppId,
                     draft.SourceAppName ?? Path.GetFileNameWithoutExtension(draft.SourceAppId),
-                    draft.SourceIconHash, null, null, "windows", now, ct);
+                    draft.SourceIconHash, draft.SourceAccentStart, draft.SourceAccentEnd, "windows", now, ct);
             }
 
             var existing = await GetItemBySyncKeyTxAsync(c, tx, draft.SyncKey, ct);
@@ -782,6 +782,41 @@ public sealed partial class SyncStore
             """, ct,
             ("$id", g.Id), ("$name", g.Name), ("$icon", g.Icon), ("$hidden", g.IsHidden ? 1 : 0),
             ("$sort", g.SortOrder), ("$created", g.CreatedAt), ("$updated", g.UpdatedAt));
+
+    /// <summary>启动时为历史已落盘图标但缺少主色的应用补算渐变色，消除旧记录清一色蓝头。</summary>
+    public async Task<int> RefreshExistingAppAccentsAsync(CancellationToken ct = default)
+    {
+        var apps = await _database.ReadAsync(c => PurePasteDatabase.QueryListAsync(c, null,
+            "SELECT id, name, icon_hash, accent_start, accent_end, platform FROM clipboard_apps WHERE icon_hash IS NOT NULL AND icon_hash <> ''",
+            r => (
+                Id: r.GetString(0),
+                Name: r.GetString(1),
+                IconHash: r.GetString(2),
+                AccentStart: PurePasteDatabase.NullableStr(r, 3),
+                AccentEnd: PurePasteDatabase.NullableStr(r, 4),
+                Platform: r.GetString(5)), ct), ct);
+
+        var updates = new List<(string Id, string Name, string IconHash, string Start, string End, string Platform)>();
+        foreach (var app in apps)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!string.IsNullOrWhiteSpace(app.AccentStart) && !string.IsNullOrWhiteSpace(app.AccentEnd))
+                continue;
+            var iconPath = Path.Combine(_dataRoot, "app-icons", app.IconHash + ".png");
+            var grad = PurePaste.Clipboard.AppIconAccentExtractor.ExtractDominantGradientFromFile(iconPath);
+            if (grad is { } g && (g.Start != app.AccentStart || g.End != app.AccentEnd))
+                updates.Add((app.Id, app.Name, app.IconHash, g.Start, g.End, app.Platform));
+        }
+
+        if (updates.Count == 0) return 0;
+        var now = Rfc3339Milliseconds.Now();
+        await _database.WriteAsync(async (c, tx) =>
+        {
+            foreach (var u in updates)
+                await UpsertAppTxAsync(c, tx, u.Id, u.Name, u.IconHash, u.Start, u.End, u.Platform, now, ct);
+        }, ct);
+        return updates.Count;
+    }
 
     private static Task UpsertAppTxAsync(
         SqliteConnection c, SqliteTransaction tx, string id, string name, string? iconHash, string? start, string? end, string platform, string now, CancellationToken ct) =>

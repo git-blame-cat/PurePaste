@@ -118,7 +118,7 @@ fun rememberSyncCardEnv(runtime: PurePasteRuntime): SyncCardEnv {
     val prefs = remember { PurePastePreferences.get(context) }
     val prefGen by prefs.generation.collectAsState()
     val lanEnabled = remember(prefGen) { prefs.boolean("sync_enabled", true) && prefs.boolean(PurePastePreferences.LAN_ENABLED, true) }
-    val syncSensitive = remember(prefGen) { prefs.boolean(PurePastePreferences.SYNC_SENSITIVE, false) }
+    val syncSensitive = remember(prefGen) { prefs.boolean(PurePastePreferences.SYNC_SENSITIVE, true) }
     val hubConfigured = remember(prefGen) { prefs.boolean("sync_enabled", true) && runtime.configuredHubUrl().isNotBlank() }
     return remember(onlinePeerIds.size, lanEnabled, hubConfigured, hubConnected, syncSensitive) {
         SyncCardEnv(

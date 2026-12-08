@@ -88,7 +88,7 @@ internal class StorageCleanupCoordinator(
         cleanupJob?.cancel()
         cleanupJob = null
         // 仅在设置了非永久保留时长时启动 1 小时低频纯 SQL 过期检查；永久模式零空转
-        if (uiPreferences.getString("retention_unit", "day") == "forever") return
+        if (uiPreferences.getString("retention_unit", "forever") == "forever") return
         cleanupJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 delay(60L * 60L * 1000L)
@@ -98,7 +98,7 @@ internal class StorageCleanupCoordinator(
     }
 
     suspend fun cleanupAccordingToPreferences(limit: Int = 100, forceMeasure: Boolean = true): Int = cleanupMutex.withLock {
-        val unit = uiPreferences.getString("retention_unit", "day")
+        val unit = uiPreferences.getString("retention_unit", "forever")
         var removed = 0
         if (unit != "forever") {
             val value = uiPreferences.getInt("retention_value", 30).coerceAtLeast(1).toLong()
@@ -112,10 +112,10 @@ internal class StorageCleanupCoordinator(
             if (excess > 0) removed += clipboardRepository.evictForQuota(minOf(remaining, excess), 24)
         }
         var measuredStorage = false
-        val storageLimit = uiPreferences.getInt("max_storage_mb", 0).takeIf { it > 0 }?.toLong()?.times(1024 * 1024)
+        val storageLimit = uiPreferences.getInt("max_storage_mb", 1000).takeIf { it > 0 }?.toLong()?.times(1024 * 1024)
         if (storageLimit != null) {
             val triggerPct = uiPreferences.getInt(PurePastePreferences.STORAGE_TRIGGER_PERCENT, 90).coerceIn(50, 100)
-            val targetPct = uiPreferences.getInt(PurePastePreferences.STORAGE_TARGET_PERCENT, 80).coerceIn(30, triggerPct)
+            val targetPct = uiPreferences.getInt(PurePastePreferences.STORAGE_TARGET_PERCENT, 70).coerceIn(30, triggerPct)
             val triggerBytes = storageLimit * triggerPct / 100
             val targetBytes = storageLimit * targetPct / 100
             val shouldMeasure = synchronized(scheduleLock) {

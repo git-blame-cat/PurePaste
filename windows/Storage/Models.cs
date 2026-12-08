@@ -29,7 +29,9 @@ public sealed record ClipboardItemDraft(
     string Id,
     string SyncKey,
     string CreatedAt,
-    bool IsPendingContent = false);
+    bool IsPendingContent = false,
+    string? SourceAccentStart = null,
+    string? SourceAccentEnd = null);
 
 public sealed record GroupUpsertInput(
     string Id,

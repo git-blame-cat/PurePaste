@@ -1,19 +1,20 @@
+using System.Drawing;
 using System.Globalization;
 using System.IO;
-using System.Text;
-using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
 using ColorConverter = System.Windows.Media.ColorConverter;
 using Cursors = System.Windows.Input.Cursors;
+using Path = System.Windows.Shapes.Path;
 using Point = System.Windows.Point;
 using PurePaste.Platform;
 using PurePaste.Storage;
@@ -22,49 +23,139 @@ using PurePaste.Sync;
 namespace PurePaste.Views;
 
 /// <summary>
-/// 复用 CompositionGlassHost 的轻量化圆角磨砂浮层窗口：
-/// - 贴靠顶栏按钮或卡片正上方自动定位（防出屏裁切）；
-/// - 16px GPU 矢量抗锯齿圆角 + 柔和阴影 + 0ms 随 Dock 收起。
+/// 1:1 对齐 macOS NSPopover 的带底部一体化箭头大圆角毛玻璃气泡浮窗：
+/// - 18px 矢量抗锯齿大圆角与底部圆润三角箭头合并为单条闭合贝塞尔路径（零拼接缝、零四角尖角）；
+/// - 弹出定位瞬间采样正下方桌面区域并经 GPU 高斯模糊 + 与 Dock 主底栏完全一致的通透白雾/深炭雾叠色，
+///   实现气泡与主界面 100% 同色同质感的通透玻璃效果，且 Win10 / Win11 像素级一致。
 /// </summary>
 public sealed class DockGlassPopupWindow : Window
 {
-    private readonly CompositionGlassHost _glassHost;
-    private readonly Border _surface;
+    private const double ShadowPadX = 18;
+    private const double ShadowPadTop = 14;
+    private const double ShadowPadBottom = 22;
+    private const double CornerRadius = 18;
+    private const double ArrowHalfWidth = 16;
+    private const double ArrowHeight = 11;
+
+    private readonly double _cardWidth;
+    private readonly bool _dark;
     private readonly bool _nonActivating;
+    private readonly Grid _bubbleHost;
+    private readonly Grid _glassClipHost;
+    private readonly Image _backdropBlurImage;
+    private readonly Path _innerHighlightPath;
+    private readonly Path _borderPath;
+    private readonly Border _contentWrap;
     private IntPtr _hwnd;
+    private double _arrowCenterX;
+    private bool _showArrow;
+    private double? _pinnedBottomY;
 
     public DockGlassPopupWindow(Window owner, UIElement body, double width, double maxHeight, bool nonActivating = false)
     {
         Owner = owner;
         WindowStyle = WindowStyle.None;
-        AllowsTransparency = false;
+        AllowsTransparency = true;
         ResizeMode = ResizeMode.NoResize;
         ShowInTaskbar = false;
         Topmost = true;
         ShowActivated = !nonActivating;
         Background = Brushes.Transparent;
-        Width = width;
+        _cardWidth = width;
+        _arrowCenterX = width / 2.0;
+        Width = width + ShadowPadX * 2;
         SizeToContent = SizeToContent.Height;
-        MaxHeight = maxHeight;
+        MaxHeight = maxHeight + ShadowPadTop + ShadowPadBottom + ArrowHeight;
         _nonActivating = nonActivating;
 
-        var dark = WindowMaterialService.IsDarkMode();
-        Foreground = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x17, 0x17, 0x17));
+        _dark = WindowMaterialService.IsDarkMode();
+        FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
+        Foreground = UiHelpers.FrozenBrush(_dark ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x17, 0x17, 0x17));
 
-        _surface = new Border
+        // 1. 底层实时采样的桌面画面 + GPU 高斯模糊（与主底栏共享同一 LiquidGlassBackdrop 渲染参数）
+        _backdropBlurImage = new Image
         {
-            CornerRadius = new CornerRadius(16),
-            Background = UiHelpers.FrozenBrush(Color.FromArgb(0x01, 0x00, 0x00, 0x00)),
-            BorderBrush = UiHelpers.FrozenBrush(dark
-                ? Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF)
-                : Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF)),
-            BorderThickness = new Thickness(1),
+            Stretch = Stretch.Fill,
+            IsHitTestVisible = false,
+            CacheMode = new BitmapCache(),
+            Effect = new BlurEffect
+            {
+                Radius = LiquidGlassBackdrop.BlurRadius,
+                KernelType = KernelType.Gaussian,
+                RenderingBias = RenderingBias.Performance
+            }
+        };
+        var blurCanvas = new Canvas { IsHitTestVisible = false };
+        Canvas.SetLeft(_backdropBlurImage, -20);
+        Canvas.SetTop(_backdropBlurImage, -20);
+        blurCanvas.Children.Add(_backdropBlurImage);
+
+        // 2. 与 Dock 主底栏 100% 一致的柔雾叠色层
+        var allowGlass = WindowMaterialService.IsTransparencyAllowed();
+        var tintLayer = new Border
+        {
+            Background = LiquidGlassBackdrop.TintBrush(_dark, allowGlass),
+            IsHitTestVisible = false
+        };
+
+        // 3. 气泡正文内容区（底部预留箭头高度，避免正文压入小箭头）
+        _contentWrap = new Border
+        {
+            Width = width,
+            VerticalAlignment = VerticalAlignment.Top,
             Padding = new Thickness(14, 12, 14, 12),
             Child = body
         };
-        Content = _surface;
 
-        _glassHost = new CompositionGlassHost(this, cornerRadius: 16, enableShadow: true, shadowInsetX: 18, shadowInsetTop: 14, shadowInsetBottom: 20);
+        // 3.5 内圈 1px 玻璃高光（裁切在气泡内部，呈现 macOS Liquid Glass 边缘亮带）
+        _innerHighlightPath = new Path
+        {
+            Fill = Brushes.Transparent,
+            Stroke = LiquidGlassBackdrop.InnerHighlightBrush(_dark),
+            StrokeThickness = 2.0,
+            IsHitTestVisible = false
+        };
+
+        _glassClipHost = new Grid { Width = width };
+        _glassClipHost.Children.Add(blurCanvas);
+        _glassClipHost.Children.Add(tintLayer);
+        _glassClipHost.Children.Add(_innerHighlightPath);
+        _glassClipHost.Children.Add(_contentWrap);
+
+        // 4. 一体化 0.9px 细腻外轮廓描边（对齐 macOS NSPopover，箭头探入 Dock 顶栏时边界清晰自然）
+        _borderPath = new Path
+        {
+            Fill = Brushes.Transparent,
+            Stroke = LiquidGlassBackdrop.OuterRimBrush(_dark),
+            StrokeThickness = 0.9,
+            IsHitTestVisible = false
+        };
+
+        _bubbleHost = new Grid { Width = width };
+        _bubbleHost.Children.Add(_glassClipHost);
+        _bubbleHost.Children.Add(_borderPath);
+        _contentWrap.SizeChanged += (_, _) => RebuildBubbleGeometry();
+
+        var shadowHost = new Border
+        {
+            Background = Brushes.Transparent,
+            Margin = new Thickness(ShadowPadX, ShadowPadTop, ShadowPadX, ShadowPadBottom),
+            Child = _bubbleHost,
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                BlurRadius = 24,
+                ShadowDepth = 6,
+                Direction = 270,
+                Opacity = LiquidGlassBackdrop.ShadowOpacity(_dark),
+                RenderingBias = RenderingBias.Quality
+            }
+        };
+
+        var outerHost = new Grid { Background = Brushes.Transparent };
+        outerHost.Children.Add(shadowHost);
+        Content = outerHost;
+
         SourceInitialized += (_, _) =>
         {
             _hwnd = new WindowInteropHelper(this).Handle;
@@ -75,9 +166,7 @@ public sealed class DockGlassPopupWindow : Window
                     | Win32Native.WS_EX_NOACTIVATE;
                 Win32Native.SetWindowLong(_hwnd, Win32Native.GWL_EXSTYLE, ex);
             }
-            _glassHost.Attach();
         };
-        Closed += (_, _) => _glassHost.Dispose();
     }
 
     public bool ContainsScreenPoint(int x, int y)
@@ -86,10 +175,18 @@ public sealed class DockGlassPopupWindow : Window
         return h != IntPtr.Zero && Win32Native.GetWindowRect(h, out var rect) && rect.Contains(x, y);
     }
 
-    /// <summary>锚定到指定控件正上方（若上方空间不足则自动贴靠屏幕内安全区）。</summary>
-    public void PositionAboveAnchor(FrameworkElement anchor, Rect screenBounds, double gap = 10)
+    /// <summary>锚定到指定顶栏按钮正上方，并在定位后实时采样正下方背景渲染一体化毛玻璃。</summary>
+    public void PositionAboveAnchor(FrameworkElement anchor, Rect screenBounds, double gap = 2)
     {
-        UpdateLayout();
+        _showArrow = true;
+        // 先归零 Margin 再 Measure，避免 DesiredSize.Height 把 ArrowHeight 重复算两次导致整张气泡偏高 11px
+        _contentWrap.Margin = new Thickness(0);
+        var maxBodyH = Math.Max(100, MaxHeight - ShadowPadTop - ShadowPadBottom - ArrowHeight);
+        _contentWrap.Measure(new System.Windows.Size(_cardWidth, maxBodyH));
+        var cardBodyH = Math.Min(maxBodyH, Math.Max(80, _contentWrap.DesiredSize.Height));
+        _contentWrap.Margin = new Thickness(0, 0, 0, ArrowHeight);
+        var totalH = cardBodyH + ArrowHeight;
+
         var dpi = VisualTreeHelper.GetDpi(anchor);
         var sx = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
         var sy = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
@@ -99,31 +196,120 @@ public sealed class DockGlassPopupWindow : Window
         var anchorTop = screenPt.Y / sy;
         var anchorCenterX = anchorLeft + anchor.ActualWidth / 2.0;
 
-        var popupW = ActualWidth > 0 ? ActualWidth : Width;
-        var popupH = ActualHeight > 0 ? ActualHeight : Math.Min(MaxHeight, 360);
+        var cardW = _cardWidth;
+        var cardLeft = Math.Clamp(anchorCenterX - cardW / 2.0, screenBounds.Left + 16, screenBounds.Right - cardW - 16);
+        var targetBottomY = anchorTop - gap;
+        var cardTop = targetBottomY - totalH;
+        _pinnedBottomY = targetBottomY;
+        if (cardTop < screenBounds.Top + 14)
+        {
+            _showArrow = false;
+            _pinnedBottomY = null;
+            _contentWrap.Margin = new Thickness(0);
+            cardTop = Math.Min(screenBounds.Bottom - cardBodyH - 16, anchorTop + anchor.ActualHeight + gap);
+            totalH = cardBodyH;
+        }
 
-        var left = Math.Clamp(anchorCenterX - popupW / 2.0, screenBounds.Left + 16, screenBounds.Right - popupW - 16);
-        var top = anchorTop - popupH - gap;
-        if (top < screenBounds.Top + 16)
-            top = Math.Min(screenBounds.Bottom - popupH - 16, anchorTop + anchor.ActualHeight + gap);
+        _arrowCenterX = Math.Clamp(anchorCenterX - cardLeft, CornerRadius + ArrowHalfWidth + 6, cardW - CornerRadius - ArrowHalfWidth - 6);
+        RebuildBubbleGeometry(cardBodyH);
 
-        Left = left;
-        Top = top;
-        _glassHost.SyncGeometryAndZOrder();
+        // 在 Show() 前采样目标屏幕区域（外扩 20 DIP 对应 Margin=-20，让边缘高斯模糊自然延续）
+        CaptureBackdropSnapshot(cardLeft - 20, cardTop - 20, cardW + 40, totalH + 40, sx, sy);
+
+        Left = cardLeft - ShadowPadX;
+        Top = cardTop - ShadowPadTop;
     }
 
     public void PositionCenteredAboveDock(Window dock, Rect screenBounds, double gap = 12)
     {
-        UpdateLayout();
-        var popupW = ActualWidth > 0 ? ActualWidth : Width;
-        var popupH = ActualHeight > 0 ? ActualHeight : Math.Min(MaxHeight, 400);
-        Left = Math.Clamp(dock.Left + (dock.Width - popupW) / 2.0, screenBounds.Left + 16, screenBounds.Right - popupW - 16);
-        Top = Math.Max(screenBounds.Top + 16, dock.Top - popupH - gap);
-        _glassHost.SyncGeometryAndZOrder();
+        _showArrow = false;
+        _pinnedBottomY = null;
+        _contentWrap.Margin = new Thickness(0);
+        var maxBodyH = Math.Max(100, MaxHeight - ShadowPadTop - ShadowPadBottom);
+        _contentWrap.Measure(new System.Windows.Size(_cardWidth, maxBodyH));
+        var cardH = Math.Min(maxBodyH, Math.Max(80, _contentWrap.DesiredSize.Height));
+
+        var dpi = VisualTreeHelper.GetDpi(dock);
+        var sx = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+        var sy = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+
+        var cardW = _cardWidth;
+        var cardLeft = Math.Clamp(dock.Left + (dock.Width - cardW) / 2.0, screenBounds.Left + 16, screenBounds.Right - cardW - 16);
+        var dockVisualTop = dock.Top + DockWindow.ShadowPadTop;
+        var cardTop = Math.Max(screenBounds.Top + 14, dockVisualTop - cardH - gap);
+
+        RebuildBubbleGeometry(cardH);
+        CaptureBackdropSnapshot(cardLeft - 20, cardTop - 20, cardW + 40, cardH + 40, sx, sy);
+
+        Left = cardLeft - ShadowPadX;
+        Top = cardTop - ShadowPadTop;
+    }
+
+    private void RebuildBubbleGeometry(double? knownBodyHeight = null)
+    {
+        var w = _cardWidth;
+        var bodyH = knownBodyHeight ?? (_contentWrap.ActualHeight > 0 ? _contentWrap.ActualHeight : _contentWrap.DesiredSize.Height);
+        if (bodyH <= 0) bodyH = 140;
+        var totalH = bodyH + (_showArrow ? ArrowHeight : 0);
+        _glassClipHost.Height = totalH;
+        _backdropBlurImage.Width = w + 40;
+        _backdropBlurImage.Height = totalH + 40;
+        var geom = BuildBubblePathGeometry(w, bodyH, CornerRadius, _showArrow, _arrowCenterX, ArrowHalfWidth, ArrowHeight);
+        _glassClipHost.Clip = geom;
+        _innerHighlightPath.Data = geom;
+        _borderPath.Data = geom;
+        // 内容高度动态变化（例如切换云端同步 Tab）时锁定底部箭头尖坐标，由气泡向上伸展
+        if (knownBodyHeight is null && _showArrow && _pinnedBottomY is double bottomY)
+        {
+            var pinnedTop = bottomY - totalH - ShadowPadTop;
+            if (Math.Abs(Top - pinnedTop) > 0.5) Top = pinnedTop;
+        }
+    }
+
+    /// <summary>生成单条闭合的「18px 圆角矩形 + 底部平滑贝塞尔三角箭头」矢量路径（零拼接缝）。</summary>
+    private static Geometry BuildBubblePathGeometry(
+        double w, double h, double r, bool withArrow, double arrowX, double arrowHalfW, double arrowH)
+    {
+        var g = new StreamGeometry();
+        using (var ctx = g.Open())
+        {
+            ctx.BeginFigure(new Point(r, 0), isFilled: true, isClosed: true);
+            // 顶边 + 右上圆角
+            ctx.LineTo(new Point(w - r, 0), true, false);
+            ctx.ArcTo(new Point(w, r), new System.Windows.Size(r, r), 0, false, SweepDirection.Clockwise, true, false);
+            // 右边 + 右下圆角
+            ctx.LineTo(new Point(w, h - r), true, false);
+            ctx.ArcTo(new Point(w - r, h), new System.Windows.Size(r, r), 0, false, SweepDirection.Clockwise, true, false);
+
+            // 底边（1:1 对齐 macOS NSPopover：宽根平滑圆角过渡 + 严格 G1 连续 45° 直线斜边 + 柔润圆角尖端）
+            if (withArrow)
+            {
+                var ax = Math.Clamp(arrowX, r + arrowHalfW + 4, w - r - arrowHalfW - 4);
+                ctx.LineTo(new Point(ax + 16.0, h), true, false);
+                ctx.QuadraticBezierTo(new Point(ax + 12.0, h), new Point(ax + 9.17, h + 2.83), true, false);
+                ctx.LineTo(new Point(ax + 3.0, h + 9.0), true, false);
+                ctx.QuadraticBezierTo(new Point(ax, h + 12.0), new Point(ax - 3.0, h + 9.0), true, false);
+                ctx.LineTo(new Point(ax - 9.17, h + 2.83), true, false);
+                ctx.QuadraticBezierTo(new Point(ax - 12.0, h), new Point(ax - 16.0, h), true, false);
+            }
+
+            // 左下圆角 + 左边 + 左上圆角
+            ctx.LineTo(new Point(r, h), true, false);
+            ctx.ArcTo(new Point(0, h - r), new System.Windows.Size(r, r), 0, false, SweepDirection.Clockwise, true, false);
+            ctx.LineTo(new Point(0, r), true, false);
+            ctx.ArcTo(new Point(r, 0), new System.Windows.Size(r, r), 0, false, SweepDirection.Clockwise, true, false);
+        }
+        g.Freeze();
+        return g;
+    }
+
+    private void CaptureBackdropSnapshot(double dipLeft, double dipTop, double dipWidth, double dipHeight, double sx, double sy)
+    {
+        _backdropBlurImage.Source = LiquidGlassBackdrop.CaptureScreenRegion(dipLeft, dipTop, dipWidth, dipHeight, sx, sy);
     }
 }
 
-/// <summary>与 macOS DockSyncPopovers / DockPreview 对齐的轻量化浮层工厂。</summary>
+/// <summary>1:1 对齐 macOS DockSyncPopovers 的轻量化毛玻璃浮层工厂。</summary>
 internal static class DockPopovers
 {
     private static readonly string[] GroupPalette =
@@ -136,118 +322,253 @@ internal static class DockPopovers
     {
         var dark = WindowMaterialService.IsDarkMode();
         var root = new StackPanel();
+        string? copiedChip = null;
 
+        // 顶栏：标题 + 在线率胶囊 + 重连/刷新/设置图标按钮
         var header = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
-        var title = new TextBlock { Text = "局域网同步", FontSize = 14, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
-        var openFull = SubtleLinkButton("管理全部");
-        DockPanel.SetDock(openFull, Dock.Right);
-        header.Children.Add(openFull);
-        header.Children.Add(title);
+        var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var reconnectBtn = CircleActionIcon("RefreshCw", "重连全部局域网设备", dark);
+        var settingsBtn = CircleActionIcon("Settings", "打开同步设置", dark);
+        rightBtns.Children.Add(reconnectBtn);
+        rightBtns.Children.Add(settingsBtn);
+        DockPanel.SetDock(rightBtns, Dock.Right);
+        header.Children.Add(rightBtns);
+
+        var titleCluster = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        titleCluster.Children.Add(new TextBlock { Text = "局域网同步", FontSize = 13.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        var ratioBadgeText = new TextBlock { FontSize = 11, FontFamily = new FontFamily("Consolas"), FontWeight = FontWeights.Medium };
+        var ratioBadge = new Border
+        {
+            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(6, 2, 6, 2),
+            Margin = new Thickness(6, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+            Child = ratioBadgeText
+        };
+        titleCluster.Children.Add(ratioBadge);
+        header.Children.Add(titleCluster);
         root.Children.Add(header);
 
-        var summaryText = new TextBlock
+        // 状态摘要卡
+        var summaryHolder = new Border
         {
-            Text = $"本机：{app.Identity.DeviceName} · 端口 {app.LocalPort} · 在线 {app.OnlinePeerCount} 台",
-            FontSize = 11.5,
-            Opacity = 0.72,
-            Margin = new Thickness(0, 0, 0, 8),
-            TextWrapping = TextWrapping.Wrap
+            CornerRadius = new CornerRadius(10),
+            Background = CardTint(dark, strong: true),
+            Padding = new Thickness(10, 9, 10, 9),
+            Margin = new Thickness(0, 0, 0, 10)
         };
-        root.Children.Add(summaryText);
+        root.Children.Add(summaryHolder);
 
-        var peerStack = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+        // 设备列表
+        var peerStack = new StackPanel();
         var scroll = new ScrollViewer
         {
-            MaxHeight = 220,
+            MaxHeight = 230,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             Content = peerStack
         };
         root.Children.Add(scroll);
 
-        var actions = new DockPanel();
-        var reconnect = AccentPillButton("立即重连");
-        var refresh = SubtlePillButton("刷新");
-        refresh.Margin = new Thickness(6, 0, 0, 0);
-        var btnRow = new StackPanel { Orientation = Orientation.Horizontal };
-        btnRow.Children.Add(reconnect);
-        btnRow.Children.Add(refresh);
-        actions.Children.Add(btnRow);
-        root.Children.Add(actions);
-
-        var popup = new DockGlassPopupWindow(owner, root, width: 340, maxHeight: 400);
+        var popup = new DockGlassPopupWindow(owner, root, width: 356, maxHeight: 430);
 
         async Task LoadPeersAsync()
         {
             peerStack.Children.Clear();
-            summaryText.Text = $"本机：{app.Identity.DeviceName} · 端口 {app.LocalPort} · 在线 {app.OnlinePeerCount} 台";
             try
             {
+                var syncState = await app.GetSyncStateAsync();
+                var spaceTitle = string.IsNullOrWhiteSpace(syncState.SpaceName) ? "我的同步空间" : syncState.SpaceName;
+                var lanEnabled = app.CurrentSettings.EffectiveLanEnabled;
                 var peers = await app.UiStore.GetPeersAsync();
                 var online = app.OnlinePeerIds;
-                if (peers.Count == 0)
+                var sorted = peers
+                    .OrderByDescending(p => !p.IsRevoked && online.Contains(p.DeviceId))
+                    .ThenBy(p => p.IsRevoked)
+                    .ThenBy(p => p.DeviceName, StringComparer.CurrentCultureIgnoreCase)
+                    .ToArray();
+                var activeCount = sorted.Count(p => !p.IsRevoked);
+                var onlineCount = sorted.Count(p => !p.IsRevoked && online.Contains(p.DeviceId));
+
+                if (lanEnabled && activeCount > 0)
                 {
-                    peerStack.Children.Add(new TextBlock
+                    ratioBadge.Visibility = Visibility.Visible;
+                    ratioBadgeText.Text = $"{onlineCount}/{activeCount}";
+                    var ok = onlineCount > 0;
+                    ratioBadge.Background = UiHelpers.FrozenBrush(ok ? Color.FromArgb(0x24, 0x22, 0xC5, 0x5E) : Color.FromArgb(0x20, 0x80, 0x80, 0x80));
+                    ratioBadgeText.Foreground = UiHelpers.FrozenBrush(ok ? Color.FromRgb(0x16, 0xA3, 0x4A) : Color.FromRgb(0x6B, 0x72, 0x80));
+                }
+                else
+                {
+                    ratioBadge.Visibility = Visibility.Collapsed;
+                }
+
+                // 摘要卡内容
+                var stateColor = !lanEnabled
+                    ? Color.FromRgb(0x6B, 0x72, 0x80)
+                    : (onlineCount > 0 ? Color.FromRgb(0x22, 0xC5, 0x5E) : Color.FromRgb(0x6B, 0x72, 0x80));
+                var sumRow = new DockPanel();
+                var iconBox = new Border
+                {
+                    Width = 30,
+                    Height = 30,
+                    CornerRadius = new CornerRadius(8),
+                    Background = UiHelpers.FrozenBrush(Color.FromArgb(0x24, stateColor.R, stateColor.G, stateColor.B)),
+                    Margin = new Thickness(0, 0, 10, 0),
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Child = new LucideIcon { Glyph = lanEnabled ? "Wifi" : "WifiOff", Size = 15, StrokeThickness = 2.0, IconBrush = UiHelpers.FrozenBrush(stateColor) }
+                };
+                DockPanel.SetDock(iconBox, Dock.Left);
+                sumRow.Children.Add(iconBox);
+
+                var sumInfo = new StackPanel();
+                var headRow = new DockPanel();
+                if (lanEnabled)
+                {
+                    var spacePill = SmallPill(spaceTitle, dark ? Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x14, 0x00, 0x00, 0x00),
+                        dark ? Color.FromRgb(0xD4, 0xD4, 0xD4) : Color.FromRgb(0x52, 0x52, 0x52));
+                    DockPanel.SetDock(spacePill, Dock.Right);
+                    headRow.Children.Add(spacePill);
+                }
+                headRow.Children.Add(new TextBlock
+                {
+                    Text = !lanEnabled
+                        ? "局域网同步已关闭"
+                        : (onlineCount > 0 ? $"局域网就绪 · 已连接 {onlineCount} 台设备" : "局域网就绪 · 等待发现同空间设备"),
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.SemiBold,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+                sumInfo.Children.Add(headRow);
+
+                if (lanEnabled)
+                {
+                    sumInfo.Children.Add(new TextBlock
                     {
-                        Text = "尚未配对其他局域网设备，可在设置中扫码或近场配对。",
-                        FontSize = 12,
-                        Opacity = 0.65,
-                        TextWrapping = TextWrapping.Wrap,
-                        Margin = new Thickness(0, 6, 0, 6)
+                        Text = $"本机：{app.Identity.DeviceName} · 端口 {app.LocalPort}",
+                        FontSize = 11,
+                        Opacity = 0.68,
+                        Margin = new Thickness(0, 3, 0, 0)
                     });
+                }
+                else
+                {
+                    sumInfo.Children.Add(new TextBlock
+                    {
+                        Text = "开启后可在同一局域网内直连同步剪贴板与大文件。",
+                        FontSize = 11,
+                        Opacity = 0.68,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, 3, 0, 6)
+                    });
+                    var goBtn = AccentPillButton("前往同步设置");
+                    goBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                    goBtn.Click += (_, _) => { popup.Close(); app.ShowSettings(4); };
+                    sumInfo.Children.Add(goBtn);
+                }
+                sumRow.Children.Add(sumInfo);
+                summaryHolder.Child = sumRow;
+
+                if (sorted.Length == 0)
+                {
+                    if (lanEnabled)
+                    {
+                        peerStack.Children.Add(new Border
+                        {
+                            CornerRadius = new CornerRadius(9),
+                            Background = CardTint(dark, strong: false),
+                            Padding = new Thickness(12, 12, 12, 12),
+                            Child = new StackPanel
+                            {
+                                HorizontalAlignment = HorizontalAlignment.Center,
+                                Children =
+                                {
+                                    new TextBlock { Text = "暂未配对同空间设备", FontSize = 12, FontWeight = FontWeights.Medium, HorizontalAlignment = HorizontalAlignment.Center },
+                                    new TextBlock { Text = "确保设备在同一局域网，并在同步设置中完成配对", FontSize = 11, Opacity = 0.65, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) }
+                                }
+                            }
+                        });
+                    }
                     return;
                 }
-                foreach (var p in peers)
+
+                foreach (var p in sorted)
                 {
                     var isOnline = !p.IsRevoked && online.Contains(p.DeviceId);
-                    var card = new Border
-                    {
-                        CornerRadius = new CornerRadius(10),
-                        Background = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x20, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x90, 0xFF, 0xFF, 0xFF)),
-                        Padding = new Thickness(10, 7, 10, 7),
-                        Margin = new Thickness(0, 0, 0, 6)
-                    };
-                    var row = new DockPanel();
-                    var dot = new Ellipse
-                    {
-                        Width = 8,
-                        Height = 8,
-                        Fill = UiHelpers.FrozenBrush(p.IsRevoked
-                            ? Color.FromRgb(0xEF, 0x44, 0x44)
-                            : isOnline ? Color.FromRgb(0x22, 0xC5, 0x5E) : Color.FromRgb(0x9C, 0xA3, 0xAF)),
-                        Margin = new Thickness(0, 0, 8, 0),
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    var statusLbl = new TextBlock
-                    {
-                        Text = p.IsRevoked ? "已撤销" : isOnline ? "在线" : "离线",
-                        FontSize = 11,
-                        Opacity = 0.72,
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    DockPanel.SetDock(statusLbl, Dock.Right);
-                    DockPanel.SetDock(dot, Dock.Left);
-                    row.Children.Add(statusLbl);
-                    row.Children.Add(dot);
+                    var accent = p.IsRevoked
+                        ? Color.FromRgb(0xEF, 0x44, 0x44)
+                        : (isOnline ? Color.FromRgb(0x22, 0xC5, 0x5E) : Color.FromRgb(0x6B, 0x72, 0x80));
 
-                    var info = new StackPanel();
-                    info.Children.Add(new TextBlock { Text = p.DeviceName, FontSize = 12.5, FontWeight = FontWeights.Medium });
+                    var cardStack = new StackPanel();
+                    var row = new DockPanel();
+
+                    var platIcon = new Border
+                    {
+                        Width = 26,
+                        Height = 26,
+                        CornerRadius = new CornerRadius(7),
+                        Background = UiHelpers.FrozenBrush(Color.FromArgb(0x22, accent.R, accent.G, accent.B)),
+                        Margin = new Thickness(0, 0, 8, 0),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Child = new LucideIcon { Glyph = PlatformGlyph(p.Platform), Size = 13, StrokeThickness = 1.9, IconBrush = UiHelpers.FrozenBrush(accent) }
+                    };
+                    DockPanel.SetDock(platIcon, Dock.Left);
+
+                    var statusBadge = SmallPill(
+                        p.IsRevoked ? "已撤销" : isOnline ? "在线" : "离线",
+                        Color.FromArgb(0x20, accent.R, accent.G, accent.B),
+                        p.IsRevoked ? Color.FromRgb(0xDC, 0x26, 0x26) : isOnline ? Color.FromRgb(0x16, 0xA3, 0x4A) : Color.FromRgb(0x6B, 0x72, 0x80));
+                    DockPanel.SetDock(statusBadge, Dock.Right);
+
+                    row.Children.Add(statusBadge);
+                    row.Children.Add(platIcon);
+
+                    var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                    info.Children.Add(new TextBlock { Text = p.DeviceName, FontSize = 12.5, FontWeight = FontWeights.Medium, TextTrimming = TextTrimming.CharacterEllipsis });
                     info.Children.Add(new TextBlock
                     {
-                        Text = string.IsNullOrWhiteSpace(p.Host) ? p.Platform : $"{p.Host}:{p.Port}",
+                        Text = $"{FormatPlatform(p.Platform)} · {FormatRelativeTime(p.LastSeenAt)}",
                         FontSize = 10.5,
-                        Opacity = 0.6
+                        Opacity = 0.62
                     });
                     row.Children.Add(info);
-                    card.Child = row;
-                    peerStack.Children.Add(card);
+                    cardStack.Children.Add(row);
+
+                    if (isOnline && !string.IsNullOrWhiteSpace(p.Host) && p.Port is > 0)
+                    {
+                        var addr = $"{p.Host}:{p.Port}";
+                        var isCopied = string.Equals(copiedChip, addr, StringComparison.Ordinal);
+                        var addrChip = BuildCopyChip(addr, isCopied ? "已复制地址" : addr, isCopied, dark, async () =>
+                        {
+                            try { System.Windows.Clipboard.SetText(addr); } catch { }
+                            copiedChip = addr;
+                            await LoadPeersAsync();
+                            await Task.Delay(1400);
+                            if (copiedChip == addr && popup.IsVisible)
+                            {
+                                copiedChip = null;
+                                await LoadPeersAsync();
+                            }
+                        });
+                        addrChip.Margin = new Thickness(34, 5, 0, 0);
+                        cardStack.Children.Add(addrChip);
+                    }
+
+                    peerStack.Children.Add(new Border
+                    {
+                        CornerRadius = new CornerRadius(9),
+                        Background = CardTint(dark, strong: false),
+                        Padding = new Thickness(9, 7, 9, 7),
+                        Margin = new Thickness(0, 0, 0, 6),
+                        Child = cardStack
+                    });
                 }
             }
             catch { }
         }
 
-        openFull.Click += (_, _) => { popup.Close(); app.ShowLanStatus(); };
-        refresh.Click += async (_, _) => await LoadPeersAsync();
-        reconnect.Click += async (_, _) => { app.ForceReconnect(); await Task.Delay(350); await LoadPeersAsync(); };
+        reconnectBtn.Click += async (_, _) => { app.ForceReconnect(); await Task.Delay(350); await LoadPeersAsync(); };
+        settingsBtn.Click += (_, _) => { popup.Close(); app.ShowSettings(4); };
         popup.Loaded += async (_, _) => await LoadPeersAsync();
         return popup;
     }
@@ -255,62 +576,415 @@ internal static class DockPopovers
     public static DockGlassPopupWindow CreateCloudPopover(App app, DockWindow owner)
     {
         var dark = WindowMaterialService.IsDarkMode();
+        var configured = app.CurrentSettings.EffectiveHubEnabled;
         var root = new StackPanel();
+        var activeTab = 0; // 0=概览, 1=设备, 2=记录
+        string? copiedChip = null;
+        HubSpaceStatus? hubStatus = null;
+        IReadOnlyList<HubDeviceItem> devices = [];
+        List<DecryptedCloudRecord> records = [];
+        int totalRecords = 0;
+        long? nextBeforeSeq = null;
+        bool loading = false;
+        string? errorMsg = null;
+        string spaceTitle = "我的同步空间";
 
+        // 顶栏：标题 + 连接态胶囊 + 重连/刷新/展开/设置
         var header = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
-        var title = new TextBlock { Text = "云端同步 (Go Hub)", FontSize = 14, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
-        var openFull = SubtleLinkButton("云端记录与设备");
-        DockPanel.SetDock(openFull, Dock.Right);
-        header.Children.Add(openFull);
-        header.Children.Add(title);
-        root.Children.Add(header);
-
-        var configured = app.CurrentSettings.HubEnabled && !string.IsNullOrWhiteSpace(app.CurrentSettings.HubUrl);
-        var stateText = !configured
-            ? "未配置自建云端 Hub（纯局域网模式运行中）"
-            : app.HubConnectionState switch
-            {
-                HubConnectionState.Connected => $"已连接 · {app.CurrentSettings.HubUrl}",
-                HubConnectionState.Connecting => $"正在连接 · {app.CurrentSettings.HubUrl}",
-                _ => $"未连接 · {app.CurrentSettings.HubUrl}"
-            };
-
-        var statusCard = new Border
-        {
-            CornerRadius = new CornerRadius(10),
-            Background = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x20, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x90, 0xFF, 0xFF, 0xFF)),
-            Padding = new Thickness(11, 9, 11, 9),
-            Margin = new Thickness(0, 0, 0, 10)
-        };
-        var statusStack = new StackPanel();
-        statusStack.Children.Add(new TextBlock { Text = stateText, FontSize = 12, TextWrapping = TextWrapping.Wrap });
-        if (!string.IsNullOrWhiteSpace(app.HubServerVersion))
-            statusStack.Children.Add(new TextBlock { Text = $"服务端版本：{app.HubServerVersion}", FontSize = 11, Opacity = 0.65, Margin = new Thickness(0, 3, 0, 0) });
-        statusCard.Child = statusStack;
-        root.Children.Add(statusCard);
-
-        var btnRow = new StackPanel { Orientation = Orientation.Horizontal };
+        var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var reconnectBtn = CircleActionIcon("Zap", "重新连接云端", dark);
+        var refreshBtn = CircleActionIcon("RefreshCw", "刷新云端状态与记录", dark);
+        var openFullBtn = CircleActionIcon("ExternalLink", "打开完整云端管理窗口", dark);
+        var settingsBtn = CircleActionIcon("Settings", "打开同步设置", dark);
         if (configured)
         {
-            var reconnect = AccentPillButton("立即重连");
-            reconnect.Click += (_, _) => app.ForceReconnect();
-            btnRow.Children.Add(reconnect);
-
-            var records = SubtlePillButton("查看云端记录");
-            records.Margin = new Thickness(6, 0, 0, 0);
-            records.Click += (_, _) => { app.ShowCloudStatus(); };
-            btnRow.Children.Add(records);
+            rightBtns.Children.Add(reconnectBtn);
+            rightBtns.Children.Add(refreshBtn);
+            rightBtns.Children.Add(openFullBtn);
         }
-        else
+        rightBtns.Children.Add(settingsBtn);
+        DockPanel.SetDock(rightBtns, Dock.Right);
+        header.Children.Add(rightBtns);
+
+        var (badgeText, badgeBg, badgeFg) = !configured
+            ? ("未启用", Color.FromArgb(0x20, 0x80, 0x80, 0x80), Color.FromRgb(0x6B, 0x72, 0x80))
+            : app.HubConnectionState switch
+            {
+                HubConnectionState.Connected => ("已连接", Color.FromArgb(0x24, 0x22, 0xC5, 0x5E), Color.FromRgb(0x16, 0xA3, 0x4A)),
+                HubConnectionState.Connecting => ("连接中", Color.FromArgb(0x24, 0x00, 0x7A, 0xFF), Color.FromRgb(0x00, 0x7A, 0xFF)),
+                _ => ("重连中", Color.FromArgb(0x24, 0xF5, 0x9E, 0x0B), Color.FromRgb(0xD9, 0x77, 0x06))
+            };
+        var titleCluster = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        titleCluster.Children.Add(new TextBlock { Text = "云端同步", FontSize = 13.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        var statePill = SmallPill(badgeText, badgeBg, badgeFg);
+        statePill.Margin = new Thickness(6, 0, 0, 0);
+        titleCluster.Children.Add(statePill);
+        header.Children.Add(titleCluster);
+        root.Children.Add(header);
+
+        // 3-Tab 分段切换器（仅已配置时显示）
+        var tabBar = new Grid { Margin = new Thickness(0, 0, 0, 10), Visibility = configured ? Visibility.Visible : Visibility.Collapsed };
+        var tabContainer = new Border
         {
-            var openSettings = AccentPillButton("前往配置 Hub");
-            openSettings.Click += (_, _) => app.ShowSettings(4);
-            btnRow.Children.Add(openSettings);
-        }
-        root.Children.Add(btnRow);
+            CornerRadius = new CornerRadius(8),
+            Background = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x10, 0x00, 0x00, 0x00)),
+            Padding = new Thickness(2),
+            Child = tabBar
+        };
+        if (configured) root.Children.Add(tabContainer);
 
-        var popup = new DockGlassPopupWindow(owner, root, width: 340, maxHeight: 360);
-        openFull.Click += (_, _) => { popup.Close(); app.ShowCloudStatus(); };
+        var bodyHost = new StackPanel();
+        root.Children.Add(bodyHost);
+
+        var popup = new DockGlassPopupWindow(owner, root, width: 392, maxHeight: 480);
+
+        void RenderTabs()
+        {
+            if (!configured) return;
+            tabBar.Children.Clear();
+            tabBar.ColumnDefinitions.Clear();
+            var labels = new[]
+            {
+                "概览",
+                $"设备 ({devices.Count})",
+                $"记录 ({(totalRecords > 0 ? totalRecords : records.Count)})"
+            };
+            for (var i = 0; i < 3; i++)
+            {
+                tabBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var idx = i;
+                var selected = activeTab == idx;
+                var btn = new Button
+                {
+                    Content = new TextBlock
+                    {
+                        Text = labels[idx],
+                        FontSize = 11.5,
+                        FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal,
+                        Opacity = selected ? 1.0 : 0.72
+                    },
+                    Background = selected
+                        ? UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0xE8, 0xFF, 0xFF, 0xFF))
+                        : Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Padding = new Thickness(6, 4, 6, 4),
+                    Cursor = Cursors.Hand,
+                    Template = PlainButtonTemplate(6)
+                };
+                btn.Click += (_, _) => { activeTab = idx; RenderTabs(); RenderBody(); };
+                Grid.SetColumn(btn, idx);
+                tabBar.Children.Add(btn);
+            }
+        }
+
+        void RenderBody()
+        {
+            bodyHost.Children.Clear();
+            if (!configured || activeTab == 0)
+            {
+                var isCatchingUp = configured && app.IsHubConnected && app.HubLatestSeq > app.HubAppliedSeq;
+                var accent = !configured
+                    ? Color.FromRgb(0x6B, 0x72, 0x80)
+                    : (app.IsHubConnected ? (isCatchingUp ? Color.FromRgb(0x00, 0x7A, 0xFF) : Color.FromRgb(0x22, 0xC5, 0x5E)) : Color.FromRgb(0xF5, 0x9E, 0x0B));
+
+                var sumRow = new DockPanel();
+                var iconBox = new Border
+                {
+                    Width = 32,
+                    Height = 32,
+                    CornerRadius = new CornerRadius(9),
+                    Background = UiHelpers.FrozenBrush(Color.FromArgb(0x24, accent.R, accent.G, accent.B)),
+                    Margin = new Thickness(0, 0, 10, 0),
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Child = new LucideIcon { Glyph = configured ? "Cloud" : "CloudOff", Size = 15, StrokeThickness = 2.0, IconBrush = UiHelpers.FrozenBrush(accent) }
+                };
+                DockPanel.SetDock(iconBox, Dock.Left);
+                sumRow.Children.Add(iconBox);
+
+                var info = new StackPanel();
+                var headRow = new DockPanel();
+                if (configured)
+                {
+                    var sp = SmallPill(spaceTitle, dark ? Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x14, 0x00, 0x00, 0x00),
+                        dark ? Color.FromRgb(0xD4, 0xD4, 0xD4) : Color.FromRgb(0x52, 0x52, 0x52));
+                    DockPanel.SetDock(sp, Dock.Right);
+                    headRow.Children.Add(sp);
+                }
+                headRow.Children.Add(new TextBlock
+                {
+                    Text = !configured
+                        ? "未启用云端同步"
+                        : (!app.IsHubConnected ? "正在等待重连…" : (isCatchingUp ? "正在同步云端变更…" : "云端已同步")),
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.SemiBold
+                });
+                info.Children.Add(headRow);
+
+                if (configured)
+                {
+                    var ver = app.HubServerVersion?.Trim();
+                    var verLabel = string.IsNullOrWhiteSpace(ver)
+                        ? (app.IsHubConnected ? "服务端版本未知 · 建议更新镜像" : "连接后读取服务端版本")
+                        : (ver.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? $"服务端 {ver}" : $"服务端 v{ver}");
+                    info.Children.Add(new TextBlock { Text = verLabel, FontSize = 11, Opacity = 0.68, Margin = new Thickness(0, 3, 0, 5) });
+
+                    var url = app.CurrentSettings.HubUrl ?? string.Empty;
+                    var isCopied = string.Equals(copiedChip, url, StringComparison.Ordinal);
+                    info.Children.Add(BuildCopyChip(url, isCopied ? "已复制云端地址" : url, isCopied, dark, async () =>
+                    {
+                        try { System.Windows.Clipboard.SetText(url); } catch { }
+                        copiedChip = url;
+                        RenderBody();
+                        await Task.Delay(1400);
+                        if (copiedChip == url && popup.IsVisible) { copiedChip = null; RenderBody(); }
+                    }));
+                }
+                else
+                {
+                    info.Children.Add(new TextBlock
+                    {
+                        Text = "纯局域网模式下无需配置；开启后支持跨公网加密同步与离线中转。",
+                        FontSize = 11,
+                        Opacity = 0.68,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, 3, 0, 8)
+                    });
+                    var goBtn = AccentPillButton("前往同步设置");
+                    goBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                    goBtn.Click += (_, _) => { popup.Close(); app.ShowSettings(4); };
+                    info.Children.Add(goBtn);
+                }
+                sumRow.Children.Add(info);
+                bodyHost.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Background = CardTint(dark, strong: true),
+                    Padding = new Thickness(10, 9, 10, 9),
+                    Margin = new Thickness(0, 0, 0, 8),
+                    Child = sumRow
+                });
+
+                // 云端空间配额卡
+                if (hubStatus is { } st)
+                {
+                    var ratio = st.MaxBytes > 0 ? Math.Clamp((double)st.UsedBytes / st.MaxBytes, 0, 1) : 0;
+                    var pct = (int)Math.Round(ratio * 100);
+                    var limitBytes = st.MaxBytes > 0 ? UiHelpers.FormatBytes(st.MaxBytes) : "不限";
+                    var limitItems = st.MaxItems > 0 ? $"{st.MaxItems}" : "不限";
+                    var retText = st.RetentionDays > 0 ? $"保留 {st.RetentionDays} 天" : "永久保留";
+                    var barColor = ratio >= 0.9 ? Color.FromRgb(0xEF, 0x44, 0x44)
+                        : ratio >= 0.75 ? Color.FromRgb(0xF5, 0x9E, 0x0B)
+                        : Color.FromRgb(0x00, 0x7A, 0xFF);
+
+                    var qStack = new StackPanel();
+                    var qTop = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+                    var qPct = new TextBlock { Text = $"{pct}%", FontSize = 11, FontFamily = new FontFamily("Consolas"), FontWeight = FontWeights.SemiBold, Foreground = UiHelpers.FrozenBrush(barColor) };
+                    DockPanel.SetDock(qPct, Dock.Right);
+                    qTop.Children.Add(qPct);
+                    qTop.Children.Add(new TextBlock { Text = $"云端空间配额 · {UiHelpers.FormatBytes(st.UsedBytes)} / {limitBytes}", FontSize = 11.5, FontWeight = FontWeights.Medium });
+                    qStack.Children.Add(qTop);
+
+                    qStack.Children.Add(BuildRatioBar(ratio, barColor, height: 4));
+                    qStack.Children.Add(new TextBlock
+                    {
+                        Text = $"记录 {st.ItemCount}/{limitItems} · 附件 {st.BlobCount} · {retText}",
+                        FontSize = 10.5,
+                        Opacity = 0.65,
+                        Margin = new Thickness(0, 6, 0, 0)
+                    });
+                    bodyHost.Children.Add(new Border
+                    {
+                        CornerRadius = new CornerRadius(10),
+                        Background = CardTint(dark, strong: false),
+                        Padding = new Thickness(10, 9, 10, 9),
+                        Margin = new Thickness(0, 0, 0, 6),
+                        Child = qStack
+                    });
+                }
+                else if (configured && loading)
+                {
+                    bodyHost.Children.Add(new TextBlock { Text = "正在读取云端空间配额…", FontSize = 11.5, Opacity = 0.65, Margin = new Thickness(4, 6, 4, 6) });
+                }
+
+                if (!string.IsNullOrWhiteSpace(errorMsg))
+                {
+                    bodyHost.Children.Add(new TextBlock
+                    {
+                        Text = errorMsg,
+                        FontSize = 11,
+                        Foreground = UiHelpers.FrozenBrush(Color.FromRgb(0xEF, 0x44, 0x44)),
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(2, 4, 2, 0)
+                    });
+                }
+                return;
+            }
+
+            if (activeTab == 1)
+            {
+                if (loading && devices.Count == 0)
+                {
+                    bodyHost.Children.Add(new TextBlock { Text = "正在加载云端设备…", FontSize = 11.5, Opacity = 0.65, Margin = new Thickness(4, 10, 4, 10) });
+                    return;
+                }
+                if (devices.Count == 0)
+                {
+                    bodyHost.Children.Add(new TextBlock { Text = "暂无已登记的云端设备。", FontSize = 12, Opacity = 0.65, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 14) });
+                    return;
+                }
+                var listStack = new StackPanel();
+                foreach (var d in devices)
+                {
+                    var isSelf = string.Equals(d.DeviceId, app.Identity.DeviceId, StringComparison.OrdinalIgnoreCase);
+                    var accent = d.Online ? Color.FromRgb(0x22, 0xC5, 0x5E) : Color.FromRgb(0x6B, 0x72, 0x80);
+                    var row = new DockPanel();
+                    var iconBox = new Border
+                    {
+                        Width = 26,
+                        Height = 26,
+                        CornerRadius = new CornerRadius(7),
+                        Background = UiHelpers.FrozenBrush(Color.FromArgb(0x22, accent.R, accent.G, accent.B)),
+                        Margin = new Thickness(0, 0, 8, 0),
+                        Child = new LucideIcon { Glyph = PlatformGlyph(d.Platform), Size = 13, StrokeThickness = 1.9, IconBrush = UiHelpers.FrozenBrush(accent) }
+                    };
+                    DockPanel.SetDock(iconBox, Dock.Left);
+                    var badge = SmallPill(d.Online ? "在线" : "离线", Color.FromArgb(0x20, accent.R, accent.G, accent.B),
+                        d.Online ? Color.FromRgb(0x16, 0xA3, 0x4A) : Color.FromRgb(0x6B, 0x72, 0x80));
+                    DockPanel.SetDock(badge, Dock.Right);
+                    row.Children.Add(badge);
+                    row.Children.Add(iconBox);
+
+                    var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                    info.Children.Add(new TextBlock { Text = isSelf ? $"{d.DeviceName}（本机）" : d.DeviceName, FontSize = 12, FontWeight = FontWeights.Medium, TextTrimming = TextTrimming.CharacterEllipsis });
+                    var ver = string.IsNullOrWhiteSpace(d.AppVersion) ? "" : $" · {(d.AppVersion.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? d.AppVersion : "v" + d.AppVersion)}";
+                    info.Children.Add(new TextBlock { Text = $"{FormatPlatform(d.Platform)}{ver} · {FormatRelativeTime(d.LastSeenAt)}", FontSize = 10.5, Opacity = 0.62 });
+                    row.Children.Add(info);
+
+                    listStack.Children.Add(new Border
+                    {
+                        CornerRadius = new CornerRadius(9),
+                        Background = CardTint(dark, strong: false),
+                        Padding = new Thickness(9, 7, 9, 7),
+                        Margin = new Thickness(0, 0, 0, 6),
+                        Child = row
+                    });
+                }
+                bodyHost.Children.Add(new ScrollViewer { MaxHeight = 250, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = listStack });
+                return;
+            }
+
+            // Tab 2: 端到端加密只读记录
+            bodyHost.Children.Add(new TextBlock
+            {
+                Text = $"共 {(totalRecords > 0 ? totalRecords : records.Count)} 条云端记录（端到端加密只读视图）",
+                FontSize = 11,
+                Opacity = 0.68,
+                Margin = new Thickness(2, 0, 2, 6)
+            });
+            if (loading && records.Count == 0)
+            {
+                bodyHost.Children.Add(new TextBlock { Text = "正在端到端解密云端记录…", FontSize = 11.5, Opacity = 0.65, Margin = new Thickness(4, 10, 4, 10) });
+                return;
+            }
+            if (records.Count == 0)
+            {
+                bodyHost.Children.Add(new TextBlock { Text = "云端暂无剪贴板记录。", FontSize = 12, Opacity = 0.65, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 14) });
+                return;
+            }
+
+            var recStack = new StackPanel();
+            foreach (var rec in records)
+            {
+                var cardStack = new StackPanel();
+                var top = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+                var meta = new TextBlock { Text = $"#{rec.Seq} · {rec.ContentDeviceName} · {FormatRelativeTime(rec.CreatedAt)}", FontSize = 10.5, Opacity = 0.62 };
+                DockPanel.SetDock(meta, Dock.Right);
+                top.Children.Add(meta);
+                var kindLbl = rec.Kind switch { "image" => "图片", "files" => "文件", _ => rec.SubKind is "html" or "rtf" ? "富文本" : "文本" };
+                var pills = new StackPanel { Orientation = Orientation.Horizontal };
+                pills.Children.Add(SmallPill(kindLbl, Color.FromArgb(0x22, 0x00, 0x7A, 0xFF), Color.FromRgb(0x00, 0x7A, 0xFF)));
+                if (rec.IsSensitive)
+                {
+                    var sp = SmallPill("敏感", Color.FromArgb(0x22, 0xEF, 0x44, 0x44), Color.FromRgb(0xDC, 0x26, 0x26));
+                    sp.Margin = new Thickness(4, 0, 0, 0);
+                    pills.Children.Add(sp);
+                }
+                top.Children.Add(pills);
+                cardStack.Children.Add(top);
+
+                var bodyText = rec.IsSensitive && app.CurrentSettings.RedactSecrets
+                    ? "•••••• 敏感内容已脱敏"
+                    : (!string.IsNullOrWhiteSpace(rec.Summary) ? rec.Summary : (rec.FileName ?? rec.Content));
+                if (bodyText.Length > 140) bodyText = bodyText[..140] + "…";
+                cardStack.Children.Add(new TextBlock { Text = bodyText, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, LineHeight = 17 });
+
+                recStack.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(9),
+                    Background = CardTint(dark, strong: false),
+                    Padding = new Thickness(9, 7, 9, 7),
+                    Margin = new Thickness(0, 0, 0, 6),
+                    Child = cardStack
+                });
+            }
+
+            if (nextBeforeSeq is not null)
+            {
+                var moreBtn = SubtlePillButton("加载更多记录");
+                moreBtn.HorizontalAlignment = HorizontalAlignment.Center;
+                moreBtn.Margin = new Thickness(0, 4, 0, 4);
+                moreBtn.Click += async (_, _) => await LoadCloudAsync(reset: false);
+                recStack.Children.Add(moreBtn);
+            }
+            bodyHost.Children.Add(new ScrollViewer { MaxHeight = 250, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = recStack });
+        }
+
+        async Task LoadCloudAsync(bool reset)
+        {
+            if (!configured || loading) return;
+            loading = true;
+            errorMsg = null;
+            RenderBody();
+            try
+            {
+                var state = await app.GetSyncStateAsync();
+                spaceTitle = string.IsNullOrWhiteSpace(state.SpaceName) ? "我的同步空间" : state.SpaceName;
+
+                if (reset)
+                {
+                    var devResp = await app.ListHubDevicesAsync();
+                    hubStatus = devResp.HubStatus;
+                    devices = devResp.Devices ?? [];
+                    records.Clear();
+                    nextBeforeSeq = null;
+                }
+
+                var page = await app.FetchDecryptedCloudRecordsAsync(reset ? null : nextBeforeSeq, 20);
+                hubStatus = page.HubStatus;
+                totalRecords = page.Total;
+                records.AddRange(page.Records);
+                nextBeforeSeq = page.HasMore ? page.NextBeforeSeq : null;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = "刷新云端状态失败：" + ex.Message;
+            }
+            finally
+            {
+                loading = false;
+                RenderTabs();
+                RenderBody();
+            }
+        }
+
+        reconnectBtn.Click += async (_, _) => { app.ReconnectHubOnly(); await Task.Delay(350); await LoadCloudAsync(reset: true); };
+        refreshBtn.Click += async (_, _) => await LoadCloudAsync(reset: true);
+        openFullBtn.Click += (_, _) => { popup.Close(); app.ShowCloudStatus(); };
+        settingsBtn.Click += (_, _) => { popup.Close(); app.ShowSettings(4); };
+
+        RenderTabs();
+        RenderBody();
+        if (configured) popup.Loaded += async (_, _) => await LoadCloudAsync(reset: true);
         return popup;
     }
 
@@ -319,99 +993,249 @@ internal static class DockPopovers
         var dark = WindowMaterialService.IsDarkMode();
         var root = new StackPanel();
 
+        // 顶栏：标题 + 进行中/失败计数胶囊 + 全部重试 / 清除 / 完整列表
         var header = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
-        var title = new TextBlock { Text = "传输中心", FontSize = 14, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
-        var openFull = SubtleLinkButton("展开完整列表");
-        DockPanel.SetDock(openFull, Dock.Right);
-        header.Children.Add(openFull);
-        header.Children.Add(title);
+        var rightActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var retryAllBtn = SubtleLinkButton("全部重试");
+        retryAllBtn.Visibility = Visibility.Collapsed;
+        var clearBtn = SubtleLinkButton("清除");
+        clearBtn.Visibility = Visibility.Collapsed;
+        clearBtn.Margin = new Thickness(6, 0, 0, 0);
+        rightActions.Children.Add(retryAllBtn);
+        rightActions.Children.Add(clearBtn);
+        DockPanel.SetDock(rightActions, Dock.Right);
+        header.Children.Add(rightActions);
+
+        var titleCluster = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        titleCluster.Children.Add(new TextBlock { Text = "传输中心", FontSize = 13.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        var activeCountBadge = SmallPill("", Color.FromArgb(0x24, 0x16, 0x77, 0xFF), Color.FromRgb(0x16, 0x77, 0xFF));
+        activeCountBadge.Margin = new Thickness(6, 0, 0, 0);
+        activeCountBadge.Visibility = Visibility.Collapsed;
+        var failedCountBadge = SmallPill("", Color.FromArgb(0x24, 0xFF, 0x4D, 0x4F), Color.FromRgb(0xFF, 0x4D, 0x4F));
+        failedCountBadge.Margin = new Thickness(5, 0, 0, 0);
+        failedCountBadge.Visibility = Visibility.Collapsed;
+        titleCluster.Children.Add(activeCountBadge);
+        titleCluster.Children.Add(failedCountBadge);
+        header.Children.Add(titleCluster);
         root.Children.Add(header);
 
         var listStack = new StackPanel();
         var scroll = new ScrollViewer
         {
-            MaxHeight = 260,
+            MaxHeight = 310,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             Content = listStack
         };
         root.Children.Add(scroll);
 
-        var clearBtn = SubtlePillButton("清除已完成");
-        clearBtn.HorizontalAlignment = HorizontalAlignment.Right;
-        clearBtn.Margin = new Thickness(0, 8, 0, 0);
-        root.Children.Add(clearBtn);
-
-        var popup = new DockGlassPopupWindow(owner, root, width: 360, maxHeight: 420);
+        var popup = new DockGlassPopupWindow(owner, root, width: 344, maxHeight: 440);
 
         void Render()
         {
             listStack.Children.Clear();
             var rows = app.SnapshotTransfers();
-            if (rows.Count == 0)
+            var activeTasks = rows.Where(t => t.State is "running" or "pending").ToArray();
+            var failedTasks = rows.Where(t => t.State == "failed").ToArray();
+            var completedTasks = rows.Where(t => t.State == "completed").ToArray();
+
+            var cloudConfigured = app.CurrentSettings.EffectiveHubEnabled;
+            var isCatchingUp = cloudConfigured && app.IsHubConnected && app.HubLatestSeq > app.HubAppliedSeq;
+
+            activeCountBadge.Visibility = activeTasks.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (activeCountBadge.Child is TextBlock acTb) acTb.Text = activeTasks.Length.ToString();
+            failedCountBadge.Visibility = failedTasks.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (failedCountBadge.Child is TextBlock fcTb) fcTb.Text = $"失败 {failedTasks.Length}";
+            retryAllBtn.Visibility = failedTasks.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            clearBtn.Visibility = completedTasks.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+            if (isCatchingUp)
             {
-                listStack.Children.Add(new TextBlock
+                var ratio = Math.Clamp((double)app.HubAppliedSeq / Math.Max(1, app.HubLatestSeq), 0, 1);
+                var catchStack = new StackPanel();
+                var top = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+                var seqTxt = new TextBlock { Text = $"{app.HubAppliedSeq} / {app.HubLatestSeq}", FontSize = 10.5, FontFamily = new FontFamily("Consolas"), Opacity = 0.72 };
+                DockPanel.SetDock(seqTxt, Dock.Right);
+                top.Children.Add(seqTxt);
+                var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                left.Children.Add(new LucideIcon { Glyph = "History", Size = 12, StrokeThickness = 2.0, IconBrush = UiHelpers.FrozenBrush(Color.FromRgb(0x16, 0x77, 0xFF)), Margin = new Thickness(0, 0, 6, 0) });
+                left.Children.Add(new TextBlock { Text = "正在补齐离线记录", FontSize = 11.5, FontWeight = FontWeights.Medium });
+                top.Children.Add(left);
+                catchStack.Children.Add(top);
+                catchStack.Children.Add(BuildRatioBar(ratio, Color.FromRgb(0x16, 0x77, 0xFF), height: 4));
+
+                listStack.Children.Add(new Border
                 {
-                    Text = "暂无活跃或近期的文件传输任务。",
-                    FontSize = 12,
-                    Opacity = 0.65,
-                    Margin = new Thickness(0, 8, 0, 8)
+                    CornerRadius = new CornerRadius(9),
+                    Background = UiHelpers.FrozenBrush(Color.FromArgb(0x18, 0x16, 0x77, 0xFF)),
+                    Padding = new Thickness(10, 8, 10, 8),
+                    Margin = new Thickness(0, 0, 0, 8),
+                    Child = catchStack
                 });
+            }
+
+            if (!isCatchingUp && rows.Count == 0)
+            {
+                var empty = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(8, 16, 8, 16) };
+                empty.Children.Add(new Border
+                {
+                    Width = 34,
+                    Height = 34,
+                    CornerRadius = new CornerRadius(17),
+                    Background = CardTint(dark, strong: true),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, 0, 0, 8),
+                    Child = new LucideIcon { Glyph = "ArrowUpDown", Size = 15, StrokeThickness = 1.9, IconBrush = UiHelpers.FrozenBrush(Color.FromRgb(0x8E, 0x8E, 0x93)) }
+                });
+                empty.Children.Add(new TextBlock { Text = "暂无文件传输", FontSize = 12.5, FontWeight = FontWeights.Medium, HorizontalAlignment = HorizontalAlignment.Center });
+                empty.Children.Add(new TextBlock { Text = "大文件与超 512 KB 图片的同步进度会显示在这里", FontSize = 11, Opacity = 0.65, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) });
+                listStack.Children.Add(empty);
                 return;
             }
-            foreach (var t in rows.Take(12))
+
+            void AddSection(string title, LiveTransferState[] items)
             {
-                var card = new Border
-                {
-                    CornerRadius = new CornerRadius(10),
-                    Background = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x20, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x90, 0xFF, 0xFF, 0xFF)),
-                    Padding = new Thickness(10, 7, 10, 7),
-                    Margin = new Thickness(0, 0, 0, 6)
-                };
-                var stack = new StackPanel();
-                var top = new DockPanel();
-                var route = t.SourceKind == "lan" ? "局域网" : "云端";
-                var dir = t.Direction == "download" ? "下载" : "上传";
-                var pct = (int)Math.Round(t.Progress * 100);
-                var status = new TextBlock
-                {
-                    Text = t.State == "running" ? $"{pct}%" : t.State == "completed" ? "已完成" : t.State == "failed" ? "失败" : t.State,
-                    FontSize = 11,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = UiHelpers.FrozenBrush(t.State == "failed" ? Color.FromRgb(0xEF, 0x44, 0x44) : Color.FromRgb(0x16, 0x77, 0xFF))
-                };
-                DockPanel.SetDock(status, Dock.Right);
-                top.Children.Add(status);
-                top.Children.Add(new TextBlock
-                {
-                    Text = $"{route}{dir} · {(t.PlaintextBytes > 0 ? UiHelpers.FormatBytes(t.PlaintextBytes) : t.SyncKey[..Math.Min(8, t.SyncKey.Length)])}",
-                    FontSize = 12,
-                    TextTrimming = TextTrimming.CharacterEllipsis
-                });
-                stack.Children.Add(top);
+                if (items.Length == 0) return;
+                var secHeader = new DockPanel { Margin = new Thickness(2, 2, 2, 5) };
+                var cnt = new TextBlock { Text = items.Length.ToString(), FontSize = 10.5, FontFamily = new FontFamily("Consolas"), Opacity = 0.52 };
+                DockPanel.SetDock(cnt, Dock.Right);
+                secHeader.Children.Add(cnt);
+                secHeader.Children.Add(new TextBlock { Text = title, FontSize = 11, FontWeight = FontWeights.Medium, Opacity = 0.68 });
+                listStack.Children.Add(secHeader);
 
-                if (t.State is "running" or "pending")
+                foreach (var t in items.Take(10))
                 {
-                    var barTrack = new Border
+                    var isActive = t.State is "running" or "pending";
+                    var isFailed = t.State == "failed";
+                    var tint = isFailed
+                        ? Color.FromRgb(0xFF, 0x4D, 0x4F)
+                        : (isActive ? Color.FromRgb(0x16, 0x77, 0xFF) : Color.FromRgb(0x52, 0xC4, 0x1A));
+
+                    var cardStack = new StackPanel();
+                    var row = new DockPanel();
+                    var iconBox = new Border
                     {
-                        Height = 3.5,
-                        CornerRadius = new CornerRadius(2),
-                        Background = UiHelpers.FrozenBrush(Color.FromArgb(0x24, 0x0A, 0x84, 0xFF)),
-                        Margin = new Thickness(0, 5, 0, 0),
-                        ClipToBounds = true
+                        Width = 26,
+                        Height = 26,
+                        CornerRadius = new CornerRadius(7),
+                        Background = UiHelpers.FrozenBrush(Color.FromArgb(0x22, tint.R, tint.G, tint.B)),
+                        Margin = new Thickness(0, 0, 8, 0),
+                        Child = new LucideIcon
+                        {
+                            Glyph = isFailed ? "AlertTriangle" : (t.Direction == "upload" ? "ArrowUp" : "ArrowDown"),
+                            Size = 12,
+                            StrokeThickness = 2.0,
+                            IconBrush = UiHelpers.FrozenBrush(tint)
+                        }
                     };
-                    barTrack.Child = new Border
+                    DockPanel.SetDock(iconBox, Dock.Left);
+
+                    if (isActive)
                     {
-                        CornerRadius = new CornerRadius(2),
-                        Background = UiHelpers.FrozenBrush(Color.FromRgb(0x0A, 0x84, 0xFF)),
-                        HorizontalAlignment = HorizontalAlignment.Left,
-                        Width = Math.Max(6, 300 * Math.Clamp(t.Progress, 0.02, 1.0))
+                        var cancelBtn = SubtleLinkButton("取消");
+                        cancelBtn.Foreground = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0xA3, 0xA3, 0xA3) : Color.FromRgb(0x6B, 0x72, 0x80));
+                        cancelBtn.Click += async (_, e) =>
+                        {
+                            e.Handled = true;
+                            try { await app.CancelTransferAsync(t.SyncKey); Render(); } catch { }
+                        };
+                        DockPanel.SetDock(cancelBtn, Dock.Right);
+                        row.Children.Add(cancelBtn);
+                    }
+                    else if (isFailed)
+                    {
+                        var retryBtn = new Button
+                        {
+                            Content = "重试",
+                            FontSize = 11,
+                            FontWeight = FontWeights.Medium,
+                            Foreground = UiHelpers.FrozenBrush(Color.FromRgb(0x16, 0x77, 0xFF)),
+                            Background = UiHelpers.FrozenBrush(Color.FromArgb(0x20, 0x16, 0x77, 0xFF)),
+                            BorderThickness = new Thickness(0),
+                            Padding = new Thickness(7, 2.5, 7, 2.5),
+                            Cursor = Cursors.Hand,
+                            Template = PlainButtonTemplate(6)
+                        };
+                        retryBtn.Click += async (_, e) =>
+                        {
+                            e.Handled = true;
+                            try
+                            {
+                                if (t.Direction == "download")
+                                    await app.RequestRemoteFileWithPromptAsync(owner, t.SyncKey, "files", t.PlaintextBytes);
+                                else
+                                    await app.RequestManualSyncAsync(t.SyncKey, t.SourceKind == "hub" ? "hub" : "lan");
+                                Render();
+                            }
+                            catch { }
+                        };
+                        DockPanel.SetDock(retryBtn, Dock.Right);
+                        row.Children.Add(retryBtn);
+                    }
+
+                    row.Children.Add(iconBox);
+
+                    var route = t.SourceKind == "lan" ? "局域网" : "云端";
+                    var dir = t.Direction == "download" ? "下载" : "上传";
+                    var totalStr = t.PlaintextBytes > 0 ? UiHelpers.FormatBytes(t.PlaintextBytes) : "未知大小";
+                    var doneBytes = t.PlaintextBytes > 0 ? (long)Math.Round(t.PlaintextBytes * Math.Clamp(t.Progress, 0, 1)) : 0;
+                    var pct = (int)Math.Round(Math.Clamp(t.Progress, 0, 1) * 100);
+                    var speed = t.FormattedSpeed();
+
+                    var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                    info.Children.Add(new TextBlock
+                    {
+                        Text = $"{route}{dir} · {(t.PlaintextBytes > 0 ? totalStr : t.SyncKey[..Math.Min(8, t.SyncKey.Length)])}",
+                        FontSize = 12,
+                        FontWeight = FontWeights.Medium,
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    });
+
+                    var subText = isFailed && !string.IsNullOrWhiteSpace(t.LastError)
+                        ? t.LastError
+                        : isActive
+                            ? $"{UiHelpers.FormatBytes(doneBytes)} / {totalStr} · {pct}%{(speed is not null ? " · " + speed : "")}"
+                            : $"{route}{dir}完成 · {totalStr}";
+                    info.Children.Add(new TextBlock
+                    {
+                        Text = subText,
+                        FontSize = 10.5,
+                        Opacity = isFailed ? 1.0 : 0.65,
+                        Foreground = isFailed ? UiHelpers.FrozenBrush(Color.FromRgb(0xFF, 0x4D, 0x4F)) : owner.Foreground,
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    });
+                    row.Children.Add(info);
+                    cardStack.Children.Add(row);
+
+                    if (isActive)
+                    {
+                        var bar = BuildRatioBar(Math.Clamp(t.Progress, 0.02, 1.0), Color.FromRgb(0x16, 0x77, 0xFF), height: 3.5);
+                        bar.Margin = new Thickness(0, 6, 0, 0);
+                        cardStack.Children.Add(bar);
+                    }
+
+                    var taskCard = new Border
+                    {
+                        CornerRadius = new CornerRadius(9),
+                        Background = CardTint(dark, strong: false),
+                        Padding = new Thickness(9, 7, 9, 7),
+                        Margin = new Thickness(0, 0, 0, 6),
+                        Cursor = Cursors.Hand,
+                        ToolTip = "点击定位到对应剪贴板卡片",
+                        Child = cardStack
                     };
-                    stack.Children.Add(barTrack);
+                    var syncKey = t.SyncKey;
+                    taskCard.MouseLeftButtonUp += (_, _) =>
+                    {
+                        if (owner.SelectItemBySyncKey(syncKey))
+                            popup.Close();
+                    };
+                    listStack.Children.Add(taskCard);
                 }
-
-                card.Child = stack;
-                listStack.Children.Add(card);
             }
+
+            AddSection("进行中", activeTasks);
+            AddSection("传输失败", failedTasks);
+            AddSection("最近完成", completedTasks);
         }
 
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
@@ -420,8 +1244,22 @@ internal static class DockPopovers
 
         app.TransfersUpdated += OnUpdated;
         popup.Closed += (_, _) => { timer.Stop(); app.TransfersUpdated -= OnUpdated; };
+        retryAllBtn.Click += async (_, _) =>
+        {
+            foreach (var t in app.SnapshotTransfers().Where(x => x.State == "failed"))
+            {
+                try
+                {
+                    if (t.Direction == "download")
+                        await app.RequestRemoteFileWithPromptAsync(owner, t.SyncKey, "files", t.PlaintextBytes);
+                    else
+                        await app.RequestManualSyncAsync(t.SyncKey, t.SourceKind == "hub" ? "hub" : "lan");
+                }
+                catch { }
+            }
+            Render();
+        };
         clearBtn.Click += (_, _) => { app.ClearCompletedTransfers(); Render(); };
-        openFull.Click += (_, _) => { popup.Close(); app.ShowTransferCenter(); };
         Render();
         return popup;
     }
@@ -431,7 +1269,6 @@ internal static class DockPopovers
         Func<string, string, Task> onCreate,
         Action onManageAll)
     {
-        var dark = WindowMaterialService.IsDarkMode();
         var selectedColor = GroupPalette[0];
         var root = new StackPanel();
 
@@ -554,104 +1391,104 @@ internal static class DockPopovers
         return new DockGlassPopupWindow(owner, root, width: 480, maxHeight: 340);
     }
 
-    /// <summary>锚定在卡片正上方的无框圆角玻璃悬浮预览窗（不抢焦点、不截断鼠标）。</summary>
-    public static DockGlassPopupWindow CreateCardHoverPreview(App app, ClipboardDetailRow detail, DockWindow owner)
+    private static Brush CardTint(bool dark, bool strong) => UiHelpers.FrozenBrush(dark
+        ? Color.FromArgb((byte)(strong ? 0x1A : 0x12), 0xFF, 0xFF, 0xFF)
+        : Color.FromArgb((byte)(strong ? 0x0C : 0x08), 0x00, 0x00, 0x00));
+
+    private static Border SmallPill(string text, Color bg, Color fg) => new()
     {
-        var dark = WindowMaterialService.IsDarkMode();
-        var fg = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x17, 0x17, 0x17));
-        UIElement body;
-        double targetWidth = 440;
-        double targetMaxH = 380;
+        CornerRadius = new CornerRadius(9),
+        Background = UiHelpers.FrozenBrush(bg),
+        Padding = new Thickness(6, 2, 6, 2),
+        VerticalAlignment = VerticalAlignment.Center,
+        Child = new TextBlock { Text = text, FontSize = 10.5, FontWeight = FontWeights.Medium, Foreground = UiHelpers.FrozenBrush(fg) }
+    };
 
-        if (detail.Kind == "image")
+    private static Button CircleActionIcon(string glyph, string tooltip, bool dark) => new()
+    {
+        Width = 26,
+        Height = 26,
+        Padding = new Thickness(0),
+        Margin = new Thickness(2, 0, 0, 0),
+        Background = Brushes.Transparent,
+        BorderThickness = new Thickness(0),
+        Cursor = Cursors.Hand,
+        ToolTip = tooltip,
+        Content = new LucideIcon
         {
-            targetWidth = 480;
-            targetMaxH = 420;
-            var fullPath = app.ResolveDataPath(detail.Content);
-            var container = new Grid { MinHeight = 140 };
-            var loading = new TextBlock
-            {
-                Text = File.Exists(fullPath) ? "正在加载预览…" : "远端图片尚未下载",
-                FontSize = 12,
-                Opacity = 0.65,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            container.Children.Add(loading);
-            body = container;
+            Glyph = glyph,
+            Size = 14,
+            StrokeThickness = 1.85,
+            IconBrush = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0xD4, 0xD4, 0xD4) : Color.FromRgb(0x52, 0x52, 0x52))
+        },
+        Template = PlainButtonTemplate(13)
+    };
 
-            var imgPopup = new DockGlassPopupWindow(owner, body, width: targetWidth, maxHeight: targetMaxH, nonActivating: true);
-            if (File.Exists(fullPath))
-            {
-                _ = BitmapMemoryCache.LoadAsync(fullPath, decodePixelWidth: 960).ContinueWith(t =>
-                {
-                    if (t.Status != TaskStatus.RanToCompletion || t.Result is null) return;
-                    var bmp = t.Result;
-                    imgPopup.Dispatcher.BeginInvoke(() =>
-                    {
-                        if (!imgPopup.IsVisible) return;
-                        container.Children.Clear();
-                        container.Children.Add(new Image
-                        {
-                            Source = bmp,
-                            Stretch = Stretch.Uniform,
-                            MaxHeight = 380,
-                            SnapsToDevicePixels = true
-                        });
-                    });
-                }, TaskScheduler.Default);
-            }
-            return imgPopup;
-        }
+    private static Button BuildCopyChip(string value, string label, bool copied, bool dark, Func<Task> onCopy)
+    {
+        var fg = copied
+            ? UiHelpers.FrozenBrush(Color.FromRgb(0x16, 0xA3, 0x4A))
+            : UiHelpers.FrozenBrush(dark ? Color.FromRgb(0xD4, 0xD4, 0xD4) : Color.FromRgb(0x52, 0x52, 0x52));
+        var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        row.Children.Add(new LucideIcon { Glyph = copied ? "CircleCheck" : "Copy", Size = 10.5, StrokeThickness = 2.0, IconBrush = fg, Margin = new Thickness(0, 0, 4, 0) });
+        row.Children.Add(new TextBlock { Text = label, FontFamily = new FontFamily("Consolas"), FontSize = 10.5, Foreground = fg, MaxWidth = 260, TextTrimming = TextTrimming.CharacterEllipsis });
 
-        var contentText = detail.IsSensitive && app.CurrentSettings.RedactSecrets
-            ? "••••••••••••••••\n敏感内容已脱敏（按空格打开详情可临时查看）"
-            : detail.Kind == "files"
-                ? string.Join(Environment.NewLine, JsonSerializer.Deserialize<string[]>(detail.Content) ?? [])
-                : detail.Content;
-
-        if (contentText.Length > 4000)
-            contentText = contentText[..4000] + "\n…";
-
-        var stack = new StackPanel();
-        if (!string.IsNullOrWhiteSpace(detail.Note))
+        var btn = new Button
         {
-            var noteRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
-            noteRow.Children.Add(new LucideIcon { Glyph = "NotebookPen", Size = 13, IconBrush = UiHelpers.FrozenBrush(Color.FromRgb(0x16, 0x77, 0xFF)), Margin = new Thickness(0, 0, 5, 0) });
-            noteRow.Children.Add(new TextBlock { Text = detail.Note, FontSize = 12, FontWeight = FontWeights.Medium, Foreground = UiHelpers.FrozenBrush(Color.FromRgb(0x16, 0x77, 0xFF)), TextTrimming = TextTrimming.CharacterEllipsis });
-            stack.Children.Add(noteRow);
-        }
-
-        if (detail.SubKind == "color" && CssSwatchParser.TryParseBrush(detail.Content) is { } swatch)
-        {
-            stack.Children.Add(new Border
-            {
-                Height = 110,
-                CornerRadius = new CornerRadius(12),
-                Background = swatch,
-                BorderBrush = UiHelpers.FrozenBrush(Color.FromArgb(0x22, 0x00, 0x00, 0x00)),
-                BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 0, 10)
-            });
-        }
-
-        var scroller = new ScrollViewer
-        {
-            MaxHeight = 320,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Content = new TextBlock
-            {
-                Text = contentText,
-                Foreground = fg,
-                FontSize = 13,
-                LineHeight = 20,
-                TextWrapping = TextWrapping.Wrap
-            }
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Padding = new Thickness(7, 2.5, 7, 2.5),
+            Background = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x1E, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x12, 0x00, 0x00, 0x00)),
+            BorderThickness = new Thickness(0),
+            Cursor = Cursors.Hand,
+            ToolTip = $"点击复制：{value}",
+            Content = row,
+            Template = PlainButtonTemplate(6)
         };
-        stack.Children.Add(scroller);
-        body = stack;
+        btn.Click += async (_, _) => await onCopy();
+        return btn;
+    }
 
-        return new DockGlassPopupWindow(owner, body, width: targetWidth, maxHeight: targetMaxH, nonActivating: true);
+    private static Border BuildRatioBar(double ratio, Color fill, double height)
+    {
+        var clamped = Math.Clamp(ratio, 0.0, 1.0);
+        var grid = new Grid { Height = height };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0001, clamped), GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0001, 1.0 - clamped), GridUnitType.Star) });
+        var bar = new Border { CornerRadius = new CornerRadius(height / 2), Background = UiHelpers.FrozenBrush(fill) };
+        Grid.SetColumn(bar, 0);
+        grid.Children.Add(bar);
+
+        return new Border
+        {
+            Height = height,
+            CornerRadius = new CornerRadius(height / 2),
+            Background = UiHelpers.FrozenBrush(Color.FromArgb(0x24, fill.R, fill.G, fill.B)),
+            ClipToBounds = true,
+            Child = grid
+        };
+    }
+
+    private static string PlatformGlyph(string? platform) => UiHelpers.PlatformToGlyph(platform ?? string.Empty);
+
+    private static string FormatPlatform(string? platform) => (platform ?? "").ToLowerInvariant() switch
+    {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "android" => "Android",
+        _ => string.IsNullOrWhiteSpace(platform) ? "未知系统" : platform
+    };
+
+    private static string FormatRelativeTime(string? iso)
+    {
+        if (string.IsNullOrWhiteSpace(iso)) return "未知";
+        if (!DateTimeOffset.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto))
+            return iso;
+        var span = DateTimeOffset.UtcNow - dto.ToUniversalTime();
+        if (span.TotalMinutes < 1) return "刚刚";
+        if (span.TotalHours < 1) return $"{(int)span.TotalMinutes} 分钟前";
+        if (span.TotalDays < 1) return $"{(int)span.TotalHours} 小时前";
+        if (span.TotalDays < 7) return $"{(int)span.TotalDays} 天前";
+        return dto.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
     }
 
     private static StackPanel BuildShortcutList(bool dark, (string Key, string Desc)[] items)

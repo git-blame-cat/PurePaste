@@ -98,7 +98,7 @@ fun OverlayClipboardPanel(
     var deleteConfirmTarget by remember { mutableStateOf<ClipboardListItem?>(null) }
 
     val sort = remember(prefGen) { preferences.string(PurePastePreferences.DEFAULT_SORT, "recent") }
-    val redactSecrets = remember(prefGen) { preferences.boolean(PurePastePreferences.REDACT_SECRETS, true) }
+    val redactSecrets = remember(prefGen) { preferences.boolean(PurePastePreferences.REDACT_SECRETS, false) }
     val fileLimit = remember(prefGen) { preferences.int(PurePastePreferences.FILE_CARD_LIMIT, 3).coerceIn(1, 5) }
     val deleteConfirm = remember(prefGen) { preferences.boolean(PurePastePreferences.DELETE_CONFIRM, true) }
     val deleteFavConfirm = remember(prefGen) { preferences.boolean(PurePastePreferences.DELETE_FAVORITE_CONFIRM, true) }

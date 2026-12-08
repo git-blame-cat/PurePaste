@@ -47,9 +47,9 @@ internal fun SyncSettingsDetail(
     val scope = rememberCoroutineScope()
     val syncOn = remember(prefGen) { preferences.boolean("sync_enabled", true) }
     val lanOn = remember(prefGen) { preferences.boolean(PurePastePreferences.LAN_ENABLED, true) }
-    val autoWrite = remember(prefGen) { preferences.boolean(PurePastePreferences.AUTO_WRITE_CLIPBOARD, false) }
-    val syncSensitive = remember(prefGen) { preferences.boolean(PurePastePreferences.SYNC_SENSITIVE, false) }
-    val redactSecrets = remember(prefGen) { preferences.boolean(PurePastePreferences.REDACT_SECRETS, true) }
+    val autoWrite = remember(prefGen) { preferences.boolean(PurePastePreferences.AUTO_WRITE_CLIPBOARD, true) }
+    val syncSensitive = remember(prefGen) { preferences.boolean(PurePastePreferences.SYNC_SENSITIVE, true) }
+    val redactSecrets = remember(prefGen) { preferences.boolean(PurePastePreferences.REDACT_SECRETS, false) }
     var autoUploadMb by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.AUTO_UPLOAD_MB, 10).coerceAtLeast(0)) }
     var autoDownloadMb by remember(prefGen) { mutableIntStateOf(preferences.int(PurePastePreferences.AUTO_DOWNLOAD_MB, 100).coerceAtLeast(0)) }
 

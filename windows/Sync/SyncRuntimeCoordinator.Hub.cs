@@ -181,7 +181,11 @@ public sealed partial class SyncRuntimeCoordinator
 
                 cursor.ApplyPullResponse(resp.PreWriteLatestSeq, resp.PrunedThroughSeq, resp.HasMore, resp.NextBeforeSeq, resp.LatestSeq);
                 await _store.UpsertCursorAsync(new SyncTargetCursorRecord("hub", cursor.SyncedSeq, cursor.WindowHigh, cursor.CatchupBefore, now), ct);
-                if (anyChanged) _onDataChanged?.Invoke();
+                var prevApplied = Interlocked.Exchange(ref _hubAppliedSeq, cursor.SyncedSeq);
+                var nextLatest = Math.Max(cursor.WindowHigh, resp.LatestSeq);
+                var prevLatest = Interlocked.Exchange(ref _hubLatestSeq, nextLatest);
+                if (anyChanged || prevApplied != cursor.SyncedSeq || prevLatest != nextLatest)
+                    _onDataChanged?.Invoke();
 
                 var hasConflicts = (resp.Conflicts?.Count ?? 0) > 0;
                 if (hasConflicts || needRepushAny)
@@ -245,6 +249,8 @@ public sealed partial class SyncRuntimeCoordinator
                                     WindowHigh = Math.Max(cur.WindowHigh, bumpedSeq),
                                     UpdatedAt = Rfc3339Milliseconds.Now()
                                 }, ct);
+                                Interlocked.Exchange(ref _hubAppliedSeq, bumpedSeq);
+                                Interlocked.Exchange(ref _hubLatestSeq, Math.Max(Interlocked.Read(ref _hubLatestSeq), bumpedSeq));
                             }
                         }
                         finally { _hubSyncGate.Release(); }

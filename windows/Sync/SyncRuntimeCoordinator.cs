@@ -42,6 +42,8 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     private RuntimeSettings _settings = new();
     private long _generation;
     private long _hubGeneration;
+    private long _hubAppliedSeq;
+    private long _hubLatestSeq;
     private long _lastObservedRemovedAtMs;
     private int _leavingAfterRemoval;
     private volatile bool _hubEpochStale;
@@ -97,6 +99,8 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     public HubConnectionState HubConnectionState => _hub?.ConnectionState ?? HubConnectionState.Disconnected;
     public bool IsHubConnected => _hub?.IsConnected == true;
     public string? HubServerVersion => _hub?.LastServerVersion;
+    public long HubAppliedSeq => Interlocked.Read(ref _hubAppliedSeq);
+    public long HubLatestSeq => Interlocked.Read(ref _hubLatestSeq);
     public int OnlinePeerCount => _peerDirectory.OnlineCount;
     public IReadOnlySet<string> OnlinePeerIds => _peerDirectory.OnlinePeerIds();
 
@@ -457,7 +461,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
         try
         {
             var oldPort = LocalPort;
-            var hubConfigured = _settings.HubEnabled && !string.IsNullOrWhiteSpace(_settings.HubUrl);
+            var hubConfigured = _settings.EffectiveHubEnabled;
             var oldHub = _hub;
             Interlocked.Increment(ref _generation);
             await StopBackgroundLoopsLockedAsync();
@@ -532,7 +536,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
             var state = await _database.GetSyncStateAsync(ct);
             var expectedSpaceId = state.SpaceId;
 
-            if (_settings.LanEnabled)
+            if (_settings.EffectiveLanEnabled)
             {
                 _lanServer = new LanSyncServer(
                     _identity, _database, _store, _vault, _certificate, _pairing, _rotation, _blobs, _peerDirectory,
@@ -616,7 +620,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
 
     private HubConfiguration? CreateHub(SyncState state)
     {
-        if (!_settings.HubEnabled) return null;
+        if (!_settings.EffectiveHubEnabled) return null;
         var token = _vault.TryGet(state.SpaceId, state.KeyEpoch, "hub_token");
         if (token is null
             || !Uri.TryCreate(_settings.HubUrl, UriKind.Absolute, out var uri)
@@ -709,7 +713,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
                 await _transition.WaitAsync(token);
                 try
                 {
-                    if (Generation != expectedGen || !_settings.LanEnabled || _lanServer is null)
+                    if (Generation != expectedGen || !_settings.EffectiveLanEnabled || _lanServer is null)
                         return;
                     _lastLanNetworkFingerprint = nextFp;
                     var state = await _database.GetSyncStateAsync(token);

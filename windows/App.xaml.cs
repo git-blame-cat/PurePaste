@@ -6,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Markup;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 using PurePaste.Clipboard;
@@ -20,6 +21,14 @@ namespace PurePaste;
 
 public partial class App : Application
 {
+    static App()
+    {
+        // 覆盖 WPF 默认硬编码的 en-US 语言元数据，避免英文系统或默认回退链把汉字混排成日文 Yu Gothic UI + 微软雅黑
+        FrameworkElement.LanguageProperty.OverrideMetadata(
+            typeof(FrameworkElement),
+            new FrameworkPropertyMetadata(XmlLanguage.GetLanguage("zh-CN")));
+    }
+
     private DockWindow? _dockWindow;
     private PurePasteDatabase? _database;
     private ClipboardCaptureService? _capture;
@@ -57,6 +66,8 @@ public partial class App : Application
     public HubConnectionState HubConnectionState => _runtime?.HubConnectionState ?? HubConnectionState.Disconnected;
     public bool IsHubConnected => _runtime?.IsHubConnected == true;
     public string? HubServerVersion => _runtime?.HubServerVersion;
+    public long HubAppliedSeq => _runtime?.HubAppliedSeq ?? 0;
+    public long HubLatestSeq => _runtime?.HubLatestSeq ?? 0;
     public int LocalPort => _runtime?.LocalPort ?? 0;
     public int OnlinePeerCount => _runtime?.OnlinePeerCount ?? 0;
     public IReadOnlySet<string> OnlinePeerIds => _runtime?.OnlinePeerIds ?? (IReadOnlySet<string>)new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -316,6 +327,17 @@ public partial class App : Application
             if (!e.Args.Contains("--background", StringComparer.OrdinalIgnoreCase)) _dockWindow.ShowDock();
 
             ConfigureAutomaticUpdateChecks();
+
+            // 后台为历史来源应用补算主色渐变，消除升级前全蓝卡片头
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    if (_store is not null && await _store.RefreshExistingAppAccentsAsync(_shutdown.Token) > 0)
+                        NotifyDockChanged();
+                }
+                catch { }
+            }, _shutdown.Token);
         }
         catch (Exception ex)
         {
@@ -428,6 +450,15 @@ public partial class App : Application
         return effective;
     }
 
+    public string LocalTlsSpkiPin => _localSpkiPin;
+
+    public async Task RunExpirationCleanupNowAsync(CancellationToken ct = default)
+    {
+        if (_quota is null) return;
+        await _quota.EvictOverQuotaAsync(ct);
+        _ = Dispatcher.InvokeAsync(() => _dockWindow?.ScheduleReload());
+    }
+
     public async Task UpdateDeviceNameAsync(string newName, CancellationToken ct = default)
     {
         var trimmed = newName?.Trim() ?? string.Empty;
@@ -443,7 +474,7 @@ public partial class App : Application
 
         if (_runtime is not null)
         {
-            if (_settings.LanEnabled)
+            if (_settings.EffectiveLanEnabled)
             {
                 await _runtime.RebuildAsync(_settings, ct);
             }
@@ -586,7 +617,7 @@ public partial class App : Application
         if (_runtime is not null)
         {
             _runtime.UpdateSettings(settings);
-            if (previous.LanEnabled != settings.LanEnabled)
+            if (previous.SyncEnabled != settings.SyncEnabled || previous.LanEnabled != settings.LanEnabled)
             {
                 await _runtime.RebuildAsync(settings, ct);
             }
@@ -630,15 +661,16 @@ public partial class App : Application
         _settingsWindow.Show();
     }
 
-    public void ShowTransferCenter() =>
-        ManagementWindows.ShowTransferCenter(this, _dockWindow?.IsVisible == true ? _dockWindow : null);
-    public void ShowLanStatus() => ShowLanStatus(_dockWindow?.IsVisible == true ? _dockWindow : null);
-    public void ShowLanStatus(Window? owner) => ManagementWindows.ShowLanStatus(this, owner);
+    public void ShowTransferCenter()
+    {
+        if (_dockWindow is null) return;
+        _dockWindow.ShowDock();
+        _ = Dispatcher.BeginInvoke(() => _dockWindow.OpenTransfersPopover());
+    }
     public void ShowCloudStatus() => ShowCloudStatus(_dockWindow?.IsVisible == true ? _dockWindow : null);
     public void ShowCloudStatus(Window? owner) => ManagementWindows.ShowCloudStatus(this, owner);
     public void ShowGroupManager() =>
         ManagementWindows.ShowGroupManager(this, _dockWindow?.IsVisible == true ? _dockWindow : null);
-    public Task ShowPreviewAsync(string id, Window owner) => ManagementWindows.ShowPreviewAsync(this, id, owner);
     public void SignalSync() => _runtime?.Signal();
     public void ForceReconnect() => _runtime?.ForceReconnect();
     public void ReconnectHubOnly() => _runtime?.ReconnectHubOnly();
@@ -676,8 +708,8 @@ public partial class App : Application
             host,
             port,
             space_id = state.SpaceId,
-            hub_url = _settings.HubEnabled ? _settings.HubUrl : null,
-            hub_tls_spki_sha256 = _settings.HubEnabled ? _settings.HubTlsSpkiPin : null
+            hub_url = _settings.EffectiveHubEnabled ? _settings.HubUrl : null,
+            hub_tls_spki_sha256 = _settings.EffectiveHubEnabled ? _settings.HubTlsSpkiPin : null
         });
         return "purepaste://pair?data=" + SyncCrypto.Base64Url(payload);
     }

@@ -2,11 +2,17 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:PurePaste.Views"
-        Title="PurePaste" Width="1280" Height="340" MinHeight="250" MaxHeight="680"
-        WindowStyle="None" AllowsTransparency="False" ResizeMode="NoResize"
+        Title="PurePaste" Width="1280" Height="364" MinHeight="274" MaxHeight="704"
+        WindowStyle="None" AllowsTransparency="True" ResizeMode="NoResize"
         Background="Transparent"
         Topmost="True" ShowInTaskbar="False"
-        PreviewKeyDown="Window_PreviewKeyDown" Deactivated="Window_Deactivated">
+        FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"
+        TextOptions.TextRenderingMode="Grayscale"
+        TextOptions.TextFormattingMode="Ideal"
+        PreviewKeyDown="Window_PreviewKeyDown"
+        PreviewKeyUp="Window_PreviewKeyUp"
+        PreviewTextInput="Window_PreviewTextInput"
+        Deactivated="Window_Deactivated">
     <Window.Resources>
         <!-- EcoPaste / macOS 风格暗色胶囊 Tooltip -->
         <Style TargetType="ToolTip">
@@ -27,6 +33,99 @@
                                 Padding="{TemplateBinding Padding}">
                             <ContentPresenter />
                         </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Win10/Win11 统一圆角现代上下文菜单（对标 macOS 菜单质感） -->
+        <SolidColorBrush x:Key="DockMenuBg" Color="#FAFFFFFF" />
+        <SolidColorBrush x:Key="DockMenuBorder" Color="#1F000000" />
+        <SolidColorBrush x:Key="DockMenuFg" Color="#171717" />
+        <SolidColorBrush x:Key="DockMenuHover" Color="#14007AFF" />
+        <SolidColorBrush x:Key="DockMenuSep" Color="#14000000" />
+
+        <Style TargetType="ContextMenu">
+            <Setter Property="OverridesDefaultStyle" Value="True" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="Background" Value="{DynamicResource DockMenuBg}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource DockMenuBorder}" />
+            <Setter Property="Foreground" Value="{DynamicResource DockMenuFg}" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Padding="4"
+                                Margin="8">
+                            <Border.Effect>
+                                <DropShadowEffect Color="#000000" BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.18" />
+                            </Border.Effect>
+                            <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="MenuItem">
+            <Setter Property="OverridesDefaultStyle" Value="True" />
+            <Setter Property="Foreground" Value="{DynamicResource DockMenuFg}" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="Padding" Value="10,6" />
+            <Setter Property="MinWidth" Value="152" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Border x:Name="ItemBg" Background="Transparent" CornerRadius="6" Padding="{TemplateBinding Padding}" Margin="0,1">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ContentPresenter Grid.Column="0" ContentSource="Header" VerticalAlignment="Center" RecognizesAccessKey="True" />
+                                <TextBlock Grid.Column="1" x:Name="SubArrow" Text="›" FontSize="14" Opacity="0.5"
+                                           Margin="14,-1,0,0" VerticalAlignment="Center" Visibility="Collapsed" />
+                                <Popup x:Name="PART_Popup" Placement="Right" HorizontalOffset="2" VerticalOffset="-4"
+                                       IsOpen="{TemplateBinding IsSubmenuOpen}" AllowsTransparency="True" Focusable="False"
+                                       PopupAnimation="Fade">
+                                    <Border Background="{DynamicResource DockMenuBg}"
+                                            BorderBrush="{DynamicResource DockMenuBorder}"
+                                            BorderThickness="1" CornerRadius="10" Padding="4" Margin="8">
+                                        <Border.Effect>
+                                            <DropShadowEffect Color="#000000" BlurRadius="16" ShadowDepth="4" Direction="270" Opacity="0.18" />
+                                        </Border.Effect>
+                                        <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
+                                    </Border>
+                                </Popup>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="Role" Value="SubmenuHeader">
+                                <Setter TargetName="SubArrow" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="ItemBg" Property="Background" Value="{DynamicResource DockMenuHover}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="Separator">
+            <Setter Property="Height" Value="1" />
+            <Setter Property="Margin" Value="8,4" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Separator">
+                        <Border Height="1" Background="{DynamicResource DockMenuSep}" />
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
@@ -172,11 +271,28 @@
         </Style>
     </Window.Resources>
 
-    <!-- 26px 玻璃高光描边层（#01000000 保证圆角内部命中鼠标，四角外部完全穿透） -->
-    <Border x:Name="RootSurface" CornerRadius="26"
-            Background="#01000000"
-            BorderBrush="#6BFFFFFF" BorderThickness="1">
-        <Grid>
+    <!-- 1:1 对齐 macOS Liquid Glass：22px 矢量抗锯齿大圆角毛玻璃 + 柔和外部投影 + 双层玻璃描边 -->
+    <Border x:Name="DockShadowHost" Margin="14,14,14,10" Background="Transparent">
+        <Border.Effect>
+            <DropShadowEffect x:Name="DockDropShadow" Color="Black" BlurRadius="24" ShadowDepth="5"
+                              Direction="270" Opacity="0.20" RenderingBias="Quality" />
+        </Border.Effect>
+        <Grid x:Name="DockGlassFrame" SizeChanged="DockGlassFrame_SizeChanged">
+            <!-- 1. 矢量 22px 大圆角裁剪宿主（底层 GPU 缓存高斯模糊 + 柔雾层 + 顶栏与卡片） -->
+            <Grid x:Name="DockGlassClipHost">
+                <Canvas IsHitTestVisible="False">
+                    <Image x:Name="DockBackdropBlurImage" Stretch="Fill" IsHitTestVisible="False"
+                           RenderOptions.BitmapScalingMode="LowQuality">
+                        <Image.CacheMode>
+                            <BitmapCache />
+                        </Image.CacheMode>
+                        <Image.Effect>
+                            <BlurEffect Radius="52" KernelType="Gaussian" RenderingBias="Performance" />
+                        </Image.Effect>
+                    </Image>
+                </Canvas>
+                <Border x:Name="DockGlassTintLayer" IsHitTestVisible="False" />
+                <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="52" />
                 <RowDefinition Height="*" />
@@ -315,17 +431,32 @@
                     <Button x:Name="LanStatusBtn" Style="{StaticResource CircleIconButtonStyle}"
                             ToolTip="局域网同步状态" ToolTipService.InitialShowDelay="450"
                             Click="LanStatusButton_Click" Margin="1,0">
-                        <local:LucideIcon x:Name="LanStatusIcon" Glyph="Wifi" Size="15" StrokeThickness="1.9" />
+                        <Grid>
+                            <local:LucideIcon x:Name="LanStatusIcon" Glyph="Wifi" Size="15.5" StrokeThickness="1.95" />
+                            <Ellipse x:Name="LanStatusDot" Width="6" Height="6" Fill="#FF4D4F"
+                                     HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-2,-2,0"
+                                     Visibility="Collapsed" IsHitTestVisible="False" />
+                        </Grid>
                     </Button>
                     <Button x:Name="CloudStatusBtn" Style="{StaticResource CircleIconButtonStyle}"
                             ToolTip="云端同步状态" ToolTipService.InitialShowDelay="450"
                             Click="CloudStatusButton_Click" Margin="1,0">
-                        <local:LucideIcon x:Name="CloudStatusIcon" Glyph="Cloud" Size="15" StrokeThickness="1.9" />
+                        <Grid>
+                            <local:LucideIcon x:Name="CloudStatusIcon" Glyph="Cloud" Size="15.5" StrokeThickness="1.95" />
+                            <Ellipse x:Name="CloudStatusDot" Width="5" Height="5" Fill="#F59E0B"
+                                     HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-2,-2,0"
+                                     Visibility="Collapsed" IsHitTestVisible="False" />
+                        </Grid>
                     </Button>
                     <Button x:Name="TransfersBtn" Style="{StaticResource CircleIconButtonStyle}"
                             ToolTip="传输中心" ToolTipService.InitialShowDelay="450"
                             Click="TransfersButton_Click" Margin="1,0">
-                        <local:LucideIcon x:Name="TransfersIcon" Glyph="ArrowUpDown" Size="14.5" StrokeThickness="1.9" />
+                        <Grid>
+                            <local:LucideIcon x:Name="TransfersIcon" Glyph="ArrowUpDown" Size="15" StrokeThickness="1.95" />
+                            <Ellipse x:Name="TransfersStatusDot" Width="6" Height="6" Fill="#1677FF"
+                                     HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-2,-2,0"
+                                     Visibility="Collapsed" IsHitTestVisible="False" />
+                        </Grid>
                     </Button>
                     <Button x:Name="PinButton" Style="{StaticResource CircleIconButtonStyle}"
                             ToolTip="固定窗口（Ctrl+P）" ToolTipService.InitialShowDelay="450"
@@ -349,10 +480,10 @@
                 </StackPanel>
             </Grid>
 
-            <!-- 横向 1:1 正方形虚拟化卡片条 + 空状态占位 -->
+            <!-- 横向 1:1 正方形虚拟化卡片条 + 空状态占位（ScrollViewer 全宽贴边滚动，首尾 16px 呼吸间距置于滚动内容内部，彻底消除右侧提前截断） -->
             <Grid Grid.Row="1" Margin="0,0,0,10" SizeChanged="CardStrip_SizeChanged">
                 <ListBox x:Name="CardList"
-                         Padding="20,0,20,0"
+                         Padding="0"
                          Background="Transparent" BorderThickness="0"
                          ItemContainerStyle="{StaticResource CardListBoxItemStyle}"
                          ScrollViewer.HorizontalScrollBarVisibility="Hidden"
@@ -361,9 +492,21 @@
                          VirtualizingPanel.IsVirtualizing="True"
                          VirtualizingPanel.VirtualizationMode="Recycling"
                          PreviewMouseWheel="CardList_PreviewMouseWheel">
+                    <ListBox.Template>
+                        <ControlTemplate TargetType="ListBox">
+                            <ScrollViewer x:Name="PART_ScrollViewer" Focusable="False" Padding="0"
+                                          Background="Transparent"
+                                          CanContentScroll="False"
+                                          PanningMode="HorizontalOnly"
+                                          HorizontalScrollBarVisibility="Hidden"
+                                          VerticalScrollBarVisibility="Disabled">
+                                <ItemsPresenter />
+                            </ScrollViewer>
+                        </ControlTemplate>
+                    </ListBox.Template>
                     <ListBox.ItemsPanel>
                         <ItemsPanelTemplate>
-                            <VirtualizingStackPanel Orientation="Horizontal" />
+                            <VirtualizingStackPanel Orientation="Horizontal" Margin="16,0,4,0" />
                         </ItemsPanelTemplate>
                     </ListBox.ItemsPanel>
                     <ListBox.ItemTemplate>
@@ -411,8 +554,39 @@
                                     </ContextMenu>
                                 </Border.ContextMenu>
 
-                                <!-- 内层 16px 圆角卡片本体（无 OpacityMask 性能开销，上下圆角严丝合缝） -->
-                                <Border CornerRadius="16" BorderBrush="#14000000" BorderThickness="0.6">
+                                <Grid>
+                                    <!-- 独立底层阴影兄弟层：避免 DropShadowEffect 包裹文字容器导致卡片内 ClearType 字体发糊 -->
+                                    <Border CornerRadius="16" IsHitTestVisible="False">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="Background" Value="Transparent" />
+                                                <Setter Property="Effect" Value="{x:Null}" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsHovered}" Value="True">
+                                                        <Setter Property="Background" Value="#01000000" />
+                                                        <Setter Property="Effect">
+                                                            <Setter.Value>
+                                                                <DropShadowEffect Color="#000000" Opacity="0.12" BlurRadius="10" ShadowDepth="2" Direction="270" />
+                                                            </Setter.Value>
+                                                        </Setter>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                        <Setter Property="Background" Value="#007AFF" />
+                                                        <Setter Property="Effect">
+                                                            <Setter.Value>
+                                                                <DropShadowEffect Color="#007AFF" Opacity="0.26" BlurRadius="12" ShadowDepth="3" Direction="270" />
+                                                            </Setter.Value>
+                                                        </Setter>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                    </Border>
+
+                                    <!-- 内层 16px 圆角卡片本体（实底区域恢复 ClearType 锐利字体渲染） -->
+                                    <Border CornerRadius="16" BorderBrush="#14000000" BorderThickness="0.6"
+                                            TextOptions.TextRenderingMode="Auto"
+                                            RenderOptions.ClearTypeHint="Enabled">
                                     <Grid>
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="46" />
@@ -458,9 +632,12 @@
                                                         <local:LucideIcon Glyph="{Binding FallbackHeaderGlyph}" Size="16" StrokeThickness="2"
                                                                           IconBrush="{Binding AccentStartBrush}" />
                                                     </Border>
-                                                    <Image Source="{Binding SourceAppIcon}" Width="36" Height="36" Stretch="Uniform"
-                                                           RenderOptions.BitmapScalingMode="HighQuality"
-                                                           Visibility="{Binding RealIconVisibility}" />
+                                                    <Border Width="34" Height="34" CornerRadius="8.5" Background="#F2FFFFFF"
+                                                            Padding="3.5" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                            Visibility="{Binding RealIconVisibility}">
+                                                        <Image Source="{Binding SourceAppIcon}" Stretch="Uniform"
+                                                               RenderOptions.BitmapScalingMode="HighQuality" />
+                                                    </Border>
                                                 </Grid>
                                             </Grid>
                                         </Border>
@@ -494,9 +671,45 @@
 
                                                     <!-- 正文视图：图片 / 颜色大色块 / 文件列表 / 纯文本 -->
                                                     <Grid Grid.Row="0" Visibility="{Binding ContentBodyVisibility}">
-                                                        <Image Source="{Binding ThumbnailImage}" Stretch="Uniform"
-                                                               RenderOptions.BitmapScalingMode="HighQuality"
-                                                               Visibility="{Binding ImageVisibility}" />
+                                                        <Grid Visibility="{Binding ImageVisibility}">
+                                                            <Border CornerRadius="6" ClipToBounds="True">
+                                                                <Image Source="{Binding ThumbnailImage}" Stretch="Uniform"
+                                                                       RenderOptions.BitmapScalingMode="HighQuality" />
+                                                            </Border>
+                                                            <!-- 图片底部半透明深色毛玻璃传输浮条（对齐 macOS CardTransferOverlayStrip，不挤压图片） -->
+                                                            <Border Visibility="{Binding ImageOverlayTransferVisibility}"
+                                                                    VerticalAlignment="Bottom" Margin="4"
+                                                                    CornerRadius="8" Background="#A0000000" Padding="8,5">
+                                                                <StackPanel>
+                                                                    <DockPanel Margin="0,0,0,3">
+                                                                        <TextBlock Text="{Binding ActiveTransferLeftText}" FontSize="10" FontWeight="Medium" Foreground="#EBFFFFFF" VerticalAlignment="Center" />
+                                                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                                                            <TextBlock Text="{Binding ActiveTransferRightText}" FontSize="10" FontWeight="SemiBold" Foreground="White" VerticalAlignment="Center" />
+                                                                            <Button ToolTip="取消传输"
+                                                                                    Visibility="{Binding CanCancelTransferVisibility}"
+                                                                                    Click="CancelTransfer_Click"
+                                                                                    Style="{StaticResource CardMiniButtonStyle}"
+                                                                                    Width="16" Height="16" Margin="4,0,0,0" Cursor="Hand">
+                                                                                <local:LucideIcon Glyph="X" Size="9.5" IconBrush="#D9FFFFFF" />
+                                                                            </Button>
+                                                                        </StackPanel>
+                                                                    </DockPanel>
+                                                                    <Border Height="3" CornerRadius="1.5" Background="#38FFFFFF" ClipToBounds="True">
+                                                                        <Border CornerRadius="1.5" RenderTransformOrigin="0,0.5">
+                                                                            <Border.Background>
+                                                                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                                                                    <GradientStop Color="#38BDF8" Offset="0" />
+                                                                                    <GradientStop Color="#60A5FA" Offset="1" />
+                                                                                </LinearGradientBrush>
+                                                                            </Border.Background>
+                                                                            <Border.RenderTransform>
+                                                                                <ScaleTransform ScaleX="{Binding ActiveTransferProgress}" ScaleY="1" />
+                                                                            </Border.RenderTransform>
+                                                                        </Border>
+                                                                    </Border>
+                                                                </StackPanel>
+                                                            </Border>
+                                                        </Grid>
 
                                                         <StackPanel VerticalAlignment="Top" Visibility="{Binding ColorVisibility}">
                                                             <Border Height="80" CornerRadius="12"
@@ -521,12 +734,14 @@
                                                                             <Image Grid.Column="0" Source="{Binding Icon}" Width="18" Height="18"
                                                                                    Stretch="Uniform" VerticalAlignment="Center"
                                                                                    RenderOptions.BitmapScalingMode="HighQuality" />
-                                                                            <TextBlock Grid.Column="1" Text="{Binding Name}"
-                                                                                       FontSize="12.5" VerticalAlignment="Center"
-                                                                                       TextTrimming="CharacterEllipsis"
-                                                                                       TextDecorations="{Binding NameDecorations}"
-                                                                                       Opacity="{Binding NameOpacity}"
-                                                                                       Margin="4,0,0,0" />
+                                                                            <local:HighlightedTextBlock Grid.Column="1"
+                                                                                                        Value="{Binding Name}"
+                                                                                                        Highlight="{Binding SearchQuery}"
+                                                                                                        FontSize="12.5" VerticalAlignment="Center"
+                                                                                                        TextTrimming="CharacterEllipsis"
+                                                                                                        TextDecorations="{Binding NameDecorations}"
+                                                                                                        Opacity="{Binding NameOpacity}"
+                                                                                                        Margin="4,0,0,0" />
                                                                         </Grid>
                                                                     </DataTemplate>
                                                                 </ItemsControl.ItemTemplate>
@@ -538,6 +753,9 @@
 
                                                         <local:HighlightedTextBlock Value="{Binding DisplaySummary}"
                                                                                     Highlight="{Binding SearchQuery}"
+                                                                                    IsLinkActive="{Binding IsActionableLink}"
+                                                                                    Cursor="{Binding LinkCursor}"
+                                                                                    ToolTip="{Binding LinkTooltip}"
                                                                                     Foreground="{Binding BodyTextBrush}"
                                                                                     FontSize="13.5" LineHeight="20"
                                                                                     TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
@@ -564,7 +782,7 @@
                                                             </Button.Template>
                                                         </Button>
 
-                                                        <StackPanel Visibility="{Binding ActiveTransferVisibility}" Margin="0,4,0,0">
+                                                        <StackPanel Visibility="{Binding InlineTransferVisibility}" Margin="0,4,0,0">
                                                             <DockPanel Margin="0,0,0,3">
                                                                 <TextBlock Text="{Binding ActiveTransferLeftText}" FontSize="10.5" Foreground="#8C8C8C" VerticalAlignment="Center" />
                                                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
@@ -613,9 +831,20 @@
                                                                         <Button Tag="{Binding Name}" ToolTip="{Binding Name}"
                                                                                 Click="CardAction_Click"
                                                                                 Style="{StaticResource CardMiniButtonStyle}"
-                                                                                Width="22" Height="20" Cursor="Hand" Margin="1,0">
-                                                                            <local:LucideIcon Data="{Binding IconGeometry}" IconBrush="{Binding IconBrush}"
-                                                                                              Filled="{Binding IsFilled}" Size="12.5" StrokeThickness="1.85" />
+                                                                                Width="20" Height="20" Cursor="Hand" Margin="1,0">
+                                                                            <local:LucideIcon Data="{Binding IconGeometry}"
+                                                                                              Filled="{Binding IsFilled}" Size="12" StrokeThickness="2.0">
+                                                                                <local:LucideIcon.Style>
+                                                                                    <Style TargetType="local:LucideIcon">
+                                                                                        <Setter Property="IconBrush" Value="{Binding IconBrush}" />
+                                                                                        <Style.Triggers>
+                                                                                            <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=Button}}" Value="True">
+                                                                                                <Setter Property="IconBrush" Value="{Binding HoverIconBrush}" />
+                                                                                            </DataTrigger>
+                                                                                        </Style.Triggers>
+                                                                                    </Style>
+                                                                                </local:LucideIcon.Style>
+                                                                            </local:LucideIcon>
                                                                         </Button>
                                                                     </DataTemplate>
                                                                 </ItemsControl.ItemTemplate>
@@ -665,7 +894,8 @@
                                             </Grid>
                                         </Border>
                                     </Grid>
-                                </Border>
+                                    </Border>
+                                </Grid>
                             </Border>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
@@ -682,6 +912,11 @@
                                FontSize="12.5" Opacity="0.56" HorizontalAlignment="Center" />
                 </StackPanel>
             </Grid>
+                </Grid>
+                <Border x:Name="DockInnerHighlight" CornerRadius="22" BorderThickness="1.2" IsHitTestVisible="False" />
+            </Grid>
+            <!-- 2. 外圈 0.9px 细腻玻璃轮廓描边 -->
+            <Border x:Name="DockOuterRim" CornerRadius="22" BorderThickness="0.9" IsHitTestVisible="False" />
         </Grid>
     </Border>
 </Window>
