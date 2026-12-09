@@ -40,18 +40,25 @@ class SyncRepository(
     private val syncDao = db.syncDao()
     private val clipboardDao = db.clipboardDao()
 
-    suspend fun initialize() = db.inImmediateTransaction {
-        val now = ProtocolTime.now()
-        syncDao.initializeState(SyncStateEntity(updatedAt = now))
-        var state = requireNotNull(syncDao.state())
-        if (state.spaceId.isBlank() || state.keyEpoch < 1L) {
-            val spaceId = UuidV7.create()
-            val groupKey = ProtocolCrypto.generateGroupKey()
-            secrets.putEpochSecrets(spaceId, 1L, groupKey, null)
-            syncDao.switchSpaceState(spaceId, "我的同步空间", 1L, now)
-        } else if (secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.GROUP_KEY) == null) {
-            val groupKey = ProtocolCrypto.generateGroupKey()
-            secrets.putEpochSecrets(state.spaceId, state.keyEpoch, groupKey, null)
+    suspend fun initialize() {
+        // 正常冷启动快路径：先在写事务外校验状态与密钥，避免占用 SQLite 唯一写连接执行 StrongBox 解密并阻塞首屏查询
+        val existing = syncDao.state()
+        if (existing != null && existing.spaceId.isNotBlank() && existing.keyEpoch >= 1L) {
+            if (secrets.get(existing.spaceId, existing.keyEpoch, SecretPurpose.GROUP_KEY) != null) return
+        }
+        db.inImmediateTransaction {
+            val now = ProtocolTime.now()
+            syncDao.initializeState(SyncStateEntity(updatedAt = now))
+            val state = requireNotNull(syncDao.state())
+            if (state.spaceId.isBlank() || state.keyEpoch < 1L) {
+                val spaceId = UuidV7.create()
+                val groupKey = ProtocolCrypto.generateGroupKey()
+                secrets.putEpochSecrets(spaceId, 1L, groupKey, null)
+                syncDao.switchSpaceState(spaceId, "我的同步空间", 1L, now)
+            } else if (secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.GROUP_KEY) == null) {
+                val groupKey = ProtocolCrypto.generateGroupKey()
+                secrets.putEpochSecrets(state.spaceId, state.keyEpoch, groupKey, null)
+            }
         }
     }
 

@@ -3,6 +3,9 @@ package com.purepaste.app
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.View
+import android.view.ViewTreeObserver
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -18,6 +21,7 @@ import com.purepaste.app.platform.AndroidModeManager
 import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.platform.SafFileHelper
 import com.purepaste.app.service.PurePasteOverlayService
+import com.purepaste.app.storage.ClipboardQuery
 import com.purepaste.app.ui.PurePasteApp
 import com.purepaste.app.ui.PurePasteTheme
 import kotlinx.coroutines.CancellationException
@@ -34,6 +38,7 @@ class MainActivity : ComponentActivity() {
     private var pendingExportZip: File? = null
     private var pendingRemoteDownloadSyncKey: String? = null
     private val pendingRouteState = mutableStateOf<String?>(null)
+    @Volatile private var homeListReady = false
 
     companion object {
         const val EXTRA_OPEN_ROUTE = "com.purepaste.app.extra.OPEN_ROUTE"
@@ -89,6 +94,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         preferences = PurePastePreferences.get(this)
         AndroidModeManager.refreshStatus(this)
+        // 先于 runtime.start() 预热默认首页列表热快照，避免首帧被后台启动流程抢占
+        val defaultSort = preferences.string(PurePastePreferences.DEFAULT_SORT, "recent")
+        val prewarmedHome = app.runtime.clipboardRepository.prewarm(ClipboardQuery(category = "all", sort = defaultSort))
+        homeListReady = prewarmedHome.value != null
         app.ensureRuntimeStarted()
         AndroidModeManager.reconcileBackgroundServices(this)
         app.importShareIntent(intent)
@@ -126,8 +135,25 @@ class MainActivity : ComponentActivity() {
                     onKeepAliveChanged = {
                         AndroidModeManager.reconcileBackgroundServices(this)
                     },
+                    onHomeListReady = { homeListReady = true },
                 )
             }
+        }
+
+        // 冷启动时让系统启动页多等首帧列表组合就绪后再退场（最长 250ms 硬兜底防卡死）
+        if (!homeListReady && pendingRouteState.value == null) {
+            val contentView = findViewById<View>(android.R.id.content)
+            val deadlineMs = SystemClock.uptimeMillis() + 250L
+            contentView.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (homeListReady || pendingRouteState.value != null || SystemClock.uptimeMillis() >= deadlineMs) {
+                        val vto = contentView.viewTreeObserver
+                        if (vto.isAlive) vto.removeOnPreDrawListener(this)
+                        return true
+                    }
+                    return false
+                }
+            })
         }
     }
 

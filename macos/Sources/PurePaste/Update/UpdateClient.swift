@@ -93,6 +93,7 @@ final class UpdateClient: ObservableObject {
 
     private var automaticTask: Task<Void, Never>?
     private var activeDownloadTask: Task<URL, Error>?
+    private var activeDownloadToken: UUID?
     private let lastCheckKey = "purepaste_update_last_check_v3"
 
     nonisolated static func formatSpeed(_ bps: Int64?) -> String {
@@ -219,9 +220,17 @@ final class UpdateClient: ObservableObject {
 
     func applySkippedVersion(_ version: String) {
         guard available?.version == version else { return }
+        // 先清空当前目标与状态再中止下载，防止下载取消/完成分支覆写“已跳过”文案或回填安装包
         available = nil
         downloadedFileURL = nil
+        busy = false
+        progress = nil
+        speedBytesPerSecond = nil
         status = "版本 \(version) 已按设置跳过"
+        activeDownloadToken = nil
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+        cleanupOldCachedInstallers(keepingVersion: nil)
         onUpdateStateChanged?()
     }
 
@@ -453,15 +462,20 @@ final class UpdateClient: ObservableObject {
             onUpdateStateChanged?()
             return cached
         }
+        let token = UUID()
+        activeDownloadToken = token
         busy = true
         progress = 0
         speedBytesPerSecond = nil
         defer {
-            activeDownloadTask = nil
-            busy = false
-            progress = nil
-            speedBytesPerSecond = nil
-            onUpdateStateChanged?()
+            if activeDownloadToken == token {
+                activeDownloadToken = nil
+                activeDownloadTask = nil
+                busy = false
+                progress = nil
+                speedBytesPerSecond = nil
+                onUpdateStateChanged?()
+            }
         }
         var temporary: URL?
         do {
@@ -476,7 +490,9 @@ final class UpdateClient: ObservableObject {
             let task = Task.detached(priority: .userInitiated) { [weak self] () -> URL in
                 try await Self.downloadPackageOffMain(manifest: manifest, url: url, tempFile: tempFile) { ratio, bps in
                     Task { @MainActor in
-                        guard let strongSelf = self, strongSelf.busy else { return }
+                        guard let strongSelf = self,
+                              strongSelf.activeDownloadToken == token,
+                              strongSelf.available?.version == version else { return }
                         strongSelf.progress = ratio
                         strongSelf.speedBytesPerSecond = bps > 0 ? bps : nil
                         let speedStr = Self.formatSpeed(bps > 0 ? bps : nil)
@@ -494,6 +510,11 @@ final class UpdateClient: ObservableObject {
             activeDownloadTask = task
             _ = try await task.value
 
+            guard activeDownloadToken == token, available?.version == manifest.version else {
+                try? FileManager.default.removeItem(at: tempFile)
+                temporary = nil
+                return nil
+            }
             progress = 1.0
             let destination = cacheDir.appendingPathComponent(Self.expectedFilename(version: manifest.version))
             try? FileManager.default.removeItem(at: destination)
@@ -504,11 +525,15 @@ final class UpdateClient: ObservableObject {
             return destination
         } catch is CancellationError {
             if let temporary { try? FileManager.default.removeItem(at: temporary) }
-            status = "已取消下载 v\(manifest.version)，可随时重试"
+            if activeDownloadToken == token, available?.version == manifest.version {
+                status = "已取消下载 v\(manifest.version)，可随时重试"
+            }
             return nil
         } catch {
             if let temporary { try? FileManager.default.removeItem(at: temporary) }
-            status = "下载失败：\(error.localizedDescription)"
+            if activeDownloadToken == token, available?.version == manifest.version {
+                status = "下载失败：\(error.localizedDescription)"
+            }
             return nil
         }
     }

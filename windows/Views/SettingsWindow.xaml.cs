@@ -1401,7 +1401,8 @@ public partial class SettingsWindow : Window
                 ? "取消下载"
                 : ready ? $"立即重启更新 (v{upd.VersionText})" : $"下载并更新 (v{upd.VersionText})";
             InstallUpdateBtn.IsEnabled = !busy || downloading;
-            SkipUpdateBtn.IsEnabled = !busy;
+            // 下载中允许直接跳过（自动中止下载并清理缓存），仅在检查清单期间禁用
+            SkipUpdateBtn.IsEnabled = !busy || downloading;
             UpdateNotesCard.Visibility = string.IsNullOrWhiteSpace(upd.Notes) ? Visibility.Collapsed : Visibility.Visible;
             UpdateNotesText.Text = upd.Notes;
         }

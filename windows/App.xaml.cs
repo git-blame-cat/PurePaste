@@ -661,7 +661,10 @@ public partial class App : Application
             || !string.Equals(previous.SkippedVersion, settings.SkippedVersion, StringComparison.OrdinalIgnoreCase))
         {
             ConfigureAutomaticUpdateChecks();
-            if (settings.AutoDownloadUpdates && AvailableUpdate is not null && !IsUpdateReady)
+            if (!previous.AutoDownloadUpdates && settings.AutoDownloadUpdates
+                && AvailableUpdate is { } avail
+                && !string.Equals(avail.VersionText, settings.SkippedVersion, StringComparison.OrdinalIgnoreCase)
+                && !IsUpdateReady)
                 _ = Task.Run(() => DownloadAvailableUpdateAsync(_shutdown.Token));
         }
         SyncStatusUpdated?.Invoke();
@@ -897,7 +900,8 @@ public partial class App : Application
                 {
                     ReadyUpdateFilePath = null;
                     UpdateStatusMessage = $"发现新版本 v{update.VersionText}";
-                    triggerAutoDownload = _settings.AutoDownloadUpdates;
+                    // 自动预下载仅作用于后台定时检查，手动点击“检查更新”时先展示说明由用户决定下载或跳过
+                    triggerAutoDownload = !manual && _settings.AutoDownloadUpdates;
                 }
             }
         }
@@ -941,6 +945,8 @@ public partial class App : Application
             var lastReport = DateTimeOffset.MinValue;
             var progress = new Progress<UpdateDownloadProgress>(value =>
             {
+                if (!string.Equals(AvailableUpdate?.VersionText, update.VersionText, StringComparison.OrdinalIgnoreCase))
+                    return;
                 var now = DateTimeOffset.UtcNow;
                 if ((now - lastReport).TotalMilliseconds < 150) return;
                 lastReport = now;
@@ -953,18 +959,25 @@ public partial class App : Application
                 NotifyUpdateStateChanged();
             });
             var file = await UpdateClient.DownloadAsync(update, progress, linkedCts.Token);
+            if (!string.Equals(AvailableUpdate?.VersionText, update.VersionText, StringComparison.OrdinalIgnoreCase))
+            {
+                UpdateClient.CleanupOldPackages(null);
+                return null;
+            }
             ReadyUpdateFilePath = file;
             UpdateStatusMessage = $"新版本 v{update.VersionText} 已就绪，点击即可重启更新";
             return file;
         }
         catch (OperationCanceledException)
         {
-            UpdateStatusMessage = $"已取消下载 v{update.VersionText}，可随时重试";
+            if (string.Equals(AvailableUpdate?.VersionText, update.VersionText, StringComparison.OrdinalIgnoreCase))
+                UpdateStatusMessage = $"已取消下载 v{update.VersionText}，可随时重试";
             return null;
         }
         catch (Exception ex)
         {
-            UpdateStatusMessage = $"下载失败：{ex.Message}";
+            if (string.Equals(AvailableUpdate?.VersionText, update.VersionText, StringComparison.OrdinalIgnoreCase))
+                UpdateStatusMessage = $"下载失败：{ex.Message}";
             return null;
         }
         finally
@@ -1005,9 +1018,14 @@ public partial class App : Application
         if (AvailableUpdate is not { } update) return;
         _settings = _settings with { SkippedVersion = update.VersionText };
         RuntimeSettingsStore.Save(DataRoot, _settings);
+        // 先清空目标与状态再中止进行中的下载，防止取消/完成分支覆写“已跳过”文案或回填安装包
         AvailableUpdate = null;
         ReadyUpdateFilePath = null;
+        IsUpdateBusy = false;
+        UpdateDownloadPercent = null;
         UpdateStatusMessage = $"版本 {update.VersionText} 已按设置跳过";
+        try { _updateDownloadCts?.Cancel(); } catch { }
+        UpdateClient.CleanupOldPackages(null);
         NotifyUpdateStateChanged();
     }
 

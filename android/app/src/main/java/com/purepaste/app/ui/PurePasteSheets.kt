@@ -39,6 +39,7 @@ import com.purepaste.app.platform.ResolvedFileEntry
 import com.purepaste.app.platform.SafFileHelper
 import com.purepaste.app.storage.ClipboardGroupEntity
 import com.purepaste.app.storage.ClipboardItemEntity
+import com.purepaste.app.storage.ClipboardListItem
 import com.purepaste.app.storage.ClipboardQuery
 import com.purepaste.app.storage.DeletePolicy
 import com.purepaste.app.sync.DecryptedCloudRecord
@@ -504,8 +505,18 @@ internal fun ClipboardCardListPage(
     modifier: Modifier = Modifier,
     onImportFiles: () -> Unit = {},
     onOpenLan: () -> Unit = {},
+    onListReady: () -> Unit = {},
 ) {
-    val items by remember(query) { runtime.clipboardRepository.observe(query) }.collectAsState(initial = emptyList())
+    // 优先使用冷启动/热态预热快照作为同步初值；未就绪前绝不渲染空态，切筛选/搜索时保留上一份列表避免闪烁
+    val initialSnapshot = remember(query) { runtime.clipboardRepository.cachedSnapshot(query) }
+    val observedItems by remember(query) { runtime.clipboardRepository.observe(query) }.collectAsState(initial = initialSnapshot)
+    val lastLoaded = remember { arrayOfNulls<List<ClipboardListItem>>(1) }
+    val items = observedItems?.also { lastLoaded[0] = it } ?: lastLoaded[0]
+    if (items == null) {
+        Box(modifier = if (compact) modifier else modifier.fillMaxSize())
+        return
+    }
+    SideEffect { onListReady() }
     if (items.isEmpty()) {
         if (compact) {
             Box(modifier = modifier, contentAlignment = Alignment.Center) {

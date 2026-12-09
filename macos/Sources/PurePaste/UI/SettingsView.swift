@@ -1070,19 +1070,21 @@ struct SettingsView: View {
                     }
 
                     Button("跳过此版本") {
-                        vm.settings.skippedVersion = release.version
+                        // 先中止下载并清掉可用状态，再落盘跳过版本，避免 settings 变更监听误触发下载
                         updater.applySkippedVersion(release.version)
+                        vm.settings.skippedVersion = release.version
                     }
                     .controlSize(.small)
-                    .disabled(updater.busy || updater.installing)
+                    .disabled((updater.busy && !updater.isDownloading) || updater.installing)
                 }
 
                 Button("检查更新") {
                     Task {
+                        // 手动检查不触发自动预下载，并允许查看此前跳过的版本供反悔
                         await updater.check(
                             currentVersion: UpdateClient.currentAppVersion,
-                            skippedVersion: vm.settings.skippedVersion,
-                            autoDownload: vm.settings.autoDownloadUpdate
+                            skippedVersion: "",
+                            autoDownload: false
                         )
                     }
                 }

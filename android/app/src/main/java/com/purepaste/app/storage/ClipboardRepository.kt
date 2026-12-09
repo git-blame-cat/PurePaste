@@ -2,10 +2,16 @@ package com.purepaste.app.storage
 
 import androidx.room.RoomRawQuery
 import com.purepaste.app.crypto.ProtocolTime
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
@@ -14,12 +20,49 @@ class ClipboardRepository(
     private val filesRoot: File? = null,
     private val thumbnailRoot: File? = null,
     private val onlinePeerIds: StateFlow<Set<String>> = MutableStateFlow(emptySet()),
+    private val scope: CoroutineScope? = null,
 ) {
     private val dao = db.clipboardDao()
     private val syncDao = db.syncDao()
 
+    // 与具体筛选条件无关的全局同步流：在进程级共享最新快照，避免切页/搜索时重复冷扫全表
+    private val sharedPeerTargets: Flow<List<SyncItemTargetEntity>> = scope?.let {
+        syncDao.observePeerTargets().shareIn(it, SharingStarted.WhileSubscribed(5_000), replay = 1)
+    } ?: syncDao.observePeerTargets()
+
+    val activePeersFlow: Flow<List<SyncPeerEntity>> = scope?.let {
+        syncDao.observeActivePeers().shareIn(it, SharingStarted.WhileSubscribed(5_000), replay = 1)
+    } ?: syncDao.observeActivePeers()
+
+    private val prewarmLock = Any()
+    private var prewarmJob: Job? = null
+    @Volatile private var prewarmedEntry: Pair<ClipboardQuery, MutableStateFlow<List<ClipboardListItem>?>>? = null
+
+    /** 在冷启动早期预热默认列表快照，主页首帧与悬浮窗可直接同步读取，消除首帧空白与重复查询。 */
+    fun prewarm(query: ClipboardQuery): StateFlow<List<ClipboardListItem>?> {
+        val targetScope = scope ?: return MutableStateFlow(null)
+        synchronized(prewarmLock) {
+            prewarmedEntry?.takeIf { it.first == query }?.let { return it.second }
+            prewarmJob?.cancel()
+            val state = MutableStateFlow<List<ClipboardListItem>?>(null)
+            prewarmedEntry = query to state
+            prewarmJob = targetScope.launch {
+                observeUncached(query).collect { state.value = it }
+            }
+            return state
+        }
+    }
+
+    fun cachedSnapshot(query: ClipboardQuery): List<ClipboardListItem>? =
+        prewarmedEntry?.takeIf { it.first == query }?.second?.value
+
     /** 列表查询与 LAN 在线对端目标批量投影（O(N) 一次聚合，仅计入当前在线且未撤销的对端）。 */
     fun observe(query: ClipboardQuery): Flow<List<ClipboardListItem>> {
+        prewarmedEntry?.takeIf { it.first == query }?.let { return it.second.filterNotNull() }
+        return observeUncached(query)
+    }
+
+    private fun observeUncached(query: ClipboardQuery): Flow<List<ClipboardListItem>> {
         val tokens = tokenize(query.keyword)
         val where = mutableListOf("1=1")
         val args = mutableListOf<String>()
@@ -55,7 +98,7 @@ class ClipboardRepository(
                     "WHERE ${where.joinToString(" AND ")} ORDER BY $order LIMIT 200",
             ) { statement -> args.forEachIndexed { index, value -> statement.bindText(index + 1, value) } },
         )
-        return combine(baseFlow, syncDao.observePeerTargets(), syncDao.observeActivePeers(), onlinePeerIds) { rows, peerTargets, activePeers, onlineIds ->
+        return combine(baseFlow, sharedPeerTargets, activePeersFlow, onlinePeerIds) { rows, peerTargets, activePeers, onlineIds ->
             if (rows.isEmpty() || activePeers.isEmpty()) return@combine rows
             val activeTargetIds = activePeers.mapTo(HashSet(activePeers.size)) { "peer:${it.deviceId.lowercase(Locale.ROOT)}" }
             val onlineActiveTargetIds = onlineIds.mapNotNullTo(HashSet(onlineIds.size)) { id ->

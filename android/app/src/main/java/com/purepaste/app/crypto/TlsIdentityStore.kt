@@ -23,14 +23,25 @@ import javax.security.auth.x500.X500Principal
 
 class TlsIdentityStore(context: Context) {
     private val alias = "purepaste.lan.identity.p256.v3"
-    private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    // 惰性初始化 AndroidKeyStore 证书与 SPKI 缓存，避免冷启动首帧前在主线程执行 KeyStore IPC
+    private val keyStore: KeyStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    }
     private val secureRandom = SecureRandom()
+    @Volatile private var identityReady = false
+    @Volatile private var cachedSpkiSha256: ByteArray? = null
 
-    init { ensureIdentity() }
+    fun certificate(): X509Certificate {
+        ensureIdentity()
+        return keyStore.getCertificate(alias) as X509Certificate
+    }
 
-    fun certificate(): X509Certificate = keyStore.getCertificate(alias) as X509Certificate
-    fun spkiSha256Base64Url(): String = ProtocolCrypto.base64Url(ProtocolCrypto.sha256(certificate().publicKey.encoded))
-    fun okHttpPin(): String = "sha256/" + Base64.encodeToString(ProtocolCrypto.sha256(certificate().publicKey.encoded), Base64.NO_WRAP)
+    private fun spkiSha256(): ByteArray = cachedSpkiSha256 ?: synchronized(this) {
+        cachedSpkiSha256 ?: ProtocolCrypto.sha256(certificate().publicKey.encoded).also { cachedSpkiSha256 = it }
+    }
+
+    fun spkiSha256Base64Url(): String = ProtocolCrypto.base64Url(spkiSha256())
+    fun okHttpPin(): String = "sha256/" + Base64.encodeToString(spkiSha256(), Base64.NO_WRAP)
 
     /** 显式单别名 KeyManager：服务端空 CA 列表或 KeyStore 含多条旧密钥时也始终稳定送出 v3 自签 P-256 证书。 */
     private fun explicitKeyManagers(): Array<KeyManager> {
@@ -62,13 +73,19 @@ class TlsIdentityStore(context: Context) {
     fun clientKeyManagers(): Array<KeyManager> = explicitKeyManagers()
 
     private fun ensureIdentity() {
-        runCatching {
-            if (keyStore.containsAlias("purepaste.lan.identity.p256.v2")) {
-                keyStore.deleteEntry("purepaste.lan.identity.p256.v2")
+        if (identityReady) return
+        synchronized(this) {
+            if (identityReady) return
+            runCatching {
+                if (keyStore.containsAlias("purepaste.lan.identity.p256.v2")) {
+                    keyStore.deleteEntry("purepaste.lan.identity.p256.v2")
+                }
             }
+            if (!keyStore.containsAlias(alias)) {
+                generate()
+            }
+            identityReady = true
         }
-        if (keyStore.containsAlias(alias)) return
-        generate()
     }
 
     private fun generate() {

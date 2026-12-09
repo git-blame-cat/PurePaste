@@ -72,6 +72,7 @@ data class AndroidUpdateState(
     val pendingInstallAfterPermission: Boolean = false,
 ) {
     val isReadyToInstall: Boolean get() = available != null && readyApk != null && readyApk.isFile
+    val isDownloading: Boolean get() = progress != null
 }
 
 fun formatUpdateSpeed(bps: Long?): String {
@@ -489,7 +490,11 @@ class AndroidUpdateManager private constructor(context: Context) {
     fun skipAvailable() {
         val release = _state.value.available ?: return
         preferences.putString(PurePastePreferences.SKIPPED_VERSION, release.versionName)
+        // 先清空当前目标与状态再中止下载，防止下载协程的取消/完成分支覆写“已跳过”文案或回填安装包
         _state.value = AndroidUpdateState(statusText = "已跳过 v${release.versionName}")
+        downloadJob?.cancel()
+        downloadJob = null
+        scope.launch { runCatching { client.cleanupOldApks(null) } }
     }
 
     fun clearSkippedVersion() {
@@ -526,7 +531,8 @@ class AndroidUpdateManager private constructor(context: Context) {
                                     busy = false,
                                     statusText = "发现新版本 v${rel.versionName}",
                                 )
-                                val autoDl = preferences.boolean(PurePastePreferences.UPDATE_AUTO_DOWNLOAD, true)
+                                // 自动预下载仅作用于后台定时检查，手动点击“检查更新”时先展示说明由用户决定下载或跳过
+                                val autoDl = !manual && preferences.boolean(PurePastePreferences.UPDATE_AUTO_DOWNLOAD, true)
                                 if (autoDl && client.isUnmeteredWifi()) {
                                     shouldWifiPredownload = rel
                                 }
@@ -563,8 +569,13 @@ class AndroidUpdateManager private constructor(context: Context) {
         }
     }
 
+    private fun isStillCurrentRelease(versionName: String): Boolean =
+        _state.value.available?.versionName == versionName
+
     private suspend fun ensureDownloadedInternal(release: AndroidRelease): File? = mutex.withLock {
+        if (!isStillCurrentRelease(release.versionName)) return@withLock null
         client.findVerifiedCachedApk(release)?.let { cached ->
+            if (!isStillCurrentRelease(release.versionName)) return@withLock null
             _state.value = _state.value.copy(
                 available = release,
                 readyApk = cached,
@@ -583,6 +594,7 @@ class AndroidUpdateManager private constructor(context: Context) {
         )
         return@withLock try {
             val apk = client.download(release) { pct, bps ->
+                if (!isStillCurrentRelease(release.versionName)) return@download
                 val speedText = formatUpdateSpeed(bps)
                 val suffix = if (speedText.isNotEmpty()) " · $speedText" else ""
                 _state.value = _state.value.copy(
@@ -590,6 +602,10 @@ class AndroidUpdateManager private constructor(context: Context) {
                     speedBytesPerSec = bps.takeIf { it > 0L },
                     statusText = "正在下载 v${release.versionName}… ${(pct * 100f).toInt()}%$suffix",
                 )
+            }
+            if (!isStillCurrentRelease(release.versionName)) {
+                runCatching { client.cleanupOldApks(null) }
+                return@withLock null
             }
             _state.value = _state.value.copy(
                 available = release,
@@ -601,20 +617,24 @@ class AndroidUpdateManager private constructor(context: Context) {
             )
             apk
         } catch (ce: CancellationException) {
-            _state.value = _state.value.copy(
-                busy = false,
-                progress = null,
-                speedBytesPerSec = null,
-                statusText = "已取消下载 v${release.versionName}，可随时重试",
-            )
+            if (isStillCurrentRelease(release.versionName)) {
+                _state.value = _state.value.copy(
+                    busy = false,
+                    progress = null,
+                    speedBytesPerSec = null,
+                    statusText = "已取消下载 v${release.versionName}，可随时重试",
+                )
+            }
             throw ce
         } catch (err: Throwable) {
-            _state.value = _state.value.copy(
-                busy = false,
-                progress = null,
-                speedBytesPerSec = null,
-                statusText = "下载失败：${err.message}",
-            )
+            if (isStillCurrentRelease(release.versionName)) {
+                _state.value = _state.value.copy(
+                    busy = false,
+                    progress = null,
+                    speedBytesPerSec = null,
+                    statusText = "下载失败：${err.message}",
+                )
+            }
             null
         }
     }

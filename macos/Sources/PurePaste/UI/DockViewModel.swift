@@ -227,10 +227,11 @@ final class AppViewModel: ObservableObject {
             }
             self.panelController.openSettingsWindow(vm: self, initialSection: .update)
             Task {
+                // 菜单栏手动检查仅展示更新信息，不抢跑自动下载，且允许查看曾跳过的版本
                 await self.updater.check(
                     currentVersion: UpdateClient.currentAppVersion,
-                    skippedVersion: self.settings.skippedVersion,
-                    autoDownload: self.settings.autoDownloadUpdate
+                    skippedVersion: "",
+                    autoDownload: false
                 )
             }
         }
@@ -572,7 +573,10 @@ final class AppViewModel: ObservableObject {
             || prev.skippedVersion != current.skippedVersion
         if updateChanged {
             configureUpdateSchedule()
-            if current.autoDownloadUpdate, updater.available != nil, !updater.isReadyToInstall {
+            if !prev.autoDownloadUpdate && current.autoDownloadUpdate,
+               let available = updater.available,
+               available.version != current.skippedVersion,
+               !updater.isReadyToInstall {
                 Task { await updater.downloadIfNeeded() }
             }
         }

@@ -104,6 +104,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         context.filesDir,
         File(context.cacheDir, "thumbnails"),
         peerDirectory.onlinePeerIds,
+        scope = scope,
     )
     private val policyStore = ClipboardPolicyStore(context)
     private val loopGuard = ClipboardLoopGuard()
@@ -215,7 +216,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         .distinctUntilChanged()
 
     val syncState = database.syncDao().observeState()
-    val pairedPeers = database.syncDao().observeActivePeers()
+    val pairedPeers = clipboardRepository.activePeersFlow
     val allPeers = database.syncDao().observeAllPeersWithStatus()
     val groups = clipboardRepository.observeGroups()
     val sourceApps = clipboardRepository.observeApps()
@@ -277,7 +278,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         }
 
         val applicant = PairingApplicantEngine(
-            deviceId, ::resolvedDeviceName, tlsIdentity.spkiSha256Base64Url(), syncRepository,
+            deviceId, ::resolvedDeviceName, { tlsIdentity.spkiSha256Base64Url() }, syncRepository,
         ) { url, pin ->
             preferences.edit().apply {
                 if (url.isNullOrBlank()) remove("hub_url") else putString("hub_url", url.trim().trimEnd('/'))
@@ -408,7 +409,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         )
 
         pairing = PairingEngine(
-            deviceId, ::resolvedDeviceName, tlsIdentity.spkiSha256Base64Url(),
+            deviceId, ::resolvedDeviceName, { tlsIdentity.spkiSha256Base64Url() },
             pairCommitStore, pairRequestGuards, database, spaceCoordinator::bootstrapPayload,
         )
         lanAuthenticator = LanRequestAuthenticator(

@@ -229,18 +229,10 @@ internal fun MobileSettingsScreen(
                                 icon = LucideIcons.Info,
                                 iconBg = colors.slate,
                                 title = "更新与关于",
-                                subtitle = "版本信息与安装包直装更新",
+                                subtitle = "版本信息、安装包直装更新与重置",
                                 badge = "v${BuildConfig.VERSION_NAME}",
                                 badgeColor = colors.primary,
                                 onClick = { detail = SettingsDetail.ABOUT },
-                            )
-                            SectionDivider(colors.hairline, startIndent = 52.dp)
-                            SettingsEntryRow(
-                                icon = LucideIcons.RotateCcw,
-                                iconBg = colors.danger,
-                                title = "重置偏好设置",
-                                subtitle = "恢复默认配置，不删除剪贴板历史",
-                                onClick = { showResetDialog = true },
                             )
                         }
                     }
@@ -268,7 +260,12 @@ internal fun MobileSettingsScreen(
                         pairingBusy = pairingBusy,
                     )
 
-                    SettingsDetail.ABOUT -> AboutSettingsDetail(preferences, prefGen, colors)
+                    SettingsDetail.ABOUT -> AboutSettingsDetail(
+                        preferences = preferences,
+                        prefGen = prefGen,
+                        colors = colors,
+                        onRequestResetPreferences = { showResetDialog = true },
+                    )
                 }
                 Spacer(Modifier.height(16.dp))
             }
@@ -1018,6 +1015,7 @@ private fun AboutSettingsDetail(
     preferences: PurePastePreferences,
     prefGen: Int,
     colors: PurePastePalette,
+    onRequestResetPreferences: () -> Unit,
 ) {
     val context = LocalContext.current
     val updateManager = remember(context) { AndroidUpdateManager.get(context) }
@@ -1112,7 +1110,8 @@ private fun AboutSettingsDetail(
                 ) {
                     CompactOutlinedButton("重新检查", enabled = !updateState.busy) { updateManager.checkNow() }
                     if (skippedVersion != release.versionName) {
-                        CompactOutlinedButton("跳过此版", enabled = !updateState.busy) {
+                        // 下载中允许直接跳过（自动中止下载并清理缓存），仅在检查清单期间禁用
+                        CompactOutlinedButton("跳过此版", enabled = !updateState.busy || isDownloading) {
                             updateManager.skipAvailable()
                         }
                     }
@@ -1146,5 +1145,15 @@ private fun AboutSettingsDetail(
                 Text(it, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurface)
             }
         }
+    }
+
+    SettingsSectionCard("维护与重置", colors) {
+        SettingsEntryRow(
+            icon = LucideIcons.RotateCcw,
+            iconBg = colors.danger,
+            title = "重置偏好设置",
+            subtitle = "恢复默认配置，不删除剪贴板历史与同步密钥",
+            onClick = onRequestResetPreferences,
+        )
     }
 }

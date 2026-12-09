@@ -231,7 +231,7 @@ class PairCommitStore(context: Context) {
 class PairingEngine(
     private val localDeviceId: String,
     private val localDeviceNameProvider: () -> String,
-    private val localSpki: String,
+    private val localSpkiProvider: () -> String,
     private val commits: PairCommitStore,
     private val guards: PairRequestGuardStore,
     private val db: PurePasteDatabase,
@@ -321,6 +321,7 @@ class PairingEngine(
             throw error
         }
         val applicant = PairParty("applicant", requestId, json.getString("device_id"), publicKey, ByteArray(32), claimedPin)
+        val localSpki = localSpkiProvider()
         val approver = PairingCrypto.createParty("approver", requestId, localDeviceId, localSpki)
         val now = System.currentTimeMillis()
         sessions[requestId] = Session(applicant.copy(nonce = commitment), approver, json.getString("device_name"), json.getString("platform"), now, ProtocolTime.plusSeconds(ProtocolTime.now(), 60), requestHash)
@@ -331,7 +332,7 @@ class PairingEngine(
     private fun pairResponse(session: Session): LanHttpResponse = json(202, JSONObject().put("protocol_version", 3).put("request_id", session.applicant.requestId)
         .put("device_id", localDeviceId).put("device_name", localDeviceNameProvider().take(80)).put("platform", "android")
         .put("ephemeral_public_key", ProtocolCrypto.base64Url(session.approver.publicKey))
-        .put("approver_nonce_commitment", ProtocolCrypto.base64Url(session.approver.commitment())).put("tls_spki_sha256", localSpki)
+        .put("approver_nonce_commitment", ProtocolCrypto.base64Url(session.approver.commitment())).put("tls_spki_sha256", localSpkiProvider())
         .put("expires_at", session.expiresAt).put("poll_after_ms", 1000))
 
     private fun reveal(request: LanHttpRequest): LanHttpResponse {
@@ -460,7 +461,7 @@ class PairingEngine(
 class PairingApplicantEngine(
     private val deviceId: String,
     private val deviceNameProvider: () -> String,
-    private val localSpki: String,
+    private val localSpkiProvider: () -> String,
     private val syncRepository: SyncRepository,
     private val updateHubConfig: (String?, String?) -> Unit,
 ) {
@@ -468,6 +469,7 @@ class PairingApplicantEngine(
     private val sessions = ConcurrentHashMap<String, Session>()
 
     fun createRequest(requestId: String, replaceExistingSpace: Boolean): ByteArray {
+        val localSpki = localSpkiProvider()
         val local = PairingCrypto.createParty("applicant", requestId, deviceId, localSpki)
         sessions[requestId] = Session(local)
         return JSONObject().put("protocol_version", 3).put("request_id", requestId).put("device_id", deviceId)

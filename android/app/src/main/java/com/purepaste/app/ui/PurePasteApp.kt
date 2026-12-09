@@ -72,6 +72,7 @@ fun PurePasteApp(
     onDownloadRemoteToSaf: (syncKey: String, suggestedName: String, isZip: Boolean) -> Unit = { _, _, _ -> },
     onShowOverlayNow: () -> Unit,
     onKeepAliveChanged: (Boolean) -> Unit,
+    onHomeListReady: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -80,7 +81,7 @@ fun PurePasteApp(
     val prefGen by preferences.generation.collectAsState()
     val permStatus by AndroidModeManager.snapshot.collectAsState()
     val incomingApprovals by runtime.incomingPairApprovals.collectAsState()
-    val peers by runtime.database.syncDao().observeActivePeers().collectAsState(initial = emptyList())
+    val peers by runtime.pairedPeers.collectAsState(initial = emptyList())
 
     // 标准页面返回栈：HOME -> SETTINGS -> PERMISSIONS 返回时精确退回 SETTINGS
     val backStack = remember { mutableStateListOf(AppPage.HOME) }
@@ -756,6 +757,7 @@ fun PurePasteApp(
                 callbacks = cardCallbacks,
                 onImportFiles = onOpenFiles,
                 onOpenLan = { syncSheetTab = "lan" },
+                onListReady = onHomeListReady,
             )
         } else {
             HorizontalPager(
@@ -773,6 +775,7 @@ fun PurePasteApp(
                     callbacks = cardCallbacks,
                     onImportFiles = onOpenFiles,
                     onOpenLan = { syncSheetTab = "lan" },
+                    onListReady = if (pageIndex == pagerState.currentPage) onHomeListReady else ({}),
                 )
             }
         }

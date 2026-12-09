@@ -19,7 +19,10 @@ class EncryptedAtomicStore(
     private val preferStrongBox: Boolean = false,
     private val includeNonceLengthByte: Boolean = false,
 ) {
-    private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    // 惰性连接 AndroidKeyStore，避免冷启动构造阶段在主线程触发同步 Binder IPC
+    private val keyStore: KeyStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    }
 
     init {
         directory.mkdirs()
