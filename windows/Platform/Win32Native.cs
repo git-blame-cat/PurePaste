@@ -43,7 +43,7 @@ public static partial class Win32Native
     public const int DWMSBT_MAINWINDOW = 2;
     public const int DWMSBT_TRANSIENTWINDOW = 3;
     public const int WH_KEYBOARD_LL = 13;
-    public const int WH_MOUSE_LL = 14;
+    public const int WM_QUIT = 0x0012;
     public const uint LLKHF_ALTDOWN = 0x20;
     public const ushort VK_SHIFT = 0x10;
     public const ushort VK_CONTROL = 0x11;
@@ -176,22 +176,35 @@ public static partial class Win32Native
         IntPtr token, int tokenInformationClass, out TOKEN_ELEVATION elevation, uint elevationSize, out uint returnLength);
 
     public delegate IntPtr LowLevelKeyboardProc(int code, IntPtr wParam, IntPtr lParam);
-    public delegate IntPtr LowLevelMouseProc(int code, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr SetWindowsHookEx(
         int hook, LowLevelKeyboardProc callback, IntPtr module, uint threadId);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr SetWindowsHookEx(
-        int hook, LowLevelMouseProc callback, IntPtr module, uint threadId);
+    [LibraryImport("kernel32.dll")]
+    public static partial uint GetCurrentThreadId();
+
+    [DllImport("user32.dll", EntryPoint = "GetMessageW", SetLastError = true)]
+    public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll", EntryPoint = "PeekMessageW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool TranslateMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll", EntryPoint = "DispatchMessageW")]
+    public static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+    [LibraryImport("user32.dll", EntryPoint = "PostThreadMessageW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool PostThreadMessage(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);
 
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-    [LibraryImport("user32.dll")]
-    public static partial IntPtr WindowFromPoint(POINT point);
 
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -199,6 +212,18 @@ public static partial class Win32Native
 
     [LibraryImport("user32.dll")]
     public static partial IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSG
+    {
+        public IntPtr Hwnd;
+        public uint Message;
+        public IntPtr WParam;
+        public IntPtr LParam;
+        public uint Time;
+        public POINT Pt;
+        public uint LPrivate;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X; public int Y; }
@@ -212,16 +237,6 @@ public static partial class Win32Native
         public int Bottom;
 
         public readonly bool Contains(int x, int y) => x >= Left && x <= Right && y >= Top && y <= Bottom;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct MSLLHOOKSTRUCT
-    {
-        public POINT Pt;
-        public uint MouseData;
-        public uint Flags;
-        public uint Time;
-        public IntPtr ExtraInfo;
     }
 
     [StructLayout(LayoutKind.Sequential)]

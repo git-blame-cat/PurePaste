@@ -26,15 +26,48 @@ public sealed record CardActionModel(
     Brush? HoverIconBrush = null,
     bool IsFilled = false);
 
-public sealed record FileEntryModel(
-    string Name,
-    string FullPath,
-    ImageSource? Icon,
-    bool IsMissingLocal,
-    string SearchQuery)
+public sealed class FileEntryModel(
+    string name,
+    string fullPath,
+    ImageSource? icon,
+    bool isMissingLocal,
+    string searchQuery) : INotifyPropertyChanged
 {
-    public TextDecorationCollection? NameDecorations => IsMissingLocal ? TextDecorations.Strikethrough : null;
-    public double NameOpacity => IsMissingLocal ? 0.48 : 0.92;
+    private ImageSource? _icon = icon;
+    private bool _isMissingLocal = isMissingLocal;
+
+    public string Name { get; } = name;
+    public string FullPath { get; } = fullPath;
+    public string SearchQuery { get; } = searchQuery;
+
+    public ImageSource? Icon
+    {
+        get => _icon;
+        internal set
+        {
+            if (ReferenceEquals(_icon, value)) return;
+            _icon = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Icon)));
+        }
+    }
+
+    public bool IsMissingLocal
+    {
+        get => _isMissingLocal;
+        internal set
+        {
+            if (_isMissingLocal == value) return;
+            _isMissingLocal = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsMissingLocal)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(NameDecorations)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(NameOpacity)));
+        }
+    }
+
+    public TextDecorationCollection? NameDecorations => _isMissingLocal ? TextDecorations.Strikethrough : null;
+    public double NameOpacity => _isMissingLocal ? 0.48 : 0.92;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
 }
 
 public sealed record GroupTabModel(string Id, string Name, string Icon, bool IsActive, bool IsDark)
@@ -162,20 +195,37 @@ internal static class BitmapMemoryCache
     }
 }
 
-/// <summary>按扩展名/目录缓存系统原生文件图标（SHGetFileInfoW）。</summary>
+/// <summary>按扩展名/目录缓存系统原生文件图标（SHGetFileInfoW），线程安全且支持零 IO 缓存查询。</summary>
 internal static class ShellFileIconCache
 {
+    private static readonly object Gate = new();
     private static readonly Dictionary<string, ImageSource?> Cache = new(StringComparer.OrdinalIgnoreCase);
+
+    private static string KeyFor(string path, bool isDirectory)
+    {
+        if (isDirectory) return "<dir>";
+        var ext = Path.GetExtension(path);
+        return string.IsNullOrEmpty(ext) ? "<file>" : ext;
+    }
+
+    public static bool TryGetCached(string path, bool isDirectory, out ImageSource? icon)
+    {
+        var key = KeyFor(path, isDirectory);
+        lock (Gate) return Cache.TryGetValue(key, out icon);
+    }
 
     public static ImageSource? GetIcon(string path, bool isDirectory)
     {
-        var ext = isDirectory ? "<dir>" : Path.GetExtension(path);
-        var key = string.IsNullOrEmpty(ext) ? "<file>" : ext;
-        if (Cache.TryGetValue(key, out var cached)) return cached;
+        var key = KeyFor(path, isDirectory);
+        lock (Gate)
+        {
+            if (Cache.TryGetValue(key, out var cached)) return cached;
+        }
 
         ImageSource? icon = null;
         try
         {
+            var ext = isDirectory ? string.Empty : Path.GetExtension(path);
             var attrs = isDirectory ? Win32Native.FILE_ATTRIBUTE_DIRECTORY : Win32Native.FILE_ATTRIBUTE_NORMAL;
             var flags = Win32Native.SHGFI_ICON | Win32Native.SHGFI_SMALLICON | Win32Native.SHGFI_USEFILEATTRIBUTES;
             var queryName = isDirectory ? "folder" : (string.IsNullOrEmpty(ext) ? "file" : $"file{ext}");
@@ -196,7 +246,7 @@ internal static class ShellFileIconCache
         }
         catch { }
 
-        Cache[key] = icon;
+        lock (Gate) Cache[key] = icon;
         return icon;
     }
 }
@@ -458,7 +508,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     private readonly bool _hasOnlineLanPeer;
     private readonly string _localDeviceId;
     private readonly bool _isDark;
-    private readonly bool _isSingleImageFile;
+    private bool _isSingleImageFile;
 
     public ClipboardCardRow Row { get; }
     public string Id => Row.Id;
@@ -546,6 +596,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
             _thumbnailImage = value;
             Changed();
             Changed(nameof(ImageVisibility));
+            Changed(nameof(CardBodyBackground));
             Changed(nameof(ImageOverlayTransferVisibility));
             Changed(nameof(InlineTransferVisibility));
             Changed(nameof(FilesListVisibility));
@@ -692,35 +743,34 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
                 ? string.Join(Environment.NewLine, row.Summary.Split('\n').Take(Math.Max(1, settings.FileCardItemLimit)))
                 : row.Summary;
 
-        // 文件条目解析（真实系统图标 + 失效删除线 + 单图片文件直出）
+        // 文件条目解析（严禁在 UI 线程同步调 File.Exists / Directory.Exists / SHGetFileInfoW，全部后台探测后异步更新）
         var parsedFiles = new List<FileEntryModel>();
         if (row.Kind == "files")
         {
             var paths = ParseFilePaths(row.FilesJson);
             var limit = Math.Max(1, settings.FileCardItemLimit);
             var remoteUnready = row.RemoteFileState is not null;
+            var isSingleImageCandidate = paths.Count == 1 && !remoteUnready
+                && ImageExtensions.Contains(Path.GetExtension(paths[0]));
 
-            if (paths.Count == 1 && !remoteUnready && File.Exists(paths[0])
-                && ImageExtensions.Contains(Path.GetExtension(paths[0])))
+            if (isSingleImageCandidate && BitmapMemoryCache.TryGetCached(paths[0], out var cachedSingle, decodePixelWidth: 480)
+                && cachedSingle is not null)
             {
                 _isSingleImageFile = true;
-                if (BitmapMemoryCache.TryGetCached(paths[0], out var cachedSingle, decodePixelWidth: 480))
-                    _thumbnailImage = cachedSingle;
-                else
-                    LoadImageAsync(paths[0], 480, img => ThumbnailImage = img);
+                _thumbnailImage = cachedSingle;
             }
 
             foreach (var path in paths.Take(limit))
             {
-                var isDir = Directory.Exists(path);
-                var exists = isDir || File.Exists(path);
                 var name = Path.GetFileName(path.TrimEnd('\\', '/'));
                 if (string.IsNullOrEmpty(name)) name = path;
-                var missingLocal = !exists && !remoteUnready;
-                parsedFiles.Add(new FileEntryModel(
-                    name, path, ShellFileIconCache.GetIcon(path, isDir), missingLocal, searchQuery));
+                _ = ShellFileIconCache.TryGetCached(path, isDirectory: false, out var cachedIcon);
+                parsedFiles.Add(new FileEntryModel(name, path, cachedIcon, isMissingLocal: false, searchQuery));
             }
             OverflowFileCount = Math.Max(0, paths.Count - limit);
+
+            if (parsedFiles.Count > 0 || isSingleImageCandidate)
+                ResolveFileEntriesAsync(parsedFiles, paths, remoteUnready, isSingleImageCandidate);
         }
         FileEntries = parsedFiles;
 
@@ -903,6 +953,51 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         };
         brush.Freeze();
         return brush;
+    }
+
+    private void ResolveFileEntriesAsync(
+        List<FileEntryModel> entries,
+        List<string> paths,
+        bool remoteUnready,
+        bool isSingleImageCandidate)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        _ = Task.Run(async () =>
+        {
+            BitmapImage? singleImage = null;
+            if (isSingleImageCandidate && !_isSingleImageFile && File.Exists(paths[0]))
+                singleImage = await BitmapMemoryCache.LoadAsync(paths[0], 480).ConfigureAwait(false);
+
+            var updates = new (FileEntryModel Entry, ImageSource? Icon, bool MissingLocal)[entries.Count];
+            for (var i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                var isDir = Directory.Exists(entry.FullPath);
+                var exists = isDir || File.Exists(entry.FullPath);
+                var missingLocal = !exists && !remoteUnready;
+                var icon = ShellFileIconCache.GetIcon(entry.FullPath, isDir);
+                updates[i] = (entry, icon, missingLocal);
+            }
+
+            void Apply()
+            {
+                foreach (var (entry, icon, missingLocal) in updates)
+                {
+                    if (icon is not null) entry.Icon = icon;
+                    entry.IsMissingLocal = missingLocal;
+                }
+                if (singleImage is not null)
+                {
+                    _isSingleImageFile = true;
+                    ThumbnailImage = singleImage;
+                }
+            }
+
+            if (dispatcher is not null && !dispatcher.CheckAccess())
+                _ = dispatcher.BeginInvoke(Apply, DispatcherPriority.Background);
+            else
+                Apply();
+        });
     }
 
     private static void LoadImageAsync(string fullPath, int decodePixelWidth, Action<BitmapImage?> assign)

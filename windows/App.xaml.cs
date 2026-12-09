@@ -115,8 +115,6 @@ public partial class App : Application
             _uiStore = new WindowsUiStore(_database, DataRoot);
             UpdateClient = new WindowsUpdateClient(DataRoot);
             _quota = new DiskQuotaLeaseManager(DataRoot, _database, _settings);
-            await _quota.ReconcileAsync(_shutdown.Token);
-            await _quota.EvictOverQuotaAsync(_shutdown.Token);
 
             var state = await _database.GetSyncStateAsync(_shutdown.Token);
             _vault = new DpapiSecretVault(DataRoot);
@@ -147,7 +145,7 @@ public partial class App : Application
             _blobs = new BlobTransferRuntime(DataRoot, _store, NotifyTransferProgress, NotifyDockChanged);
 
             var certificateStore = new DeviceCertificateStore(_vault, Identity.DeviceId);
-            _certificate = certificateStore.LoadOrCreate();
+            _certificate = await Task.Run(() => certificateStore.LoadOrCreate(), _shutdown.Token);
             var pin = DeviceCertificateStore.SpkiPin(_certificate);
             _localSpkiPin = pin;
 
@@ -332,11 +330,15 @@ public partial class App : Application
 
             ConfigureAutomaticUpdateChecks();
 
-            // 后台为历史来源应用补算主色渐变，消除升级前全蓝卡片头
+            // 延迟后台执行租约核销、全盘配额/孤儿巡检与历史来源应用主色补算，不阻塞冷启动就绪
             _ = Task.Run(async () =>
             {
                 try
                 {
+                    await Task.Delay(TimeSpan.FromSeconds(3), _shutdown.Token);
+                    await _quota.ReconcileAsync(_shutdown.Token);
+                    if (await _quota.EvictOverQuotaAsync(_shutdown.Token) > 0)
+                        NotifyDockChanged();
                     if (_store is not null && await _store.RefreshExistingAppAccentsAsync(_shutdown.Token) > 0)
                         NotifyDockChanged();
                 }

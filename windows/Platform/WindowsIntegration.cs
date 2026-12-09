@@ -90,34 +90,79 @@ public readonly record struct ParsedShortcut(bool Ctrl, bool Alt, bool Shift, bo
 
 public sealed partial class GlobalShortcutService : IDisposable
 {
+    private sealed record ShortcutConfig(ParsedShortcut Open, ParsedShortcut Settings, bool TakeOverWinV);
+
+    private readonly Dispatcher _dispatcher;
     private readonly Action _toggleDock;
     private readonly Action _openSettings;
     private readonly Win32Native.LowLevelKeyboardProc _callback;
+    private readonly Thread _hookThread;
+    private readonly ManualResetEventSlim _ready = new();
     private IntPtr _hook;
-    private ParsedShortcut _openShortcut = new(false, true, false, false, 'C');
-    private ParsedShortcut _settingsShortcut = new(false, true, false, false, 'X');
-    private bool _takeOverWinV;
+    private uint _hookThreadId;
+    private int _hookError;
+    private volatile ShortcutConfig _config = new(
+        new(false, true, false, false, 'C'),
+        new(false, true, false, false, 'X'),
+        false);
     private bool _suppressAltMenu;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public GlobalShortcutService(Window window, Action toggleDock, Action openSettings)
     {
         _ = new WindowInteropHelper(window).Handle;
+        _dispatcher = window.Dispatcher;
         _toggleDock = toggleDock;
         _openSettings = openSettings;
         _callback = KeyboardHook;
-        _hook = Win32Native.SetWindowsHookEx(Win32Native.WH_KEYBOARD_LL, _callback, IntPtr.Zero, 0);
+
+        // 钩子必须运行在独立的轻量 Win32 消息循环线程上，避免 WPF UI 线程冷启动/渲染阻塞传导为系统级按键冻结
+        _hookThread = new Thread(HookThreadLoop)
+        {
+            IsBackground = true,
+            Name = "PurePaste Keyboard Hook",
+            Priority = ThreadPriority.AboveNormal
+        };
+        _hookThread.Start();
+        _ready.Wait();
         if (_hook == IntPtr.Zero)
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            throw new System.ComponentModel.Win32Exception(_hookError);
     }
 
     public void Configure(RuntimeSettings settings)
     {
-        if (ParsedShortcut.TryParse(settings.OpenShortcut, out var open))
-            _openShortcut = open;
-        if (ParsedShortcut.TryParse(settings.SettingsShortcut, out var cfg))
-            _settingsShortcut = cfg;
-        _takeOverWinV = settings.TakeOverWinV;
+        var current = _config;
+        var open = ParsedShortcut.TryParse(settings.OpenShortcut, out var parsedOpen) ? parsedOpen : current.Open;
+        var cfg = ParsedShortcut.TryParse(settings.SettingsShortcut, out var parsedCfg) ? parsedCfg : current.Settings;
+        _config = new ShortcutConfig(open, cfg, settings.TakeOverWinV);
+    }
+
+    private void HookThreadLoop()
+    {
+        _hookThreadId = Win32Native.GetCurrentThreadId();
+        // 强制创建线程消息队列，确保 _ready.Set() 之后立即调用 PostThreadMessage(WM_QUIT) 必达
+        _ = Win32Native.PeekMessage(out _, IntPtr.Zero, 0, 0, 0);
+        var hook = Win32Native.SetWindowsHookEx(Win32Native.WH_KEYBOARD_LL, _callback, IntPtr.Zero, 0);
+        _hook = hook;
+        if (hook == IntPtr.Zero)
+        {
+            _hookError = Marshal.GetLastWin32Error();
+            _ready.Set();
+            return;
+        }
+        _ready.Set();
+
+        while (!_disposed && Win32Native.GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0)
+        {
+            Win32Native.TranslateMessage(ref msg);
+            Win32Native.DispatchMessage(ref msg);
+        }
+
+        if (_hook != IntPtr.Zero)
+        {
+            Win32Native.UnhookWindowsHookEx(_hook);
+            _hook = IntPtr.Zero;
+        }
     }
 
     private IntPtr KeyboardHook(int code, IntPtr wParam, IntPtr lParam)
@@ -143,24 +188,25 @@ public sealed partial class GlobalShortcutService : IDisposable
         var alt = (data.Flags & Win32Native.LLKHF_ALTDOWN) != 0 || IsPressed(Win32Native.VK_MENU);
         var shift = IsPressed(Win32Native.VK_SHIFT);
         var win = IsPressed(Win32Native.VK_LWIN) || IsPressed(Win32Native.VK_RWIN);
+        var cfg = _config;
 
-        if (_takeOverWinV && win && !ctrl && !alt && !shift && data.VkCode == Win32Native.VK_V)
+        if (cfg.TakeOverWinV && win && !ctrl && !alt && !shift && data.VkCode == Win32Native.VK_V)
         {
-            Application.Current.Dispatcher.BeginInvoke(_toggleDock, DispatcherPriority.Send);
+            _ = _dispatcher.BeginInvoke(_toggleDock, DispatcherPriority.Send);
             return (IntPtr)1;
         }
 
-        if (Matches(_openShortcut, ctrl, alt, shift, win, data.VkCode))
+        if (Matches(cfg.Open, ctrl, alt, shift, win, data.VkCode))
         {
             if (alt) _suppressAltMenu = true;
-            Application.Current.Dispatcher.BeginInvoke(_toggleDock, DispatcherPriority.Send);
+            _ = _dispatcher.BeginInvoke(_toggleDock, DispatcherPriority.Send);
             return (IntPtr)1;
         }
 
-        if (Matches(_settingsShortcut, ctrl, alt, shift, win, data.VkCode))
+        if (Matches(cfg.Settings, ctrl, alt, shift, win, data.VkCode))
         {
             if (alt) _suppressAltMenu = true;
-            Application.Current.Dispatcher.BeginInvoke(_openSettings, DispatcherPriority.Send);
+            _ = _dispatcher.BeginInvoke(_openSettings, DispatcherPriority.Send);
             return (IntPtr)1;
         }
 
@@ -184,8 +230,11 @@ public sealed partial class GlobalShortcutService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        if (_hook != IntPtr.Zero) Win32Native.UnhookWindowsHookEx(_hook);
-        _hook = IntPtr.Zero;
+        if (_hookThreadId != 0)
+            _ = Win32Native.PostThreadMessage(_hookThreadId, Win32Native.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+        if (_hookThread.IsAlive)
+            _hookThread.Join(TimeSpan.FromMilliseconds(500));
+        _ready.Dispose();
         GC.SuppressFinalize(this);
     }
 }

@@ -277,6 +277,29 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- 全局共享卡片右键菜单，避免为每张卡片视觉树重复实例化 16 个 MenuItem -->
+        <ContextMenu x:Key="CardContextMenu" DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
+            <MenuItem Header="粘贴 (Enter)" Tag="粘贴" Click="ContextAction_Click" />
+            <MenuItem Header="粘贴为纯文本 (Ctrl+Enter)" Tag="纯文本粘贴" Click="ContextAction_Click" />
+            <MenuItem Header="粘贴为路径" Tag="粘贴路径" Click="ContextAction_Click" />
+            <Separator />
+            <MenuItem Header="复制 (Ctrl+C)" Tag="复制" Click="ContextAction_Click" />
+            <MenuItem Header="复制纯文本" Tag="复制纯文本" Click="ContextAction_Click" />
+            <MenuItem Header="另存图片..." Tag="另存图片" Click="ContextAction_Click" />
+            <MenuItem Header="预览详情 (Space)" Tag="预览" Click="ContextAction_Click" />
+            <Separator />
+            <MenuItem Header="在浏览器中打开 (Ctrl+O)" Tag="打开链接" Click="ContextAction_Click" />
+            <MenuItem Header="发送邮件 (Ctrl+O)" Tag="发邮件" Click="ContextAction_Click" />
+            <MenuItem Header="在资源管理器中显示 (Ctrl+O)" Tag="资源管理器" Click="ContextAction_Click" />
+            <Separator />
+            <MenuItem Header="收藏 / 取消收藏 (Ctrl+D)" Tag="收藏" Click="ContextAction_Click" />
+            <MenuItem Header="置顶 / 取消置顶 (Ctrl+T)" Tag="置顶" Click="ContextAction_Click" />
+            <MenuItem Header="添加或编辑备注 (Ctrl+M)" Tag="备注" Click="ContextAction_Click" />
+            <MenuItem Header="移动到分组" Tag="__move_group__" />
+            <Separator />
+            <MenuItem Header="删除 (Delete)" Tag="删除" Click="ContextAction_Click" />
+        </ContextMenu>
     </Window.Resources>
 
     <!-- 1:1 对齐 macOS Liquid Glass：独立底层阴影兄弟层（父级零 Effect 彻底杜绝 ClearType 字体与图标发糊）+ 22px 矢量大圆角预模糊毛玻璃 -->
@@ -492,15 +515,15 @@
                          ItemContainerStyle="{StaticResource CardListBoxItemStyle}"
                          ScrollViewer.HorizontalScrollBarVisibility="Hidden"
                          ScrollViewer.VerticalScrollBarVisibility="Disabled"
-                         ScrollViewer.CanContentScroll="False"
+                         ScrollViewer.CanContentScroll="True"
                          VirtualizingPanel.IsVirtualizing="True"
                          VirtualizingPanel.VirtualizationMode="Recycling"
-                         PreviewMouseWheel="CardList_PreviewMouseWheel">
+                         VirtualizingPanel.ScrollUnit="Pixel">
                     <ListBox.Template>
                         <ControlTemplate TargetType="ListBox">
                             <ScrollViewer x:Name="PART_ScrollViewer" Focusable="False" Padding="0"
                                           Background="Transparent"
-                                          CanContentScroll="False"
+                                          CanContentScroll="True"
                                           PanningMode="HorizontalOnly"
                                           HorizontalScrollBarVisibility="Hidden"
                                           VerticalScrollBarVisibility="Disabled">
@@ -519,6 +542,7 @@
                             <Border Width="{Binding CardShellWidth, RelativeSource={RelativeSource AncestorType=Window}}"
                                     Height="{Binding CardShellHeight, RelativeSource={RelativeSource AncestorType=Window}}"
                                     Margin="0,0,12,0" CornerRadius="18" Padding="2"
+                                    ContextMenu="{StaticResource CardContextMenu}"
                                     MouseLeftButtonDown="Card_MouseLeftButtonDown"
                                     MouseDown="Card_MouseDown"
                                     MouseEnter="Card_MouseEnter"
@@ -534,29 +558,6 @@
                                         </Style.Triggers>
                                     </Style>
                                 </Border.Style>
-                                <Border.ContextMenu>
-                                    <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
-                                        <MenuItem Header="粘贴 (Enter)" Tag="粘贴" Click="ContextAction_Click" />
-                                        <MenuItem Header="粘贴为纯文本 (Ctrl+Enter)" Tag="纯文本粘贴" Click="ContextAction_Click" />
-                                        <MenuItem Header="粘贴为路径" Tag="粘贴路径" Click="ContextAction_Click" />
-                                        <Separator />
-                                        <MenuItem Header="复制 (Ctrl+C)" Tag="复制" Click="ContextAction_Click" />
-                                        <MenuItem Header="复制纯文本" Tag="复制纯文本" Click="ContextAction_Click" />
-                                        <MenuItem Header="另存图片..." Tag="另存图片" Click="ContextAction_Click" />
-                                        <MenuItem Header="预览详情 (Space)" Tag="预览" Click="ContextAction_Click" />
-                                        <Separator />
-                                        <MenuItem Header="在浏览器中打开 (Ctrl+O)" Tag="打开链接" Click="ContextAction_Click" />
-                                        <MenuItem Header="发送邮件 (Ctrl+O)" Tag="发邮件" Click="ContextAction_Click" />
-                                        <MenuItem Header="在资源管理器中显示 (Ctrl+O)" Tag="资源管理器" Click="ContextAction_Click" />
-                                        <Separator />
-                                        <MenuItem Header="收藏 / 取消收藏 (Ctrl+D)" Tag="收藏" Click="ContextAction_Click" />
-                                        <MenuItem Header="置顶 / 取消置顶 (Ctrl+T)" Tag="置顶" Click="ContextAction_Click" />
-                                        <MenuItem Header="添加或编辑备注 (Ctrl+M)" Tag="备注" Click="ContextAction_Click" />
-                                        <MenuItem x:Name="MoveToGroupMenu" Header="移动到分组" Tag="__move_group__" />
-                                        <Separator />
-                                        <MenuItem Header="删除 (Delete)" Tag="删除" Click="ContextAction_Click" />
-                                    </ContextMenu>
-                                </Border.ContextMenu>
 
                                 <Grid>
                                     <!-- 独立底层阴影兄弟层：避免 DropShadowEffect 包裹文字容器导致卡片内 ClearType 字体发糊 -->

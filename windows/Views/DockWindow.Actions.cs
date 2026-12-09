@@ -712,12 +712,6 @@ public partial class DockWindow
         scroller.ScrollToHorizontalOffset(next);
     }
 
-    private void CardList_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
-    {
-        ScrollCardStripBy(-e.Delta * 0.9);
-        e.Handled = true;
-    }
-
     private void SearchBox_PreviewMouseDown(object sender, MouseButtonEventArgs e) => FocusSearchBox();
     private void SearchBox_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) { }
     private async void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -801,7 +795,6 @@ public partial class DockWindow
     private void PinButton_Click(object sender, RoutedEventArgs e)
     {
         _isPinned = !_isPinned;
-        if (_isDockOpen) InstallOutsideClickHook();
         UpdatePinVisual();
         FocusSearchBox();
     }
@@ -869,17 +862,9 @@ public partial class DockWindow
 
     private async Task TriggerRemoteDownloadWithPromptAsync(ClipboardCardModel model)
     {
-        UninstallOutsideClickHook();
-        try
-        {
-            var started = await AppHost.RequestRemoteFileWithPromptAsync(
-                this, model.Row.SyncKey, model.Row.Kind, model.Row.SizeBytes, model.Row.Summary);
-            if (started) await ReloadAsync(refreshFilters: false);
-        }
-        finally
-        {
-            if (IsVisible) InstallOutsideClickHook();
-        }
+        var started = await AppHost.RequestRemoteFileWithPromptAsync(
+            this, model.Row.SyncKey, model.Row.Kind, model.Row.SizeBytes, model.Row.Summary);
+        if (started) await ReloadAsync(refreshFilters: false);
     }
 
     private async Task HandleSyncBadgeActionAsync(ClipboardCardModel model, string channel, CardSyncAction action)
@@ -1006,7 +991,7 @@ public partial class DockWindow
         if (!_isDockOpen || _isRevealing || _isPinned) return;
         if (_activePopover is { IsVisible: true }) return;
         if (_previewWindow is { IsVisible: true, IsInteractive: true }) return;
-        if (!OwnedWindows.Cast<Window>().Any(w => w.IsVisible && w != _previewWindow && w != _activePopover))
+        if (!HasVisibleModalOrPopupOwnedWindow())
             HideDock(restoreForeground: false);
     }
 

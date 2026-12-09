@@ -221,6 +221,11 @@ public sealed class DockPreviewWindow : Window
         };
 
         PreviewKeyDown += OnPreviewKeyDown;
+        Deactivated += (_, _) =>
+        {
+            if (!_nonActivating)
+                _ownerDock.HandleOwnedPopupDeactivated(this);
+        };
         RenderDetail(detail, resetHtmlToggle: true);
     }
 

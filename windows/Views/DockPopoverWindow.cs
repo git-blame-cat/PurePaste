@@ -188,6 +188,11 @@ public sealed class DockGlassPopupWindow : Window
         };
 
         Closed += (_, _) => _closed = true;
+        Deactivated += (_, _) =>
+        {
+            if (!_closed && !_nonActivating && owner is DockWindow dock)
+                dock.HandleOwnedPopupDeactivated(this);
+        };
 
         SourceInitialized += (_, _) =>
         {

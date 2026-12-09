@@ -52,8 +52,6 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private double _lastDpiScaleY = 1.0;
     private IntPtr _returnForeground;
     private IntPtr _dockHwnd;
-    private IntPtr _mouseHook;
-    private Win32Native.LowLevelMouseProc? _mouseProc;
     private string _scope = "全部";
     private string? _groupId;
     private string? _sourceAppId;
@@ -128,7 +126,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         ShowInTaskbar = settings.ShowTaskbarIcon;
         SourceInitialized += OnSourceInitialized;
         Closed += OnClosed;
-        Loaded += async (_, _) =>
+        Loaded += (_, _) =>
         {
             AppHost.SyncStatusUpdated += OnSyncStatusUpdated;
             AppHost.TransfersUpdated += OnSyncStatusUpdated;
@@ -138,8 +136,6 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             UpdateSyncToolbarIcons();
             UpdateMoreMenuDot();
             UpdateActiveFilterChip();
-            await ReloadFiltersAsync();
-            await ReloadAsync();
         };
     }
 
@@ -367,7 +363,6 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             SetParkedWindowStyles(parked: false);
             Opacity = 1;
             ActivateAndFocusSearch();
-            InstallOutsideClickHook();
         }
         finally
         {
@@ -711,7 +706,6 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private void OnClosed(object? sender, EventArgs e)
     {
         _isDockOpen = false;
-        UninstallOutsideClickHook();
         CloseActivePopover();
         CloseHoverPreview();
 
@@ -752,6 +746,15 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             Dispatcher.BeginInvoke(RefreshBackdropAndTheme);
         if (message is Win32Native.WM_SYSKEYDOWN or Win32Native.WM_SYSKEYUP)
             handled = true;
+        if (message == Win32Native.WM_MOUSEWHEEL)
+        {
+            var delta = unchecked((short)((wParam.ToInt64() >> 16) & 0xFFFF));
+            if (delta != 0)
+            {
+                ScrollCardStripBy(-delta * 0.9);
+                handled = true;
+            }
+        }
         if (message == Win32Native.WM_MOUSEHWHEEL)
         {
             var delta = unchecked((short)((wParam.ToInt64() >> 16) & 0xFFFF));
@@ -764,90 +767,32 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         return IntPtr.Zero;
     }
 
-    private void InstallOutsideClickHook()
+    internal void HandleOwnedPopupDeactivated(Window popup)
     {
-        if (!_isDockOpen || _mouseHook != IntPtr.Zero) return;
-        _mouseProc ??= MouseHookCallback;
-        _mouseHook = Win32Native.SetWindowsHookEx(Win32Native.WH_MOUSE_LL, _mouseProc, IntPtr.Zero, 0);
-    }
-
-    private void UninstallOutsideClickHook()
-    {
-        if (_mouseHook == IntPtr.Zero) return;
-        Win32Native.UnhookWindowsHookEx(_mouseHook);
-        _mouseHook = IntPtr.Zero;
-    }
-
-    private IntPtr MouseHookCallback(int code, IntPtr wParam, IntPtr lParam)
-    {
-        if (code >= 0)
+        Dispatcher.BeginInvoke(() =>
         {
-            var msg = wParam.ToInt32();
-            if (msg is Win32Native.WM_MOUSEWHEEL or Win32Native.WM_MOUSEHWHEEL)
+            if (popup is { IsVisible: true } && !popup.IsActive)
             {
-                var info = Marshal.PtrToStructure<Win32Native.MSLLHOOKSTRUCT>(lParam);
-                if (_dockHwnd != IntPtr.Zero && Win32Native.WindowFromPoint(info.Pt) == _dockHwnd)
-                {
-                    var delta = unchecked((short)((info.MouseData >> 16) & 0xFFFF));
-                    if (delta != 0)
-                    {
-                        var offsetDelta = msg == Win32Native.WM_MOUSEHWHEEL ? delta * 0.85 : -delta * 0.9;
-                        Dispatcher.BeginInvoke(() => ScrollCardStripBy(offsetDelta), DispatcherPriority.Send);
-                        return (IntPtr)1;
-                    }
-                }
+                if (ReferenceEquals(popup, _activePopover)) CloseActivePopover();
+                else if (ReferenceEquals(popup, _previewWindow) && _previewWindow.IsInteractive) CloseHoverPreview();
             }
-            else if (!_isPinned && msg is Win32Native.WM_LBUTTONDOWN or Win32Native.WM_RBUTTONDOWN or Win32Native.WM_MBUTTONDOWN)
-            {
-                var pt = Marshal.PtrToStructure<Win32Native.MSLLHOOKSTRUCT>(lParam).Pt;
-                if (_dockHwnd == IntPtr.Zero || !Win32Native.GetWindowRect(_dockHwnd, out var rect) || !IsInsideVisibleDock(rect, pt.X, pt.Y))
-                    Dispatcher.BeginInvoke(() => CheckOutsideClickAndHide(pt), DispatcherPriority.Send);
-            }
-        }
-        return Win32Native.CallNextHookEx(_mouseHook, code, wParam, lParam);
+
+            if (!_isDockOpen || _isRevealing || _isPinned || IsActive) return;
+            if (_activePopover is { IsVisible: true, IsActive: true }) return;
+            if (_previewWindow is { IsVisible: true, IsInteractive: true, IsActive: true }) return;
+            if (HasVisibleModalOrPopupOwnedWindow()) return;
+            HideDock(restoreForeground: false);
+        }, DispatcherPriority.Background);
     }
 
-    private void CheckOutsideClickAndHide(Win32Native.POINT pt)
+    private bool HasVisibleModalOrPopupOwnedWindow()
     {
-        if (!_isDockOpen || _isPinned) return;
-
-        var dockHwnd = _dockHwnd != IntPtr.Zero ? _dockHwnd : new WindowInteropHelper(this).Handle;
-        if (dockHwnd != IntPtr.Zero && Win32Native.GetWindowRect(dockHwnd, out var dockRect) && IsInsideVisibleDock(dockRect, pt.X, pt.Y))
-            return;
-
-        if (_previewWindow is { IsVisible: true } && _previewWindow.ContainsScreenPoint(pt.X, pt.Y))
-            return;
-
-        if (_activePopover is { IsVisible: true } && _activePopover.ContainsScreenPoint(pt.X, pt.Y))
-            return;
-
         foreach (Window owned in OwnedWindows)
         {
-            if (owned.IsVisible && owned != _previewWindow && owned != _activePopover) return;
+            if (owned.IsVisible && owned != _previewWindow && owned != _activePopover)
+                return true;
         }
-
-        foreach (PresentationSource source in PresentationSource.CurrentSources)
-        {
-            if (source is HwndSource hs && hs.RootVisual is FrameworkElement fe
-                && fe.GetType().Name.Contains("PopupRoot", StringComparison.Ordinal)
-                && hs.Handle != IntPtr.Zero
-                && Win32Native.GetWindowRect(hs.Handle, out var popupRect)
-                && popupRect.Contains(pt.X, pt.Y))
-            {
-                return;
-            }
-        }
-
-        HideDock();
-    }
-
-    private bool IsInsideVisibleDock(Win32Native.RECT rect, int x, int y)
-    {
-        var padX = (int)Math.Round(ShadowPadX * _lastDpiScaleX);
-        var padTop = (int)Math.Round(ShadowPadTop * _lastDpiScaleY);
-        var padBottom = (int)Math.Round(ShadowPadBottom * _lastDpiScaleY);
-        return x >= rect.Left + padX && x <= rect.Right - padX
-            && y >= rect.Top + padTop && y <= rect.Bottom - padBottom;
+        return false;
     }
 
     private void DockGlassFrame_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -1058,7 +1003,6 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         _isRevealing = false;
         _isImeComposing = false;
         _imeCompositionText = string.Empty;
-        UninstallOutsideClickHook();
         CloseActivePopover();
         CloseHoverPreview();
         UpdateCtrlLinkState(false);

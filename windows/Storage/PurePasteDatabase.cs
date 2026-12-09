@@ -25,61 +25,65 @@ public sealed class PurePasteDatabase : IAsyncDisposable
 
     internal string ConnectionString => _connectionString;
 
-    public async Task<T> ReadAsync<T>(Func<SqliteConnection, Task<T>> action, CancellationToken ct = default)
-    {
-        await using var connection = await OpenAsync(ct);
-        return await action(connection);
-    }
+    public Task<T> ReadAsync<T>(Func<SqliteConnection, Task<T>> action, CancellationToken ct = default) =>
+        // Microsoft.Data.Sqlite 内部为同步阻塞执行，统一切至线程池避免卡死 WPF UI 线程
+        Task.Run(async () =>
+        {
+            await using var connection = await OpenAsync(ct).ConfigureAwait(false);
+            return await action(connection).ConfigureAwait(false);
+        }, ct);
 
-    public async Task<T> WriteAsync<T>(
+    public Task<T> WriteAsync<T>(
         Func<SqliteConnection, SqliteTransaction, Task<T>> action,
-        CancellationToken ct = default)
-    {
-        await _writer.WaitAsync(ct);
-        try
+        CancellationToken ct = default) =>
+        Task.Run(async () =>
         {
-            await using var connection = await OpenAsync(ct);
-            await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
-            var result = await action(connection, tx);
-            await tx.CommitAsync(ct);
-            return result;
-        }
-        finally
-        {
-            _writer.Release();
-        }
-    }
+            await _writer.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await using var connection = await OpenAsync(ct).ConfigureAwait(false);
+                await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+                var result = await action(connection, tx).ConfigureAwait(false);
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return result;
+            }
+            finally
+            {
+                _writer.Release();
+            }
+        }, ct);
 
     public Task WriteAsync(Func<SqliteConnection, SqliteTransaction, Task> action, CancellationToken ct = default) =>
-        WriteAsync(async (conn, tx) => { await action(conn, tx); return true; }, ct);
+        WriteAsync(async (conn, tx) => { await action(conn, tx).ConfigureAwait(false); return true; }, ct);
 
-    public async Task InitializeAsync(CancellationToken ct = default)
-    {
-        SQLitePCL.Batteries_V2.Init();
-        await _writer.WaitAsync(ct);
-        try
+    public Task InitializeAsync(CancellationToken ct = default) =>
+        Task.Run(async () =>
         {
-            await using var connection = await OpenAsync(ct);
-            await using var resource = Assembly.GetExecutingAssembly()
-                .GetManifestResourceStream("PurePaste.Storage.schema.sql")
-                ?? throw new InvalidOperationException("缺少嵌入的权威 schema.sql");
-            using var reader = new StreamReader(resource, Encoding.UTF8, true);
-            var schema = await reader.ReadToEndAsync(ct);
+            SQLitePCL.Batteries_V2.Init();
+            await _writer.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await using var connection = await OpenAsync(ct).ConfigureAwait(false);
+                await using var resource = Assembly.GetExecutingAssembly()
+                    .GetManifestResourceStream("PurePaste.Storage.schema.sql")
+                    ?? throw new InvalidOperationException("缺少嵌入的权威 schema.sql");
+                using var reader = new StreamReader(resource, Encoding.UTF8, true);
+                var schema = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
 
-            await ExecAsync(connection, null, schema, ct);
-            await ExecAsync(connection, null, """
-                INSERT INTO sync_state(singleton_id, updated_at)
-                VALUES (1, $now)
-                ON CONFLICT(singleton_id) DO NOTHING;
-                """, ct, ("$now", Rfc3339Milliseconds.Now()));
+                await ExecAsync(connection, null, schema, ct).ConfigureAwait(false);
+                await ExecAsync(connection, null, """
+                    INSERT INTO sync_state(singleton_id, updated_at)
+                    VALUES (1, $now)
+                    ON CONFLICT(singleton_id) DO NOTHING;
+                    """, ct, ("$now", Rfc3339Milliseconds.Now())).ConfigureAwait(false);
 
-            await SeedMissingSyncItemsAsync(connection, ct);
-        }
-        finally
-        {
-            _writer.Release();
-        }
-    }
+                await SeedMissingSyncItemsAsync(connection, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writer.Release();
+            }
+        }, ct);
 
     private async Task SeedMissingSyncItemsAsync(SqliteConnection connection, CancellationToken ct)
     {
