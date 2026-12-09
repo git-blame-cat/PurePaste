@@ -481,13 +481,29 @@ struct SyncWindowCursor: Sendable, Equatable {
     var windowHigh: Int64 = 0
     var catchupBefore: Int64? = nil
 
+    /// 对端序列号回退（如 Hub 换库/重建或 LAN 对端重装）时，将游标安全复位至 prunedThroughSeq 并在本轮立刻补拉全量存活记录。
+    @discardableResult
+    mutating func rewindIfRegressed(remoteLatestSeq: Int64, prunedThroughSeq: Int64 = 0) -> Bool {
+        guard syncedSeq > 0, remoteLatestSeq < syncedSeq else { return false }
+        let baseline = max(0, min(prunedThroughSeq, remoteLatestSeq))
+        syncedSeq = baseline
+        windowHigh = baseline
+        catchupBefore = nil
+        return true
+    }
+
+    /// 返回是否因对端序列号回退触发了游标复位（调用方应立刻继续下一轮拉取）。
+    @discardableResult
     mutating func applyPullResponse(
         preWriteLatestSeq: Int64,
         prunedThroughSeq: Int64,
         hasMore: Bool,
         nextBeforeSeq: Int64?,
         latestSeq: Int64 = 0
-    ) {
+    ) -> Bool {
+        if rewindIfRegressed(remoteLatestSeq: preWriteLatestSeq, prunedThroughSeq: prunedThroughSeq) {
+            return true
+        }
         if prunedThroughSeq > syncedSeq {
             syncedSeq = prunedThroughSeq
         }
@@ -505,6 +521,7 @@ struct SyncWindowCursor: Sendable, Equatable {
             windowHigh = syncedSeq
             catchupBefore = nil
         }
+        return false
     }
 
     /// 返回是否需要立刻发 POST /v3/sync 补洞。
@@ -515,6 +532,9 @@ struct SyncWindowCursor: Sendable, Equatable {
         prunedThroughSeq: Int64,
         maxInlineSeq: Int64?
     ) -> Bool {
+        if rewindIfRegressed(remoteLatestSeq: latestSeq, prunedThroughSeq: prunedThroughSeq) {
+            return true
+        }
         if prunedThroughSeq > syncedSeq {
             return true
         }

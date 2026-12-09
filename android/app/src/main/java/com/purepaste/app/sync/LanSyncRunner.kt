@@ -466,7 +466,7 @@ internal class LanSyncRunner(
                     return
                 }
 
-                cursor.applyPullResponse(resp.preWriteLatestSeq, 0L, resp.hasMore, resp.nextBeforeSeq)
+                val rewound = cursor.applyPullResponse(resp.preWriteLatestSeq, 0L, resp.hasMore, resp.nextBeforeSeq)
                 database.syncDao().upsertCursor(
                     SyncTargetCursorEntity(
                         targetId = targetId,
@@ -478,7 +478,7 @@ internal class LanSyncRunner(
                 )
                 wakeBlobs()
                 val morePush = database.syncDao().itemsToPush(targetId, state.keyEpoch, allowSensitive, ProtocolTime.now(), limit = 1).isNotEmpty()
-                if (!resp.hasMore && !morePush) break
+                if (!rewound && !resp.hasMore && cursor.catchupBefore == null && !morePush) break
             }
         }
     }

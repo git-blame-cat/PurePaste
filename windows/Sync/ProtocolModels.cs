@@ -275,8 +275,20 @@ public sealed class SyncWindowCursor
         CatchupBefore = catchupBefore;
     }
 
-    public void ApplyPullResponse(long preWriteLatestSeq, long prunedThroughSeq, bool hasMore, long? nextBeforeSeq, long latestSeq = 0)
+    /// <summary>对端序列号回退（如 Hub 换库/重建或 LAN 对端重装）时，将游标安全复位至 prunedThroughSeq 并由调用方立刻补拉全量存活记录。</summary>
+    public bool RewindIfRegressed(long remoteLatestSeq, long prunedThroughSeq = 0)
     {
+        if (SyncedSeq <= 0 || remoteLatestSeq >= SyncedSeq) return false;
+        var baseline = Math.Max(0, Math.Min(prunedThroughSeq, remoteLatestSeq));
+        SyncedSeq = baseline;
+        WindowHigh = baseline;
+        CatchupBefore = null;
+        return true;
+    }
+
+    public bool ApplyPullResponse(long preWriteLatestSeq, long prunedThroughSeq, bool hasMore, long? nextBeforeSeq, long latestSeq = 0)
+    {
+        if (RewindIfRegressed(preWriteLatestSeq, prunedThroughSeq)) return true;
         if (prunedThroughSeq > SyncedSeq) SyncedSeq = prunedThroughSeq;
         if (CatchupBefore is null)
             WindowHigh = Math.Max(SyncedSeq, preWriteLatestSeq);
@@ -295,10 +307,12 @@ public sealed class SyncWindowCursor
             WindowHigh = SyncedSeq;
             CatchupBefore = null;
         }
+        return false;
     }
 
     public bool ApplyWsInlineChange(long cursorFromSeq, long latestSeq, long prunedThroughSeq, long? maxInlineSeq)
     {
+        if (RewindIfRegressed(latestSeq, prunedThroughSeq)) return true;
         if (prunedThroughSeq > SyncedSeq) return true;
         if (CatchupBefore is null && cursorFromSeq <= SyncedSeq && maxInlineSeq is { } max && max == latestSeq)
         {

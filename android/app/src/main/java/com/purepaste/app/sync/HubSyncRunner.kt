@@ -56,6 +56,27 @@ internal class HubSyncRunner(
                 latestSeq = hello.latestSeq,
                 prunedThroughSeq = hello.prunedThroughSeq,
             )
+        } else {
+            // 若云端换库/重建导致 latestSeq 低于本地游标，先复位游标再唤醒 HTTP 补拉全量云端记录
+            hubSyncMutex.withLock {
+                val cursorRow = database.syncDao().cursor("hub")
+                val cursor = SyncWindowCursor(
+                    syncedSeq = cursorRow?.syncedSeq ?: 0L,
+                    windowHigh = cursorRow?.windowHigh ?: 0L,
+                    catchupBefore = cursorRow?.catchupBefore,
+                )
+                if (cursor.rewindIfRegressed(hello.latestSeq, hello.prunedThroughSeq)) {
+                    database.syncDao().upsertCursor(
+                        SyncTargetCursorEntity(
+                            targetId = "hub",
+                            syncedSeq = cursor.syncedSeq,
+                            windowHigh = cursor.windowHigh,
+                            catchupBefore = cursor.catchupBefore,
+                            updatedAt = ProtocolTime.now(),
+                        ),
+                    )
+                }
+            }
         }
         runCatching { hubManagement.refreshCurrentDevice(deviceNameProvider(), BuildConfig.VERSION_NAME) }
             .onFailure { err ->
@@ -303,7 +324,7 @@ internal class HubSyncRunner(
             if (observedRemoved > lastObservedRemovedAtMs) {
                 lastObservedRemovedAtMs = observedRemoved
             }
-            cursor.applyPullResponse(resp.preWriteLatestSeq, resp.prunedThroughSeq, resp.hasMore, resp.nextBeforeSeq, resp.latestSeq)
+            val rewound = cursor.applyPullResponse(resp.preWriteLatestSeq, resp.prunedThroughSeq, resp.hasMore, resp.nextBeforeSeq, resp.latestSeq)
             database.syncDao().upsertCursor(
                 SyncTargetCursorEntity(
                     targetId = "hub",
@@ -321,7 +342,7 @@ internal class HubSyncRunner(
             wakeBlobs()
             if (decodeFailedAny) break
             val hasMorePush = database.syncDao().itemsToPush("hub", curState.keyEpoch, allowSensitive, ProtocolTime.now(), limit = 1).isNotEmpty()
-            if (!resp.hasMore && cursor.catchupBefore == null && cursor.syncedSeq >= resp.latestSeq && resp.conflicts.isEmpty() && !needRepushFromInbound && !hasMorePush) break
+            if (!rewound && !resp.hasMore && cursor.catchupBefore == null && cursor.syncedSeq >= resp.latestSeq && resp.conflicts.isEmpty() && !needRepushFromInbound && !hasMorePush) break
         }
     }
 

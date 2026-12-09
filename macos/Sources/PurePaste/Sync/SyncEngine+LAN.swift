@@ -880,7 +880,7 @@ extension SyncEngine {
             if outcome?.needRepushAny == true {
                 _ = try? ctx.db.preparePendingSnapshots(keys: ctx.keys, limit: 32)
             }
-            cursor.applyPullResponse(
+            let rewound = cursor.applyPullResponse(
                 preWriteLatestSeq: syncResp.preWriteLatestSeq, prunedThroughSeq: 0,
                 hasMore: syncResp.hasMore, nextBeforeSeq: syncResp.nextBeforeSeq
             )
@@ -888,7 +888,7 @@ extension SyncEngine {
             try? ctx.db.refreshPeerRoute(deviceId: lowerId, host: PeerDirectory.hostString(from: route.endpoint), port: route.port)
 
             let moreToPush = !ctx.db.pendingPushCandidates(targetId: targetId, syncSensitive: ctx.syncSensitive, limit: 1).isEmpty
-            let continueLoop = syncResp.hasMore || cursor.catchupBefore != nil || moreToPush
+            let continueLoop = rewound || syncResp.hasMore || cursor.catchupBefore != nil || moreToPush
             let newest = outcome?.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt })
             return .pageDone(
                 peerName: syncResp.peerDeviceName,

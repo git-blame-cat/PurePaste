@@ -325,7 +325,7 @@ bootstrap_aad   = UTF8("pair:3:" + request_id + ":" + transcript_hash_hex + ":bo
   - `hub_rev`、`sync_blobs.cloud_available` 与 `latest_removed_at_ms` 属于 Hub 权威元数据而非 CRDT 字段：合并来自 Hub 的响应时直接权威覆写 `hub_rev = wire.hub_rev`（不做 `MAX`），`space_reset` 时同步清零 `sync_items.hub_rev = 0`；
   - 当 Hub 权威同步将某 Blob 的 `cloud_available` 由 `1→0`（或已确认 `complete` 的条目在云端 `available_blob_ids` 中缺失该主 Blob）时，客户端原子将关联条目 `cloud_blob_policy` 降级为 `'defer'`（防止淘汰后自动全网重传复活风暴，仅保留用户手动再次上云），远端入站项默认 `cloud_blob_policy = 'defer'`；
   - `POST /v3/sync` 响应 `has_more == false && catchup_before == null` 闭合窗口时，客户端推进 `synced_seq = window_high = max(synced_seq, latest_seq)`（避免每次自推后打断 WS 内联加速及回读自身快照）；若因并发或 LAN 收到本机 `is_present=1 && is_sensitive=1 && sync_eligible=0` 的同版本敏感墓碑回声，禁止物理删除本机敏感卡片；
-  - WS 与 HTTP 对 `sync_target_cursors('hub')` 的更新必须串行互斥或单调推进，严禁回退 `synced_seq`；`blob_ids` 外层列表三端统一按 `blob_id ASC` 排序。
+  - WS 与 HTTP 对 `sync_target_cursors('hub')` 的更新必须串行互斥；除下述 4.4 节「对端序列号回退自愈」与切换 Hub 地址清游标外，严禁回退 `synced_seq`；`blob_ids` 外层列表三端统一按 `blob_id ASC` 排序。
 - **可选来源图标隔离（`optional = 1`）**：`source_icon` 图标 Blob 仅做独立后台有限次数补齐，绝不参与主条目 `sync_item_targets` 状态降级、`needs_blob_pull` 复活、`remote_file_state='failed'` 标记或自动写回触发。
 - **边沿触发事件纪律**：mDNS 发现与入站连接仅在状态跃迁（离线→在线、IP/端口变化）时唤醒出站同步；落库 `pending_complete_ack=1` 或合并产出 `needRepush=true` 后必须立刻发一次对应通道边沿唤醒。
 
@@ -353,12 +353,16 @@ bootstrap_aad   = UTF8("pair:3:" + request_id + ":" + transcript_hash_hex + ":bo
 
 1. **发起拉取**：`catchup_before != null` 时传 `(after_seq = synced_seq, before_seq = catchup_before)`；否则传 `(after_seq = synced_seq, before_seq = null)`。
 2. **提交响应**：
+   - **对端序列号回退（游标倒挂）自愈**：若 `synced_seq > 0 && pre_write_latest_seq < synced_seq`（如 Hub 换库/重建卷，或 LAN 对端重装导致序列号重新从低位涨起），立即将游标复位为 `baseline = max(0, min(pruned_through_seq, pre_write_latest_seq))`（`synced_seq = window_high = baseline`、`catchup_before = null`），并立刻继续下一轮拉取补齐对端全量存活条目（v3 CRDT 合并天然幂等）；
    - 先用 `pruned_through_seq` 抬高底线：`synced_seq = max(synced_seq, pruned_through_seq)`；
    - 若启动新窗口（`catchup_before == null`），设 `window_high = max(synced_seq, pre_write_latest_seq)`；
    - 原子落库 `pull_items`；
    - 若 `has_more && next_before_seq != null && next_before_seq > synced_seq`：保持 `synced_seq` 与 `window_high` 不变，设 `catchup_before = next_before_seq`；
    - 否则窗口闭合：若 `window_high >= pre_write_latest_seq`（即本窗口覆盖期间无他端并发新写入，`pre_write_latest_seq..latest_seq` 仅含本次自推写入），则推进 `synced_seq = max(synced_seq, window_high, latest_seq)`；否则仅推进 `synced_seq = max(synced_seq, window_high)` 并在本轮继续拉取 `(window_high, latest_seq]`；统一设 `window_high = synced_seq`、`catchup_before = null`。
-3. **WSS `hub_changed` 内联加速**：收到后立即合并内联 `items`；仅当 `pruned_through_seq <= synced_seq && catchup_before == null && cursor_from_seq <= synced_seq && items 非空 && max(items.seq) == latest_seq` 时直接推进 `synced_seq = window_high = latest_seq`，否则立即触发 `POST /v3/sync` 补洞。
+3. **WSS `hello` / `hub_changed` 内联加速与倒挂纠偏**：
+   - 收到 `hello` 时，若 `synced_seq > 0 && latest_seq < synced_seq`，立即将 `hub` 游标复位为 `max(0, min(pruned_through_seq, latest_seq))` 并唤醒 HTTP 补拉；
+   - 收到 `hub_changed` 后立即合并内联 `items`；若 `synced_seq > 0 && latest_seq < synced_seq`，同样复位 `hub` 游标并强制触发 `POST /v3/sync` 补拉；否则仅当 `pruned_through_seq <= synced_seq && catchup_before == null && cursor_from_seq <= synced_seq && items 非空 && max(items.seq) == latest_seq` 时直接推进 `synced_seq = window_high = latest_seq`，否则立即触发 `POST /v3/sync` 补洞。
+   - **切换 Hub 地址清游标**：修改 `hub_url` 时主动将 `sync_target_cursors('hub')` 归零，避免旧服务器游标污染新 Hub。
 4. **`space_reset` 响应**：收到 WSS `space_reset` 或 `POST /v3/sync` 返回 `reset_required = true` 时，客户端原子更新 `sync_state.space_reset_generation`、重置 `sync_target_cursors('hub') = (synced_seq=latest_seq, window_high=latest_seq, catchup_before=null)`、清零 `sync_blobs.cloud_available = 0`，并将既有全部 `sync_items` 的 `sync_item_targets('hub')` 置为 `confirmed_content='none', pushed_local_seq=sync_items.local_seq`（阻止旧历史自动回推，允许后续新复制或手动点击上云）。
 
 ---

@@ -289,13 +289,25 @@ data class SyncWindowCursor(
     var windowHigh: Long = 0,
     var catchupBefore: Long? = null,
 ) {
+    /** 对端序列号回退（如 Hub 换库/重建或 LAN 对端重装）时，将游标安全复位至 prunedThroughSeq 并在本轮立刻补拉全量存活记录。 */
+    fun rewindIfRegressed(remoteLatestSeq: Long, prunedThroughSeq: Long = 0L): Boolean {
+        if (syncedSeq <= 0L || remoteLatestSeq >= syncedSeq) return false
+        val baseline = maxOf(0L, minOf(prunedThroughSeq, remoteLatestSeq))
+        syncedSeq = baseline
+        windowHigh = baseline
+        catchupBefore = null
+        return true
+    }
+
+    /** 返回是否因对端序列号回退触发了游标复位（调用方应立刻继续下一轮拉取）。 */
     fun applyPullResponse(
         preWriteLatestSeq: Long,
         prunedThroughSeq: Long,
         hasMore: Boolean,
         nextBeforeSeq: Long?,
         latestSeq: Long = 0L,
-    ) {
+    ): Boolean {
+        if (rewindIfRegressed(preWriteLatestSeq, prunedThroughSeq)) return true
         if (prunedThroughSeq > syncedSeq) syncedSeq = prunedThroughSeq
         if (catchupBefore == null) {
             windowHigh = maxOf(syncedSeq, preWriteLatestSeq)
@@ -311,6 +323,7 @@ data class SyncWindowCursor(
             windowHigh = syncedSeq
             catchupBefore = null
         }
+        return false
     }
 
     fun applyWsInlineChange(
@@ -319,6 +332,7 @@ data class SyncWindowCursor(
         prunedThroughSeq: Long,
         maxInlineSeq: Long?,
     ): Boolean {
+        if (rewindIfRegressed(latestSeq, prunedThroughSeq)) return true
         if (prunedThroughSeq > syncedSeq) return true
         if (catchupBefore == null && cursorFromSeq <= syncedSeq && maxInlineSeq != null && maxInlineSeq == latestSeq) {
             syncedSeq = maxOf(syncedSeq, latestSeq)

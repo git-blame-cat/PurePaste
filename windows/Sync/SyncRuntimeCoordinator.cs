@@ -397,6 +397,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
 
     public async Task RebuildAsync(RuntimeSettings settings, CancellationToken ct)
     {
+        var prevHubUrl = _settings.HubUrl;
         _settings = settings;
         await _transition.WaitAsync(ct);
         try
@@ -404,6 +405,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
             Interlocked.Increment(ref _generation);
             Interlocked.Increment(ref _hubGeneration);
             await StopLockedAsync();
+            await ResetHubCursorIfUrlChangedLockedAsync(prevHubUrl, settings.HubUrl, ct);
             await BuildLockedAsync(ct);
         }
         finally { _transition.Release(); }
@@ -412,17 +414,30 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     /// <summary>正交重建 Go Hub 客户端与 WSS 循环，绝不中断正在运行的 LanSyncServer 与 LanDiscoveryService。</summary>
     public async Task RebuildHubOnlyAsync(RuntimeSettings settings, CancellationToken ct = default)
     {
+        var prevHubUrl = _settings.HubUrl;
         _settings = settings;
         await _transition.WaitAsync(ct);
         try
         {
             await StopHubLockedAsync();
+            await ResetHubCursorIfUrlChangedLockedAsync(prevHubUrl, settings.HubUrl, ct);
             var state = await _database.GetSyncStateAsync(ct);
             BuildHubLocked(state, state.SpaceId);
             SignalHub();
             _onDataChanged?.Invoke();
         }
         finally { _transition.Release(); }
+    }
+
+    private async Task ResetHubCursorIfUrlChangedLockedAsync(string? prevHubUrl, string? nextHubUrl, CancellationToken ct)
+    {
+        if (!string.Equals(prevHubUrl?.TrimEnd('/'), nextHubUrl?.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+        {
+            // 切换 Hub 地址时清空旧服务器游标，防止新旧序列号空间不一致导致漏拉取
+            await _store.UpsertCursorAsync(new SyncTargetCursorRecord("hub", 0, 0, null, Rfc3339Milliseconds.Now()), ct);
+            Interlocked.Exchange(ref _hubAppliedSeq, 0);
+            Interlocked.Exchange(ref _hubLatestSeq, 0);
+        }
     }
 
     /// <summary>用户主动离开当前同步空间：保留全部本地剪贴板历史，清理旧空间密钥并创建全新独立本地空间。</summary>

@@ -97,7 +97,7 @@ extension SyncEngine {
             hubLatestSeq = frame.latestSeq
             let database = db
             Task { @MainActor [weak self] in
-                let (localRemovedMax, appliedSeq) = await Task.detached(priority: .userInitiated) { () -> (Int64, Int64) in
+                let (localRemovedMax, appliedSeq, rewound) = await Task.detached(priority: .userInitiated) { () -> (Int64, Int64, Bool) in
                     let localGen = (try? database.activeSyncState().spaceResetGeneration) ?? 0
                     if frame.spaceResetGeneration > localGen {
                         try? database.applyCloudSpaceReset(
@@ -106,15 +106,19 @@ extension SyncEngine {
                             prunedThroughSeq: frame.prunedThroughSeq
                         )
                     }
+                    // 若云端建库/换库导致 latestSeq 低于本地游标，立即复位游标并触发全量补拉
+                    let rewound = database.updateTargetCursor(targetId: "hub") { cur in
+                        cur.rewindIfRegressed(remoteLatestSeq: frame.latestSeq, prunedThroughSeq: frame.prunedThroughSeq)
+                    }
                     let removedMax = database.listRemovedPeers().map { max($0.removedAtMs, $0.restoredAtMs ?? 0) }.max() ?? 0
-                    return (removedMax, database.hubCursor().applied)
+                    return (removedMax, database.hubCursor().applied, rewound)
                 }.value
                 guard let self else { return }
                 self.updateCachedHubAppliedSeq(appliedSeq)
                 self.lastObservedRemovedAtMs = max(self.lastObservedRemovedAtMs, localRemovedMax)
                 let hasUnseenRevocation = frame.latestRemovedAtMs > self.lastObservedRemovedAtMs
                 self.onSyncStatusChanged?()
-                if hasUnseenRevocation {
+                if rewound || hasUnseenRevocation {
                     self.scheduleHubPump()
                 } else {
                     self.notifyLocalMutation()
@@ -122,7 +126,7 @@ extension SyncEngine {
             }
 
         case .changed(let frame):
-            hubLatestSeq = max(hubLatestSeq, frame.latestSeq)
+            hubLatestSeq = frame.latestSeq
             let s = settingsProvider()
             let database = db
             let currentKeys = keys
@@ -263,7 +267,7 @@ extension SyncEngine {
                 enterHubEpochStaleState()
                 return
             case .roundDone(let latestSeq, let appliedSeq, let maxRemovedAtMs, let newSpaceName, let newest, let needRepushAny, let continueLoop):
-                hubLatestSeq = max(hubLatestSeq, latestSeq)
+                hubLatestSeq = latestSeq
                 lastObservedRemovedAtMs = max(lastObservedRemovedAtMs, maxRemovedAtMs)
                 updateCachedHubAppliedSeq(appliedSeq)
                 if let newSpaceName { activeSpaceName = newSpaceName }
@@ -331,22 +335,24 @@ extension SyncEngine {
                     autoDownloadMaxBytes: ctx.autoDownloadMaxBytes
                 )
             }
-            let updatedCursor: SyncWindowCursor = ctx.db.updateTargetCursor(targetId: "hub") { cur in
-                cur.applyPullResponse(
+            let (updatedCursor, rewound): (SyncWindowCursor, Bool) = ctx.db.updateTargetCursor(targetId: "hub") { cur in
+                let didRewind = cur.applyPullResponse(
                     preWriteLatestSeq: resp.preWriteLatestSeq,
                     prunedThroughSeq: resp.prunedThroughSeq,
                     hasMore: resp.hasMore,
                     nextBeforeSeq: resp.nextBeforeSeq,
                     latestSeq: resp.latestSeq
                 )
-                return cur
+                return (cur, didRewind)
             }
             if !resp.conflicts.isEmpty || outcome?.needRepushAny == true {
                 _ = try? ctx.db.preparePendingSnapshots(keys: ctx.keys, limit: 32)
             }
             let hasMorePush = !ctx.db.pendingPushCandidates(targetId: "hub", syncSensitive: ctx.syncSensitive, limit: 1).isEmpty
             let shouldContinue: Bool
-            if !resp.conflicts.isEmpty || outcome?.needRepushAny == true {
+            if rewound {
+                shouldContinue = true
+            } else if !resp.conflicts.isEmpty || outcome?.needRepushAny == true {
                 shouldContinue = outcome?.decryptionFailedAny != true
             } else {
                 shouldContinue = !(updatedCursor.catchupBefore == nil && updatedCursor.syncedSeq >= resp.latestSeq && !hasMorePush)

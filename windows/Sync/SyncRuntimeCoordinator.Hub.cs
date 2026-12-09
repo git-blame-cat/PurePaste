@@ -179,10 +179,10 @@ public sealed partial class SyncRuntimeCoordinator
                 }
                 if (maxRemovedMs > 0) AdvanceObservedRemovedAtMs(maxRemovedMs);
 
-                cursor.ApplyPullResponse(resp.PreWriteLatestSeq, resp.PrunedThroughSeq, resp.HasMore, resp.NextBeforeSeq, resp.LatestSeq);
+                var rewound = cursor.ApplyPullResponse(resp.PreWriteLatestSeq, resp.PrunedThroughSeq, resp.HasMore, resp.NextBeforeSeq, resp.LatestSeq);
                 await _store.UpsertCursorAsync(new SyncTargetCursorRecord("hub", cursor.SyncedSeq, cursor.WindowHigh, cursor.CatchupBefore, now), ct);
                 var prevApplied = Interlocked.Exchange(ref _hubAppliedSeq, cursor.SyncedSeq);
-                var nextLatest = Math.Max(cursor.WindowHigh, resp.LatestSeq);
+                var nextLatest = rewound ? resp.LatestSeq : Math.Max(cursor.WindowHigh, resp.LatestSeq);
                 var prevLatest = Interlocked.Exchange(ref _hubLatestSeq, nextLatest);
                 if (anyChanged || prevApplied != cursor.SyncedSeq || prevLatest != nextLatest)
                     _onDataChanged?.Invoke();
@@ -193,7 +193,7 @@ public sealed partial class SyncRuntimeCoordinator
                 if (needRepushAny)
                     SignalLan();
                 if (decodeFailedAny) break;
-                if (!resp.HasMore && cursor.CatchupBefore is null && cursor.SyncedSeq >= resp.LatestSeq && !hasConflicts && !needRepushAny)
+                if (!rewound && !resp.HasMore && cursor.CatchupBefore is null && cursor.SyncedSeq >= resp.LatestSeq && !hasConflicts && !needRepushAny)
                 {
                     var remaining = await _store.ItemsToPushAsync("hub", state.KeyEpoch, _settings.SyncSensitive, 1, ct);
                     if (remaining.Count == 0) break;
@@ -349,6 +349,29 @@ public sealed partial class SyncRuntimeCoordinator
         {
             await _database.ApplyCloudSpaceResetAsync(info.SpaceResetGeneration, info.LatestSeq, info.PrunedThroughSeq);
             _onDataChanged?.Invoke();
+        }
+        else
+        {
+            // 若云端换库/重建导致 LatestSeq 低于本地游标，先复位游标再触发 HTTP 补拉全量云端记录
+            await _hubSyncGate.WaitAsync();
+            try
+            {
+                if (HubGeneration != hubGeneration) return;
+                var cursorRow = await _store.GetCursorAsync("hub");
+                var cursor = new SyncWindowCursor(cursorRow?.SyncedSeq ?? 0, cursorRow?.WindowHigh ?? 0, cursorRow?.CatchupBefore);
+                if (cursor.RewindIfRegressed(info.LatestSeq, info.PrunedThroughSeq))
+                {
+                    await _store.UpsertCursorAsync(new SyncTargetCursorRecord(
+                        "hub", cursor.SyncedSeq, cursor.WindowHigh, cursor.CatchupBefore, Rfc3339Milliseconds.Now()));
+                    Interlocked.Exchange(ref _hubAppliedSeq, cursor.SyncedSeq);
+                    Interlocked.Exchange(ref _hubLatestSeq, info.LatestSeq);
+                    _onDataChanged?.Invoke();
+                }
+            }
+            finally
+            {
+                _hubSyncGate.Release();
+            }
         }
         Signal();
     }

@@ -412,6 +412,14 @@ final class SyncEngine: ObservableObject {
             if s.lanEnabled { startLAN() } else { stopLAN(); lanStatusText = "局域网直连已关闭" }
         }
         if prev == nil || prev?.syncEnabled != next.syncEnabled || prev?.cloudEnabled != next.cloudEnabled || prev?.hubUrl != next.hubUrl || prev?.hubPin != next.hubPin || prev?.deviceName != next.deviceName {
+            if let prev,
+               prev.hubUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                != next.hubUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() {
+                // 切换 Hub 地址时清空旧服务器游标，避免新旧序列号空间不一致导致漏拉取
+                db.saveTargetCursor(targetId: "hub", cursor: SyncWindowCursor())
+                updateCachedHubAppliedSeq(0)
+                hubLatestSeq = 0
+            }
             if s.cloudEnabled, !s.hubUrl.isEmpty { connectHub() } else { disconnectHub(scheduleReconnect: false) }
         }
         notifyLocalMutation()

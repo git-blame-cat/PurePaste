@@ -5,11 +5,13 @@ import android.content.SharedPreferences
 import android.net.Uri
 import com.purepaste.app.crypto.KeystoreSecretStore
 import com.purepaste.app.crypto.ProtocolCrypto
+import com.purepaste.app.crypto.ProtocolTime
 import com.purepaste.app.crypto.SecretPurpose
 import com.purepaste.app.crypto.TlsIdentityStore
 import com.purepaste.app.crypto.UuidV7
 import com.purepaste.app.storage.PurePasteDatabase
 import com.purepaste.app.storage.SyncStateEntity
+import com.purepaste.app.storage.SyncTargetCursorEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -103,10 +105,15 @@ internal class SpaceLifecycleCoordinator(
             if (syncEnabledProvider()) { connectHubIfConfigured(); wakeAll() }
         } else {
             require(cleanToken.isNotBlank()) { "hub_token_required" }
+            val previousUrl = configuredHubUrl().trimEnd('/')
             secrets.put(state.spaceId, state.keyEpoch, SecretPurpose.HUB_TOKEN, cleanToken.toByteArray())
             preferences.edit().putString("hub_url", normalized).apply {
                 if (cleanPin.isEmpty()) remove("hub_tls_spki_pin") else putString("hub_tls_spki_pin", cleanPin)
             }.apply()
+            if (!normalized.equals(previousUrl, ignoreCase = true)) {
+                // 切换 Hub 地址时清空旧服务器游标，防止新旧序列号空间不一致导致漏拉取
+                database.syncDao().upsertCursor(SyncTargetCursorEntity("hub", 0L, 0L, null, ProtocolTime.now()))
+            }
             if (syncEnabledProvider()) { connectHubIfConfigured(); wakeHub(); wakeBlobs() }
         }
     }

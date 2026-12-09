@@ -301,11 +301,11 @@ public sealed partial class SyncRuntimeCoordinator
                 }
             }
 
-            cursor.ApplyPullResponse(parsed.PreWriteLatestSeq, 0, parsed.HasMore, parsed.NextBeforeSeq);
+            var rewound = cursor.ApplyPullResponse(parsed.PreWriteLatestSeq, 0, parsed.HasMore, parsed.NextBeforeSeq);
             await _store.UpsertCursorAsync(new SyncTargetCursorRecord(targetId, cursor.SyncedSeq, cursor.WindowHigh, cursor.CatchupBefore, now), ct);
             if (anyChanged) _onDataChanged?.Invoke();
 
-            if (!parsed.HasMore && cursor.CatchupBefore is null)
+            if (!rewound && !parsed.HasMore && cursor.CatchupBefore is null)
             {
                 var remaining = await _store.ItemsToPushAsync(targetId, state.KeyEpoch, _settings.SyncSensitive, 1, ct);
                 if (remaining.Count == 0) break;
