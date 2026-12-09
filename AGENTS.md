@@ -23,7 +23,7 @@ PurePaste 是面向 **macOS + Windows + Android** 的三端纯原生、本地优
 
 - **Commit 标题**：严格符合 `^(feat|fix|docs|style|refactor|perf|build|ci|chore|revert|spec|merge)(\([A-Za-z0-9._/-]+\))?!?: .+`，**scope 括号内严禁逗号**。
 - **发版版本号**：三端统一读取根目录 `VERSION`；CI 强制校验 Release 资产不可变，凡推送客户端改动到 `master` 前**必须递增 `VERSION`**。
-- **本地打包约束**：除非用户明确要求，AI 不在本机执行正式安装包打包、安装或启动服务。
+- **本地打包约束**：除非用户明确要求，AI 不在本机执行打包、安装或启动服务；用户要求本地装机联调时，默认走快速 Debug 通道（Android 用 `:app:assembleDebug`，macOS 用 `PUREPASTE_FAST=1`），仅在用户明确要求正式版或测性能时才打 Release。
 
 ## 目录索引（按需读取）
 
