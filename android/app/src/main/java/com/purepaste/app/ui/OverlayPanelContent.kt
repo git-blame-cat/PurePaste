@@ -56,7 +56,6 @@ fun OverlayClipboardPanel(
     runtime: PurePasteRuntime,
     preferences: PurePastePreferences,
     backPressEpoch: Int = 0,
-    blurBehindEnabled: Boolean = false,
     onSearchFocusMode: (Boolean) -> Unit = {},
     onResizeDeltaPx: (Float) -> Unit,
     onResizeFinished: () -> Unit = {},
@@ -166,12 +165,8 @@ fun OverlayClipboardPanel(
         )
     }
 
-    val panelBg = when {
-        dark && blurBehindEnabled -> Color(0xD8121212)
-        dark -> Color(0xF8121212)
-        blurBehindEnabled -> Color(0xD0F2F2F7)
-        else -> Color(0xF8F2F2F7)
-    }
+    // 抽屉底色保持约 25%~28% 透明度，通透呈现底层画面且不影响内部实色卡片可读性
+    val panelBg = if (dark) Color(0xBF121212) else Color(0xB8F2F2F7)
     val surfaceBg = colors.surfaceBg
     val sheetSurfaceBg = colors.elevatedSurfaceBg
 

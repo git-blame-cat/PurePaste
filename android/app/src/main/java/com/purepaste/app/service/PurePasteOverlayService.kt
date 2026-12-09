@@ -137,10 +137,10 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     private var activePanelSessionId: Long? = null
     private var previewVisualUntil = 0L
 
+    // 仅校验悬浮窗权限与手势开关，不绑定息屏/锁屏态；保留底角悬浮窗与守护进程存活，避免息屏后被系统墓碑冻结导致解锁失灵
     private fun canOperateOverlay(): Boolean =
         Settings.canDrawOverlays(this) &&
-            prefs.boolean(PurePastePreferences.OVERLAY_GESTURE, false) &&
-            isInteractiveAndUnlocked()
+            prefs.boolean(PurePastePreferences.OVERLAY_GESTURE, false)
 
     private fun canRunFullRootMonitor(): Boolean =
         canOperateOverlay() && AndroidModeManager.currentMode(this) == AndroidRunMode.FULL
@@ -157,8 +157,12 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_SCREEN_OFF -> suspendSensors()
-                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT, Intent.ACTION_USER_UNLOCKED -> reconcileState(false)
+                // 息屏仅收起已打开的抽屉面板，不拆底角悬浮窗也不杀 Root 手势守护进程
+                Intent.ACTION_SCREEN_OFF -> hidePanel()
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT, Intent.ACTION_USER_UNLOCKED -> {
+                    monitorRestartAttempt = 0
+                    reconcileState(false)
+                }
             }
         }
     }
@@ -360,7 +364,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         val heightPct = prefs.int(PurePastePreferences.OVERLAY_HEIGHT, 64).coerceIn(35, 90)
         val panelTop = bounds.height() - (bounds.height() * heightPct / 100f).toInt()
         val sig = "${bounds.width()}:${bounds.height()}:$leftW:$leftH:$rightW:$rightH:$panelTop"
-        if (activeSignature == sig && rootInputMonitor != null) return
+        if (activeSignature == sig && rootInputMonitor?.isAlive() == true) return
 
         stopRootMonitor()
         lateinit var monitor: RootInputMonitor
@@ -374,14 +378,17 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
                         if (ready) {
                             monitorRestartAttempt = 0
                             mainHandler.removeCallbacks(monitorRecoveryRunnable)
-                        } else if (canRunFullRootMonitor() && monitorRestartAttempt < 4) {
-                            val delayMs = (1_000L shl monitorRestartAttempt).coerceAtMost(15_000L)
-                            monitorRestartAttempt += 1
+                        } else {
+                            // 进程退出时无条件清理已死引用，避免后续 startRootMonitor() 误判为存活而永久假死
                             rootInputMonitor?.stop()
                             rootInputMonitor = null
                             activeSignature = null
-                            mainHandler.removeCallbacks(monitorRecoveryRunnable)
-                            mainHandler.postDelayed(monitorRecoveryRunnable, delayMs)
+                            if (canRunFullRootMonitor() && monitorRestartAttempt < 4) {
+                                val delayMs = (1_000L shl monitorRestartAttempt).coerceAtMost(15_000L)
+                                monitorRestartAttempt += 1
+                                mainHandler.removeCallbacks(monitorRecoveryRunnable)
+                                mainHandler.postDelayed(monitorRecoveryRunnable, delayMs)
+                            }
                         }
                     }
                 }
@@ -554,10 +561,10 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     }
 
     private fun showPanel() {
+        if (!Settings.canDrawOverlays(this) || !isInteractiveAndUnlocked()) return
         val now = SystemClock.uptimeMillis()
         if (now - lastSummonAt < SUMMON_DEBOUNCE_MS) return
         lastSummonAt = now
-        if (!Settings.canDrawOverlays(this)) return
         (application as? PurePasteApplication)?.let { app ->
             app.ensureRuntimeStarted()
             app.runtime.onAppForegrounded()
@@ -572,8 +579,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         val heightPct = prefs.int(PurePastePreferences.OVERLAY_HEIGHT, 64).coerceIn(35, 90)
         val panelH = (bounds.height() * heightPct / 100f).toInt()
 
-        // 1. 面板外透明触控拦截层（无暗幕，触碰面板外部任意区域在 ACTION_DOWN 即刻 0ms 关闭）
-        val density = resources.displayMetrics.density
+        // 1. 面板外纯透明触控拦截层（无暗幕、无跨窗口模糊，触碰面板外部任意区域在 ACTION_DOWN 即刻 0ms 关闭）
         val scrim = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             setOnTouchListener { _, ev ->
@@ -600,7 +606,7 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         }
 
         // 2. 主体悬浮面板默认 FLAG_NOT_FOCUSABLE + ADJUST_NOTHING，绝不抢占宿主输入框焦点！
-        val blurBehindSupported = runCatching { windowManager.isCrossWindowBlurEnabled }.getOrDefault(false)
+        //    不启用 FLAG_BLUR_BEHIND，彻底规避 Android 15 / ColorOS SurfaceFlinger 对零透明 DimLayer 的偶发不可见竞态
         val baseFlags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -609,14 +615,11 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
             WindowManager.LayoutParams.MATCH_PARENT,
             panelH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            if (blurBehindSupported) baseFlags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND else baseFlags,
+            baseFlags,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.BOTTOM
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
-            if (blurBehindSupported) {
-                blurBehindRadius = (24 * density).toInt()
-            }
         }
         panelParams = lp
 
@@ -636,7 +639,6 @@ class PurePasteOverlayService : Service(), LifecycleOwner, ViewModelStoreOwner, 
                         runtime = (application as PurePasteApplication).runtime,
                         preferences = prefs,
                         backPressEpoch = backPressEpoch.value,
-                        blurBehindEnabled = blurBehindSupported,
                         onSearchFocusMode = ::setSearchFocusMode,
                         onResizeDeltaPx = { delta -> resizePanelByDelta(delta, commit = false) },
                         onResizeFinished = { resizePanelByDelta(0f, commit = true) },

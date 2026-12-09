@@ -2,6 +2,7 @@ package com.purepaste.app.root;
 
 import android.hardware.input.InputManagerGlobal;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
@@ -13,6 +14,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.lang.reflect.Method;
 
 /** Root-only SPY InputMonitor 入口，通过 app_process 实现底角无感上滑唤起与侧滑/上滑收起。 */
 public final class RootInputMonitorDaemon {
@@ -99,6 +101,7 @@ public final class RootInputMonitorDaemon {
     private static final class GestureReceiver extends InputEventReceiver {
         private final InputMonitor inputMonitor;
         private final Config config;
+        private final KeyguardProbe keyguardProbe = new KeyguardProbe();
         private static final int CANDIDATE_NONE = 0;
         private static final int CANDIDATE_WAKE = 1;
         private static final int CANDIDATE_BACK_LEFT = 2;
@@ -143,7 +146,8 @@ public final class RootInputMonitorDaemon {
                     startY = event.getRawY();
                     startAt = SystemClock.uptimeMillis();
                     if (config.isInSensor(startX, startY)) {
-                        candidate = CANDIDATE_WAKE;
+                        // 锁屏态实时放行底角触摸（避免吞掉锁屏相机/快捷方式），且不依赖应用层解锁广播状态
+                        candidate = keyguardProbe.isKeyguardLocked() ? CANDIDATE_NONE : CANDIDATE_WAKE;
                     } else if (panelSessionId > 0L && config.isInSystemGestureArea(startY)) {
                         candidate = CANDIDATE_HOME_DISMISS;
                     } else if (panelSessionId > 0L && config.isInBackEdge(startX)) {
@@ -230,6 +234,41 @@ public final class RootInputMonitorDaemon {
             }
             System.out.println(message + " session=" + current);
             System.out.flush();
+        }
+        /** 直接通过 system_server WindowManager 查询当前是否锁屏，零后台轮询且不受应用冻结/广播丢弃影响。 */
+        private static final class KeyguardProbe {
+            private Object windowManager;
+            private Method isKeyguardLockedMethod;
+            private boolean initialized;
+
+            boolean isKeyguardLocked() {
+                ensureBound();
+                if (windowManager == null || isKeyguardLockedMethod == null) return false;
+                try {
+                    Object result = isKeyguardLockedMethod.invoke(windowManager);
+                    return result instanceof Boolean && (Boolean) result;
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+
+            private void ensureBound() {
+                if (initialized) return;
+                initialized = true;
+                try {
+                    Class<?> sm = Class.forName("android.os.ServiceManager");
+                    Object binder = sm.getMethod("getService", String.class).invoke(null, "window");
+                    if (!(binder instanceof IBinder)) return;
+                    Class<?> stub = Class.forName("android.view.IWindowManager$Stub");
+                    Object wm = stub.getMethod("asInterface", IBinder.class).invoke(null, binder);
+                    if (wm == null) return;
+                    Method method = wm.getClass().getMethod("isKeyguardLocked");
+                    windowManager = wm;
+                    isKeyguardLockedMethod = method;
+                } catch (Throwable ignored) {
+                    // 查询失败时放行，由宿主 showPanel() 的 isInteractiveAndUnlocked() 兜底
+                }
+            }
         }
     }
 

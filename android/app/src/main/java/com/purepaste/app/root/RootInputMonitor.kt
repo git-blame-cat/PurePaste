@@ -70,6 +70,8 @@ class RootInputMonitor(
         sendPanelState()
     }
 
+    fun isAlive(): Boolean = daemon.isAlive()
+
     fun stop() = daemon.stop()
 
     private fun handleLine(line: String) {
