@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
@@ -219,7 +220,12 @@ internal class SpaceLifecycleCoordinator(
         )
     }
 
-    suspend fun bootstrapPayload(): ByteArray {
+    suspend fun bootstrapPayload(
+        applicantDeviceId: String,
+        applicantDeviceName: String,
+        applicantPlatform: String,
+        applicantSpki: String,
+    ): ByteArray {
         val state = syncRepository.activeState()
         require(state.spaceId.isNotBlank() && state.keyEpoch >= 1L)
         val group = secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.GROUP_KEY) ?: throw ProtocolFailure("key_unavailable")
@@ -248,6 +254,50 @@ internal class SpaceLifecycleCoordinator(
         preferences.getString("hub_url", null)?.takeIf(String::isNotBlank)?.let { json.put("hub_url", it) }
         token?.takeIf(String::isNotBlank)?.let { json.put("hub_token", it) }
         configuredHubSpkiPin().takeIf(String::isNotBlank)?.let { json.put("hub_tls_spki_sha256", it) }
+
+        val membersArr = JSONArray()
+        for (peer in database.syncDao().activePeers()) {
+            if (peer.deviceId.equals(applicantDeviceId, ignoreCase = true) ||
+                peer.deviceId.equals(deviceId, ignoreCase = true)
+            ) continue
+            val record = syncRepository.buildSignedMemberRecord(
+                spaceId = state.spaceId,
+                keyEpoch = state.keyEpoch,
+                targetDeviceId = peer.deviceId,
+                targetDeviceName = peer.deviceName,
+                targetPlatform = peer.platform,
+                targetSpkiPin = peer.tlsSpkiSha256,
+            )
+            membersArr.put(JSONObject(ProtocolJson.codec.encodeToString(SignedMemberRecord.serializer(), record)))
+        }
+        if (membersArr.length() > 0) {
+            json.put("members", membersArr)
+        }
+        val selfTicket = syncRepository.buildSignedMemberRecord(
+            spaceId = state.spaceId,
+            keyEpoch = state.keyEpoch,
+            targetDeviceId = applicantDeviceId,
+            targetDeviceName = applicantDeviceName,
+            targetPlatform = applicantPlatform,
+            targetSpkiPin = applicantSpki,
+        )
+        json.put("self_ticket", JSONObject(ProtocolJson.codec.encodeToString(SignedMemberRecord.serializer(), selfTicket)))
+
+        val removedPeers = database.syncDao().listRemovedPeers().filterNot { rp ->
+            rp.deviceId.equals(applicantDeviceId, ignoreCase = true) && rp.isActivelyRevoked
+        }
+        if (removedPeers.isNotEmpty()) {
+            val removedArr = JSONArray()
+            for (rp in removedPeers) {
+                val obj = JSONObject()
+                    .put("device_id", rp.deviceId)
+                    .put("tls_spki_sha256", rp.tlsSpkiSha256)
+                    .put("removed_at_ms", rp.removedAtMs)
+                if (rp.restoredAtMs != null) obj.put("restored_at_ms", rp.restoredAtMs)
+                removedArr.put(obj)
+            }
+            json.put("removed_devices", removedArr)
+        }
         return json.toString().toByteArray(Charsets.UTF_8)
     }
 

@@ -71,6 +71,7 @@ public sealed class PurePasteDatabase : IAsyncDisposable
                 var schema = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
 
                 await ExecAsync(connection, null, schema, ct).ConfigureAwait(false);
+                await MigrateSchemaIfNeededAsync(connection, ct).ConfigureAwait(false);
                 await ExecAsync(connection, null, """
                     INSERT INTO sync_state(singleton_id, updated_at)
                     VALUES (1, $now)
@@ -159,21 +160,106 @@ public sealed class PurePasteDatabase : IAsyncDisposable
         await tx.CommitAsync(ct);
     }
 
+    private static async Task MigrateSchemaIfNeededAsync(SqliteConnection connection, CancellationToken ct)
+    {
+        var stateSql = await ScalarAsync<string>(connection, null,
+            "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'sync_state'", ct) ?? string.Empty;
+        if (!stateSql.Contains("admission_ticket", StringComparison.OrdinalIgnoreCase))
+        {
+            try { await ExecAsync(connection, null, "ALTER TABLE sync_state ADD COLUMN admission_ticket TEXT;", ct); }
+            catch (SqliteException ex) when (ex.Message.Contains("duplicate column", StringComparison.OrdinalIgnoreCase)) { }
+        }
+
+        var itemsSql = await ScalarAsync<string>(connection, null,
+            "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'sync_items'", ct) ?? string.Empty;
+        if (!itemsSql.Contains("'member'", StringComparison.OrdinalIgnoreCase))
+        {
+            await ExecAsync(connection, null, "PRAGMA foreign_keys = OFF;", ct);
+            try
+            {
+                await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
+                await ExecAsync(connection, tx, """
+                    CREATE TABLE sync_items_new (
+                        sync_key               TEXT PRIMARY KEY,
+                        entity_kind            TEXT NOT NULL CHECK (entity_kind IN ('item', 'group', 'space', 'member')),
+                        item_id                TEXT,
+                        item_key               TEXT UNIQUE,
+                        origin                 TEXT NOT NULL CHECK (origin IN ('local', 'remote')),
+                        is_present             INTEGER NOT NULL DEFAULT 1 CHECK (is_present IN (0, 1)),
+                        is_sensitive           INTEGER NOT NULL DEFAULT 0 CHECK (is_sensitive IN (0, 1)),
+                        is_protected           INTEGER NOT NULL DEFAULT 0 CHECK (is_protected IN (0, 1)),
+                        content_ver_seq        INTEGER NOT NULL DEFAULT 0 CHECK (content_ver_seq >= 0),
+                        content_ver_device     TEXT NOT NULL DEFAULT '',
+                        presence_ver_seq       INTEGER NOT NULL DEFAULT 0 CHECK (presence_ver_seq >= 0),
+                        presence_ver_device    TEXT NOT NULL DEFAULT '',
+                        favorite_ver_seq       INTEGER NOT NULL DEFAULT 0 CHECK (favorite_ver_seq >= 0),
+                        favorite_ver_device    TEXT NOT NULL DEFAULT '',
+                        pinned_ver_seq         INTEGER NOT NULL DEFAULT 0 CHECK (pinned_ver_seq >= 0),
+                        pinned_ver_device      TEXT NOT NULL DEFAULT '',
+                        note_ver_seq           INTEGER NOT NULL DEFAULT 0 CHECK (note_ver_seq >= 0),
+                        note_ver_device        TEXT NOT NULL DEFAULT '',
+                        group_ref_ver_seq      INTEGER NOT NULL DEFAULT 0 CHECK (group_ref_ver_seq >= 0),
+                        group_ref_ver_device   TEXT NOT NULL DEFAULT '',
+                        sensitive_ver_seq      INTEGER NOT NULL DEFAULT 0 CHECK (sensitive_ver_seq >= 0),
+                        sensitive_ver_device   TEXT NOT NULL DEFAULT '',
+                        local_seq              INTEGER NOT NULL DEFAULT 0 CHECK (local_seq >= 0),
+                        hub_rev                INTEGER NOT NULL DEFAULT 0 CHECK (hub_rev >= 0),
+                        payload_updated_at_ms  INTEGER NOT NULL DEFAULT 0 CHECK (payload_updated_at_ms >= 0),
+                        prep_state             TEXT NOT NULL DEFAULT 'pending_state'
+                                               CHECK (prep_state IN ('pending_content', 'pending_state', 'ready', 'failed')),
+                        prep_error             TEXT,
+                        history_backfill       INTEGER NOT NULL DEFAULT 0 CHECK (history_backfill IN (0, 1)),
+                        sync_eligible          INTEGER NOT NULL DEFAULT 1 CHECK (sync_eligible IN (0, 1)),
+                        cloud_blob_policy      TEXT NOT NULL DEFAULT 'auto'
+                                               CHECK (cloud_blob_policy IN ('auto', 'defer', 'requested', 'canceled', 'blocked')),
+                        local_state            TEXT NOT NULL DEFAULT 'managed'
+                                               CHECK (local_state IN ('managed', 'metadata', 'external', 'external_missing')),
+                        needs_blob_pull        INTEGER NOT NULL DEFAULT 0 CHECK (needs_blob_pull IN (0, 1)),
+                        updated_at             TEXT NOT NULL,
+                        CHECK (
+                            (prep_state = 'failed' AND prep_error IS NOT NULL AND length(prep_error) > 0)
+                            OR
+                            (prep_state <> 'failed' AND prep_error IS NULL)
+                        ),
+                        CHECK (entity_kind = 'item' OR (is_protected = 1 AND history_backfill = 0)),
+                        CHECK (length(updated_at) = 24 AND strftime('%Y-%m-%dT%H:%M:%fZ', updated_at) IS NOT NULL AND updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', updated_at))
+                    );
+                    INSERT INTO sync_items_new SELECT * FROM sync_items;
+                    DROP TABLE sync_items;
+                    ALTER TABLE sync_items_new RENAME TO sync_items;
+                    CREATE INDEX IF NOT EXISTS idx_sync_items_local_seq ON sync_items (prep_state, history_backfill, local_seq);
+                    CREATE INDEX IF NOT EXISTS idx_sync_items_item_id ON sync_items (entity_kind, item_id);
+                    CREATE INDEX IF NOT EXISTS idx_sync_items_needs_blob_pull ON sync_items (updated_at) WHERE is_present = 1 AND needs_blob_pull = 1;
+                    """, ct);
+                await tx.CommitAsync(ct);
+            }
+            finally
+            {
+                await ExecAsync(connection, null, "PRAGMA foreign_keys = ON;", ct);
+            }
+        }
+    }
+
     public Task<SyncState> GetSyncStateAsync(CancellationToken ct = default) => ReadAsync(async c =>
         await QueryOneAsync(c, null, """
             SELECT space_id, space_name, key_epoch, lamport_high_water,
-                   local_seq_high_water, space_reset_generation, storage_generation
+                   local_seq_high_water, space_reset_generation, storage_generation, admission_ticket
             FROM sync_state WHERE singleton_id = 1
             """,
-            r => new SyncState(r.GetString(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5), r.GetInt64(6)),
+            r => new SyncState(r.GetString(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5), r.GetInt64(6), NullableStr(r, 7)),
             ct) ?? throw new InvalidOperationException("sync_state missing"), ct);
 
-    public Task AtomicSwitchSpaceAsync(string spaceId, string spaceName, long keyEpoch, DerivedKeys newKeys, CancellationToken ct = default) =>
+    public Task SetAdmissionTicketAsync(string? ticketJson, CancellationToken ct = default) =>
+        WriteAsync((c, tx) => ExecAsync(c, tx,
+            "UPDATE sync_state SET admission_ticket = $t, updated_at = $now WHERE singleton_id = 1",
+            ct, ("$t", ticketJson), ("$now", Rfc3339Milliseconds.Now())), ct);
+
+    public Task AtomicSwitchSpaceAsync(string spaceId, string spaceName, long keyEpoch, DerivedKeys newKeys, CancellationToken ct = default, string? admissionTicket = null) =>
         WriteAsync(async (c, tx) =>
         {
             var now = Rfc3339Milliseconds.Now();
             await ExecAsync(c, tx, """
-                DELETE FROM sync_items WHERE entity_kind = 'space';
+                DELETE FROM sync_items WHERE entity_kind IN ('space', 'member');
                 DELETE FROM sync_peers;
                 DELETE FROM sync_removed_peers;
                 """, ct);
@@ -181,9 +267,10 @@ public sealed class PurePasteDatabase : IAsyncDisposable
             await ExecAsync(c, tx, """
                 UPDATE sync_state
                 SET space_id = $sid, space_name = $sname, key_epoch = $epoch,
-                    space_reset_generation = 0, storage_generation = storage_generation + 1, updated_at = $now
+                    space_reset_generation = 0, storage_generation = storage_generation + 1,
+                    admission_ticket = $ticket, updated_at = $now
                 WHERE singleton_id = 1
-                """, ct, ("$sid", spaceId.ToLowerInvariant()), ("$sname", spaceName), ("$epoch", keyEpoch), ("$now", now));
+                """, ct, ("$sid", spaceId.ToLowerInvariant()), ("$sname", spaceName), ("$epoch", keyEpoch), ("$ticket", admissionTicket), ("$now", now));
         }, ct);
 
     public Task RotateEpochAsync(long fromEpoch, long toEpoch, DerivedKeys newKeys, CancellationToken ct = default) =>
@@ -192,11 +279,13 @@ public sealed class PurePasteDatabase : IAsyncDisposable
             var now = Rfc3339Milliseconds.Now();
             var changed = await ExecAsync(c, tx, """
                 UPDATE sync_state
-                SET key_epoch = $to, storage_generation = storage_generation + 1, updated_at = $now
+                SET key_epoch = $to, storage_generation = storage_generation + 1,
+                    admission_ticket = NULL, updated_at = $now
                 WHERE singleton_id = 1 AND key_epoch = $from
                 """, ct, ("$from", fromEpoch), ("$to", toEpoch), ("$now", now));
             if (changed != 1) throw new InvalidOperationException("key_epoch_conflict");
 
+            await ExecAsync(c, tx, "DELETE FROM sync_items WHERE entity_kind = 'member';", ct);
             await ExecAsync(c, tx,
                 "UPDATE sync_peers SET authenticated_epoch = $to WHERE authenticated_epoch = $from",
                 ct, ("$from", fromEpoch), ("$to", toEpoch));
@@ -294,7 +383,9 @@ public sealed class PurePasteDatabase : IAsyncDisposable
             await ExecAsync(c, tx, "UPDATE sync_items SET hub_rev = 0", ct);
             await ExecAsync(c, tx, """
                 INSERT INTO sync_item_targets(sync_key, target_id, confirmed_content, pushed_local_seq, remote_seq, pending_complete_ack, last_error, attempts, next_retry_at, updated_at)
-                SELECT si.sync_key, 'hub', 'none', si.local_seq, 0, 0, NULL, 0, NULL, $now FROM sync_items si
+                SELECT si.sync_key, 'hub', 'none',
+                       CASE WHEN si.entity_kind IN ('space', 'member') THEN 0 ELSE si.local_seq END,
+                       0, 0, NULL, 0, NULL, $now FROM sync_items si
                 ON CONFLICT(sync_key, target_id) DO UPDATE SET
                   confirmed_content = 'none',
                   pushed_local_seq = excluded.pushed_local_seq,

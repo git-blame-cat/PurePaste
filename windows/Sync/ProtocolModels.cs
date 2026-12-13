@@ -14,6 +14,20 @@ public static class ProtocolV3Constants
     public const int LanBundleMaxBlobBytes = 2 * 1024 * 1024;
     public const int BlobChunkBytes = 4 * 1024 * 1024;
     public const string SyncBundleContentType = "application/vnd.purepaste.sync-bundle-v3";
+    public const string CapabilitiesHeader = "X-PurePaste-Capabilities";
+    public const string MemberEntityCapability = "member_entity";
+    public const string MemberTicketHeader = "X-Member-Ticket";
+
+    public static bool HasCapability(string? headerValue, string capability)
+    {
+        if (string.IsNullOrWhiteSpace(headerValue)) return false;
+        foreach (var part in headerValue.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (string.Equals(part, capability, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
 
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -150,6 +164,27 @@ public sealed record SpaceSnapshotPayload(
     [property: JsonPropertyName("is_present")] bool IsPresent,
     [property: JsonPropertyName("versions")] CrdtGroupVersions Versions,
     [property: JsonPropertyName("space")] SnapshotSpaceBody Space,
+    [property: JsonPropertyName("blobs")] IReadOnlyList<SnapshotBlobDescriptor> Blobs);
+
+public sealed record SignedMemberRecord(
+    [property: JsonPropertyName("space_id")] string SpaceId,
+    [property: JsonPropertyName("key_epoch")] long KeyEpoch,
+    [property: JsonPropertyName("device_id")] string DeviceId,
+    [property: JsonPropertyName("device_name")] string DeviceName,
+    [property: JsonPropertyName("platform")] string Platform,
+    [property: JsonPropertyName("tls_spki_sha256")] string TlsSpkiSha256,
+    [property: JsonPropertyName("approver_device_id")] string ApproverDeviceId,
+    [property: JsonPropertyName("approver_spki_der")] string ApproverSpkiDer,
+    [property: JsonPropertyName("signature")] string Signature,
+    [property: JsonPropertyName("updated_at")] string UpdatedAt);
+
+public sealed record MemberSnapshotPayload(
+    [property: JsonPropertyName("payload_version")] int PayloadVersion,
+    [property: JsonPropertyName("entity_kind")] string EntityKind,
+    [property: JsonPropertyName("sync_key")] string SyncKey,
+    [property: JsonPropertyName("is_present")] bool IsPresent,
+    [property: JsonPropertyName("versions")] CrdtGroupVersions Versions,
+    [property: JsonPropertyName("member")] SignedMemberRecord Member,
     [property: JsonPropertyName("blobs")] IReadOnlyList<SnapshotBlobDescriptor> Blobs);
 
 public static class CrdtMerge
@@ -587,7 +622,8 @@ public sealed record HubHealthResponse(
     [property: JsonPropertyName("envelope_version")] int EnvelopeVersion,
     [property: JsonPropertyName("server_time")] string ServerTime,
     [property: JsonPropertyName("quota")] HubHealthQuota? Quota,
-    [property: JsonPropertyName("server_version")] string? ServerVersion = null);
+    [property: JsonPropertyName("server_version")] string? ServerVersion = null,
+    [property: JsonPropertyName("capabilities")] Dictionary<string, bool>? Capabilities = null);
 
 public sealed record HubDeviceItem(
     [property: JsonPropertyName("device_id")] string DeviceId,
@@ -732,6 +768,8 @@ public sealed record LiveTransferState(
 }
 
 public sealed record PeerRoute(string DeviceId, string Host, int Port, string SpkiPin, long AuthenticatedEpoch);
+
+public sealed record ActivePeerDetail(string DeviceId, string DeviceName, string Platform, string SpkiPin, long AuthenticatedEpoch);
 
 public sealed record HubConfiguration
 {

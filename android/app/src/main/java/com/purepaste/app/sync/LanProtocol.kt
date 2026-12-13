@@ -72,6 +72,7 @@ class LanRequestAuthenticator(
     private val secrets: KeystoreSecretStore,
     private val allowRetainedRotation: suspend (LanHttpRequest, Long) -> Boolean,
     private val allowPendingRotationKnock: (String, String, Long, Long) -> Boolean = { _, _, _, _ -> false },
+    private val admitPeerFromTicket: suspend (SignedMemberRecord) -> com.purepaste.app.storage.SyncPeerEntity? = { null },
 ) {
     suspend fun authenticate(request: LanHttpRequest): AuthenticatedPeer {
         val deviceId = request.header("X-Device-Id") ?: throw ProtocolFailure("missing_device_id")
@@ -89,19 +90,37 @@ class LanRequestAuthenticator(
         if (epoch != state.keyEpoch && !allowRetainedRotation(request, state.keyEpoch) && !isPendingKnock) {
             throw ProtocolFailure("epoch_mismatch")
         }
-        val peer = db.syncDao().activePeer(deviceId) ?: throw ProtocolFailure("peer_not_trusted")
         val presentedPin = request.peerSpkiSha256 ?: throw ProtocolFailure("client_certificate_required")
+        val key = secrets.get(state.spaceId, epoch, SecretPurpose.DERIVED_LAN_AUTH) ?: throw ProtocolFailure("key_unavailable")
+        val expected = ProtocolCrypto.lanSignature(request.method, request.target, timestamp, deviceId, state.spaceId, epoch, key)
+        if (!ProtocolCrypto.constantTimeEquals(expected.toByteArray(), signature.lowercase().toByteArray())) {
+            throw ProtocolFailure("invalid_signature")
+        }
+        var peer = db.syncDao().activePeer(deviceId)
+        if (peer == null && epoch == state.keyEpoch && request.path == "/lan/v3/sync" && request.method == "POST") {
+            val rawTicket = request.header(MEMBER_TICKET_HEADER)?.trim().orEmpty()
+            if (rawTicket.isNotEmpty()) {
+                peer = runCatching {
+                    val ticketJson = ProtocolCrypto.decodeBase64Url(rawTicket).decodeToString()
+                    val ticket = ProtocolJson.codec.decodeFromString(SignedMemberRecord.serializer(), ticketJson)
+                    if (ticket.deviceId.equals(deviceId, ignoreCase = true) &&
+                        ProtocolCrypto.constantTimeEquals(
+                            ProtocolCrypto.decodeBase64Url(ticket.tlsSpkiSha256),
+                            ProtocolCrypto.decodeBase64Url(presentedPin),
+                        )
+                    ) {
+                        admitPeerFromTicket(ticket)
+                    } else null
+                }.getOrNull()
+            }
+        }
+        if (peer == null) throw ProtocolFailure("peer_not_trusted")
         if (!ProtocolCrypto.constantTimeEquals(
                 ProtocolCrypto.decodeBase64Url(peer.tlsSpkiSha256),
                 ProtocolCrypto.decodeBase64Url(presentedPin),
             )
         ) {
             throw ProtocolFailure("client_certificate_mismatch")
-        }
-        val key = secrets.get(state.spaceId, epoch, SecretPurpose.DERIVED_LAN_AUTH) ?: throw ProtocolFailure("key_unavailable")
-        val expected = ProtocolCrypto.lanSignature(request.method, request.target, timestamp, deviceId, state.spaceId, epoch, key)
-        if (!ProtocolCrypto.constantTimeEquals(expected.toByteArray(), signature.lowercase().toByteArray())) {
-            throw ProtocolFailure("invalid_signature")
         }
         return AuthenticatedPeer(deviceId, peer.tlsSpkiSha256, state.spaceId, epoch, isStaleEpochKnock = isPendingKnock && request.path != "/lan/v3/key-rotate")
     }

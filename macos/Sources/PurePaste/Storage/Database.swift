@@ -27,6 +27,7 @@ struct ActiveSyncState: Sendable, Equatable {
     let localSeqHighWater: Int64
     let spaceResetGeneration: Int64
     let storageGeneration: Int64
+    let admissionTicket: String?
 }
 
 struct StoredSyncPeer: Sendable, Hashable, Identifiable {
@@ -115,6 +116,7 @@ struct InboundSyncApplyOutcome: Sendable {
     var needRepushAny: Bool = false
     var decryptionFailedAny: Bool = false
     var updatedSpaceName: String? = nil
+    var peersChanged: Bool = false
 }
 
 enum DatabaseWriteError: Error {
@@ -139,6 +141,7 @@ final class Database: @unchecked Sendable {
     let dataDir: URL
 
     var localDeviceId: String = ""
+    var localIdentity: DeviceIdentity?
     var autoUploadThresholdBytes: Int64 = 10 * 1_024 * 1_024
     var syncSensitiveEnabled: Bool = false
 
@@ -212,6 +215,7 @@ final class Database: @unchecked Sendable {
 
         try executeScript("PRAGMA journal_mode=WAL;", on: writeDB)
         try executeScript(bodySchema, on: writeDB)
+        try migrateMemberEntitySchemaUnlocked()
 
         let now = Self.timestamp(Date())
         try executeScript("""
@@ -684,16 +688,91 @@ final class Database: @unchecked Sendable {
         return localRevoked
     }
 
+    private func migrateMemberEntitySchemaUnlocked() throws {
+        let stateSql = queryOne(
+            "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='sync_state';",
+            on: writeDB
+        ) { $0.text(0) } ?? ""
+        if !stateSql.contains("admission_ticket") {
+            _ = try? executeScript("ALTER TABLE sync_state ADD COLUMN admission_ticket TEXT;", on: writeDB)
+        }
+
+        let itemsSql = queryOne(
+            "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='sync_items';",
+            on: writeDB
+        ) { $0.text(0) } ?? ""
+        if !itemsSql.contains("'member'") {
+            try executeScript("PRAGMA foreign_keys = OFF;", on: writeDB)
+            defer { _ = try? executeScript("PRAGMA foreign_keys = ON;", on: writeDB) }
+            try transaction {
+                try executeScript("""
+                CREATE TABLE sync_items_new (
+                    sync_key               TEXT PRIMARY KEY,
+                    entity_kind            TEXT NOT NULL CHECK (entity_kind IN ('item', 'group', 'space', 'member')),
+                    item_id                TEXT,
+                    item_key               TEXT UNIQUE,
+                    origin                 TEXT NOT NULL CHECK (origin IN ('local', 'remote')),
+                    is_present             INTEGER NOT NULL DEFAULT 1 CHECK (is_present IN (0, 1)),
+                    is_sensitive           INTEGER NOT NULL DEFAULT 0 CHECK (is_sensitive IN (0, 1)),
+                    is_protected           INTEGER NOT NULL DEFAULT 0 CHECK (is_protected IN (0, 1)),
+                    content_ver_seq        INTEGER NOT NULL DEFAULT 0 CHECK (content_ver_seq >= 0),
+                    content_ver_device     TEXT NOT NULL DEFAULT '',
+                    presence_ver_seq       INTEGER NOT NULL DEFAULT 0 CHECK (presence_ver_seq >= 0),
+                    presence_ver_device    TEXT NOT NULL DEFAULT '',
+                    favorite_ver_seq       INTEGER NOT NULL DEFAULT 0 CHECK (favorite_ver_seq >= 0),
+                    favorite_ver_device    TEXT NOT NULL DEFAULT '',
+                    pinned_ver_seq         INTEGER NOT NULL DEFAULT 0 CHECK (pinned_ver_seq >= 0),
+                    pinned_ver_device      TEXT NOT NULL DEFAULT '',
+                    note_ver_seq           INTEGER NOT NULL DEFAULT 0 CHECK (note_ver_seq >= 0),
+                    note_ver_device        TEXT NOT NULL DEFAULT '',
+                    group_ref_ver_seq      INTEGER NOT NULL DEFAULT 0 CHECK (group_ref_ver_seq >= 0),
+                    group_ref_ver_device   TEXT NOT NULL DEFAULT '',
+                    sensitive_ver_seq      INTEGER NOT NULL DEFAULT 0 CHECK (sensitive_ver_seq >= 0),
+                    sensitive_ver_device   TEXT NOT NULL DEFAULT '',
+                    local_seq              INTEGER NOT NULL DEFAULT 0 CHECK (local_seq >= 0),
+                    hub_rev                INTEGER NOT NULL DEFAULT 0 CHECK (hub_rev >= 0),
+                    payload_updated_at_ms  INTEGER NOT NULL DEFAULT 0 CHECK (payload_updated_at_ms >= 0),
+                    prep_state             TEXT NOT NULL DEFAULT 'pending_state'
+                                           CHECK (prep_state IN ('pending_content', 'pending_state', 'ready', 'failed')),
+                    prep_error             TEXT,
+                    history_backfill       INTEGER NOT NULL DEFAULT 0 CHECK (history_backfill IN (0, 1)),
+                    sync_eligible          INTEGER NOT NULL DEFAULT 1 CHECK (sync_eligible IN (0, 1)),
+                    cloud_blob_policy      TEXT NOT NULL DEFAULT 'auto'
+                                           CHECK (cloud_blob_policy IN ('auto', 'defer', 'requested', 'canceled', 'blocked')),
+                    local_state            TEXT NOT NULL DEFAULT 'managed'
+                                           CHECK (local_state IN ('managed', 'metadata', 'external', 'external_missing')),
+                    needs_blob_pull        INTEGER NOT NULL DEFAULT 0 CHECK (needs_blob_pull IN (0, 1)),
+                    updated_at             TEXT NOT NULL,
+                    CHECK (
+                        (prep_state = 'failed' AND prep_error IS NOT NULL AND length(prep_error) > 0)
+                        OR
+                        (prep_state <> 'failed' AND prep_error IS NULL)
+                    ),
+                    CHECK (entity_kind = 'item' OR (is_protected = 1 AND history_backfill = 0)),
+                    CHECK (length(updated_at) = 24 AND strftime('%Y-%m-%dT%H:%M:%fZ', updated_at) IS NOT NULL AND updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', updated_at))
+                );
+                INSERT INTO sync_items_new SELECT * FROM sync_items;
+                DROP TABLE sync_items;
+                ALTER TABLE sync_items_new RENAME TO sync_items;
+                CREATE INDEX IF NOT EXISTS idx_sync_items_local_seq ON sync_items (prep_state, history_backfill, local_seq);
+                CREATE INDEX IF NOT EXISTS idx_sync_items_item_id ON sync_items (entity_kind, item_id);
+                CREATE INDEX IF NOT EXISTS idx_sync_items_needs_blob_pull ON sync_items (updated_at) WHERE is_present = 1 AND needs_blob_pull = 1;
+                """, on: writeDB)
+            }
+        }
+    }
+
     func readSyncStateUnlocked() throws -> ActiveSyncState {
         guard let out = try queryOneThrowing("""
         SELECT space_id,space_name,key_epoch,lamport_high_water,local_seq_high_water,
-               space_reset_generation,storage_generation
+               space_reset_generation,storage_generation,admission_ticket
         FROM sync_state WHERE singleton_id=1;
         """, on: writeDB, { r in
             ActiveSyncState(
                 spaceId: r.text(0), spaceName: r.text(1), keyEpoch: r.int(2),
                 lamportHighWater: r.int64(3), localSeqHighWater: r.int64(4),
-                spaceResetGeneration: r.int64(5), storageGeneration: r.int64(6)
+                spaceResetGeneration: r.int64(5), storageGeneration: r.int64(6),
+                admissionTicket: r.optText(7)
             )
         }) else {
             throw databaseError("sync_state 缺失", connection: writeDB)

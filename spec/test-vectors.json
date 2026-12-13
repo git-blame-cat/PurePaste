@@ -626,6 +626,18 @@
       }
     }
   ],
+  "member_admission_v3": {
+    "approver_device_id": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+    "approver_tls_spki_sha256": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    "key_epoch": 7,
+    "protocol_version": 3,
+    "signing_input_sha256_hex": "5ce6f7d8b023f949f6471f087ec917f3b0da35d9a70bcd68b7e79e2c6a80a8eb",
+    "signing_input_utf8": "purepaste-member-admission-v3\n3\n018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f\n7\n11111111-2222-4333-8444-555555555555\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n66666666-7777-4888-8999-aaaaaaaaaaaa\nBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    "space_id": "018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f",
+    "sync_key": "2421c44b-2ad5-599f-b60c-db0a7846c7dc",
+    "target_device_id": "11111111-2222-4333-8444-555555555555",
+    "target_tls_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  },
   "vector_schema_version": 3,
   "zstd_item_envelope_v3": {
     "aad_utf8": "purepaste-item-aad-v3\n3\n1\n018f0f3d-8e7a-7b2e-8c4d-6a5b4c3d2e1f\n7\nyNsurVnWIOCZka5PMMeRbrus_9Rw-ImzdnqzKz_aW-o\nitem\n0\n1\n1\n1",

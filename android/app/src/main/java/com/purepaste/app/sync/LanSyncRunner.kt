@@ -154,6 +154,8 @@ internal class LanSyncRunner(
 
         val req = ProtocolJson.codec.decodeFromString<LanSyncRequest>(reqJsonBytes.decodeToString())
         require(req.protocolVersion == 3) { "unsupported_protocol_version" }
+        val peerSupportsMembers = hasProtocolCapability(request.header(CAPABILITIES_HEADER), MEMBER_ENTITY_CAPABILITY)
+        peerDirectory.setMemberEntityCapable(peer.deviceId, peerSupportsMembers)
         val inboundPeerName = req.senderDeviceName.trim().take(80)
         if (inboundPeerName.isNotEmpty()) {
             database.syncDao().updatePeerDeviceName(peer.deviceId, inboundPeerName)
@@ -199,7 +201,12 @@ internal class LanSyncRunner(
         }
 
         val autoDownLimit = autoDownloadLimitBytesProvider()
+        val pushedMembers = mutableListOf<HubSyncPushItem>()
         for (push in req.items) {
+            if (push.entityKind == "member") {
+                pushedMembers += push
+                continue
+            }
             runCatching {
                 val outcome = syncRepository.mergePushWire(push, targetId, autoDownLimit)
                 if (outcome != null) {
@@ -208,6 +215,23 @@ internal class LanSyncRunner(
                 }
             }.onFailure { err ->
                 Log.w("PurePasteLan", "LAN push item ${push.itemKey} skipped: ${err.message}")
+            }
+        }
+        if (pushedMembers.isNotEmpty()) {
+            applyMemberFixedPoint(pushedMembers) { push ->
+                runCatching {
+                    val outcome = syncRepository.mergePushWire(push, targetId, autoDownLimit)
+                    if (outcome != null) {
+                        mergedSyncKeysByItemKey[push.itemKey] = outcome.syncKey
+                        if (outcome.changed) {
+                            mergedOutcomes += outcome
+                            return@runCatching true
+                        }
+                    }
+                    false
+                }.onFailure { err ->
+                    Log.w("PurePasteLan", "LAN push member ${push.itemKey} skipped: ${err.message}")
+                }.getOrDefault(false)
             }
         }
 
@@ -226,7 +250,14 @@ internal class LanSyncRunner(
         val state = syncRepository.activeState()
         val limit = req.pull.limit.coerceIn(1, 100)
         val upperBound = req.pull.beforeSeq?.let { minOf(it, preWriteLocalSeq + 1) } ?: (preWriteLocalSeq + 1)
-        val pullEntities = database.syncDao().itemsForPeerPull(state.keyEpoch, req.pull.afterSeq, upperBound, allowSensitive, limit + 1)
+        val pullEntities = database.syncDao().itemsForPeerPull(
+            keyEpoch = state.keyEpoch,
+            sinceSeq = req.pull.afterSeq,
+            beforeSeq = upperBound,
+            allowSensitive = allowSensitive,
+            limit = limit + 1,
+            includeMembers = peerSupportsMembers,
+        )
         val hasMore = pullEntities.size > limit
         val pageEntities = if (hasMore) pullEntities.take(limit) else pullEntities
         val nextBefore = if (hasMore) pageEntities.lastOrNull()?.localSeq else null
@@ -264,10 +295,11 @@ internal class LanSyncRunner(
                 wakeLan()
             }
         }
+        val respHeaders = mapOf(CAPABILITIES_HEADER to MEMBER_ENTITY_CAPABILITY)
         return if (outSidecarBytes.isNotEmpty()) {
-            LanHttpResponse(200, SyncBundleCodec.encode(respJson, outSidecarBytes), SYNC_BUNDLE_CONTENT_TYPE, afterFlush = afterFlushCallback)
+            LanHttpResponse(200, SyncBundleCodec.encode(respJson, outSidecarBytes), SYNC_BUNDLE_CONTENT_TYPE, headers = respHeaders, afterFlush = afterFlushCallback)
         } else {
-            LanHttpResponse(200, respJson, "application/json", afterFlush = afterFlushCallback)
+            LanHttpResponse(200, respJson, "application/json", headers = respHeaders, afterFlush = afterFlushCallback)
         }
     }
 
@@ -336,7 +368,14 @@ internal class LanSyncRunner(
                     windowHigh = cursorRow?.windowHigh ?: 0L,
                     catchupBefore = cursorRow?.catchupBefore,
                 )
-                val toPush = database.syncDao().itemsToPush(targetId, state.keyEpoch, allowSensitive, now, limit = 100)
+                val toPush = database.syncDao().itemsToPush(
+                    targetId = targetId,
+                    keyEpoch = state.keyEpoch,
+                    allowSensitive = allowSensitive,
+                    now = now,
+                    limit = 100,
+                    includeMembers = peerDirectory.supportsMemberEntity(peer.deviceId),
+                )
                 val (pushWires, sidecarMeta, sidecarBytes) = buildLanPushWireBatch(toPush, state.keyEpoch.toInt(), keys)
                 val pendingAckTargets = database.syncDao().pendingCompleteAcks(targetId)
                 val outAcks = pendingAckTargets.mapNotNull { t ->
@@ -373,10 +412,17 @@ internal class LanSyncRunner(
                     reqJson to "application/json"
                 }
 
+                val extraHeaders = LinkedHashMap<String, String>(2)
+                extraHeaders[CAPABILITIES_HEADER] = MEMBER_ENTITY_CAPABILITY
+                if (cursor.syncedSeq == 0L && !state.admissionTicket.isNullOrBlank()) {
+                    extraHeaders[MEMBER_TICKET_HEADER] = ProtocolCrypto.base64Url(state.admissionTicket.toByteArray(Charsets.UTF_8))
+                }
+
                 val respPair: Pair<LanSyncResponse, List<ByteArray>> = try {
                     pinnedLan.request(
                         client, "POST", "https://$host:$port/lan/v3/sync",
-                        deviceId, state.spaceId, state.keyEpoch, keys, bodyBytes, boundLanPortProvider(), contentType = contentType,
+                        deviceId, state.spaceId, state.keyEpoch, keys, bodyBytes, boundLanPortProvider(),
+                        extraHeaders = extraHeaders, contentType = contentType,
                     ).use { resp ->
                         if (resp.code == 403) {
                             val text = resp.body?.string().orEmpty()
@@ -395,6 +441,10 @@ internal class LanSyncRunner(
                             peerDirectory.markOffline(peer.deviceId)
                             throw ProtocolFailure("lan_sync_${resp.code}")
                         }
+                        peerDirectory.setMemberEntityCapable(
+                            peer.deviceId,
+                            hasProtocolCapability(resp.header(CAPABILITIES_HEADER), MEMBER_ENTITY_CAPABILITY),
+                        )
                         // 拨号成功时若此前来自 DB hint，则升级为实测在线路由
                         if (activeEndpoint == null) peerDirectory.markOnline(peer.deviceId, host, port)
                         val raw = resp.body?.bytes() ?: throw ProtocolFailure("empty_lan_sync_response")
@@ -453,10 +503,29 @@ internal class LanSyncRunner(
                 if (anyCompleteAck) onShareRelaySweep()
 
                 val merged = mutableListOf<RemoteMergeOutcome>()
+                val pulledMembers = mutableListOf<HubSyncPulledItem>()
                 for (pulled in resp.pullItems) {
+                    if (pulled.entityKind == "member") {
+                        pulledMembers += pulled
+                        continue
+                    }
                     runCatching {
                         syncRepository.mergePulledWire(pulled, targetId, includeHubRev = false, autoDownloadLimitBytes = autoDownLimit)
                             ?.let { merged += it }
+                    }
+                }
+                if (pulledMembers.isNotEmpty()) {
+                    pulledMembers.sortBy { it.seq }
+                    applyMemberFixedPoint(pulledMembers) { pulled ->
+                        runCatching {
+                            val outcome = syncRepository.mergePulledWire(pulled, targetId, includeHubRev = false, autoDownloadLimitBytes = autoDownLimit)
+                            if (outcome != null && outcome.changed) {
+                                merged += outcome
+                                true
+                            } else {
+                                false
+                            }
+                        }.getOrDefault(false)
                     }
                 }
                 ingestSidecarBlobs(resp.inlineBlobs, respSidecars, keys)
@@ -477,7 +546,14 @@ internal class LanSyncRunner(
                     ),
                 )
                 wakeBlobs()
-                val morePush = database.syncDao().itemsToPush(targetId, state.keyEpoch, allowSensitive, ProtocolTime.now(), limit = 1).isNotEmpty()
+                val morePush = database.syncDao().itemsToPush(
+                    targetId = targetId,
+                    keyEpoch = state.keyEpoch,
+                    allowSensitive = allowSensitive,
+                    now = ProtocolTime.now(),
+                    limit = 1,
+                    includeMembers = peerDirectory.supportsMemberEntity(peer.deviceId),
+                ).isNotEmpty()
                 if (!rewound && !resp.hasMore && cursor.catchupBefore == null && !morePush) break
             }
         }

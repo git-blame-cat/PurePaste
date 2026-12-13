@@ -53,6 +53,7 @@ func (s *Store) SyncBatch(
 	pushItems []WirePushItem,
 	pull PullRequest,
 	incomingRemoved []RemovedDeviceRecord,
+	includeMembers bool,
 ) (SyncBatchResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -247,12 +248,16 @@ func (s *Store) SyncBatch(
 			upperBound = *pull.BeforeSeq - 1
 		}
 		if upperBound > effectiveAfter {
-			rows, err := tx.QueryContext(ctx,
-				`SELECT seq,item_key,entity_kind,key_epoch,hub_rev,deleted,protected,
+			pullSQL := `SELECT seq,item_key,entity_kind,key_epoch,hub_rev,deleted,protected,
 				        blob_ids_json,required_blob_ids_json,envelope,envelope_sha256,updated_at
 				 FROM hub_items_v3
-				 WHERE space_id=? AND key_epoch=? AND seq>? AND seq<=?
-				 ORDER BY seq DESC LIMIT ?`,
+				 WHERE space_id=? AND key_epoch=? AND seq>? AND seq<=?`
+			if !includeMembers {
+				pullSQL += ` AND entity_kind <> 'member'`
+			}
+			pullSQL += ` ORDER BY seq DESC LIMIT ?`
+			rows, err := tx.QueryContext(ctx,
+				pullSQL,
 				spaceID, epoch, effectiveAfter, upperBound, pull.Limit+1,
 			)
 			if err != nil {

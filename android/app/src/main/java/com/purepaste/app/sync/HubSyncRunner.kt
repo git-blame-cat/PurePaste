@@ -78,6 +78,9 @@ internal class HubSyncRunner(
                 }
             }
         }
+        if (!hub.hasProbedHealthForCurrentHub()) {
+            runCatching { hub.health() }
+        }
         runCatching { hubManagement.refreshCurrentDevice(deviceNameProvider(), BuildConfig.VERSION_NAME) }
             .onFailure { err ->
                 when ((err as? ProtocolFailure)?.code) {
@@ -105,7 +108,12 @@ internal class HubSyncRunner(
         val autoDownLimit = autoDownloadLimitBytesProvider()
         var maxInlineSeq: Long? = null
         var needRepushAny = false
+        val inlineMembers = mutableListOf<HubSyncPulledItem>()
         for (pulled in change.inlineItems) {
+            if (pulled.entityKind == "member") {
+                inlineMembers += pulled
+                continue
+            }
             runCatching {
                 val outcome = syncRepository.mergePulledWire(pulled, "hub", includeHubRev = true, autoDownloadLimitBytes = autoDownLimit)
                 if (outcome != null) {
@@ -113,6 +121,21 @@ internal class HubSyncRunner(
                     onRemoteItemMerged(outcome)
                 }
                 maxInlineSeq = maxOf(maxInlineSeq ?: 0L, pulled.seq)
+            }
+        }
+        if (inlineMembers.isNotEmpty()) {
+            inlineMembers.sortBy { it.seq }
+            applyMemberFixedPoint(inlineMembers) { pulled ->
+                runCatching {
+                    val outcome = syncRepository.mergePulledWire(pulled, "hub", includeHubRev = true, autoDownloadLimitBytes = autoDownLimit)
+                    maxInlineSeq = maxOf(maxInlineSeq ?: 0L, pulled.seq)
+                    if (outcome != null && outcome.changed) {
+                        onRemoteItemMerged(outcome)
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
             }
         }
         val needPull = cursor.applyWsInlineChange(change.cursorFromSeq, change.latestSeq, change.prunedThroughSeq, maxInlineSeq)
@@ -138,6 +161,7 @@ internal class HubSyncRunner(
 
         val allowSensitive = allowSensitiveProvider()
         val autoDownLimit = autoDownloadLimitBytesProvider()
+        val includeMembers = hub.supportsMemberEntity()
         for (round in 0 until 20) {
             val curState = syncRepository.activeState()
             val now = ProtocolTime.now()
@@ -148,7 +172,7 @@ internal class HubSyncRunner(
                 catchupBefore = cursorRow?.catchupBefore,
             )
 
-            val toPush = database.syncDao().itemsToPush("hub", curState.keyEpoch, allowSensitive, now, limit = 100)
+            val toPush = database.syncDao().itemsToPush("hub", curState.keyEpoch, allowSensitive, now, limit = 100, includeMembers = includeMembers)
             val pushByItemKey = LinkedHashMap<String, Pair<SyncItemEntity, List<SyncItemBlobDetail>>>()
             val pushWires = mutableListOf<HubSyncPushItem>()
             for (si in toPush) {
@@ -299,8 +323,13 @@ internal class HubSyncRunner(
                 }.onFailure { decodeFailedAny = true }
             }
 
-            // 3. 处理拉取条目
+            // 3. 处理拉取条目（同批 member 按 seq 升序做轻量不动点收敛，防止多跳背书倒序漏加）
+            val pulledMembers = mutableListOf<HubSyncPulledItem>()
             for (pulled in resp.pullItems) {
+                if (pulled.entityKind == "member") {
+                    pulledMembers += pulled
+                    continue
+                }
                 runCatching {
                     val outcome = syncRepository.mergePulledWire(pulled, "hub", includeHubRev = true, autoDownloadLimitBytes = autoDownLimit)
                     if (outcome != null) {
@@ -309,6 +338,22 @@ internal class HubSyncRunner(
                     }
                 }.onFailure { err ->
                     Log.w("PurePasteSync", "Hub pull item ${pulled.itemKey} skipped: ${err.message}")
+                }
+            }
+            if (pulledMembers.isNotEmpty()) {
+                pulledMembers.sortBy { it.seq }
+                applyMemberFixedPoint(pulledMembers) { pulled ->
+                    runCatching {
+                        val outcome = syncRepository.mergePulledWire(pulled, "hub", includeHubRev = true, autoDownloadLimitBytes = autoDownLimit)
+                        if (outcome != null && outcome.changed) {
+                            onRemoteItemMerged(outcome)
+                            true
+                        } else {
+                            false
+                        }
+                    }.onFailure { err ->
+                        Log.w("PurePasteSync", "Hub pull member ${pulled.itemKey} skipped: ${err.message}")
+                    }.getOrDefault(false)
                 }
             }
 
@@ -341,7 +386,7 @@ internal class HubSyncRunner(
             if (needRepushFromInbound) wakeLan()
             wakeBlobs()
             if (decodeFailedAny) break
-            val hasMorePush = database.syncDao().itemsToPush("hub", curState.keyEpoch, allowSensitive, ProtocolTime.now(), limit = 1).isNotEmpty()
+            val hasMorePush = database.syncDao().itemsToPush("hub", curState.keyEpoch, allowSensitive, ProtocolTime.now(), limit = 1, includeMembers = includeMembers).isNotEmpty()
             if (!rewound && !resp.hasMore && cursor.catchupBefore == null && cursor.syncedSeq >= resp.latestSeq && resp.conflicts.isEmpty() && !needRepushFromInbound && !hasMorePush) break
         }
     }

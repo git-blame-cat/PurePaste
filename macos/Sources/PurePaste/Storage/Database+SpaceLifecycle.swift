@@ -226,7 +226,7 @@ extension Database {
         DELETE FROM sync_item_targets;
         DELETE FROM sync_target_cursors;
         DELETE FROM sync_item_payloads;
-        DELETE FROM sync_items WHERE is_present=0;
+        DELETE FROM sync_items WHERE is_present=0 OR entity_kind='member';
         """, on: writeDB)
         if clearPeers {
             try executeScript("""
@@ -276,20 +276,219 @@ extension Database {
         }
     }
 
+    func buildSignedMemberRecord(
+        identity: DeviceIdentity,
+        spaceId: String,
+        keyEpoch: Int,
+        targetDeviceId: String,
+        targetDeviceName: String,
+        targetPlatform: String,
+        targetSPKI: String,
+        now: String
+    ) throws -> SignedMemberRecord {
+        let normSpace = spaceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normTarget = targetDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normSelf = localDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanName = String(targetDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        let effectiveName = cleanName.isEmpty ? String(normTarget.prefix(8)) : cleanName
+        let plat = ["macos", "windows", "android"].contains(targetPlatform) ? targetPlatform : "macos"
+        let (spkiDerB64, sigB64) = try SyncCrypto.signMemberAdmission(
+            identity: identity, spaceId: normSpace, keyEpoch: keyEpoch,
+            targetDeviceId: normTarget, targetTLSSPKISHA256: targetSPKI, approverDeviceId: normSelf
+        )
+        return SignedMemberRecord(
+            spaceId: normSpace, keyEpoch: keyEpoch,
+            deviceId: normTarget, deviceName: effectiveName, platform: plat, tlsSPKISHA256: targetSPKI,
+            approverDeviceId: normSelf, approverSPKIDER: spkiDerB64, signature: sigB64, updatedAt: now
+        )
+    }
+
+    @discardableResult
+    func ensureLocalMemberAttestations(keys: DerivedKeys) throws -> Bool {
+        guard localIdentity != nil else { return false }
+        let anyQueued = try writeQueue.sync { () throws -> Bool in
+            var queued = false
+            try transaction {
+                let state = try readSyncStateUnlocked()
+                let normSpace = state.spaceId.lowercased()
+                let normSelf = localDeviceId.lowercased()
+                guard !normSpace.isEmpty, state.keyEpoch >= 1, !normSelf.isEmpty else { return }
+
+                let peers = listActivePeersUnlocked(on: writeDB)
+                let now = Self.timestamp(Date())
+                let nowMs = Self.nowMs()
+                var expectedKeys = Set<String>()
+
+                for peer in peers where peer.deviceId.lowercased() != normSelf {
+                    let syncKey = SyncCrypto.memberSyncKey(spaceId: normSpace, targetDeviceId: peer.deviceId, approverDeviceId: normSelf)
+                    expectedKeys.insert(syncKey)
+                    let readyEpoch = queryOne("""
+                    SELECT p.key_epoch FROM sync_items si
+                    JOIN sync_item_payloads p ON p.sync_key=si.sync_key
+                    WHERE si.sync_key=? AND si.prep_state='ready' LIMIT 1;
+                    """, [.text(syncKey)], on: writeDB) { $0.int(0) }
+                    if readyEpoch == state.keyEpoch { continue }
+
+                    let lamport = try nextLamportUnlocked()
+                    let localSeq = try nextLocalSeqUnlocked()
+                    let itemKey = SyncCrypto.itemKey(syncKey: syncKey, itemKeySecret: keys.itemKeySecret)
+                    try exec("""
+                    INSERT INTO sync_items(
+                        sync_key,entity_kind,item_id,item_key,origin,is_present,is_sensitive,is_protected,
+                        content_ver_seq,content_ver_device,presence_ver_seq,presence_ver_device,
+                        local_seq,hub_rev,payload_updated_at_ms,prep_state,prep_error,history_backfill,
+                        sync_eligible,cloud_blob_policy,local_state,needs_blob_pull,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,'pending_state',NULL,0,1,'auto','managed',0,?)
+                    ON CONFLICT(sync_key) DO UPDATE SET
+                        item_id=excluded.item_id, item_key=excluded.item_key, is_present=1, is_protected=1,
+                        content_ver_seq=excluded.content_ver_seq, content_ver_device=excluded.content_ver_device,
+                        presence_ver_seq=excluded.presence_ver_seq, presence_ver_device=excluded.presence_ver_device,
+                        local_seq=excluded.local_seq, payload_updated_at_ms=excluded.payload_updated_at_ms,
+                        prep_state='pending_state', prep_error=NULL, history_backfill=0, sync_eligible=1, updated_at=excluded.updated_at;
+                    """, [
+                        .text(syncKey), .text("member"), .text(peer.deviceId.lowercased()), .text(itemKey),
+                        .text("local"), .bool(true), .bool(false), .bool(true),
+                        .int64(lamport), .text(normSelf), .int64(lamport), .text(normSelf),
+                        .int64(localSeq), .int64(nowMs), .text(now)
+                    ])
+                    queued = true
+                }
+
+                let existingMemberKeys = query("SELECT sync_key FROM sync_items WHERE entity_kind='member';", on: writeDB) { $0.text(0) }
+                for sk in existingMemberKeys where !expectedKeys.contains(sk) {
+                    try exec("DELETE FROM sync_items WHERE sync_key=?;", [.text(sk)])
+                }
+            }
+            return queued
+        }
+        if anyQueued {
+            _ = try? preparePendingSnapshots(keys: keys, limit: 32)
+        }
+        return anyQueued
+    }
+
+    func listActivePeersUnlocked(on db: OpaquePointer?) -> [StoredSyncPeer] {
+        query("""
+        SELECT p.device_id,p.device_name,p.platform,p.tls_spki_sha256,p.authenticated_epoch,
+               p.lan_host,p.lan_port,p.last_seen_at,r.removed_at_ms,r.restored_at_ms
+        FROM sync_peers p
+        LEFT JOIN sync_removed_peers r ON r.device_id=p.device_id
+        WHERE (r.device_id IS NULL OR (r.restored_at_ms IS NOT NULL AND r.restored_at_ms >= r.removed_at_ms));
+        """, on: db) { r in
+            StoredSyncPeer(
+                deviceId: r.text(0).lowercased(), deviceName: r.text(1), platform: r.text(2),
+                tlsSPKISHA256: r.text(3), authenticatedEpoch: r.int(4),
+                lanHost: r.optText(5), lanPort: r.optInt(6),
+                lastSeenAt: r.optText(7).flatMap(Database.parseTimestamp),
+                revokedAtMs: r.optInt64(8), restoredAtMs: r.optInt64(9)
+            )
+        }
+    }
+
+    func verifyAndApplySignedMember(_ record: SignedMemberRecord, allowOverwriteDifferentPin: Bool = false) -> StoredSyncPeer? {
+        writeQueue.sync {
+            var applied: StoredSyncPeer?
+            try? transaction {
+                applied = try verifyAndApplySignedMemberUnlocked(record, allowOverwriteDifferentPin: allowOverwriteDifferentPin)
+            }
+            return applied
+        }
+    }
+
+    func verifyAndApplySignedMemberUnlocked(_ record: SignedMemberRecord, allowOverwriteDifferentPin: Bool = false) throws -> StoredSyncPeer? {
+        let state = try readSyncStateUnlocked()
+        let normSpace = state.spaceId.lowercased()
+        let normTarget = record.deviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normApprover = record.approverDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normSelf = localDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normSpace.isEmpty, state.keyEpoch >= 1,
+              record.spaceId.lowercased() == normSpace,
+              record.keyEpoch == state.keyEpoch,
+              !normTarget.isEmpty, !normApprover.isEmpty,
+              normTarget != normApprover, normTarget != normSelf,
+              let targetPinBytes = SyncCrypto.strictBase64UrlDecode(record.tlsSPKISHA256), targetPinBytes.count == 32 else {
+            return nil
+        }
+
+        let activePeers = listActivePeersUnlocked(on: writeDB)
+        guard let approver = activePeers.first(where: { $0.deviceId == normApprover }) else {
+            return nil
+        }
+        guard SyncCrypto.verifyMemberAdmission(
+            spaceId: normSpace, keyEpoch: state.keyEpoch,
+            targetDeviceId: normTarget, targetTLSSPKISHA256: record.tlsSPKISHA256,
+            approverDeviceId: normApprover, expectedApproverPin: approver.tlsSPKISHA256,
+            approverSPKIDERB64: record.approverSPKIDER, signatureB64: record.signature
+        ) else {
+            return nil
+        }
+
+        // 活跃撤销态永远压制成员记录，禁止已踢设备复活
+        let targetRevoked = queryOne("""
+        SELECT 1 FROM sync_removed_peers
+        WHERE lower(device_id)=? AND (restored_at_ms IS NULL OR removed_at_ms > restored_at_ms) LIMIT 1;
+        """, [.text(normTarget)], on: writeDB) { _ in true } ?? false
+        if targetRevoked { return nil }
+
+        if let existing = queryOne(
+            "SELECT tls_spki_sha256, authenticated_epoch FROM sync_peers WHERE lower(device_id)=? LIMIT 1;",
+            [.text(normTarget)], on: writeDB, { (pin: $0.text(0), epoch: $0.int(1)) }
+        ) {
+            let samePin = SyncCrypto.secureCompare(Data(existing.pin.utf8), Data(record.tlsSPKISHA256.utf8))
+            if !samePin && !allowOverwriteDifferentPin {
+                return nil
+            }
+            // 已存在、未撤销且指纹与代次均已对齐：跳过冗余写库，避免旧背书覆盖最新设备名或触发无效重刷
+            if samePin && existing.epoch >= state.keyEpoch {
+                return nil
+            }
+        }
+
+        let cleanName = String(record.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        let effectiveName = cleanName.isEmpty ? String(normTarget.prefix(8)) : cleanName
+        let plat = ["macos", "windows", "android"].contains(record.platform) ? record.platform : "macos"
+        let peer = StoredSyncPeer(
+            deviceId: normTarget, deviceName: effectiveName, platform: plat,
+            tlsSPKISHA256: record.tlsSPKISHA256, authenticatedEpoch: state.keyEpoch,
+            lanHost: nil, lanPort: nil, lastSeenAt: nil, revokedAtMs: nil, restoredAtMs: nil
+        )
+        try upsertSyncPeerUnlocked(peer)
+        return listActivePeersUnlocked(on: writeDB).first(where: { $0.deviceId == normTarget })
+    }
+
     func commitPairingBootstrap(
         bootstrap: PairBootstrapPayload,
         newKeys: DerivedKeys,
         approverHost: String?,
         approverPort: Int?
     ) throws -> ActiveSyncState {
-        try writeQueue.sync {
+        let selfTicketJson: String? = bootstrap.selfTicket.flatMap { ticket in
+            (try? JSONEncoder.protocolV3.encode(ticket)).flatMap { String(data: $0, encoding: .utf8) }
+        }
+        let state = try writeQueue.sync { () throws -> ActiveSyncState in
             try transaction {
                 let now = Self.timestamp(Date())
-                try exec(
-                    "UPDATE sync_state SET space_id=?, space_name=?, key_epoch=?, space_reset_generation=0, updated_at=? WHERE singleton_id=1;",
-                    [.text(bootstrap.spaceId.lowercased()), .text(bootstrap.spaceName), .int(bootstrap.keyEpoch), .text(now)]
-                )
-                try rebuildSpaceIndexUnlocked(newKeys: newKeys, clearPeers: true, now: now)
+                let existing = try readSyncStateUnlocked()
+                let isSameSpace = existing.spaceId.lowercased() == bootstrap.spaceId.lowercased()
+                if !isSameSpace {
+                    try exec(
+                        "UPDATE sync_state SET space_id=?, space_name=?, key_epoch=?, space_reset_generation=0, admission_ticket=?, updated_at=? WHERE singleton_id=1;",
+                        [.text(bootstrap.spaceId.lowercased()), .text(bootstrap.spaceName), .int(bootstrap.keyEpoch), .opt(selfTicketJson), .text(now)]
+                    )
+                    try rebuildSpaceIndexUnlocked(newKeys: newKeys, clearPeers: true, now: now)
+                } else {
+                    // 同空间重新配对绝不清空其他有效成员与既有同步进度
+                    if bootstrap.keyEpoch > existing.keyEpoch {
+                        try exec(
+                            "UPDATE sync_state SET key_epoch=?, admission_ticket=?, updated_at=? WHERE singleton_id=1;",
+                            [.int(bootstrap.keyEpoch), .opt(selfTicketJson), .text(now)]
+                        )
+                        try rebuildSpaceIndexUnlocked(newKeys: newKeys, clearPeers: false, now: now)
+                        try exec("UPDATE sync_peers SET authenticated_epoch=?;", [.int(bootstrap.keyEpoch)])
+                    } else if let selfTicketJson {
+                        try exec("UPDATE sync_state SET admission_ticket=?, updated_at=? WHERE singleton_id=1;", [.text(selfTicketJson), .text(now)])
+                    }
+                }
                 try upsertSyncPeerUnlocked(StoredSyncPeer(
                     deviceId: bootstrap.approverDeviceId.lowercased(),
                     deviceName: bootstrap.approverDeviceName,
@@ -299,9 +498,31 @@ extension Database {
                     lanHost: approverHost, lanPort: approverPort, lastSeenAt: Date(),
                     revokedAtMs: nil, restoredAtMs: nil
                 ))
+                try exec("""
+                UPDATE sync_removed_peers SET
+                    restored_at_ms=MAX(COALESCE(restored_at_ms,0), MAX(removed_at_ms+1, ?)),
+                    updated_at=?
+                WHERE lower(device_id)=?;
+                """, [.int64(Self.nowMs()), .text(now), .text(bootstrap.approverDeviceId.lowercased())])
+                if let removed = bootstrap.removedDevices, !removed.isEmpty {
+                    let selfLower = localDeviceId.lowercased()
+                    let filtered = removed.filter { r in
+                        !(r.deviceId.lowercased() == selfLower && (r.restoredAtMs == nil || r.removedAtMs > r.restoredAtMs!))
+                    }
+                    if !filtered.isEmpty {
+                        _ = try mergeRemovedDevicesUnlocked(filtered, localDeviceId: localDeviceId)
+                    }
+                }
+                if let members = bootstrap.members {
+                    for m in members {
+                        _ = try verifyAndApplySignedMemberUnlocked(m, allowOverwriteDifferentPin: false)
+                    }
+                }
             }
             return try readSyncStateUnlocked()
         }
+        _ = try? ensureLocalMemberAttestations(keys: newKeys)
+        return state
     }
 
     func resetToFreshLocalSpace(spaceId: String, spaceName: String, newKeys: DerivedKeys) throws -> ActiveSyncState {
@@ -309,7 +530,7 @@ extension Database {
             try transaction {
                 let now = Self.timestamp(Date())
                 try exec(
-                    "UPDATE sync_state SET space_id=?, space_name=?, key_epoch=1, space_reset_generation=0, updated_at=? WHERE singleton_id=1;",
+                    "UPDATE sync_state SET space_id=?, space_name=?, key_epoch=1, space_reset_generation=0, admission_ticket=NULL, updated_at=? WHERE singleton_id=1;",
                     [.text(spaceId.lowercased()), .text(spaceName), .text(now)]
                 )
                 try rebuildSpaceIndexUnlocked(newKeys: newKeys, clearPeers: true, now: now)
@@ -323,15 +544,16 @@ extension Database {
         try writeQueue.sync {
             try transaction {
                 let now = Self.timestamp(Date())
-                try exec("UPDATE sync_state SET key_epoch=?, updated_at=? WHERE singleton_id=1;", [.int(toEpoch), .text(now)])
+                try exec("UPDATE sync_state SET key_epoch=?, admission_ticket=NULL, updated_at=? WHERE singleton_id=1;", [.int(toEpoch), .text(now)])
                 try rebuildSpaceIndexUnlocked(newKeys: newKeys, clearPeers: false, now: now)
                 try exec("UPDATE sync_peers SET authenticated_epoch=?;", [.int(toEpoch)])
             }
         }
+        _ = try? ensureLocalMemberAttestations(keys: newKeys)
     }
 
-    /// 响应 Hub 云端空间重置：清零 cloud_available，并将既有条目 hub 目标标为 confirmed='none', pushed_local_seq=sync_items.local_seq，
-    /// 推进 hub 游标至 max(latestSeq, prunedThroughSeq)。
+    /// 响应 Hub 云端空间重置：清零 cloud_available，并将既有剪贴板条目 hub 目标标为 confirmed='none', pushed_local_seq=sync_items.local_seq，
+    /// 保留 space/member 实体自动重推云端，推进 hub 游标至 max(latestSeq, prunedThroughSeq)。
     func applyCloudSpaceReset(newGeneration: Int64, latestSeq: Int64, prunedThroughSeq: Int64) throws {
         try writeQueue.sync {
             try transaction {
@@ -341,7 +563,9 @@ extension Database {
                 try executeScript("UPDATE sync_items SET hub_rev=0;", on: writeDB)
                 try exec("""
                 INSERT INTO sync_item_targets(sync_key,target_id,confirmed_content,pushed_local_seq,remote_seq,pending_complete_ack,last_error,attempts,next_retry_at,updated_at)
-                SELECT sync_key,'hub','none',local_seq,0,0,NULL,0,NULL,? FROM sync_items
+                SELECT sync_key,'hub','none',
+                       CASE WHEN entity_kind IN ('space','member') THEN 0 ELSE local_seq END,
+                       0,0,NULL,0,NULL,? FROM sync_items
                 ON CONFLICT(sync_key,target_id) DO UPDATE SET
                     confirmed_content='none', pushed_local_seq=excluded.pushed_local_seq,
                     remote_seq=0, last_error=NULL, attempts=0, next_retry_at=NULL, updated_at=excluded.updated_at;

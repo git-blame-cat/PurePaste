@@ -96,6 +96,7 @@ data class SyncStateEntity(
     @ColumnInfo(name = "local_seq_high_water") val localSeqHighWater: Long = 0,
     @ColumnInfo(name = "space_reset_generation") val spaceResetGeneration: Long = 0,
     @ColumnInfo(name = "storage_generation") val storageGeneration: Long = 1,
+    @ColumnInfo(name = "admission_ticket") val admissionTicket: String? = null,
     @ColumnInfo(name = "updated_at") val updatedAt: String,
 )
 

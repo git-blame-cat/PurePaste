@@ -10,6 +10,38 @@ public sealed class PeerDirectory
     private static readonly TimeSpan InboundTtl = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan NonMdnsHardTtl = TimeSpan.FromSeconds(180);
     private readonly ConcurrentDictionary<string, VerifiedRoute> _routes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _memberEntityCapable = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (string SpaceId, string Host, int Port)> _discovered = new(StringComparer.OrdinalIgnoreCase);
+
+    public void RecordDiscovered(string deviceId, string spaceId, string host, int port)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceId) && !string.IsNullOrWhiteSpace(host) && port is >= 1 and <= 65535)
+            _discovered[deviceId] = (spaceId, host, port);
+    }
+
+    public bool TryGetDiscovered(string deviceId, string spaceId, out string host, out int port)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceId)
+            && _discovered.TryGetValue(deviceId, out var entry)
+            && string.Equals(entry.SpaceId, spaceId, StringComparison.OrdinalIgnoreCase))
+        {
+            host = entry.Host;
+            port = entry.Port;
+            return true;
+        }
+        host = string.Empty;
+        port = 0;
+        return false;
+    }
+
+    public void SetMemberEntityCapable(string deviceId, bool capable)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceId))
+            _memberEntityCapable[deviceId] = capable;
+    }
+
+    public bool SupportsMemberEntity(string deviceId) =>
+        !string.IsNullOrWhiteSpace(deviceId) && _memberEntityCapable.TryGetValue(deviceId, out var v) && v;
 
     public bool RecordMdns(string deviceId, string host, int port) => Upsert(deviceId, host, port, fromMdns: true);
 
@@ -19,7 +51,12 @@ public sealed class PeerDirectory
 
     public void MarkOffline(string deviceId) => _routes.TryRemove(deviceId, out _);
 
-    public void Clear() => _routes.Clear();
+    public void Clear()
+    {
+        _routes.Clear();
+        _memberEntityCapable.Clear();
+        _discovered.Clear();
+    }
 
     public bool RenewRoute(string deviceId)
     {

@@ -23,15 +23,16 @@ type wsOutbound struct {
 }
 
 type wsClient struct {
-	deviceID    string
-	spaceID     string
-	keyEpoch    int
-	helloLatest int64
-	send        chan wsOutbound
-	conn        *websocket.Conn
-	cancel      context.CancelFunc
-	closeOnce   sync.Once
-	healthy     atomic.Bool
+	deviceID             string
+	spaceID              string
+	keyEpoch             int
+	supportsMemberEntity bool
+	helloLatest          int64
+	send                 chan wsOutbound
+	conn                 *websocket.Conn
+	cancel               context.CancelFunc
+	closeOnce            sync.Once
+	healthy              atomic.Bool
 }
 
 func (client *wsClient) enqueue(payload []byte) bool {
@@ -89,12 +90,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, auth authConte
 	connection.SetReadLimit(minimumWSReadLimit)
 	ctx, cancel := context.WithCancel(r.Context())
 	client := &wsClient{
-		deviceID: auth.deviceID,
-		spaceID:  auth.spaceID,
-		keyEpoch: auth.keyEpoch,
-		send:     make(chan wsOutbound, 128),
-		conn:     connection,
-		cancel:   cancel,
+		deviceID:             auth.deviceID,
+		spaceID:              auth.spaceID,
+		keyEpoch:             auth.keyEpoch,
+		supportsMemberEntity: auth.supportsMemberEntity,
+		send:                 make(chan wsOutbound, 128),
+		conn:                 connection,
+		cancel:               cancel,
 	}
 
 	// 持锁读空间水位 + 入队 hello，确保订阅边界严格一致，不遗漏也不重放。
@@ -291,6 +293,33 @@ func (s *Server) BroadcastChange(change store.SpaceChangeNotification) {
 		}
 	}
 
+	// 若本次变更包含 entity_kind='member'，为未声明 member_entity 能力的旧端单独构造过滤载荷，避免旧端解析失败
+	legacyPayload := payload
+	hasMember := false
+	for _, item := range items {
+		if item.EntityKind == "member" {
+			hasMember = true
+			break
+		}
+	}
+	if hasMember {
+		filtered := make([]store.WireSyncItem, 0, len(items))
+		for _, item := range items {
+			if item.EntityKind != "member" {
+				filtered = append(filtered, item)
+			}
+		}
+		if lp, lerr := makePayload(filtered); lerr == nil {
+			if len(lp) > wsInlineMaxBytes && len(filtered) > 0 {
+				if emptyLP, eerr := makePayload(nil); eerr == nil {
+					legacyPayload = emptyLP
+				}
+			} else {
+				legacyPayload = lp
+			}
+		}
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for client := range s.clients[change.SpaceID] {
@@ -300,7 +329,11 @@ func (s *Server) BroadcastChange(change store.SpaceChangeNotification) {
 		if change.LatestSeq > 0 && change.LatestSeq <= client.helloLatest && change.LatestRemovedAtMs == 0 {
 			continue
 		}
-		client.enqueue(payload)
+		if client.supportsMemberEntity {
+			client.enqueue(payload)
+		} else {
+			client.enqueue(legacyPayload)
+		}
 	}
 }
 

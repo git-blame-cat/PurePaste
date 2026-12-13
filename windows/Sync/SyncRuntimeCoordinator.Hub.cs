@@ -60,9 +60,10 @@ public sealed partial class SyncRuntimeCoordinator
             var removedWires = (await _store.ListRemovedPeersAsync(ct))
                 .Select(r => new HubRemovedPeerWire(r.DeviceId, r.TlsSpkiSha256, r.RemovedAtMs, r.RestoredAtMs)).ToArray();
 
+            var includeMembers = hub.SupportsMemberEntity;
             for (var pageIdx = 0; pageIdx < 20 && !ct.IsCancellationRequested; pageIdx++)
             {
-                var pushRows = await _store.ItemsToPushAsync("hub", state.KeyEpoch, _settings.SyncSensitive, 50, ct);
+                var pushRows = await _store.ItemsToPushAsync("hub", state.KeyEpoch, _settings.SyncSensitive, 50, ct, includeMembers: includeMembers);
                 var pushItems = new List<HubSyncPushItem>(pushRows.Count);
                 var pushLookup = new Dictionary<string, SyncItemRecord>(StringComparer.Ordinal);
 
@@ -153,11 +154,27 @@ public sealed partial class SyncRuntimeCoordinator
                     anyChanged = true;
                 }
 
+                var pulledMembers = new List<HubSyncPulledItem>();
                 foreach (var pull in resp.PullItems ?? [])
                 {
+                    if (pull.EntityKind == "member")
+                    {
+                        pulledMembers.Add(pull);
+                        continue;
+                    }
                     var (merged, repush, _) = await MergeHubPulledItemAsync(pull, autoDlLimit, ct);
                     if (merged) anyChanged = true;
                     if (repush) needRepushAny = true;
+                }
+                if (pulledMembers.Count > 0)
+                {
+                    pulledMembers.Sort((a, b) => a.Seq.CompareTo(b.Seq));
+                    await SyncTransportHelpers.ApplyMemberFixedPointAsync(pulledMembers, async pull =>
+                    {
+                        var (merged, _, _) = await MergeHubPulledItemAsync(pull, autoDlLimit, ct);
+                        if (merged) anyChanged = true;
+                        return merged;
+                    });
                 }
 
                 long maxRemovedMs = resp.LatestRemovedAtMs;
@@ -195,7 +212,7 @@ public sealed partial class SyncRuntimeCoordinator
                 if (decodeFailedAny) break;
                 if (!rewound && !resp.HasMore && cursor.CatchupBefore is null && cursor.SyncedSeq >= resp.LatestSeq && !hasConflicts && !needRepushAny)
                 {
-                    var remaining = await _store.ItemsToPushAsync("hub", state.KeyEpoch, _settings.SyncSensitive, 1, ct);
+                    var remaining = await _store.ItemsToPushAsync("hub", state.KeyEpoch, _settings.SyncSensitive, 1, ct, includeMembers: includeMembers);
                     if (remaining.Count == 0) break;
                 }
             }
@@ -390,11 +407,27 @@ public sealed partial class SyncRuntimeCoordinator
             var autoDlLimit = AutoDownloadLimitBytes();
             var needRepushAny = false;
 
+            var inlineMembers = new List<HubSyncPulledItem>();
             foreach (var item in change.InlineItems)
             {
+                if (item.EntityKind == "member")
+                {
+                    inlineMembers.Add(item);
+                    continue;
+                }
                 var (_, repush, failed) = await MergeHubPulledItemAsync(item, autoDlLimit, CancellationToken.None);
                 if (repush) needRepushAny = true;
                 if (!failed && (maxInline is null || item.Seq > maxInline.Value)) maxInline = item.Seq;
+            }
+            if (inlineMembers.Count > 0)
+            {
+                inlineMembers.Sort((a, b) => a.Seq.CompareTo(b.Seq));
+                await SyncTransportHelpers.ApplyMemberFixedPointAsync(inlineMembers, async item =>
+                {
+                    var (merged, _, failed) = await MergeHubPulledItemAsync(item, autoDlLimit, CancellationToken.None);
+                    if (!failed && (maxInline is null || item.Seq > maxInline.Value)) maxInline = item.Seq;
+                    return merged;
+                });
             }
 
             if (needRepushAny)
@@ -424,7 +457,7 @@ public sealed partial class SyncRuntimeCoordinator
                 item.EntityKind, item.ItemKey, item.Deleted, item.Protected, env, "hub", item.Seq, item.HubRev, presentSet, autoDlLimit, ct);
             if (outcome is null) return (false, false, false);
             await OnRemoteMergedAsync(outcome);
-            return (true, outcome.NeedRepush, false);
+            return (outcome.Changed, outcome.NeedRepush, false);
         }
         catch
         {
@@ -437,5 +470,6 @@ public sealed partial class SyncRuntimeCoordinator
         if (HubGeneration != hubGeneration) return;
         await _database.ApplyCloudSpaceResetAsync(reset.SpaceResetGeneration, reset.LatestSeq, reset.PrunedThroughSeq);
         _onDataChanged?.Invoke();
+        SignalHub();
     }
 }

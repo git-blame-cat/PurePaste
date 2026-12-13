@@ -49,6 +49,8 @@ PUREPASTE_SYNC_KEY_NAMESPACE = 6f8c2a1d-9b4e-4c7a-8d3f-2e5b1a9c0d4e
    - `sync_key = group.id`（创建时生成的规范小写 UUIDv7）。
 5. **同步空间元数据（`entity_kind = "space"`）**：
    - `sync_key = UUIDv5(PUREPASTE_SYNC_KEY_NAMESPACE, "space:" + space_id)`（每空间唯一确定性单例键，`space_id` 规范小写）。
+6. **空间成员背书（`entity_kind = "member"`）**：
+   - `sync_key = UUIDv5(PUREPASTE_SYNC_KEY_NAMESPACE, "member:" + space_id + ":" + target_device_id + ":" + approver_device_id)`（全部规范小写，且严格要求 `approver_device_id != target_device_id`，禁止自签自身，杜绝多端写同键互相覆写）。
 
 ### 1.3 空间密钥与用途隔离派生（HKDF-SHA256）
 
@@ -101,7 +103,7 @@ v3 所有密文（条目/分组快照、Blob 分块、来源应用图标 Blob、
        space_id + "\n" +
        decimal(key_epoch) + "\n" +
        item_key + "\n" +
-       entity_kind + "\n" +       -- "item" | "group" | "space"
+       entity_kind + "\n" +       -- "item" | "group" | "space" | "member"
        deleted_0_or_1 + "\n" +    -- "0" | "1"
        protected_0_or_1 + "\n" +  -- "0" | "1"
        decimal(envelope_version) + "\n" +
@@ -173,7 +175,7 @@ v3 所有密文（条目/分组快照、Blob 分块、来源应用图标 Blob、
    - 若双方均 `hasRich` 或均无富文本，按 `content_version` LWW 决出；
    - 其它时间与归属字段：`created_at = min(local, remote)`、`updated_at = max(local, remote)`、`use_count = max(local, remote)`、`content_device_id / content_device_name / platform / source_app` 取 `created_at` 更早方（`created_at` 相等时取字典序更小的 `content_device_id`）。
 3. **保护标记 `is_protected` 推导**：
-   - `entity_kind = "group"` 或 `"space"`：恒为 `1`（且 `history_backfill = 0`）；
+   - `entity_kind = "group"`、`"space"` 或 `"member"`：恒为 `1`（且 `history_backfill = 0`）；
    - `entity_kind = "item"`：当 `is_present = 1 && (is_pinned = 1 || is_favorite = 1)` 时为 `1`，否则为 `0`。
 
 ### 2.3 AEAD 明文快照 JSON（`payload_version = 3`）
@@ -254,6 +256,19 @@ v3 所有密文（条目/分组快照、Blob 分块、来源应用图标 Blob、
 - **条目墓碑快照（`is_present = false`）**：保留完整 7 组 `versions`，`item = null`，`blobs = []`，外层 `deleted = true`。
 - **分组快照（`entity_kind = "group"`）**：`versions` 仅含 `content` 与 `presence`；存活时携带 `group: { id, name, icon, is_hidden, sort_order, created_at, updated_at }`，墓碑时 `group = null`；外层 `protected = true`。
 - **空间元数据快照（`entity_kind = "space"`）**：`versions` 仅含 `content` 与 `presence`；恒存活（`is_present = true`，外层 `deleted = false`、`protected = true`、`blobs = []`），携带 `space: { space_id, name, updated_at }`（`name` 裁空 `1..80` 字符）；按 `content` Lamport 向量 LWW 合并并更新 `sync_state.space_name`，天然复用 LAN + Hub + WSS + Epoch Cutover 链路且不计入云端条数配额或 `/v3/records`。
+- **空间成员背书快照（`entity_kind = "member"`）**：`versions` 仅含 `content` 与 `presence`；恒存活（`is_present = true`，外层 `deleted = false`、`protected = true`、`blobs = []`，不计入云端条数配额或 `/v3/records`），携带 `member: SignedMemberRecord`（含 `space_id`、`key_epoch`、`device_id`、`device_name`、`platform`、`tls_spki_sha256`、`approver_device_id`、`approver_spki_der`、`signature`、`updated_at`）。
+  - 签名算法：批准方使用其既有 P-256 TLS 私钥对下列规范 UTF-8 串（LF `0x0A` 分隔，无尾换行）执行 `ECDSA-P256-SHA256`（RFC 3279 ASN.1 DER），Base64URL 无填充编码为 `signature`；`approver_spki_der` 为批准方 91 字节 P-256 SPKI DER 的 Base64URL 无填充编码：
+    ```text
+    "purepaste-member-admission-v3\n3\n" +
+    space_id_lower + "\n" +
+    decimal(key_epoch) + "\n" +
+    target_device_id_lower + "\n" +
+    target_tls_spki_sha256 + "\n" +
+    approver_device_id_lower + "\n" +
+    approver_tls_spki_sha256
+    ```
+  - 唯一验签规则（同时适用于 `entity_kind = "member"` 入站合并、`encrypted_bootstrap.members[]` 与 `X-Member-Ticket`）：要求 `space_id == active_space_id`、`key_epoch == active_key_epoch`、`approver_device_id != device_id`、`approver_device_id` 存在于本机有效 `sync_peers` 且未处于活跃撤销态、`Base64URL_NoPad(SHA-256(approver_spki_der)) == sync_peers[approver].tls_spki_sha256`、ECDSA 验签通过、`device_id` 未处于活跃撤销态（`sync_removed_peers` 永远压制成员记录），且不得静默覆盖本地已有但 `tls_spki_sha256` 不同的记录。
+  - 明文真相表对称：本地 `sync_items(entity_kind = "member")` 仅存本机为自己有效 `sync_peers` 签发的背书记录；收到他端 `member` 快照验签通过后直接写入 `sync_peers`（并由本机为新入库成员生成自身背书），绝不留存无法重封的第三方密文。
 - **已配对设备名实时刷新**：三端收到 mDNS 发现、入站 `/lan/v3/sync`（`sender_device_name`）、出站 `/lan/v3/sync` 响应（可选 `peer_device_name`）及 Hub `/v3/devices` 中的最新非空 `device_name` 时，自动刷新本地 `sync_peers.device_name`。
 
 ---
@@ -287,7 +302,7 @@ confirm_proof   = HMAC-SHA256(pair_key, UTF8("confirm:" + request_id + ":" + tra
 bootstrap_aad   = UTF8("pair:3:" + request_id + ":" + transcript_hash_hex + ":bootstrap")
 ```
 
-`encrypted_bootstrap` 明文包含：`space_id`、`space_name`、`key_epoch`、`group_key`、可选 `hub_url`、可选 `hub_token`、可选 **`hub_tls_spki_sha256`**、批准方设备元数据及 `approver_tls_spki_sha256`。任一方拒绝 SAS（申请方发 `POST /lan/v3/pair/approve` 置 `sas_confirmed = false`，或审批方本地点击拒绝）时，审批方必须统一返回 HTTP `403` + `pair_rejected` 并清理会话；审批方持久化提交重放时必须校验 `state != "aborted"`、未过期及 `applicant_proof`。重新配对曾被撤销的设备时，批准方写入 `sync_removed_peers.restored_at_ms = now_ms`（`> removed_at_ms`）并随同步恢复全空间信任。
+`encrypted_bootstrap` 明文包含：`space_id`、`space_name`、`key_epoch`、`group_key`、可选 `hub_url`、可选 `hub_token`、可选 **`hub_tls_spki_sha256`**、批准方设备元数据、`approver_tls_spki_sha256`，以及可选的成员互信扩展字段：`members`（批准方为当前全部未撤销成员签发的 `SignedMemberRecord[]`）、`self_ticket`（批准方为申请方签发的 `SignedMemberRecord`，申请方持久化于 `sync_state.admission_ticket`）与 `removed_devices`（当前 `sync_removed_peers` 快照）。申请方提交加入时必须区分空间归属：跨空间切换（`bootstrap.space_id != current.space_id`）清空旧 `sync_peers`、`sync_removed_peers` 及 `entity_kind IN ('space', 'member')` 后原子写入批准方、验签通过的 `bootstrap.members` 与 `removed_devices`；同空间重新配对（`bootstrap.space_id == current.space_id`）**不得清空其他有效成员与同步进度**，仅更新目标指纹并增量合并 `members` 与 `removed_devices`。任一方拒绝 SAS（申请方发 `POST /lan/v3/pair/approve` 置 `sas_confirmed = false`，或审批方本地点击拒绝）时，审批方必须统一返回 HTTP `403` + `pair_rejected` 并清理会话；审批方持久化提交重放时必须校验 `state != "aborted"`、未过期及 `applicant_proof`。重新配对曾被撤销的设备时，批准方写入 `sync_removed_peers.restored_at_ms = now_ms`（`> removed_at_ms`）并随同步恢复全空间信任。三端附近设备首次探测 SPKI 的 TLS 连接必须与正式连接共用本机客户端证书配置，避免强制 mTLS 服务端在 SAS 前握手失败。
 
 ### 3.3 密钥轮换与 Epoch Cutover（Hub-First 原子顺序）
 
@@ -295,7 +310,7 @@ bootstrap_aad   = UTF8("pair:3:" + request_id + ":" + transcript_hash_hex + ":bo
 
 1. 发起端先生成并持久化待执行轮换计划与新 `group_key`（同时保留旧纪元 `from_key_epoch` 的 `enc_key`/`lan_auth_key`）；
 2. 已配置 Hub 时，**先调用 `POST /v3/space/cutover`**（携带 `from_key_epoch`、`to_key_epoch` 与本次轮换的 UUIDv7 `rotation_id`）：Hub 校验请求头 `X-Key-Epoch` 为 `from_key_epoch` 或 `to_key_epoch`（否则返 `409 key_epoch_mismatch`），若服务端通过 `PUREPASTE_KEY_EPOCH` 静态钉死纪元且 `to_key_epoch != configured` 则返 `409 key_epoch_pinned` 拒绝切换；若空间已处于 `to_key_epoch`，仅当 `last_rotation_id == rotation_id` 才返回 `200 already_committed`，不同 `rotation_id` 严格返回 `409 key_epoch_conflict` 杜绝并发轮换双主脑裂；通过后单事务确保空间记录就绪、清空 `key_epoch < to_key_epoch` 的 `hub_items_v3`/`hub_blobs_v3`/磁盘分块，推进 `pruned_through_seq = latest_seq`（`latest_seq` 不归零），更新 `hub_space_meta_v3.key_epoch = to_key_epoch, last_rotation_id = rotation_id`（保留 `space_reset_generation` 不归零），广播 WSS `epoch_cutover` 并主动断开旧代次 WS 连接；若 Hub 返回错误，发起端立即中止并清理未提交计划，零设备受影响；
-3. Hub 成功（或纯 LAN 模式未配 Hub）后，发起端在单事务内提交新 epoch：写入新密钥槽 → 更新 `sync_state.key_epoch`（保持 `space_reset_generation` 不归零）→ 清空 `sync_item_targets`、`sync_target_cursors`、`sync_item_payloads` 与旧墓碑（`is_present = 0`）→ 将全部已定型存活 `sync_items` 置 `hub_rev = 0, prep_state = 'pending_state', prep_error = NULL`（保留 `pending_content` 未定型草稿且分组保持 `history_backfill = 0`）→ 按新 epoch 先写入新 `sync_blobs`、再重写 `sync_item_blobs`、最后清理旧无引用 `sync_blobs`，重算 `item_key` 并重加密推云；**不得重置 `lamport_high_water` 与 `local_seq_high_water`，不得删除本地历史**；
+3. Hub 成功（或纯 LAN 模式未配 Hub）后，发起端在单事务内提交新 epoch：写入新密钥槽 → 更新 `sync_state.key_epoch`（保持 `space_reset_generation` 不归零，并清空 `sync_state.admission_ticket`）→ 清空 `sync_item_targets`、`sync_target_cursors`、`sync_item_payloads`、旧墓碑（`is_present = 0`）与旧纪元 `entity_kind = 'member'` 行 → 将全部已定型存活 `sync_items` 置 `hub_rev = 0, prep_state = 'pending_state', prep_error = NULL`（保留 `pending_content` 未定型草稿且分组保持 `history_backfill = 0`）→ 按新 epoch 先写入新 `sync_blobs`、再重写 `sync_item_blobs`、最后清理旧无引用 `sync_blobs`，重算 `item_key` 并为全部未撤销 `sync_peers` 按新 `key_epoch` 重签生成 `entity_kind = 'member'` 背书重加密推云；**不得重置 `lamport_high_water` 与 `local_seq_high_water`，不得删除本地历史**；
 4. 最后使用保留的旧 epoch `lan_auth_key` 签名、`enc_key(from_key_epoch)` 加密（1.4 节 AAD），向在线 LAN 对端推送 `POST /lan/v3/key-rotate`（明文携带 `space_id`、`to_key_epoch`、`group_key`、可选 `hub_url`/`hub_token`/`hub_tls_spki_sha256`、`rotated_by_device_id`）；离线对端不阻塞本次轮换，保留待补发计划并在重连或收到旧代次已配对设备敲门时自动补发；接收端持久化 `rotation_id` 幂等记录并允许 `X-Key-Epoch == from_key_epoch` 的精确重试放行（`already_committed` 幂等重放不重启引擎）。其余设备收到 `epoch_cutover` 或 `409 key_epoch_mismatch` 后进入暂停等待新代次态（停止重试旧代次 Hub、触发 LAN 发现等待新密钥推送）。
 
 ---
@@ -333,9 +348,9 @@ bootstrap_aad   = UTF8("pair:3:" + request_id + ":" + transcript_hash_hex + ":bo
 
 | 端点 | 方法 | 契约说明 |
 | --- | --- | --- |
-| `/v3/health` | GET | 返回 `protocol_version:3`、`crypto_profile:1`、`envelope_version:1`、`server_version`、限额与能力（含 `space_entity:true`） |
-| `/v3/sync` | POST | 双向 CAS 推送 + 三元滑动窗口倒序拉取（上限截断于 `pre_write_latest_seq`）+ `removed_devices` 合并 + `space_reset_generation` 校验 |
-| `/v3/ws` | GET (WS) | 首帧 `hello(latest_seq, pruned_through_seq, space_reset_generation, latest_removed_at_ms)`；推送 `hub_changed(cursor_from_seq, latest_seq, pruned_through_seq, items[])` / `space_reset` / `epoch_cutover`；30s Ping / 10s Pong 保活 |
+| `/v3/health` | GET | 返回 `protocol_version:3`、`crypto_profile:1`、`envelope_version:1`、`server_version`、限额与能力（含 `space_entity:true`、`member_entity:true`） |
+| `/v3/sync` | POST | 双向 CAS 推送 + 三元滑动窗口倒序拉取（上限截断于 `pre_write_latest_seq`；未携带 `X-PurePaste-Capabilities: member_entity` 的旧端自动过滤 `entity_kind='member'`）+ `removed_devices` 合并 + `space_reset_generation` 校验 |
+| `/v3/ws` | GET (WS) | 首帧 `hello(latest_seq, pruned_through_seq, space_reset_generation, latest_removed_at_ms)`；推送 `hub_changed(cursor_from_seq, latest_seq, pruned_through_seq, items[])`（对未声明 `member_entity` 能力的旧连接不内联 `entity_kind='member'`） / `space_reset` / `epoch_cutover`；30s Ping / 10s Pong 保活 |
 | `/v3/records` | GET | `?before=<seq>&limit=30`，仅查 `entity_kind='item' AND deleted=0 ORDER BY seq DESC`，客户端只读端到端解密渲染 |
 | `/v3/devices` | GET | 返回设备列表（`online` 仅由活跃 WS 推导）+ 配额统计（`used_bytes/max_bytes/item_count/max_items/blob_count/oldest_item_at/retention_days`） |
 | `/v3/devices/current` | PUT | 幂等刷新本机元数据与 `tls_spki_sha256` |
@@ -363,15 +378,15 @@ bootstrap_aad   = UTF8("pair:3:" + request_id + ":" + transcript_hash_hex + ":bo
    - 收到 `hello` 时，若 `synced_seq > 0 && latest_seq < synced_seq`，立即将 `hub` 游标复位为 `max(0, min(pruned_through_seq, latest_seq))` 并唤醒 HTTP 补拉；
    - 收到 `hub_changed` 后立即合并内联 `items`；若 `synced_seq > 0 && latest_seq < synced_seq`，同样复位 `hub` 游标并强制触发 `POST /v3/sync` 补拉；否则仅当 `pruned_through_seq <= synced_seq && catchup_before == null && cursor_from_seq <= synced_seq && items 非空 && max(items.seq) == latest_seq` 时直接推进 `synced_seq = window_high = latest_seq`，否则立即触发 `POST /v3/sync` 补洞。
    - **切换 Hub 地址清游标**：修改 `hub_url` 时主动将 `sync_target_cursors('hub')` 归零，避免旧服务器游标污染新 Hub。
-4. **`space_reset` 响应**：收到 WSS `space_reset` 或 `POST /v3/sync` 返回 `reset_required = true` 时，客户端原子更新 `sync_state.space_reset_generation`、重置 `sync_target_cursors('hub') = (synced_seq=latest_seq, window_high=latest_seq, catchup_before=null)`、清零 `sync_blobs.cloud_available = 0`，并将既有全部 `sync_items` 的 `sync_item_targets('hub')` 置为 `confirmed_content='none', pushed_local_seq=sync_items.local_seq`（阻止旧历史自动回推，允许后续新复制或手动点击上云）。
+4. **`space_reset` 响应**：收到 WSS `space_reset` 或 `POST /v3/sync` 返回 `reset_required = true` 时，客户端原子更新 `sync_state.space_reset_generation`、重置 `sync_target_cursors('hub') = (synced_seq=latest_seq, window_high=latest_seq, catchup_before=null)`、清零 `sync_blobs.cloud_available = 0`，并将既有全部 `entity_kind = 'item'` 的 `sync_item_targets('hub')` 置为 `confirmed_content='none', pushed_local_seq=sync_items.local_seq`（阻止旧剪贴板历史自动回推，允许后续新复制或手动点击上云），同时将 `entity_kind IN ('space', 'member')` 的 `hub` 目标置为待重推（`confirmed_content='none', pushed_local_seq=0`），确保清云后空间名与成员目录仍保持可恢复。
 
 ---
 
 ## 5. LAN v3 契约（5 组纯 HTTP/1.1 Keep-Alive mTLS 端点）
 
-1. `GET /lan/v3/health`
+1. `GET /lan/v3/health`（返回 `capabilities: {"member_entity": true}` 及 `X-PurePaste-Capabilities: member_entity` 响应头）
 2. `POST /lan/v3/pair/{request,reveal,approve,confirm}` & `POST /lan/v3/key-rotate`
-3. `POST /lan/v3/sync`：1-RTT 双向交换，必带 `X-PurePaste-Protocol: 3`、`X-Device-Id`、`X-Space-Id`、`X-Key-Epoch`、`X-Timestamp`（Unix 秒，±30s 窗口）、`X-Lan-Signature`、`X-Lan-Port`。推送条目与拉取条目均须携带 `available_blob_ids`（仅填发送方 `local_available = 1` 的 Blob ID），接收方按真实可用性写入 `sync_item_targets.confirmed_content`（`complete` 或 `metadata`），杜绝多设备中转时假报本地持有文件。
+3. `POST /lan/v3/sync`：1-RTT 双向交换，必带 `X-PurePaste-Protocol: 3`、`X-Device-Id`、`X-Space-Id`、`X-Key-Epoch`、`X-Timestamp`（Unix 秒，±30s 窗口）、`X-Lan-Signature`、`X-Lan-Port`，新端附带 `X-PurePaste-Capabilities: member_entity`（仅向声明该能力的对端推送或返回 `entity_kind = "member"`）。当发送方持有本机 `sync_state.admission_ticket` 且尚未从该对端获得成功同步响应时，附带 `X-Member-Ticket: <Base64URL_NoPad(UTF8(SignedMemberRecord JSON))>`；接收方本地无该 `sync_peers` 记录且未撤销时，校验 `X-Space-Id`、`X-Key-Epoch`、`X-Lan-Signature`、实测 `req.tlsPeerPin == ticket.tls_spki_sha256` 并执行 2.3 节唯一验签规则，通过后原子写入 `sync_peers` 并生成本机背书，在同一请求内直接完成业务同步。推送条目与拉取条目均须携带 `available_blob_ids`（仅填发送方 `local_available = 1` 的 Blob ID），接收方按真实可用性写入 `sync_item_targets.confirmed_content`（`complete` 或 `metadata`），杜绝多设备中转时假报本地持有文件。
    - 签名原文：`method + "\n" + path_and_query + "\n" + timestamp + "\n" + device_id + "\n" + space_id + "\n" + decimal(key_epoch)`，以 `lan_auth_key` 做 HMAC-SHA256 小写 hex。
    - 含 ≤ 512 KiB 小图或 `source_icon`（单批附加密文 ≤ 2 MiB）时，请求/响应使用 `Content-Type: application/vnd.purepaste.sync-bundle-v3`，二进制格式为 `[4B uint32_be json_len][UTF-8 JSON][blob_0_raw_bytes][blob_1_raw_bytes]...`（与 JSON `inline_blobs[]` 逐一对应）；无内联 Blob 时使用 `application/json`。
    - 接收严格顺序：单事务提交入站项/内联 Blob/ACK/撤销表 → 立即写回并 flush HTTP 响应（含 `acks(metadata|complete)` 与本端待推 `pull_items`）→ 再按策略执行剪贴板写回与 UI 刷新。

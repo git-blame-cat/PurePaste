@@ -15,8 +15,17 @@ final class PeerDirectory {
     }
 
     private var entries: [String: RouteEntry] = [:]
+    private var memberEntityCapable: [String: Bool] = [:]
     private(set) var lanPeers: [SyncPeer] = []
     private(set) var nearbyDevices: [NearbyLanDevice] = []
+
+    func setMemberEntityCapable(_ capable: Bool, for peerId: String) {
+        memberEntityCapable[peerId.lowercased()] = capable
+    }
+
+    func supportsMemberEntity(for peerId: String) -> Bool {
+        memberEntityCapable[peerId.lowercased()] == true
+    }
 
     var onlinePeerIds: Set<String> {
         Set(entries.keys)
@@ -297,6 +306,7 @@ final class PeerDirectory {
 
     func clearAll() {
         entries = [:]
+        memberEntityCapable = [:]
         lanPeers = []
         nearbyDevices = []
     }

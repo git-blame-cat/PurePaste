@@ -193,4 +193,27 @@ internal static class SyncTransportHelpers
         }
         return JsonDocument.Parse(memory.ToArray());
     }
+
+    /// <summary>对同批次 member 条目做轻量不动点合并，避免 Hub/LAN 倒序拉取导致多跳背书链（A→B→C→D）在同批内漏加。</summary>
+    public static async Task ApplyMemberFixedPointAsync<T>(
+        IReadOnlyList<T> members,
+        Func<T, Task<bool>> tryApply)
+    {
+        if (members.Count == 0) return;
+        var pending = new List<T>(members);
+        while (pending.Count > 0)
+        {
+            var nextPending = new List<T>();
+            var progressed = false;
+            foreach (var item in pending)
+            {
+                if (await tryApply(item))
+                    progressed = true;
+                else
+                    nextPending.Add(item);
+            }
+            if (!progressed || nextPending.Count == 0) break;
+            pending = nextPending;
+        }
+    }
 }

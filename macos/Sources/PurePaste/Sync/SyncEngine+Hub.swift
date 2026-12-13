@@ -158,6 +158,9 @@ extension SyncEngine {
                 if let newSpaceName = outcome?.updatedSpaceName {
                     self.activeSpaceName = newSpaceName
                 }
+                if outcome?.peersChanged == true {
+                    self.handlePeersDiscoveredOrUpdated()
+                }
                 if let newest = outcome?.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt }) {
                     self.onCommittedRemoteItem?(newest)
                 }
@@ -212,6 +215,7 @@ extension SyncEngine {
         let appVersion: String
         let syncSensitive: Bool
         let autoDownloadMaxBytes: Int64
+        let hubSupportsMemberEntity: Bool
     }
 
     private enum HubSyncRoundResult: Sendable {
@@ -226,6 +230,7 @@ extension SyncEngine {
             updatedSpaceName: String?,
             newestCommitted: ClipboardItem?,
             needRepushAny: Bool,
+            peersChanged: Bool,
             continueLoop: Bool
         )
     }
@@ -235,6 +240,7 @@ extension SyncEngine {
         guard let hub, !hubEpochStale else { return }
         let s = settingsProvider()
         let expectedSpaceId = activeSpaceId
+        let hubSupportsMemberEntity = await hub.supportsMemberEntity
         let ctx = HubSyncContext(
             hub: hub,
             db: db,
@@ -246,7 +252,8 @@ extension SyncEngine {
             identityPin: identityPin,
             appVersion: UpdateClient.currentAppVersion,
             syncSensitive: s.syncSensitive,
-            autoDownloadMaxBytes: Int64(s.autoDownloadMaxMB) * 1_024 * 1_024
+            autoDownloadMaxBytes: Int64(s.autoDownloadMaxMB) * 1_024 * 1_024,
+            hubSupportsMemberEntity: hubSupportsMemberEntity
         )
 
         for _ in 0..<20 {
@@ -266,13 +273,17 @@ extension SyncEngine {
             case .epochStale:
                 enterHubEpochStaleState()
                 return
-            case .roundDone(let latestSeq, let appliedSeq, let maxRemovedAtMs, let newSpaceName, let newest, let needRepushAny, let continueLoop):
+            case .roundDone(let latestSeq, let appliedSeq, let maxRemovedAtMs, let newSpaceName, let newest, let needRepushAny, let peersChanged, let continueLoop):
                 hubLatestSeq = latestSeq
                 lastObservedRemovedAtMs = max(lastObservedRemovedAtMs, maxRemovedAtMs)
                 updateCachedHubAppliedSeq(appliedSeq)
                 if let newSpaceName { activeSpaceName = newSpaceName }
                 if let newest { onCommittedRemoteItem?(newest) }
-                if needRepushAny { scheduleLanPump() }
+                if peersChanged {
+                    handlePeersDiscoveredOrUpdated()
+                } else if needRepushAny {
+                    scheduleLanPump()
+                }
                 onSyncStatusChanged?()
                 if !continueLoop {
                     scheduleBlobPump()
@@ -285,7 +296,9 @@ extension SyncEngine {
 
     nonisolated private static func executeHubSyncRoundOffMain(ctx: HubSyncContext) async -> HubSyncRoundResult {
         let localGen = (try? ctx.db.activeSyncState().spaceResetGeneration) ?? 0
-        let candidates = ctx.db.pendingPushCandidates(targetId: "hub", syncSensitive: ctx.syncSensitive, limit: 50)
+        let candidates = ctx.db.pendingPushCandidates(
+            targetId: "hub", syncSensitive: ctx.syncSensitive, limit: 50, includeMembers: ctx.hubSupportsMemberEntity
+        )
         let readCursor = ctx.db.targetCursor(targetId: "hub")
         let pushItems = candidates.map { c in
             WirePushItem(
@@ -348,7 +361,9 @@ extension SyncEngine {
             if !resp.conflicts.isEmpty || outcome?.needRepushAny == true {
                 _ = try? ctx.db.preparePendingSnapshots(keys: ctx.keys, limit: 32)
             }
-            let hasMorePush = !ctx.db.pendingPushCandidates(targetId: "hub", syncSensitive: ctx.syncSensitive, limit: 1).isEmpty
+            let hasMorePush = !ctx.db.pendingPushCandidates(
+                targetId: "hub", syncSensitive: ctx.syncSensitive, limit: 1, includeMembers: ctx.hubSupportsMemberEntity
+            ).isEmpty
             let shouldContinue: Bool
             if rewound {
                 shouldContinue = true
@@ -365,6 +380,7 @@ extension SyncEngine {
                 updatedSpaceName: outcome?.updatedSpaceName,
                 newestCommitted: newest,
                 needRepushAny: outcome?.needRepushAny == true,
+                peersChanged: outcome?.peersChanged == true,
                 continueLoop: shouldContinue
             )
         } catch HubClientError.http(403, "device_revoked") {

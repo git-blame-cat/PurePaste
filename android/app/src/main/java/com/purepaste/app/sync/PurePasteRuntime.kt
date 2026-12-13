@@ -118,6 +118,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private val syncRepository = SyncRepository(
         db = database,
         secrets = secrets,
+        tlsIdentity = tlsIdentity,
         deviceId = deviceId,
         filesRoot = context.filesDir,
         blobEngine = blobEngine,
@@ -411,6 +412,10 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         pairing = PairingEngine(
             deviceId, ::resolvedDeviceName, { tlsIdentity.spkiSha256Base64Url() },
             pairCommitStore, pairRequestGuards, database, spaceCoordinator::bootstrapPayload,
+            onPeerCommitted = {
+                syncRepository.ensureLocalMemberAttestations()
+                wakeAll()
+            },
         )
         lanAuthenticator = LanRequestAuthenticator(
             database,
@@ -422,6 +427,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                     p.fromEpoch == reqEpoch && p.toEpoch == curEpoch &&
                     p.peerStates[devId] != "delivered"
             },
+            admitPeerFromTicket = { ticket -> syncRepository.verifyAndApplySignedMember(ticket) },
         )
         lanServer = LanTlsServer(
             tlsIdentity, lanAuthenticator,
@@ -487,6 +493,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     suspend fun start() = startMutex.withLock {
         if (started) return
         syncRepository.initialize()
+        runCatching { syncRepository.ensureLocalMemberAttestations() }
         AndroidModeManager.setModeChangedListener { mode -> clipboard.applyMode(mode) }
         refreshActiveSnapshot()
         clipboard.start()
@@ -1064,8 +1071,13 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                 .put("device_name", resolvedDeviceName())
                 .put("platform", "android")
                 .put("lan_port", lanServer.boundPort)
+                .put("capabilities", JSONObject().put(MEMBER_ENTITY_CAPABILITY, true))
                 .put("server_time", ProtocolTime.now())
-            return LanHttpResponse(200, health.toString().toByteArray(Charsets.UTF_8))
+            return LanHttpResponse(
+                status = 200,
+                body = health.toString().toByteArray(Charsets.UTF_8),
+                headers = mapOf(CAPABILITIES_HEADER to MEMBER_ENTITY_CAPABILITY),
+            )
         }
         val authed = requireNotNull(peer)
         if (request.path == "/lan/v3/key-rotate") {
@@ -1092,6 +1104,23 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private suspend fun onRemoteItemMerged(outcome: RemoteMergeOutcome) {
         if (outcome.entityKind == "space" && outcome.changed) {
             runCatching { stateSnapshot.set(syncRepository.activeState()) }
+            return
+        }
+        if (outcome.entityKind == "member") {
+            if (outcome.changed) {
+                val activeSpace = stateSnapshot.get().spaceId
+                scope.launch(Dispatchers.IO) {
+                    for (dp in peerDirectory.discoveredPeers.value) {
+                        if (dp.spaceId.equals(activeSpace, ignoreCase = true) &&
+                            database.syncDao().activePeer(dp.deviceId) != null
+                        ) {
+                            runCatching { refreshPeerRoute(dp.deviceId, dp.host, dp.port, fromMdns = true) }
+                        }
+                    }
+                    runCatching { spaceCoordinator.probeOfflinePairedPeers() }
+                }
+                wakeLan()
+            }
             return
         }
         if (!outcome.contentChanged || !outcome.isPresent) return
@@ -1160,6 +1189,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         stopSyncLoops()
         hubRunner.resetObservedRemovedCursor()
         peerDirectory.clearAllOnline()
+        runCatching { syncRepository.ensureLocalMemberAttestations() }
         refreshActiveSnapshot()
         if (lanEnabled && lanServer.boundPort > 0) {
             discovery.stop()

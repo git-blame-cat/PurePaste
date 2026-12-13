@@ -1,5 +1,6 @@
 using System.Net.Http;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -92,22 +93,55 @@ public sealed class DeviceCertificateStore
         using var _ = RequireP256(certificate);
     }
 
+    /// <summary>统一构造 LAN 出站 mTLS 客户端参数，所有正式连接与附近设备探测必须复用同一客户端证书选择逻辑。</summary>
+    public static SslClientAuthenticationOptions CreateLanClientSslOptions(
+        X509Certificate2 localCertificate,
+        RemoteCertificateValidationCallback remoteValidation,
+        string? targetHost = null)
+    {
+        return new SslClientAuthenticationOptions
+        {
+            TargetHost = targetHost,
+            ClientCertificates = new X509CertificateCollection { localCertificate },
+            // 显式返回本机自签 P-256 证书，确保对端（Android/macOS）发送空 CA 列表时仍稳定提交客户端证书
+            LocalCertificateSelectionCallback = (_, _, _, _, _) => localCertificate,
+            RemoteCertificateValidationCallback = remoteValidation,
+            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+            CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+        };
+    }
+
+    /// <summary>附近设备首次探测对端 SPKI：携带本机客户端证书完成 mTLS 握手（后续配对再固定该指纹并核对 SAS）。</summary>
+    public static async Task<string> ProbeRemoteSpkiAsync(
+        X509Certificate2 localCertificate, string host, int port, CancellationToken ct = default)
+    {
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(host, port, ct);
+        X509Certificate2? remote = null;
+        using var tls = new SslStream(tcp.GetStream(), false);
+        await tls.AuthenticateAsClientAsync(
+            CreateLanClientSslOptions(localCertificate, (_, certificate, _, _) =>
+            {
+                if (certificate is not null) remote = new X509Certificate2(certificate);
+                return true;
+            }, targetHost: host),
+            ct);
+
+        using (remote)
+        {
+            if (remote is null) throw new AuthenticationException("目标设备未提供证书。");
+            return SpkiPin(remote);
+        }
+    }
+
     public static SocketsHttpHandler CreatePinnedHandler(X509Certificate2 localCertificate, string expectedPin)
     {
         return new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            SslOptions = new SslClientAuthenticationOptions
-            {
-                ClientCertificates = new X509CertificateCollection { localCertificate },
-                // 显式返回本机自签 P-256 证书，确保对端（Android/macOS）发送空 CA 列表时仍稳定提交客户端证书
-                LocalCertificateSelectionCallback = (_, _, _, _, _) => localCertificate,
-                // LAN 自签叶证书按配对时固定的 SPKI 建立信任；主机名/公共 CA 链不参与该专用信任模型
-                RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && FixedPin(cert, expectedPin),
-                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                CertificateRevocationCheckMode = X509RevocationMode.NoCheck
-            }
+            // LAN 自签叶证书按配对时固定的 SPKI 建立信任；主机名/公共 CA 链不参与该专用信任模型
+            SslOptions = CreateLanClientSslOptions(localCertificate, (_, cert, _, _) => cert is not null && FixedPin(cert, expectedPin))
         };
     }
 

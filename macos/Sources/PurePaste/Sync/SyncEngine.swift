@@ -153,6 +153,7 @@ final class SyncEngine: ObservableObject {
 
     var keys: DerivedKeys
     var browser: NWBrowser?
+    var lastBrowseResults: Set<NWBrowser.Result> = []
     var lanServer: LANHTTPServer?
     var lanGeneration: UInt64 = 0
     var resolvingPeerIds: Set<String> = []
@@ -222,7 +223,9 @@ final class SyncEngine: ObservableObject {
         }
         keys = try SyncCrypto.deriveKeys(groupKey: groupKey, spaceId: state.spaceId, keyEpoch: state.keyEpoch)
         identity = try SyncCrypto.loadOrCreateDeviceIdentity(deviceId: self.deviceId)
+        db.localIdentity = identity
         identityPin = identity.spkiPin
+        _ = try? db.ensureLocalMemberAttestations(keys: keys)
         lanClient = LANHTTPClient(identity: identity)
         blobService = BlobTransferService(database: db)
         pairing = PairingCoordinator(database: db, deviceId: self.deviceId, deviceName: initialName, identityPin: identityPin)
@@ -297,6 +300,15 @@ final class SyncEngine: ObservableObject {
                 onSyncStatusChanged?()
             }
         }
+    }
+
+    /// 新成员落库后刷新缓存并复用最近一次 Bonjour 发现结果即时晋升直连路由。
+    func handlePeersDiscoveredOrUpdated() {
+        refreshCachedPairedPeers()
+        if !lastBrowseResults.isEmpty {
+            handleBrowseResults(lastBrowseResults)
+        }
+        scheduleLanPump()
     }
 
     func refreshCachedPairedPeers() {

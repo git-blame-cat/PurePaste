@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using ZstdSharp;
 
@@ -55,6 +56,66 @@ public static class SyncCrypto
 
     public static string SpaceSyncKey(string spaceId) =>
         UuidV5($"space:{NormalizeUuid(spaceId)}");
+
+    public static string MemberSyncKey(string spaceId, string targetDeviceId, string approverDeviceId) =>
+        UuidV5($"member:{NormalizeUuid(spaceId)}:{NormalizeUuid(targetDeviceId)}:{NormalizeUuid(approverDeviceId)}");
+
+    public static byte[] MemberAdmissionSigningInput(
+        string spaceId, long keyEpoch, string targetDeviceId, string targetTlsSpkiSha256,
+        string approverDeviceId, string approverTlsSpkiSha256) =>
+        Encoding.UTF8.GetBytes(string.Join('\n',
+            "purepaste-member-admission-v3",
+            ProtocolVersion.ToString(CultureInfo.InvariantCulture),
+            NormalizeUuid(spaceId),
+            keyEpoch.ToString(CultureInfo.InvariantCulture),
+            NormalizeUuid(targetDeviceId),
+            targetTlsSpkiSha256,
+            NormalizeUuid(approverDeviceId),
+            approverTlsSpkiSha256));
+
+    public static (string ApproverSpkiDerB64, string SignatureB64) SignMemberAdmission(
+        X509Certificate2 localCertificate,
+        string spaceId, long keyEpoch, string targetDeviceId, string targetTlsSpkiSha256, string approverDeviceId)
+    {
+        using var pub = localCertificate.GetECDsaPublicKey() ?? throw new CryptographicException("device_certificate_not_p256");
+        using var priv = localCertificate.GetECDsaPrivateKey() ?? throw new CryptographicException("device_private_key_missing");
+        var spkiDer = pub.ExportSubjectPublicKeyInfo();
+        var approverPin = Base64Url(SHA256.HashData(spkiDer));
+        var msg = MemberAdmissionSigningInput(spaceId, keyEpoch, targetDeviceId, targetTlsSpkiSha256, approverDeviceId, approverPin);
+        var sig = priv.SignData(msg, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        return (Base64Url(spkiDer), Base64Url(sig));
+    }
+
+    public static bool VerifyMemberAdmission(
+        string spaceId, long keyEpoch, string targetDeviceId, string targetTlsSpkiSha256,
+        string approverDeviceId, string expectedApproverPin, string approverSpkiDerB64, string signatureB64)
+    {
+        if (string.IsNullOrWhiteSpace(spaceId) || keyEpoch < 1
+            || string.IsNullOrWhiteSpace(targetDeviceId) || string.IsNullOrWhiteSpace(approverDeviceId)
+            || string.Equals(targetDeviceId, approverDeviceId, StringComparison.OrdinalIgnoreCase))
+            return false;
+        try
+        {
+            var spkiDer = FromBase64Url(approverSpkiDerB64);
+            var sig = FromBase64Url(signatureB64);
+            var expectedPinBytes = FromBase64Url(expectedApproverPin);
+            if (expectedPinBytes.Length != 32 || spkiDer.Length == 0 || sig.Length == 0) return false;
+            var actualPinBytes = SHA256.HashData(spkiDer);
+            if (!CryptographicOperations.FixedTimeEquals(actualPinBytes, expectedPinBytes)) return false;
+
+            using var key = ECDsa.Create();
+            key.ImportSubjectPublicKeyInfo(spkiDer, out var read);
+            if (read != spkiDer.Length) return false;
+            var parameters = key.ExportParameters(false);
+            if (key.KeySize != 256 || parameters.Curve.Oid.Value != "1.2.840.10045.3.1.7") return false;
+            var msg = MemberAdmissionSigningInput(spaceId, keyEpoch, targetDeviceId, targetTlsSpkiSha256, approverDeviceId, expectedApproverPin);
+            return key.VerifyData(msg, sig, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     private static string UuidV5(string name)
     {

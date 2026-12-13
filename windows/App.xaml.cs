@@ -146,6 +146,7 @@ public partial class App : Application
 
             var certificateStore = new DeviceCertificateStore(_vault, Identity.DeviceId);
             _certificate = await Task.Run(() => certificateStore.LoadOrCreate(), _shutdown.Token);
+            _store.SetLocalCertificate(_certificate);
             var pin = DeviceCertificateStore.SpkiPin(_certificate);
             _localSpkiPin = pin;
 
@@ -774,29 +775,13 @@ public partial class App : Application
 
     public async Task<PairTarget> ResolvePairTargetAsync(DiscoveredPeer peer, CancellationToken ct = default)
     {
-        using var tcp = new TcpClient();
-        await tcp.ConnectAsync(peer.Host, peer.Port, ct);
-        X509Certificate2? remote = null;
-        using var tls = new SslStream(tcp.GetStream(), false, (_, certificate, _, _) =>
-        {
-            if (certificate is not null) remote = new X509Certificate2(certificate);
-            return true;
-        });
-        await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-        {
-            TargetHost = peer.Host,
-            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-            CertificateRevocationCheckMode = X509RevocationMode.NoCheck
-        }, ct);
-
-        using (remote)
-        {
-            if (remote is null) throw new AuthenticationException("目标设备未提供证书。");
-            return new PairTarget(
-                new Uri($"https://{SyncTransportHelpers.FormatHost(peer.Host)}:{peer.Port}"),
-                peer.DeviceId,
-                DeviceCertificateStore.SpkiPin(remote));
-        }
+        if (_certificate is null)
+            throw new InvalidOperationException("本机设备证书尚未初始化。");
+        var pin = await DeviceCertificateStore.ProbeRemoteSpkiAsync(_certificate, peer.Host, peer.Port, ct);
+        return new PairTarget(
+            new Uri($"https://{SyncTransportHelpers.FormatHost(peer.Host)}:{peer.Port}"),
+            peer.DeviceId,
+            pin);
     }
 
     private SyncRuntimeCoordinator RequireRuntime() =>

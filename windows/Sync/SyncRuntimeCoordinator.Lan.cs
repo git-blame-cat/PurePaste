@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using PurePaste.Crypto;
 using PurePaste.Storage;
@@ -175,7 +176,8 @@ public sealed partial class SyncRuntimeCoordinator
         var autoDlLimit = AutoDownloadLimitBytes();
         for (var pageIdx = 0; pageIdx < 20 && !ct.IsCancellationRequested; pageIdx++)
         {
-            var pushRows = await _store.ItemsToPushAsync(targetId, state.KeyEpoch, _settings.SyncSensitive, 50, ct);
+            var peerSupportsMemberEntity = _peerDirectory.SupportsMemberEntity(peer.DeviceId);
+            var pushRows = await _store.ItemsToPushAsync(targetId, state.KeyEpoch, _settings.SyncSensitive, 50, ct, includeMembers: peerSupportsMemberEntity);
             var (pushWires, sidecarMeta, sidecarBytes) = await _lanServer.BuildLanPushWireBatchAsync(
                 pushRows, state.SpaceId, state.KeyEpoch, keys, ct);
 
@@ -201,6 +203,13 @@ public sealed partial class SyncRuntimeCoordinator
                 msg.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
             }
             AddLanHeaders(msg, "POST", path, state.SpaceId, state.KeyEpoch, keys.LanAuthKey);
+            msg.Headers.TryAddWithoutValidation(ProtocolV3Constants.CapabilitiesHeader, ProtocolV3Constants.MemberEntityCapability);
+            if (cursor.SyncedSeq == 0 && !string.IsNullOrWhiteSpace(state.AdmissionTicket))
+            {
+                msg.Headers.TryAddWithoutValidation(
+                    ProtocolV3Constants.MemberTicketHeader,
+                    SyncCrypto.Base64Url(Encoding.UTF8.GetBytes(state.AdmissionTicket)));
+            }
 
             using var resp = await client.SendAsync(msg, HttpCompletionOption.ResponseHeadersRead, ct);
             if (resp.StatusCode == HttpStatusCode.UpgradeRequired)
@@ -223,6 +232,10 @@ public sealed partial class SyncRuntimeCoordinator
                 return;
             }
             resp.EnsureSuccessStatusCode();
+            var respCapHeader = resp.Headers.TryGetValues(ProtocolV3Constants.CapabilitiesHeader, out var capVals)
+                ? string.Join(",", capVals) : null;
+            var respSupportsMember = ProtocolV3Constants.HasCapability(respCapHeader, ProtocolV3Constants.MemberEntityCapability);
+            _peerDirectory.SetMemberEntityCapable(peer.DeviceId, respSupportsMember);
 
             var rawResp = await resp.Content.ReadAsByteArrayAsync(ct);
             var (parsed, respSidecars) = SyncTransportHelpers.DecodeSyncBundle<LanSyncResponse>(
@@ -261,8 +274,14 @@ public sealed partial class SyncRuntimeCoordinator
                 anyChanged = true;
             }
 
+            var pulledMembers = new List<HubSyncPulledItem>();
             foreach (var pull in parsed.PullItems)
             {
+                if (pull.EntityKind == "member")
+                {
+                    pulledMembers.Add(pull);
+                    continue;
+                }
                 try
                 {
                     var env = SyncCrypto.FromBase64Url(pull.Envelope);
@@ -276,6 +295,27 @@ public sealed partial class SyncRuntimeCoordinator
                     }
                 }
                 catch { }
+            }
+            if (pulledMembers.Count > 0)
+            {
+                pulledMembers.Sort((a, b) => a.Seq.CompareTo(b.Seq));
+                await SyncTransportHelpers.ApplyMemberFixedPointAsync(pulledMembers, async pull =>
+                {
+                    try
+                    {
+                        var env = SyncCrypto.FromBase64Url(pull.Envelope);
+                        var outcome = await _store.MergeRemoteEnvelopeAsync(
+                            pull.EntityKind, pull.ItemKey, pull.Deleted, pull.Protected, env, targetId, pull.Seq, null, new HashSet<string>(), autoDlLimit, ct);
+                        if (outcome is not null && outcome.Changed)
+                        {
+                            await OnRemoteMergedAsync(outcome);
+                            anyChanged = true;
+                            return true;
+                        }
+                    }
+                    catch { }
+                    return false;
+                });
             }
 
             var readySidecarKeys = await SyncTransportHelpers.IngestSidecarBlobsAsync(
@@ -307,7 +347,7 @@ public sealed partial class SyncRuntimeCoordinator
 
             if (!rewound && !parsed.HasMore && cursor.CatchupBefore is null)
             {
-                var remaining = await _store.ItemsToPushAsync(targetId, state.KeyEpoch, _settings.SyncSensitive, 1, ct);
+                var remaining = await _store.ItemsToPushAsync(targetId, state.KeyEpoch, _settings.SyncSensitive, 1, ct, includeMembers: _peerDirectory.SupportsMemberEntity(peer.DeviceId));
                 if (remaining.Count == 0) break;
             }
         }
@@ -402,6 +442,7 @@ public sealed partial class SyncRuntimeCoordinator
         if (Generation != generation) return;
         PeerDiscovered?.Invoke(peer);
         if (!string.Equals(peer.SpaceId, spaceId, StringComparison.OrdinalIgnoreCase)) return;
+        _peerDirectory.RecordDiscovered(peer.DeviceId, peer.SpaceId, peer.Host, peer.Port);
         _ = Task.Run(async () =>
         {
             try

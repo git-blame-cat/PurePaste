@@ -238,6 +238,7 @@ extension SyncEngine {
         resolvingPeerIds.removeAll()
         peerSweepTask?.cancel(); peerSweepTask = nil
         browser?.cancel(); browser = nil
+        lastBrowseResults = []
         lanScanning = false
         lanServer?.stop(); lanServer = nil
         for pid in peerDirectory.routedPeerIds { lanClient.cancelOutstandingRequests(for: pid) }
@@ -263,6 +264,7 @@ extension SyncEngine {
     }
 
     func handleBrowseResults(_ results: Set<NWBrowser.Result>) {
+        lastBrowseResults = results
         var activePeersById = Dictionary(uniqueKeysWithValues: db.listSyncPeers(includeRevoked: false).map { ($0.deviceId, $0) })
         // mDNS TXT 广播的设备名即最新权威名，发现同空间已配对设备改名后立即刷库
         var anyNameChanged = false
@@ -344,9 +346,12 @@ extension SyncEngine {
             let body = (try? JSONSerialization.data(withJSONObject: [
                 "protocol_version": ProtocolV3.protocolVersion,
                 "crypto_profile": ProtocolV3.cryptoProfile,
-                "device_id": deviceId, "device_name": deviceName, "platform": "macos"
+                "device_id": deviceId, "device_name": deviceName, "platform": "macos",
+                "capabilities": [ProtocolV3.memberEntityCapability: true]
             ])) ?? Data()
-            return .json(body: body)
+            var resp = LANHTTPResponse.json(body: body)
+            resp.headers.add(name: ProtocolV3.capabilitiesHeader, value: ProtocolV3.memberEntityCapability)
+            return resp
         }
 
         // 2. 配对路由 /lan/v3/pair/*（强制携带实测 mTLS 客户端证书 SPKI 指纹）
@@ -404,7 +409,8 @@ extension SyncEngine {
             }
             if routeTransition.newlyOnline || routeTransition.endpointChanged {
                 let s = settingsProvider()
-                if !db.pendingPushCandidates(targetId: "peer:\(authPeer.deviceId)", syncSensitive: s.syncSensitive, limit: 1).isEmpty {
+                let peerCapable = peerDirectory.supportsMemberEntity(for: authPeer.deviceId)
+                if !db.pendingPushCandidates(targetId: "peer:\(authPeer.deviceId)", syncSensitive: s.syncSensitive, limit: 1, includeMembers: peerCapable).isEmpty {
                     scheduleSyncPump()
                 }
                 Task { @MainActor [weak self] in
@@ -455,12 +461,6 @@ extension SyncEngine {
               let sig = req.head.headers.first(name: "X-Lan-Signature")?.lowercased() else {
             return nil
         }
-        guard !db.isDeviceActivelyRevoked(devId),
-              let peer = db.listSyncPeers(includeRevoked: false).first(where: { $0.deviceId == devId }),
-              SyncCrypto.secureCompare(Data(peer.tlsSPKISHA256.utf8), Data(peerPin.utf8)) else {
-            return nil
-        }
-
         let authKey: SymmetricKey
         if reqEpoch == activeKeyEpoch {
             authKey = keys.lanAuthKey
@@ -478,6 +478,27 @@ extension SyncEngine {
             keyEpoch: reqEpoch, lanAuthKey: authKey
         )
         guard SyncCrypto.secureCompare(Data(expected.utf8), Data(sig.utf8)) else { return nil }
+        guard !db.isDeviceActivelyRevoked(devId) else { return nil }
+
+        var peer = db.listSyncPeers(includeRevoked: false).first(where: { $0.deviceId == devId })
+        if peer == nil,
+           reqEpoch == activeKeyEpoch,
+           req.head.method == .POST,
+           req.head.uri.split(separator: "?", maxSplits: 1).first == "/lan/v3/sync",
+           let rawTicket = req.head.headers.first(name: ProtocolV3.memberTicketHeader)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let ticketBytes = SyncCrypto.strictBase64UrlDecode(rawTicket),
+           let ticket = try? JSONDecoder.protocolV3.decode(SignedMemberRecord.self, from: ticketBytes),
+           ticket.deviceId.lowercased() == devId,
+           SyncCrypto.secureCompare(Data(ticket.tlsSPKISHA256.utf8), Data(peerPin.utf8)),
+           let admitted = db.verifyAndApplySignedMember(ticket, allowOverwriteDifferentPin: false) {
+            peer = admitted
+            _ = try? db.ensureLocalMemberAttestations(keys: keys)
+            refreshCachedPairedPeers()
+        }
+        guard let peer,
+              SyncCrypto.secureCompare(Data(peer.tlsSPKISHA256.utf8), Data(peerPin.utf8)) else {
+            return nil
+        }
         return peer
     }
 
@@ -510,6 +531,10 @@ extension SyncEngine {
 
         let expectedSpaceId = activeSpaceId
         applyPeerDeviceNameIfChanged(deviceId: peer.deviceId, name: syncReq.senderDeviceName)
+        let peerSupportsMemberEntity = ProtocolV3.hasCapability(
+            req.head.headers.first(name: ProtocolV3.capabilitiesHeader), ProtocolV3.memberEntityCapability
+        )
+        peerDirectory.setMemberEntityCapable(peerSupportsMemberEntity, for: peer.deviceId)
         let db = self.db
         let keys = self.keys
         let devId = self.deviceId
@@ -554,7 +579,8 @@ extension SyncEngine {
             _ = try? db.preparePendingSnapshots(keys: keys, limit: 32)
             let (pullItems, nextBefore, hasMore, pullInline) = db.localPullItems(
                 afterSeq: syncReq.pull.afterSeq, beforeSeq: syncReq.pull.beforeSeq,
-                maxSeq: preSeq, syncSensitive: syncSensitive, limit: syncReq.pull.limit
+                maxSeq: preSeq, syncSensitive: syncSensitive, limit: syncReq.pull.limit,
+                includeMembers: peerSupportsMemberEntity
             )
             let latestSeq = (try? db.activeSyncState().localSeqHighWater) ?? preSeq
             return (false, preSeq, latestSeq, applied, pullItems, nextBefore, hasMore, pullInline, db.listRemovedPeers())
@@ -583,6 +609,9 @@ extension SyncEngine {
                 if let newSpaceName = outcome.updatedSpaceName {
                     self.activeSpaceName = newSpaceName
                 }
+                if outcome.peersChanged {
+                    self.handlePeersDiscoveredOrUpdated()
+                }
                 if let newest = outcome.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt }) {
                     self.onCommittedRemoteItem?(newest)
                 }
@@ -596,10 +625,11 @@ extension SyncEngine {
             }
         }
 
-        if isBundle {
-            return .binary(contentType: ProtocolV3.syncBundleContentType, body: respBody, afterSend: afterSend)
-        }
-        return .json(body: respBody, afterSend: afterSend)
+        var response: LANHTTPResponse = isBundle
+            ? .binary(contentType: ProtocolV3.syncBundleContentType, body: respBody, afterSend: afterSend)
+            : .json(body: respBody, afterSend: afterSend)
+        response.headers.add(name: ProtocolV3.capabilitiesHeader, value: ProtocolV3.memberEntityCapability)
+        return response
     }
 
     nonisolated private static func encodeLANSyncResponseOffMain(
@@ -719,6 +749,8 @@ extension SyncEngine {
             peerName: String?,
             updatedSpaceName: String?,
             newestCommitted: ClipboardItem?,
+            peerSupportsMemberEntity: Bool,
+            peersChanged: Bool,
             continueLoop: Bool
         )
     }
@@ -745,7 +777,8 @@ extension SyncEngine {
 
         for _ in 0..<15 {
             guard let route = peerDirectory.route(for: lowerId) else { break }
-            let result = await Self.executeLANSyncPageOffMain(peerId: lowerId, route: route, ctx: ctx)
+            let peerCapable = peerDirectory.supportsMemberEntity(for: lowerId)
+            let result = await Self.executeLANSyncPageOffMain(peerId: lowerId, route: route, peerSupportsMemberEntity: peerCapable, ctx: ctx)
             switch result {
             case .stop, .conflictWaitingRotation, .cancelled:
                 if anyProgress { scheduleBlobPump() }
@@ -758,12 +791,16 @@ extension SyncEngine {
                 publishPeerDirectoryState()
                 onSyncStatusChanged?()
                 return
-            case .pageDone(let peerName, let newSpaceName, let newest, let continueLoop):
+            case .pageDone(let peerName, let newSpaceName, let newest, let respPeerCapable, let peersChanged, let continueLoop):
+                peerDirectory.setMemberEntityCapable(respPeerCapable, for: lowerId)
                 if let peerName {
                     applyPeerDeviceNameIfChanged(deviceId: lowerId, name: peerName)
                 }
                 if let newSpaceName {
                     activeSpaceName = newSpaceName
+                }
+                if peersChanged {
+                    handlePeersDiscoveredOrUpdated()
                 }
                 if let newest {
                     onCommittedRemoteItem?(newest)
@@ -784,15 +821,19 @@ extension SyncEngine {
     nonisolated private static func executeLANSyncPageOffMain(
         peerId lowerId: String,
         route: NearbyLanDevice,
+        peerSupportsMemberEntity: Bool,
         ctx: LANSyncContext
     ) async -> LANSyncPageResult {
         guard let peer = ctx.db.listSyncPeers(includeRevoked: false).first(where: { $0.deviceId == lowerId }) else {
             return .stop
         }
         let targetId = "peer:\(lowerId)"
-        let candidates = ctx.db.pendingPushCandidates(targetId: targetId, syncSensitive: ctx.syncSensitive, limit: 50)
+        let candidates = ctx.db.pendingPushCandidates(
+            targetId: targetId, syncSensitive: ctx.syncSensitive, limit: 50, includeMembers: peerSupportsMemberEntity
+        )
         var cursor = ctx.db.targetCursor(targetId: targetId)
         let pendingAcks = ctx.db.pendingCompleteAcks(targetId: targetId)
+        let admissionTicket = (try? ctx.db.activeSyncState().admissionTicket) ?? nil
 
         let wireItems = candidates.map { c in
             WirePushItem(
@@ -828,11 +869,15 @@ extension SyncEngine {
         }
 
         let path = "/lan/v3/sync"
-        let headers = SyncCrypto.signedLANHeaders(
+        var headers = SyncCrypto.signedLANHeaders(
             method: "POST", pathAndQuery: path,
             deviceId: ctx.deviceId, spaceId: ctx.spaceId, keyEpoch: ctx.keyEpoch, lanAuthKey: ctx.keys.lanAuthKey,
             contentType: contentType, lanPort: ctx.localLanPort
         )
+        headers.append((ProtocolV3.capabilitiesHeader, ProtocolV3.memberEntityCapability))
+        if cursor.syncedSeq == 0, let ticket = admissionTicket, !ticket.isEmpty {
+            headers.append((ProtocolV3.memberTicketHeader, SyncCrypto.base64UrlEncode(Data(ticket.utf8))))
+        }
         do {
             let resp = try await ctx.lanClient.send(
                 endpoint: route.endpoint, peerId: lowerId, pinnedSPKI: peer.tlsSPKISHA256,
@@ -887,13 +932,20 @@ extension SyncEngine {
             ctx.db.saveTargetCursor(targetId: targetId, cursor: cursor)
             try? ctx.db.refreshPeerRoute(deviceId: lowerId, host: PeerDirectory.hostString(from: route.endpoint), port: route.port)
 
-            let moreToPush = !ctx.db.pendingPushCandidates(targetId: targetId, syncSensitive: ctx.syncSensitive, limit: 1).isEmpty
+            let respPeerCapable = ProtocolV3.hasCapability(
+                resp.headers.first(name: ProtocolV3.capabilitiesHeader), ProtocolV3.memberEntityCapability
+            )
+            let moreToPush = !ctx.db.pendingPushCandidates(
+                targetId: targetId, syncSensitive: ctx.syncSensitive, limit: 1, includeMembers: respPeerCapable
+            ).isEmpty
             let continueLoop = rewound || syncResp.hasMore || cursor.catchupBefore != nil || moreToPush
             let newest = outcome?.committedItems.filter({ $0.remoteFileState == nil }).max(by: { $0.updatedAt < $1.updatedAt })
             return .pageDone(
                 peerName: syncResp.peerDeviceName,
                 updatedSpaceName: outcome?.updatedSpaceName,
                 newestCommitted: newest,
+                peerSupportsMemberEntity: respPeerCapable,
+                peersChanged: outcome?.peersChanged == true,
                 continueLoop: continueLoop
             )
         } catch is CancellationError {

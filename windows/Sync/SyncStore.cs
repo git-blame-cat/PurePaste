@@ -1,3 +1,4 @@
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using PurePaste.Clipboard;
@@ -48,6 +49,7 @@ public sealed partial class SyncStore
     private readonly DpapiSecretVault _vault;
     private readonly string _deviceId;
     private readonly string _dataRoot;
+    private X509Certificate2? _localCertificate;
 
     public SyncStore(PurePasteDatabase database, DpapiSecretVault vault, string deviceId, string dataRoot)
     {
@@ -56,6 +58,8 @@ public sealed partial class SyncStore
         _deviceId = deviceId;
         _dataRoot = dataRoot;
     }
+
+    public void SetLocalCertificate(X509Certificate2 certificate) => _localCertificate = certificate;
 
     public async Task<DerivedKeys?> CurrentKeysAsync(CancellationToken ct = default)
     {
@@ -625,7 +629,27 @@ public sealed partial class SyncStore
                 bool sealedDeleted;
                 bool sealedProtected;
 
-                if (si.EntityKind == "space")
+                if (si.EntityKind == "member")
+                {
+                    var targetId = si.ItemId?.Trim().ToLowerInvariant() ?? string.Empty;
+                    var peer = string.IsNullOrEmpty(targetId) ? null : await FindActivePeerDetailAsync(targetId, ct);
+                    if (peer is null || _localCertificate is null || string.Equals(peer.DeviceId, _deviceId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        await _database.WriteAsync((c, tx) => PurePasteDatabase.ExecAsync(c, tx,
+                            "DELETE FROM sync_items WHERE sync_key = $sk", ct, ("$sk", si.SyncKey)), ct);
+                        continue;
+                    }
+                    var signed = BuildSignedMemberRecord(state.SpaceId, state.KeyEpoch, peer.DeviceId, peer.DeviceName, peer.Platform, peer.SpkiPin, now);
+                    var payload = new MemberSnapshotPayload(
+                        3, "member", si.SyncKey, true,
+                        new CrdtGroupVersions(new(si.ContentVerSeq, si.ContentVerDevice), new(si.PresenceVerSeq, si.PresenceVerDevice)),
+                        signed,
+                        Array.Empty<SnapshotBlobDescriptor>());
+                    plainBytes = JsonSerializer.SerializeToUtf8Bytes(payload, ProtocolV3Constants.JsonOptions);
+                    sealedDeleted = false;
+                    sealedProtected = true;
+                }
+                else if (si.EntityKind == "space")
                 {
                     var sid = state.SpaceId.ToLowerInvariant();
                     if (string.IsNullOrEmpty(sid) || !string.Equals(si.SyncKey, SyncCrypto.SpaceSyncKey(sid), StringComparison.OrdinalIgnoreCase))

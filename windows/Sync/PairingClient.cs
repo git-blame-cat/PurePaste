@@ -235,12 +235,29 @@ public sealed class PairingClient
             bootstrap.SpaceId, bootstrap.SpaceName, bootstrap.KeyEpoch,
             bootstrap.ApproverDeviceId, bootstrap.ApproverDeviceName, bootstrap.HubUrl, bootstrap.HubTlsSpkiPin);
 
+        var selfTicketJson = bootstrap.SelfTicket is null
+            ? null
+            : JsonSerializer.Serialize(bootstrap.SelfTicket, ProtocolV3Constants.JsonOptions);
+
         if (pending.State == "prepared")
         {
+            var currentState = await _database.GetSyncStateAsync(ct);
+            var isSameSpace = string.Equals(currentState.SpaceId, bootstrap.SpaceId, StringComparison.OrdinalIgnoreCase);
             var groupKey = SyncCrypto.FromBase64Url(bootstrap.GroupKey);
             var derived = SyncCrypto.DeriveKeys(groupKey, bootstrap.SpaceId, bootstrap.KeyEpoch);
             _vault.PutEpoch(bootstrap.SpaceId, bootstrap.KeyEpoch, groupKey, bootstrap.HubToken);
-            await _database.AtomicSwitchSpaceAsync(bootstrap.SpaceId, bootstrap.SpaceName, bootstrap.KeyEpoch, derived, ct);
+            if (!isSameSpace)
+            {
+                await _database.AtomicSwitchSpaceAsync(bootstrap.SpaceId, bootstrap.SpaceName, bootstrap.KeyEpoch, derived, ct, selfTicketJson);
+            }
+            else
+            {
+                // 同空间重新配对绝不清空其他有效成员与既有同步进度，仅刷新密钥纪元与入群票据
+                if (currentState.KeyEpoch != bootstrap.KeyEpoch && bootstrap.KeyEpoch > currentState.KeyEpoch)
+                    await _database.RotateEpochAsync(currentState.KeyEpoch, bootstrap.KeyEpoch, derived, ct);
+                if (selfTicketJson is not null)
+                    await _database.SetAdmissionTicketAsync(selfTicketJson, ct);
+            }
             pending = pending with { State = "local_committed" };
             Persist(pending);
         }
@@ -250,6 +267,21 @@ public sealed class PairingClient
             bootstrap.ApproverDeviceId, bootstrap.ApproverDeviceName, platform,
             bootstrap.ApproverTlsSpki, bootstrap.KeyEpoch, ct);
         await _store.RestorePeerAsync(bootstrap.ApproverDeviceId, ct);
+        if (bootstrap.RemovedDevices is { Count: > 0 })
+        {
+            var filteredRemoved = bootstrap.RemovedDevices
+                .Where(r => !(string.Equals(r.DeviceId, _identity.DeviceId, StringComparison.OrdinalIgnoreCase)
+                              && (r.RestoredAtMs is null || r.RemovedAtMs > r.RestoredAtMs.Value)))
+                .ToArray();
+            if (filteredRemoved.Length > 0)
+                await _store.MergeRemovedPeersAsync(filteredRemoved, ct);
+        }
+        if (bootstrap.Members is { Count: > 0 })
+        {
+            foreach (var member in bootstrap.Members)
+                await _store.VerifyAndApplySignedMemberAsync(member, allowOverwriteDifferentPin: false, ct);
+        }
+        await _store.EnsureLocalMemberAttestationsAsync(ct);
 
         var endpoint = new Uri(pending.BaseUri);
         await _store.RefreshInboundRouteAsync(bootstrap.ApproverDeviceId, endpoint.Host, endpoint.Port, ct);
@@ -276,6 +308,16 @@ public sealed class PairingClient
                 return l.GetString()!;
             return string.Empty;
         }
+        IReadOnlyList<SignedMemberRecord>? members = null;
+        if (root.TryGetProperty("members", out var membersEl) && membersEl.ValueKind == JsonValueKind.Array)
+            members = JsonSerializer.Deserialize<SignedMemberRecord[]>(membersEl.GetRawText(), ProtocolV3Constants.JsonOptions);
+        SignedMemberRecord? selfTicket = null;
+        if (root.TryGetProperty("self_ticket", out var ticketEl) && ticketEl.ValueKind == JsonValueKind.Object)
+            selfTicket = JsonSerializer.Deserialize<SignedMemberRecord>(ticketEl.GetRawText(), ProtocolV3Constants.JsonOptions);
+        IReadOnlyList<HubRemovedPeerWire>? removedDevices = null;
+        if (root.TryGetProperty("removed_devices", out var remEl) && remEl.ValueKind == JsonValueKind.Array)
+            removedDevices = JsonSerializer.Deserialize<HubRemovedPeerWire[]>(remEl.GetRawText(), ProtocolV3Constants.JsonOptions);
+
         return new BootstrapPayload(
             root.GetProperty("space_id").GetString() ?? string.Empty,
             root.TryGetProperty("space_name", out var sn) && !string.IsNullOrWhiteSpace(sn.GetString()) ? sn.GetString()! : "我的同步空间",
@@ -286,7 +328,10 @@ public sealed class PairingClient
             root.TryGetProperty("hub_tls_spki_sha256", out var hp) && hp.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(hp.GetString()) ? hp.GetString()!.Trim() : null,
             ReadApprover("approver_device_id", "device_id", "device_id", "approver_device_id"),
             ReadApprover("approver_device_name", "device_name", "device_name", "approver_device_name"),
-            ReadApprover("approver_tls_spki_sha256", "tls_spki_sha256", "tls_spki_sha256", "approver_tls_spki"));
+            ReadApprover("approver_tls_spki_sha256", "tls_spki_sha256", "tls_spki_sha256", "approver_tls_spki"),
+            members,
+            selfTicket,
+            removedDevices);
     }
 
     private static void ValidateBootstrap(BootstrapPayload bootstrap)
@@ -360,5 +405,8 @@ public sealed class PairingClient
         [property: JsonPropertyName("hub_tls_spki_sha256")] string? HubTlsSpkiPin,
         [property: JsonPropertyName("approver_device_id")] string ApproverDeviceId,
         [property: JsonPropertyName("approver_device_name")] string ApproverDeviceName,
-        [property: JsonPropertyName("approver_tls_spki")] string ApproverTlsSpki);
+        [property: JsonPropertyName("approver_tls_spki")] string ApproverTlsSpki,
+        [property: JsonPropertyName("members")] IReadOnlyList<SignedMemberRecord>? Members = null,
+        [property: JsonPropertyName("self_ticket")] SignedMemberRecord? SelfTicket = null,
+        [property: JsonPropertyName("removed_devices")] IReadOnlyList<HubRemovedPeerWire>? RemovedDevices = null);
 }

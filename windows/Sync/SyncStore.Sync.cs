@@ -33,7 +33,32 @@ public sealed partial class SyncStore
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         (RemoteMergeOutcome Outcome, bool NeedsReseal) result;
-        if (entityKind == "space")
+        if (entityKind == "member")
+        {
+            if (isDeleted || !isProtected) throw new InvalidDataException("invalid_member_flags");
+            var remote = JsonSerializer.Deserialize<MemberSnapshotPayload>(plain, ProtocolV3Constants.JsonOptions)
+                ?? throw new InvalidDataException("invalid_member_snapshot");
+            if (!remote.IsPresent || remote.Member is null) throw new InvalidDataException("member_tombstone_forbidden");
+            var expectedSyncKey = SyncCrypto.MemberSyncKey(state.SpaceId, remote.Member.DeviceId, remote.Member.ApproverDeviceId);
+            if (!string.Equals(remote.SyncKey, expectedSyncKey, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("member_sync_key_mismatch");
+            if (SyncCrypto.ItemKey(remote.SyncKey, keys.ItemKeySecret) != itemKey)
+                throw new InvalidDataException("item_key_mismatch");
+            await _database.WriteAsync(async (c, tx) =>
+            {
+                await PurePasteDatabase.ObserveLamportAsync(c, tx, remote.Versions.MaxSeq, now, ct);
+                if (sourceTargetId == "hub" && hubRev is > 0)
+                {
+                    // 若本机持有同 sync_key 的成员背书（如撤销后恢复重签导致 Hub CAS 冲突），同步推进 hub_rev 避免死循环
+                    await PurePasteDatabase.ExecAsync(c, tx,
+                        "UPDATE sync_items SET hub_rev = MAX(hub_rev, $rev), updated_at = $now WHERE sync_key = $sk AND entity_kind = 'member'",
+                        ct, ("$rev", hubRev.Value), ("$now", now), ("$sk", remote.SyncKey));
+                }
+            }, ct);
+            var appliedPeer = await VerifyAndApplySignedMemberAsync(remote.Member, allowOverwriteDifferentPin: false, ct);
+            return new RemoteMergeOutcome(remote.SyncKey, "member", appliedPeer is not null, appliedPeer is not null, true, null, false, NeedRepush: false);
+        }
+        else if (entityKind == "space")
         {
             if (isDeleted || !isProtected) throw new InvalidDataException("invalid_space_flags");
             var remote = JsonSerializer.Deserialize<SpaceSnapshotPayload>(plain, ProtocolV3Constants.JsonOptions)
@@ -363,7 +388,7 @@ public sealed partial class SyncStore
         if (needsReseal) await SealPendingItemsAsync(4, ct);
     }
 
-    public Task<IReadOnlyList<SyncItemRecord>> ItemsToPushAsync(string targetId, long keyEpoch, bool allowSensitive, int limit = 100, CancellationToken ct = default) =>
+    public Task<IReadOnlyList<SyncItemRecord>> ItemsToPushAsync(string targetId, long keyEpoch, bool allowSensitive, int limit = 100, CancellationToken ct = default, bool includeMembers = false) =>
         _database.ReadAsync<IReadOnlyList<SyncItemRecord>>(async c => await PurePasteDatabase.QueryListAsync(c, null, $"""
             SELECT {AliasedSyncItemSelectColumns}
             FROM sync_items si
@@ -371,6 +396,7 @@ public sealed partial class SyncStore
             LEFT JOIN sync_item_targets t ON t.sync_key = si.sync_key AND t.target_id = $tid
             WHERE si.prep_state = 'ready'
               AND sp.key_epoch = $epoch
+              AND ($incMembers = 1 OR si.entity_kind <> 'member')
               AND (si.sync_eligible = 1 OR sp.sealed_deleted = 1)
               AND ($allowSens = 1 OR si.is_sensitive = 0 OR si.is_present = 0 OR sp.sealed_deleted = 1)
               AND (t.pushed_local_seq IS NULL OR t.pushed_local_seq < si.local_seq)
@@ -378,16 +404,17 @@ public sealed partial class SyncStore
             ORDER BY si.history_backfill ASC, si.local_seq ASC
             LIMIT $lim
             """, r => ReadSyncItem(r), ct,
-            ("$tid", targetId), ("$epoch", keyEpoch), ("$allowSens", allowSensitive ? 1 : 0),
-            ("$now", Rfc3339Milliseconds.Now()), ("$lim", limit)), ct);
+            ("$tid", targetId), ("$epoch", keyEpoch), ("$incMembers", includeMembers ? 1 : 0),
+            ("$allowSens", allowSensitive ? 1 : 0), ("$now", Rfc3339Milliseconds.Now()), ("$lim", limit)), ct);
 
-    public Task<IReadOnlyList<SyncItemRecord>> ItemsForPeerPullAsync(long keyEpoch, long sinceSeq, long? beforeSeq, bool allowSensitive, int limit = 100, CancellationToken ct = default) =>
+    public Task<IReadOnlyList<SyncItemRecord>> ItemsForPeerPullAsync(long keyEpoch, long sinceSeq, long? beforeSeq, bool allowSensitive, int limit = 100, CancellationToken ct = default, bool includeMembers = false) =>
         _database.ReadAsync<IReadOnlyList<SyncItemRecord>>(async c => await PurePasteDatabase.QueryListAsync(c, null, $"""
             SELECT {AliasedSyncItemSelectColumns}
             FROM sync_items si
             JOIN sync_item_payloads sp ON sp.sync_key = si.sync_key
             WHERE si.prep_state = 'ready'
               AND sp.key_epoch = $epoch
+              AND ($incMembers = 1 OR si.entity_kind <> 'member')
               AND si.local_seq > $since
               AND ($before IS NULL OR si.local_seq < $before)
               AND (si.sync_eligible = 1 OR sp.sealed_deleted = 1)
@@ -395,7 +422,8 @@ public sealed partial class SyncStore
             ORDER BY si.local_seq DESC
             LIMIT $lim
             """, r => ReadSyncItem(r), ct,
-            ("$epoch", keyEpoch), ("$since", sinceSeq), ("$before", beforeSeq), ("$allowSens", allowSensitive ? 1 : 0), ("$lim", limit)), ct);
+            ("$epoch", keyEpoch), ("$incMembers", includeMembers ? 1 : 0),
+            ("$since", sinceSeq), ("$before", beforeSeq), ("$allowSens", allowSensitive ? 1 : 0), ("$lim", limit)), ct);
 
     /// <summary>纯 Blob 上传队列：按去重后的物理 sync_blobs 筛选待上传分块，不受最近 N 条记录上限遮蔽。</summary>
     public Task<IReadOnlyList<(SyncItemRecord Item, SyncItemBlobRecord Blob)>> PendingHubBlobUploadsAsync(

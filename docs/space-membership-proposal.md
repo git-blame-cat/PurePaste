@@ -1,141 +1,88 @@
-# PurePaste 同步空间成员互信与三端 TLS 认证重构提案
+# PurePaste 同步空间成员互信与三端 TLS 认证定稿方案
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | 待评审，尚未实施 |
-| 记录日期 | 2026-12-12 |
+| 状态 | 已定稿，按 Spec-First 落地 |
+| 记录日期 | 2026-12-13 |
 | 核查基线 | v3.0.35（`ecd8023`） |
-| 范围 | macOS、Windows、Android、Go Hub、Protocol Suite v3 |
+| 范围 | `spec/`、Go Hub、macOS、Windows、Android（Protocol Suite v3） |
 
-**目标是让用户只需扫码或确认六位码一次，就能加入空间，与全部有效成员自动建立直连。** 成员间交换并验证身份证明后，原批准设备可以离线。没有 Hub 时，设备仍可通过局域网完成加入、成员变更传播和同步。
+**核心目标：用户只需扫码或核对六位 SAS 一次，新设备即可自动与空间内全部有效成员建立 mTLS 局域网直连；老用户升级后零操作自动补齐三端 Mesh 直连；批准端离线且无 Hub 时仍可 1-RTT 直连；Hub 无法伪造或篡改成员指纹。**
 
-本文记录设计方向、尚待解决的问题及验收条件。现行行为以 [同步协议](../spec/sync-protocol.md)、[数据表结构](../spec/schema.sql) 和 [总体架构](architecture.md) 为准。实施前先更新 `spec/` 及跨端测试向量，再修改 Hub 和三端。
+本方案不拆新表、不增独立握手路由、不增额外非对称密钥对、不造 Hub 离线密钥信箱，完全复用现有 Protocol Suite v3 基础设施。权威细则以 [同步协议](../spec/sync-protocol.md)、[数据表结构](../spec/schema.sql) 与 [黄金测试向量](../spec/test-vectors.json) 为准。
 
-## 1. 已确认的问题
+---
 
-### Windows 附近设备配对失败
+## 1. 已确认根因
 
-Windows 通过 mDNS 发现 Mac 后，[首次探测](../windows/App.xaml.cs#L775) 为读取对端 SPKI 单独创建 TLS 连接，遗漏本机客户端证书。[macOS 监听端](../macos/Sources/PurePaste/Sync/LANTransport.swift#L161) 要求双向认证。握手在显示 SAS 六位码之前失败。[正式配对连接](../windows/Sync/DeviceCertificateStore.cs#L95) 已配置客户端证书。
+1. **Windows 附近设备配对失败**：[App.xaml.cs](../windows/App.xaml.cs#L775) 的 `ResolvePairTargetAsync` 自行构造 `SslStream` 探测对端 SPKI，遗漏本机客户端证书；而 [macOS 监听端](../macos/Sources/PurePaste/Sync/LANTransport.swift#L165) 强制 mTLS，导致握手在 SAS 前直接失败（macOS 与 Android 探测路径均已携带本机证书）。
+2. **星型配对缺少跨端成员传播**：申请方加入空间时（三端均）清空旧 `sync_peers` 且仅写入批准方，未同步空间内其他有效成员指纹，且同空间重新配对时也会误清其他有效成员。
+3. **Hub 列表不能直接作为信任源**：[Hub 设备列表](../server/internal/hub/devices.go#L78) 明文返回 SPKI，且 [handler.go](../server/internal/hub/handler.go#L105-L153) 允许持有效 `hub_token` 的任意新 UUID 建档，因此成员指纹必须携带批准方私钥签名并经端到端加密传输。
 
-在同一台 Mac 上用 .NET 10 做过 TLS 握手对照。省略客户端证书时复现 `HandshakeFailure`，携带临时 P-256 客户端证书时 TLS 1.2 双向认证成功。测试未发起实际配对。
+---
 
-### 同空间设备缺少直接信任关系
+## 2. 最终收敛设计（4 块正交改动）
 
-假设 Windows 和 Android 分别由 Mac 批准加入同一空间。三端可以分别通过已配置的 Hub 同步，但 Windows 和 Android 缺少对方经验证的证书指纹。即使 mDNS 能发现对方，也不能自动建立这条直连。该结论来自源码核查，尚未完成三设备真机联调。
+### 2.1 统一三端 LAN TLS 构造
+- Windows 在 [DeviceCertificateStore.cs](../windows/Sync/DeviceCertificateStore.cs#L95) 收敛客户端 TLS 选项工厂，供 SPKI 固定连接与附近设备 SPKI 探测共用，强制附带本机 P-256 证书及 `LocalCertificateSelectionCallback`。
+- macOS、Android 保持现有携带本机证书的原生 mTLS 构造，三端统一 TLS ≥ 1.2、HTTP/1.1 Keep-Alive 与 SPKI 固定，不引入 LAN WebSocket。
 
-| 路径 | macOS | Windows | Android |
-| --- | --- | --- | --- |
-| 申请方切换空间时清理旧关系，仅写入批准方 | [Database+SpaceLifecycle](../macos/Sources/PurePaste/Storage/Database+SpaceLifecycle.swift#L279) | [AtomicSwitchSpaceAsync](../windows/Storage/PurePasteDatabase.cs#L171) 与 [PairingClient](../windows/Sync/PairingClient.cs#L238) | [SyncRepository](../android/app/src/main/java/com/purepaste/app/sync/SyncRepository.kt#L1331) |
-| 读取 Hub 设备列表时更新已有设备名，未建立成员授权 | [SyncEngine+Hub](../macos/Sources/PurePaste/Sync/SyncEngine+Hub.swift#L416) | [SyncRuntimeCoordinator](../windows/Sync/SyncRuntimeCoordinator.cs#L153) | [PurePasteRuntime](../android/app/src/main/java/com/purepaste/app/sync/PurePasteRuntime.kt#L269) |
-| mDNS 路由要求本地已有配对关系 | [PeerDirectory](../macos/Sources/PurePaste/Sync/PeerDirectory.swift#L64) | [OnDiscovered](../windows/Sync/SyncRuntimeCoordinator.Lan.cs#L400) | [onPeer](../android/app/src/main/java/com/purepaste/app/sync/PurePasteRuntime.kt#L436) |
+### 2.2 唯一信任对象：`SignedMemberRecord`
+全系统统一采用**同一结构、同一签名规则、同一验签函数**，复用三端已有的 P-256 TLS 私钥执行 `ECDSA-P256-SHA256`（RFC 3279 ASN.1 DER，Base64URL 无填充；Android Keystore 现有 `PURPOSE_SIGN` 原生支持，零新密钥对）：
 
-[Hub 设备列表](../server/internal/hub/devices.go#L78) 已提供设备 ID、平台、SPKI 和撤销信息。仅凭列表内容无法证明这些绑定经过空间成员批准。Windows 设置页过滤同空间设备，但独立配对窗口没有该过滤。调整列表显示无法补齐身份授权。
+- **签名原文（UTF-8，LF 分隔，无尾换行）**：
+  ```text
+  purepaste-member-admission-v3
+  3
+  <space_id_lower>
+  <decimal(key_epoch)>
+  <target_device_id_lower>
+  <target_tls_spki_sha256>
+  <approver_device_id_lower>
+  <approver_tls_spki_sha256>
+  ```
+- **结构字段**：`space_id`、`key_epoch`、`device_id`、`device_name`、`platform`、`tls_spki_sha256`、`approver_device_id`、`approver_spki_der`（91 字节 P-256 SPKI DER 的 Base64URL）、`signature`、`updated_at`。
+- **唯一验签规则**：
+  1. `space_id == active_space_id`、`key_epoch == active_key_epoch`、`approver_device_id != device_id`（严禁自签自己）；
+  2. `approver_device_id` 存在于本机有效 `sync_peers` 且未处于活跃撤销态；
+  3. `Base64URL_NoPad(SHA-256(approver_spki_der)) == sync_peers[approver].tls_spki_sha256`（直接锚定已固定指纹，无需改 `sync_peers` 存裸公钥）；
+  4. 用 `approver_spki_der` 验签 ECDSA-P256-SHA256 通过；
+  5. `device_id` 未处于活跃撤销态（`sync_removed_peers` 永远压制成员记录），且不静默覆盖本地已有但 `tls_spki_sha256` 不同的记录。
 
-## 2. 成员身份、网络路由与同步进度
+### 2.3 加密成员同步：`entity_kind = "member"` + 能力门控
+- **有向背书确定性键**：`sync_key = UUIDv5(PUREPASTE_SYNC_KEY_NAMESPACE, "member:" + space_id + ":" + target_device_id + ":" + approver_device_id)`（`approver != target`，彻底避免多端写同一 `sync_key` 互相覆盖）。
+- **明文真相表对称**：本地 `sync_items(entity_kind='member')` **仅存本机为自己有效 `sync_peers` 签发的背书记录**（真相源即 `sync_peers` + 本机 TLS 私钥，随时可重封重签）；收到他端 `member` 记录时验签通过直接写入 `sync_peers`，不留存无法重封的第三方密文。
+- **表结构最小增量**：
+  - `sync_items.entity_kind` 与 Hub `hub_items_v3.entity_kind` 枚举扩展 `'member'`（恒 `is_protected=1, history_backfill=0, blobs=[]`，不计云端条数配额、不出现在 `/v3/records`）；
+  - `sync_state` 增加 1 个可空列 `admission_ticket TEXT`，持久化本机在配对 `bootstrap` 收到的 `self_ticket`（跨空间切换与 `Epoch Cutover` 时清空）。
+- **混合版本门控**：Hub `/v3/health` 新增 `capabilities.member_entity: true`；新端在 `/v3/sync`、`/v3/ws`、`/lan/v3/sync` 附带 `X-PurePaste-Capabilities: member_entity`。不向未声明该能力的旧 Hub 推送 `member`，Hub 与新端也不向未声明该能力的旧端下发 `member`，新旧混跑零报错。
+- **生命周期边界**：
+  - `applyCloudSpaceReset` 仅压制 `entity_kind = 'item'` 的旧历史回推，保留 `space` 与 `member` 自动重推云端；
+  - `Epoch Cutover` 时清理旧纪元 `member` 实体与 `admission_ticket`，单事务按新 `key_epoch` 为全部存活 `sync_peers` 重新生成并推送 `member` 背书；
+  - **老用户零操作自动补齐**：新版启动后自动为现有有效 `sync_peers` 签发并发布 `member` 背书，经 Hub 或 LAN 同步一轮后自动补齐三端 Mesh 直连。
 
-空间成员目录决定谁有权同步，mDNS 和已验证的入站连接提供可用地址，LAN 与 Hub 各自维护传输状态。任何设备都无需常驻担任主机。
+### 2.4 配对引导包、同空间重配分流与批准端离线兜底
+- **`encrypted_bootstrap` 可选扩展**（双端 SAS 确认后下发，天然具备 24 小时幂等重放）：
+  - `members[]`：批准方当前全部未撤销成员的 `SignedMemberRecord`；
+  - `self_ticket`：批准方签发给申请方的 `SignedMemberRecord`（申请方写入 `sync_state.admission_ticket`）；
+  - `removed_devices[]`：批准方当前 `sync_removed_peers` 快照。
+- **跨空间切换 vs 同空间重配**：
+  - `bootstrap.space_id != current.space_id`：清旧 `sync_peers`、`sync_removed_peers` 及 `entity_kind IN ('space', 'member')`，原子写入新空间全部 `bootstrap.members` 与 `removed_devices`；
+  - `bootstrap.space_id == current.space_id`：**保留其他有效成员与同步进度**，仅更新目标指纹并增量合并 `bootstrap.members` 与 `removed_devices`。
+- **批准端离线且无 Hub 兜底（`X-Member-Ticket`）**：
+  - 新设备向尚未确认成功的同空间对端发起正常 `POST /lan/v3/sync` 时，在 Header 顺带携带 `X-Member-Ticket: <Base64URL_NoPad(UTF8(admission_ticket JSON))>`；
+  - 对端 `verifyLANMemberAuth` 本地查不到该设备时，校验 `X-Space-Id`、`X-Key-Epoch`、`X-Lan-Signature`、`req.tlsPeerPin` 并复用同一 `verifySignedMemberRecord`，通过即落库 `sync_peers` 并在同一 HTTP 请求内完成业务同步（1-RTT，零额外握手路由，无时间 TTL 魔法数）。
 
-```mermaid
-graph TD
-    S["同步空间"] --> D["各端验证并保存的成员目录"]
-    D --> M["Mac"]
-    D --> W["Windows"]
-    D --> A["Android"]
-    M <-->|"mTLS"| W
-    M <-->|"mTLS"| A
-    W <-->|"mTLS"| A
-    M <-->|"端到端加密"| H["可选 Go Hub"]
-    W <-->|"端到端加密"| H
-    A <-->|"端到端加密"| H
-```
+---
 
-建议拆分现有 `sync_peers` 的职责。以下为逻辑模型，具体表名、字段、索引和迁移事务留待契约评审。
+## 3. 明确边界与验收标准
 
-| 逻辑模型 | 职责 | 跨设备传播 |
-| --- | --- | --- |
-| `space_members` | 由已验证授权记录计算出的当前成员身份、证书绑定和有效状态 | 通过可验证目录和变更记录传播 |
-| `space_member_events` | 保存加入、撤销、重新批准及身份变更的签名证明 | 经 LAN 或 Hub 传播 |
-| `lan_peer_routes` | IP、端口、发现来源、最后验证时间和在线状态 | 仅本机 |
-| `sync_item_targets` | 每个目标的条目与文件同步进度 | 仅本机，沿用现有语义 |
-
-成员记录至少需要关联 `space_id`、`device_id`、`identity_public_key`、`tls_spki_sha256`、`membership_generation`、`admitted_by` 和 `admission_signature`。设备名和平台供展示使用。改名、换 IP、重启或暂时离线均不改变授权。成员变更记录只管理成员资格，剪贴板继续采用 Per-Item State v3。
-
-## 3. 加入空间与成员传播
-
-沿用现有 P-256 ECDH、承诺与揭示、SPKI 固定和六位 SAS 核验。以 Android 经 Mac 加入已有 Mac、Windows 的空间为例。
-
-1. Android 扫描 Mac 的配对码或从附近设备发起配对。双方核对六位码，并验证本次会话中的设备身份与证书绑定。
-2. Mac 通过 `encrypted_bootstrap` 交付空间信息、当前密钥、可选 Hub 配置、有效成员目录、必要的授权证明、撤销记录和目录版本。Android 以本次 SAS 确认的批准方为初始信任依据，验证后暂存。
-3. Android 确认加入。Mac 在确认提交后签署并持久化加入记录，向 Android 返回或补发可转交的授权证明。双方按请求 ID 幂等处理重试，拒绝或过期的申请不能产生有效成员。
-4. Mac 通过现有 LAN 同步交换成员变更。配置 Hub 时也上传加密记录，由现有 WSS 通知其他成员拉取。两条路径独立工作，允许离线补齐、重复和乱序到达。
-5. Windows 验证批准方权限、签名、空间归属、成员代次和撤销状态后保存 Android 身份。Android 同样验证 Windows 身份。双方发现可达地址即可直接连接。
-
-如果 Mac 在完成授权后离线，而 Windows 尚未收到变更，Android 应能出示 Mac 签发的证明。只允许在受限握手流程中交换验证所需的最少信息。若缺少可信链或无法判断撤销状态，保持待验证，禁止读取剪贴板、文件和密钥。
-
-**同空间再次配对**只修复或重新批准目标身份，保留其他有效成员、撤销记录及同步进度。**切换到另一个空间**继续执行原子切换和索引重建，隔离旧空间身份，保留本机历史与文件。
-
-## 4. 信任规则与统一 TLS 连接
-
-- 每台设备持有独立身份，具有批准权限的有效成员签署授权记录。签名需要绑定空间、事件类型、目标设备、公钥、TLS 指纹、签发者和代次。签名密钥与 TLS 密钥的用途、规范编码及域分离需要先写入协议。
-- 客户端验证授权链和对端私钥持有证明。空间 ID、mDNS 广播、Hub 返回的指纹、共享密钥 HMAC 均不能单独授予成员资格。Hub 负责存储、转发和通知，无权自行签发成员授权。
-- 已知设备指纹改变时暂停该连接，要求提供有效的身份变更证明或重新批准。拒绝静默覆盖、旧授权回放和跨空间复用。
-- 三端分别以原生实现统一 LAN TLS 参数构造。Windows 将 `ResolvePairTargetAsync` 与正式连接的客户端证书选择逻辑收敛到同一工厂。所有路径强制 HTTPS/mTLS，沿用 TLS 1.2 及以上、HTTP/1.1 Keep-Alive 和 SPKI 固定，不增加 LAN WebSocket。
-
-| 连接场景 | 对端信任依据 | 允许的操作 |
-| --- | --- | --- |
-| 附近设备首次探测 | 携带本机证书，仅读取临时指纹 | 后续配对固定该指纹，双方核对 SAS 后才提交信任 |
-| 二维码或配对链接 | 载荷中的 SPKI 与本次 SAS | 仅本次配对 |
-| 尚未收齐成员信息 | 已有可信成员签发的证明及实际 TLS 身份 | 仅补齐验证所需证明，验证后再开放业务连接 |
-| 已验证成员 | 当前有效成员记录与固定 SPKI | 按权限同步条目、传输文件、处理密钥轮换 |
-
-成员验证应在连接建立或授权变化时完成。撤销时使缓存与存量连接失效，正常文件分块传输不增加逐块身份认证往返。
-
-## 5. 撤销与密钥隔离
-
-现行 v3 的撤销传播与密钥轮换是独立操作。建议统一为可恢复的移除流程，明确区分本机已拒绝、撤销待传播、密钥切换待完成及已完成。
-
-1. 签署并持久化撤销记录，立即拒绝目标设备的新连接，关闭既有连接，取消传输，清理连接池、路由和待补发密钥的资格。
-2. 生成新一代空间密钥，仅向仍有效的成员分别加密分发。不得仅用被移除设备已持有的旧共享密钥保护新密钥。成员签名与密钥封装的用途分离，密钥包绑定空间、接收方、代次及轮换 ID。
-3. 有 Hub 时沿用 Hub-First 原子切换约束。设计按设备隔离的离线密钥包领取与 Hub 访问凭据更新流程，保证有效离线成员能恢复，且旧凭据不能恢复被撤销的访问权。纯 LAN 模式通过有效成员传递密钥包。
-4. 保留撤销证据和已接受的代次，拒绝过期目录与旧授权重放。恢复已移除设备需要新的明确批准及更高代次。重新接入的离线设备先追赶成员与密钥状态，再恢复业务同步。
-
-完全断网的设备无法立即获知撤销。移除不能收回设备已经取得的历史明文或旧密钥。新代次的保密性取决于排除已撤销成员并完成密钥切换。设计原则可参考 [RFC 9420 的成员移除示例](https://www.rfc-editor.org/rfc/rfc9420.html#section-2)，本提案不要求引入完整 MLS 协议栈。
-
-## 6. 现有用户升级
-
-1. 保留现有已验证配对指纹、撤销与恢复记录、历史数据和同步进度。通过旧有固定指纹的 mTLS 连接验证设备身份，逐步建立可签名的新成员记录。
-2. 若 Mac 分别信任 Windows 和 Android，且双方也信任 Mac，可由升级后的 Mac 为已验证的有效关系签发迁移证明，经 LAN 或 Hub 传播。两端验证后自动补齐彼此的成员身份。
-3. 已撤销、指纹冲突、没有可验证信任链的记录不得自动升级为可信成员。先等待已有可信设备提供证明，仍无法建立信任时再提示用户人工确认。
-4. 迁移与补齐支持中断重试。继续使用 Protocol Suite v3，先定义能力协商和混合版本行为。旧端无法安全满足新要求时明确提示升级，禁止降级绕过认证。
-
-## 7. 实施顺序与待评审项
-
-| 阶段 | 交付内容 |
-| --- | --- |
-| 1. 契约与安全评审 | 更新 `spec/sync-protocol.md`、`spec/schema.sql`、`spec/test-vectors.json`，确定成员状态机、授权格式、异常处理、旧端兼容及恢复规则 |
-| 2. 身份与连接 | 三端统一 TLS 连接策略、身份密钥管理、签名验证和本地存储迁移，覆盖 Windows 首次探测回归 |
-| 3. 加入与传播 | 扩展配对引导包、提交确认、LAN 成员交换及 Go Hub 加密记录存储、增量拉取、通知与访问控制 |
-| 4. 撤销与恢复 | 联动撤销、会话失效、代次切换、按设备封装及离线补发，验证崩溃重试与并发冲突 |
-| 5. 联调与文档 | 三端真机及混合版本验证，更新 [总体架构](architecture.md) 与 [功能对齐清单](feature-parity.md) |
-
-实施前必须解决以下设计问题。
-
-- 谁能批准或移除成员，怎样验证签发当时的权限，批准者后来被移除时其历史授权如何处理。
-- 纯 LAN 网络分区下并发加入、撤销、重新批准、轮换如何确定顺序，怎样阻止目录回滚和分叉。
-- 新成员尚未获得完整目录时，如何以最少信息验证对端，怎样约束证明大小、请求频率和失败重试。
-- 如何为三端原生密钥容器选择兼容的签名与接收方密钥封装方案，如何处理重装、私钥丢失和证书合法更新。
-- Hub 切换失败、静态固定代次、旧客户端不支持新能力或长期离线时，如何保证可恢复并准确展示尚未完成的撤销。
-
-## 8. 验收场景
-
-| 场景 | 通过条件 |
-| --- | --- |
-| Windows 通过附近设备连接 Mac | 携带本机证书完成握手并进入双端 SAS，取消或拒绝不建立信任 |
-| Windows、Android 分别经 Mac 加入 | 两端无需彼此扫码即可直连，Mac 离线后仍能双向同步 |
-| 无 Hub，批准端在授权后离线 | 新成员能携带已签发的有效证明补齐关系，证明不足时不开放业务访问 |
-| 不同网络、回到同一 Wi-Fi、热点或 IP 变化 | 异网可走已配置的 Hub，恢复可发现且可互访的网络后自动直连 |
-| 同空间重新配对与跨空间切换 | 前者保留其他成员关系，后者隔离旧空间信任，两者均保留本机历史 |
-| 老用户升级、重复或乱序投递、迁移中断 | 可验证关系自动恢复，重复操作幂等，已撤销成员不会复活 |
-| 伪造 mDNS、篡改 Hub 指纹、证书替换、重放旧授权 | 拒绝建立业务连接，不泄露剪贴板、文件或密钥 |
-| 移除在线或离线设备 | 已获知撤销的端立即断开连接，被移除设备无法获得新密钥，剩余离线成员可恢复 |
-| 大文件与并行同步 | 保持现有按块传输、断点续传及各目标独立进度，不增加逐块认证往返 |
+- **明确边界**：极端的“无 Hub + A→B→C→D 2 跳以上离线链且中间设备 B/C 在与 A 同步任何一次前全部永久失联”不做多跳 CA 链校验；只要配置 Hub 或任意中间设备与 A 同步过一次即全网收敛。
+- **撤销与密钥轮换**：沿用现行撤销表播散 + 立即断连 + Hub `403 device_revoked` + Hub-First Epoch Cutover + 定向 LAN `key-rotate`，不引入 Hub 离线密钥信箱。
+- **核心验收**：
+  1. Windows 通过附近设备连接 macOS 稳定通过 mTLS 握手进入双端 SAS；
+  2. Windows、Android 分别经 Mac 加入空间后自动建立直连，Mac 离线且无 Hub 时仍可通过 `X-Member-Ticket` 1-RTT 建连；
+  3. 已连 Hub 的老用户升级后无需重新扫码，自动补齐 LAN Mesh 直连；
+  4. 同空间重新配对不清空其他有效成员；跨空间切换隔离旧空间信任且保留本地历史；
+  5. 伪造 mDNS、篡改 Hub 指纹、已撤销设备持旧 `hub_token + group_key` 伪造新 `device_id` 均被验签拒绝；
+  6. 清空云端剪贴板（`space_reset`）与密钥轮换（`Epoch Cutover`）后成员目录持续完整可用。

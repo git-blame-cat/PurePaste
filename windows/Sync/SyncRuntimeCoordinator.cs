@@ -550,6 +550,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
 
             var state = await _database.GetSyncStateAsync(ct);
             var expectedSpaceId = state.SpaceId;
+            await _store.EnsureLocalMemberAttestationsAsync(ct);
 
             if (_settings.EffectiveLanEnabled)
             {

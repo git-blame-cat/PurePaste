@@ -171,6 +171,7 @@ class KeyRotationEngine(
                 syncRepository.rebuildSpaceIndexInTx(newKeys, clearPeers = false, now = now)
             }
         }
+        syncRepository.ensureLocalMemberAttestations()
     }
 
     private fun response(status: String, epoch: Long) = LanHttpResponse(200, "{\"protocol_version\":3,\"status\":\"$status\",\"to_key_epoch\":$epoch}".toByteArray())

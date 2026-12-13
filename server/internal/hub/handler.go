@@ -14,9 +14,10 @@ import (
 )
 
 type authContext struct {
-	spaceID  string
-	deviceID string
-	keyEpoch int
+	spaceID              string
+	deviceID             string
+	keyEpoch             int
+	supportsMemberEntity bool
 }
 
 type Server struct {
@@ -151,7 +152,12 @@ func (s *Server) withAuth(allowEpochTransition bool, next func(http.ResponseWrit
 			writeAPIError(w, fail(http.StatusInternalServerError, "storage_error", "无法刷新设备状态"))
 			return
 		}
-		next(w, r, authContext{spaceID: spaceID, deviceID: deviceID, keyEpoch: epoch})
+		next(w, r, authContext{
+			spaceID:              spaceID,
+			deviceID:             deviceID,
+			keyEpoch:             epoch,
+			supportsMemberEntity: hasCapability(r, "member_entity"),
+		})
 	}
 }
 
@@ -181,6 +187,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 			"epoch_cutover":         true,
 			"pairing_commit_reveal": true,
 			"space_entity":          true,
+			"member_entity":         true,
 		},
 		"quota": map[string]any{
 			"max_bytes":      s.cfg.MaxBlobStorageBytes(),
@@ -302,7 +309,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request, auth authCon
 		}
 	}
 
-	result, err := s.store.SyncBatch(r.Context(), auth.spaceID, auth.deviceID, auth.keyEpoch, req.SpaceResetGeneration, validItems, pull, validRemoved)
+	result, err := s.store.SyncBatch(r.Context(), auth.spaceID, auth.deviceID, auth.keyEpoch, req.SpaceResetGeneration, validItems, pull, validRemoved, auth.supportsMemberEntity)
 	if err != nil {
 		writeAPIError(w, mapStoreError(err))
 		return

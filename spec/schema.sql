@@ -149,6 +149,7 @@ CREATE TABLE IF NOT EXISTS sync_state (
     local_seq_high_water     INTEGER NOT NULL DEFAULT 0 CHECK (local_seq_high_water >= 0),
     space_reset_generation   INTEGER NOT NULL DEFAULT 0 CHECK (space_reset_generation >= 0),
     storage_generation       INTEGER NOT NULL DEFAULT 1 CHECK (storage_generation >= 1),
+    admission_ticket         TEXT, -- 批准方签发的本机 SignedMemberRecord JSON（供无 Hub 且批准端离线时首次 LAN 建连附带 X-Member-Ticket）；切空间或 Epoch Cutover 清空
     updated_at               TEXT NOT NULL,
     CHECK (
         (space_id = '' AND key_epoch = 0)
@@ -175,11 +176,11 @@ CREATE TABLE IF NOT EXISTS sync_peers (
 -- Protocol Suite v3 · 7 张权威同步事实表（三端同名同列，与 Hub 1:1 对称，零 Outbox）
 -- ============================================================================
 
--- 7. Per-Item 同步状态热表（每条剪贴板、分组或空间元数据仅 1 行，含 7 组独立 CRDT 向量）
+-- 7. Per-Item 同步状态热表（每条剪贴板、分组、空间元数据或成员背书仅 1 行，含 7 组独立 CRDT 向量）
 CREATE TABLE IF NOT EXISTS sync_items (
     sync_key               TEXT PRIMARY KEY,
-    entity_kind            TEXT NOT NULL CHECK (entity_kind IN ('item', 'group', 'space')),
-    item_id                TEXT,            -- 关联 clipboard_items.id、clipboard_groups.id 或 sync_state.space_id；墓碑为 NULL
+    entity_kind            TEXT NOT NULL CHECK (entity_kind IN ('item', 'group', 'space', 'member')),
+    item_id                TEXT,            -- 关联 clipboard_items.id、clipboard_groups.id、sync_state.space_id 或 sync_peers.device_id；墓碑为 NULL
     item_key               TEXT UNIQUE,     -- Base64URL(HMAC-SHA256(item_key_secret, sync_key))；草稿或未建空间前为 NULL
     origin                 TEXT NOT NULL CHECK (origin IN ('local', 'remote')),
     is_present             INTEGER NOT NULL DEFAULT 1 CHECK (is_present IN (0, 1)),

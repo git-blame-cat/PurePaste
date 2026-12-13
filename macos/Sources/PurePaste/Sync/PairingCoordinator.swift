@@ -229,6 +229,27 @@ actor PairingCoordinator {
             )
         }
 
+        let now = Database.timestamp(Date())
+        let applicantId = session.applicantDeviceId.lowercased()
+        let applicantSPKI = SyncCrypto.base64UrlEncode(session.applicantSPKI)
+        var signedMembers: [SignedMemberRecord] = []
+        var selfTicket: SignedMemberRecord?
+        if let localIdentity = db.localIdentity {
+            for p in db.listSyncPeers(includeRevoked: false) where p.deviceId != applicantId && p.deviceId != deviceId.lowercased() {
+                if let rec = try? db.buildSignedMemberRecord(
+                    identity: localIdentity, spaceId: spaceId, keyEpoch: keyEpoch,
+                    targetDeviceId: p.deviceId, targetDeviceName: p.deviceName,
+                    targetPlatform: p.platform, targetSPKI: p.tlsSPKISHA256, now: now
+                ) {
+                    signedMembers.append(rec)
+                }
+            }
+            selfTicket = try? db.buildSignedMemberRecord(
+                identity: localIdentity, spaceId: spaceId, keyEpoch: keyEpoch,
+                targetDeviceId: applicantId, targetDeviceName: session.applicantDeviceName,
+                targetPlatform: session.applicantPlatform, targetSPKI: applicantSPKI, now: now
+            )
+        }
         let bootstrap = PairBootstrapPayload(
             spaceId: spaceId.lowercased(),
             spaceName: spaceName,
@@ -240,7 +261,12 @@ actor PairingCoordinator {
             approverDeviceId: deviceId,
             approverDeviceName: deviceName,
             approverPlatform: "macos",
-            approverTLSSPKISHA256: identityPin
+            approverTLSSPKISHA256: identityPin,
+            members: signedMembers,
+            selfTicket: selfTicket,
+            removedDevices: db.listRemovedPeers().filter { r in
+                !(r.deviceId.lowercased() == applicantId && (r.restoredAtMs == nil || r.removedAtMs > r.restoredAtMs!))
+            }
         )
         let plain = try JSONEncoder.protocolV3.encode(bootstrap)
         let aad = SyncCrypto.pairingBootstrapAAD(requestId: body.requestId, transcriptHashHex: keys.transcriptHashHex)

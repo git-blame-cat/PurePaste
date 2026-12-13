@@ -15,6 +15,36 @@ const val INLINE_BLOB_LIMIT_BYTES = 512 * 1024
 const val LAN_BUNDLE_MAX_BLOB_BYTES = 2 * 1024 * 1024
 const val BLOB_CHUNK_BYTES = 4 * 1024 * 1024
 const val SYNC_BUNDLE_CONTENT_TYPE = "application/vnd.purepaste.sync-bundle-v3"
+const val CAPABILITIES_HEADER = "X-PurePaste-Capabilities"
+const val MEMBER_ENTITY_CAPABILITY = "member_entity"
+const val MEMBER_TICKET_HEADER = "X-Member-Ticket"
+
+fun hasProtocolCapability(headerValue: String?, capability: String): Boolean {
+    if (headerValue.isNullOrBlank()) return false
+    return headerValue.split(',').any { it.trim().equals(capability, ignoreCase = true) }
+}
+
+/** 对同批次 member 条目做轻量不动点合并，避免 Hub/LAN 倒序拉取导致多跳背书链（A→B→C→D）在同批内漏加。 */
+internal suspend fun <T> applyMemberFixedPoint(
+    members: List<T>,
+    tryApply: suspend (T) -> Boolean,
+) {
+    if (members.isEmpty()) return
+    var pending = members.toList()
+    while (pending.isNotEmpty()) {
+        val nextPending = ArrayList<T>()
+        var progressed = false
+        for (item in pending) {
+            if (tryApply(item)) {
+                progressed = true
+            } else {
+                nextPending += item
+            }
+        }
+        if (!progressed || nextPending.isEmpty()) break
+        pending = nextPending
+    }
+}
 
 class ProtocolFailure(val code: String) : IllegalArgumentException(code)
 
@@ -170,6 +200,31 @@ data class SpaceSnapshotPayload(
     @SerialName("is_present") val isPresent: Boolean = true,
     val versions: CrdtGroupVersions,
     val space: SnapshotSpaceBody,
+    val blobs: List<SnapshotBlobDescriptor> = emptyList(),
+)
+
+@Serializable
+data class SignedMemberRecord(
+    @SerialName("space_id") val spaceId: String,
+    @SerialName("key_epoch") val keyEpoch: Long,
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("device_name") val deviceName: String,
+    val platform: String,
+    @SerialName("tls_spki_sha256") val tlsSpkiSha256: String,
+    @SerialName("approver_device_id") val approverDeviceId: String,
+    @SerialName("approver_spki_der") val approverSpkiDer: String,
+    val signature: String,
+    @SerialName("updated_at") val updatedAt: String,
+)
+
+@Serializable
+data class MemberSnapshotPayload(
+    @SerialName("payload_version") val payloadVersion: Int = 3,
+    @SerialName("entity_kind") val entityKind: String = "member",
+    @SerialName("sync_key") val syncKey: String,
+    @SerialName("is_present") val isPresent: Boolean = true,
+    val versions: CrdtGroupVersions,
+    val member: SignedMemberRecord,
     val blobs: List<SnapshotBlobDescriptor> = emptyList(),
 )
 
@@ -642,6 +697,7 @@ data class HubHealthResponse(
     @SerialName("envelope_version") val envelopeVersion: Int = 1,
     @SerialName("server_version") val serverVersion: String = "",
     @SerialName("server_time") val serverTime: String = "",
+    val capabilities: Map<String, Boolean> = emptyMap(),
     val quota: HubHealthQuota = HubHealthQuota(),
 )
 

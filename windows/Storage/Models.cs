@@ -49,7 +49,8 @@ public sealed record SyncState(
     long LamportHighWater,
     long LocalSeqHighWater,
     long SpaceResetGeneration,
-    long StorageGeneration);
+    long StorageGeneration,
+    string? AdmissionTicket = null);
 
 public sealed record SyncItemRecord(
     string SyncKey,

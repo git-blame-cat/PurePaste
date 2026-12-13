@@ -42,10 +42,31 @@ extension Database {
                     let plaintext: Data
                     // 若已同步过的条目被标记为敏感且关闭敏感同步（sync_eligible=0 且曾推送过），对远端密封一条墓碑
                     let sealAsRemoteTombstone = c.entityKind == "item" && c.isPresent && c.isSensitive && !c.syncEligible && hasEverSyncedUnlocked(syncKey: c.syncKey)
-                    let deleted = c.entityKind == "space" ? false : (!c.isPresent || sealAsRemoteTombstone)
-                    let protected = (c.entityKind == "group" || c.entityKind == "space") ? true : (!deleted && c.isProtected)
+                    let deleted = (c.entityKind == "space" || c.entityKind == "member") ? false : (!c.isPresent || sealAsRemoteTombstone)
+                    let protected = (c.entityKind == "group" || c.entityKind == "space" || c.entityKind == "member") ? true : (!deleted && c.isProtected)
 
-                    if c.entityKind == "space" {
+                    if c.entityKind == "member" {
+                        let state = try readSyncStateUnlocked()
+                        let targetId = (c.itemId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let peers = listActivePeersUnlocked(on: writeDB)
+                        guard let identity = localIdentity,
+                              let peer = peers.first(where: { $0.deviceId == targetId }),
+                              peer.deviceId != localDeviceId.lowercased() else {
+                            try exec("DELETE FROM sync_items WHERE sync_key=?;", [.text(c.syncKey)])
+                            continue
+                        }
+                        let signed = try buildSignedMemberRecord(
+                            identity: identity, spaceId: state.spaceId, keyEpoch: state.keyEpoch,
+                            targetDeviceId: peer.deviceId, targetDeviceName: peer.deviceName,
+                            targetPlatform: peer.platform, targetSPKI: peer.tlsSPKISHA256, now: now
+                        )
+                        let snap = MemberSnapshotPayload(
+                            syncKey: c.syncKey, isPresent: true,
+                            versions: CRDTGroupVersions(content: c.versions.content, presence: c.versions.presence),
+                            member: signed, blobs: []
+                        )
+                        plaintext = try JSONEncoder.protocolV3.encode(snap)
+                    } else if c.entityKind == "space" {
                         let state = try readSyncStateUnlocked()
                         let sid = state.spaceId.lowercased()
                         guard !sid.isEmpty, c.syncKey == SyncCrypto.spaceSyncKey(spaceId: sid) else {
@@ -135,7 +156,7 @@ extension Database {
     }
 
     /// 零合成待发数学谓词查询：实时派生某目标待推送条目，含不可变 sync_eligible 与敏感过滤开关。
-    func pendingPushCandidates(targetId: String, syncSensitive: Bool, limit: Int = 50) -> [PendingPushCandidate] {
+    func pendingPushCandidates(targetId: String, syncSensitive: Bool, limit: Int = 50, includeMembers: Bool = false) -> [PendingPushCandidate] {
         readQueue.sync {
             let now = Self.timestamp(Date())
             return query("""
@@ -146,13 +167,14 @@ extension Database {
             LEFT JOIN sync_item_targets t ON t.sync_key=si.sync_key AND t.target_id=?
             WHERE si.prep_state='ready'
               AND si.item_key IS NOT NULL
+              AND (?=1 OR si.entity_kind <> 'member')
               AND (si.sync_eligible=1 OR p.sealed_deleted=1)
               AND (si.is_sensitive=0 OR ?=1 OR p.sealed_deleted=1)
               AND si.local_seq > COALESCE(t.pushed_local_seq, 0)
               AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?)
             ORDER BY si.history_backfill ASC, si.local_seq ASC
             LIMIT ?;
-            """, [.text(targetId), .bool(syncSensitive), .text(now), .int(max(1, min(limit, ProtocolV3.syncBatchCount)))], on: readDB) { r in
+            """, [.text(targetId), .bool(includeMembers), .bool(syncSensitive), .text(now), .int(max(1, min(limit, ProtocolV3.syncBatchCount)))], on: readDB) { r in
                 let syncKey = r.text(0)
                 let deleted = r.bool(6)
                 let blobs = deleted ? [] : loadBlobsUnlocked(syncKey: syncKey, on: readDB)
@@ -171,7 +193,7 @@ extension Database {
     }
 
     /// 供 LAN 响应拉取：返回 local_seq > afterSeq 且 <= preWriteLatestSeq（倒序）的就绪快照，严格遵循 sync_eligible。
-    func localPullItems(afterSeq: Int64, beforeSeq: Int64?, maxSeq: Int64, syncSensitive: Bool, limit: Int) -> ([WireSyncItem], Int64?, Bool, [StoredSyncBlob]) {
+    func localPullItems(afterSeq: Int64, beforeSeq: Int64?, maxSeq: Int64, syncSensitive: Bool, limit: Int, includeMembers: Bool = false) -> ([WireSyncItem], Int64?, Bool, [StoredSyncBlob]) {
         readQueue.sync {
             let cappedLimit = max(1, min(limit, 50))
             var upper = maxSeq
@@ -183,12 +205,13 @@ extension Database {
             FROM sync_items si
             JOIN sync_item_payloads p ON p.sync_key=si.sync_key
             WHERE si.prep_state='ready' AND si.item_key IS NOT NULL
+              AND (?=1 OR si.entity_kind <> 'member')
               AND (si.sync_eligible=1 OR p.sealed_deleted=1)
               AND (si.is_sensitive=0 OR ?=1 OR p.sealed_deleted=1)
               AND si.local_seq > ? AND si.local_seq <= ?
             ORDER BY si.local_seq DESC
             LIMIT ?;
-            """, [.bool(syncSensitive), .int64(afterSeq), .int64(upper), .int(cappedLimit + 1)], on: readDB) { r -> (WireSyncItem, [StoredSyncBlob]) in
+            """, [.bool(includeMembers), .bool(syncSensitive), .int64(afterSeq), .int64(upper), .int(cappedLimit + 1)], on: readDB) { r -> (WireSyncItem, [StoredSyncBlob]) in
                 let syncKey = r.text(1)
                 let deleted = r.bool(6)
                 let blobs = deleted ? [] : loadBlobsUnlocked(syncKey: syncKey, on: readDB)
@@ -314,17 +337,19 @@ extension Database {
         inlineBlobPayloads: [String: Data] = [:],
         autoDownloadMaxBytes: Int64 = 100 * 1_024 * 1_024
     ) throws -> InboundSyncApplyOutcome {
-        try writeQueue.sync {
+        let outcome = try writeQueue.sync { () throws -> InboundSyncApplyOutcome in
             var committedItems: [ClipboardItem] = []
             var acks: [LANAckEntry] = []
             var changedAny = false
             var needRepushAny = false
             var decryptionFailedAny = false
-            var updatedSpaceName: String? = nil
+            var updatedSpaceName: String?
+            var peersChanged = false
 
             try transaction {
                 let now = Self.timestamp(Date())
                 let isHub = sourceTargetId == "hub"
+                var pendingMembers: [(seq: Int64, member: SignedMemberRecord)] = []
 
                 for wire in wireItems {
                     guard wire.keyEpoch == keys.keyEpoch,
@@ -349,6 +374,32 @@ extension Database {
                         ).0
                     } catch {
                         decryptionFailedAny = true
+                        continue
+                    }
+
+                    if wire.entityKind == "member" {
+                        guard !wire.deleted, wire.protected,
+                              let remote = try? JSONDecoder.protocolV3.decode(MemberSnapshotPayload.self, from: decrypted),
+                              remote.isPresent,
+                              remote.syncKey.lowercased() == SyncCrypto.memberSyncKey(
+                                  spaceId: keys.spaceId,
+                                  targetDeviceId: remote.member.deviceId,
+                                  approverDeviceId: remote.member.approverDeviceId
+                              ),
+                              SyncCrypto.itemKey(syncKey: remote.syncKey, itemKeySecret: keys.itemKeySecret) == wire.itemKey else {
+                            decryptionFailedAny = true
+                            continue
+                        }
+                        try observeLamportUnlocked(remote.versions.maxSeq)
+                        if isHub && wire.hubRev > 0 {
+                            // 若本机持有同 sync_key 的成员背书（如撤销后恢复重签导致 Hub CAS 冲突），同步推进 hub_rev 避免死循环
+                            try exec(
+                                "UPDATE sync_items SET hub_rev=MAX(hub_rev,?), updated_at=? WHERE sync_key=? AND entity_kind='member';",
+                                [.int64(wire.hubRev), .text(now), .text(remote.syncKey)]
+                            )
+                        }
+                        pendingMembers.append((wire.seq, remote.member))
+                        acks.append(.init(itemKey: wire.itemKey, confirmedContent: "complete"))
                         continue
                     }
 
@@ -408,14 +459,39 @@ extension Database {
                     if let liveItem { committedItems.append(liveItem) }
                     acks.append(.init(itemKey: wire.itemKey, confirmedContent: confirmed))
                 }
+
+                // 按 seq 升序做轻量不动点合并，避免 Hub/LAN 倒序拉取导致同批多跳背书链（A→B→C→D）漏加成员
+                if !pendingMembers.isEmpty {
+                    var remaining = pendingMembers.sorted { $0.seq < $1.seq }.map(\.member)
+                    while !remaining.isEmpty {
+                        var next: [SignedMemberRecord] = []
+                        var progressed = false
+                        for m in remaining {
+                            if (try verifyAndApplySignedMemberUnlocked(m, allowOverwriteDifferentPin: false)) != nil {
+                                changedAny = true
+                                peersChanged = true
+                                progressed = true
+                            } else {
+                                next.append(m)
+                            }
+                        }
+                        if !progressed { break }
+                        remaining = next
+                    }
+                }
             }
             if changedAny { cleanupOrphanedManagedFilesUnlocked() }
             return InboundSyncApplyOutcome(
                 committedItems: committedItems, acks: acks,
                 changedAny: changedAny, needRepushAny: needRepushAny,
-                decryptionFailedAny: decryptionFailedAny, updatedSpaceName: updatedSpaceName
+                decryptionFailedAny: decryptionFailedAny, updatedSpaceName: updatedSpaceName,
+                peersChanged: peersChanged
             )
         }
+        if outcome.peersChanged {
+            _ = try? ensureLocalMemberAttestations(keys: keys)
+        }
+        return outcome
     }
 
     private func upsertInboundSimpleEntityUnlocked(

@@ -6,6 +6,7 @@ import com.purepaste.app.crypto.KeystoreSecretStore
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.ProtocolTime
 import com.purepaste.app.crypto.SecretPurpose
+import com.purepaste.app.crypto.TlsIdentityStore
 import com.purepaste.app.crypto.UuidV7
 import com.purepaste.app.storage.*
 import kotlinx.serialization.decodeFromString
@@ -31,6 +32,7 @@ data class RemoteMergeOutcome(
 class SyncRepository(
     private val db: PurePasteDatabase,
     private val secrets: KeystoreSecretStore,
+    private val tlsIdentity: TlsIdentityStore,
     private val deviceId: String,
     private val filesRoot: File,
     private val blobEngine: BlobTransferEngine,
@@ -54,7 +56,7 @@ class SyncRepository(
                 val spaceId = UuidV7.create()
                 val groupKey = ProtocolCrypto.generateGroupKey()
                 secrets.putEpochSecrets(spaceId, 1L, groupKey, null)
-                syncDao.switchSpaceState(spaceId, "我的同步空间", 1L, now)
+                syncDao.switchSpaceState(spaceId, "我的同步空间", 1L, null, now)
             } else if (secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.GROUP_KEY) == null) {
                 val groupKey = ProtocolCrypto.generateGroupKey()
                 secrets.putEpochSecrets(state.spaceId, state.keyEpoch, groupKey, null)
@@ -645,7 +647,39 @@ class SyncRepository(
                 val sealedDeleted: Boolean
                 val sealedProtected: Boolean
 
-                if (si.entityKind == "space") {
+                if (si.entityKind == "member") {
+                    val state = syncDao.state() ?: throw ProtocolFailure("space_not_initialized")
+                    val targetId = si.itemId?.trim()?.lowercase().orEmpty()
+                    val peer = if (targetId.isNotEmpty()) syncDao.activePeer(targetId) else null
+                    if (peer == null || peer.deviceId.equals(deviceId, ignoreCase = true)) {
+                        syncDao.deleteSyncItem(si.syncKey)
+                        continue
+                    }
+                    val signed = buildSignedMemberRecord(
+                        spaceId = state.spaceId,
+                        keyEpoch = state.keyEpoch,
+                        targetDeviceId = peer.deviceId,
+                        targetDeviceName = peer.deviceName,
+                        targetPlatform = peer.platform,
+                        targetSpkiPin = peer.tlsSpkiSha256,
+                        now = now,
+                    )
+                    val payload = MemberSnapshotPayload(
+                        payloadVersion = 3,
+                        entityKind = "member",
+                        syncKey = si.syncKey,
+                        isPresent = true,
+                        versions = CrdtGroupVersions(
+                            content = CrdtVersion(si.contentVerSeq, si.contentVerDevice),
+                            presence = CrdtVersion(si.presenceVerSeq, si.presenceVerDevice),
+                        ),
+                        member = signed,
+                        blobs = emptyList(),
+                    )
+                    plainBytes = ProtocolJson.codec.encodeToString(payload).toByteArray(Charsets.UTF_8)
+                    sealedDeleted = false
+                    sealedProtected = true
+                } else if (si.entityKind == "space") {
                     val state = syncDao.state() ?: throw ProtocolFailure("space_not_initialized")
                     val sid = state.spaceId.lowercase()
                     require(sid.isNotBlank() && si.syncKey.equals(ProtocolCrypto.spaceSyncKey(sid), ignoreCase = true)) {
@@ -805,6 +839,33 @@ class SyncRepository(
         val plain = ProtocolCrypto.restorePayload(raw, flags, MAX_SNAPSHOT_PLAINTEXT_BYTES)
         val now = ProtocolTime.now()
         val nowMs = System.currentTimeMillis()
+
+        if (entityKind == "member") {
+            require(!isDeleted && isProtected) { "invalid_member_flags" }
+            val remote = ProtocolJson.codec.decodeFromString<MemberSnapshotPayload>(plain.decodeToString())
+            require(remote.isPresent) { "member_tombstone_forbidden" }
+            val expectedSyncKey = ProtocolCrypto.memberSyncKey(keys.spaceId, remote.member.deviceId, remote.member.approverDeviceId)
+            require(remote.syncKey.equals(expectedSyncKey, ignoreCase = true)) { "member_sync_key_mismatch" }
+            require(ProtocolCrypto.itemKey(remote.syncKey, keys.itemKeySecret) == itemKey) { "item_key_mismatch" }
+            db.inImmediateTransaction {
+                syncDao.observeLamport(remote.versions.maxSeq, now)
+                if (sourceTargetId == "hub" && hubRev != null && hubRev > 0L) {
+                    // 若本机持有同 sync_key 的成员背书（如撤销后恢复重签导致 Hub CAS 冲突），同步推进 hub_rev 避免死循环
+                    syncDao.adoptMemberHubRev(remote.syncKey, hubRev, now)
+                }
+            }
+            val applied = verifyAndApplySignedMember(remote.member, allowOverwriteDifferentPin = false)
+            return RemoteMergeOutcome(
+                syncKey = remote.syncKey,
+                entityKind = "member",
+                changed = applied != null,
+                contentChanged = applied != null,
+                isPresent = true,
+                item = null,
+                needsBlobPull = false,
+                needRepush = false,
+            )
+        }
 
         if (entityKind == "space") {
             require(!isDeleted && isProtected) { "invalid_space_flags" }
@@ -1267,6 +1328,7 @@ class SyncRepository(
             syncDao.clearPeers()
             syncDao.clearRemovedPeers()
         }
+        syncDao.deleteMemberSyncItems()
         syncDao.clearAllTargets()
         syncDao.clearAllCursors()
         syncDao.clearPayloads()
@@ -1327,7 +1389,181 @@ class SyncRepository(
         syncDao.pruneUnreferencedBlobs()
     }
 
-    /** 切换同步空间（100% 保留本地剪贴板历史，按新空间重新派生并重算全部 item_key 与 blob_id）。 */
+    fun buildSignedMemberRecord(
+        spaceId: String,
+        keyEpoch: Long,
+        targetDeviceId: String,
+        targetDeviceName: String,
+        targetPlatform: String,
+        targetSpkiPin: String,
+        now: String = ProtocolTime.now(),
+    ): SignedMemberRecord {
+        val normSpace = spaceId.trim().lowercase()
+        val normTarget = targetDeviceId.trim().lowercase()
+        val normSelf = deviceId.trim().lowercase()
+        val cleanName = targetDeviceName.trim().take(80).ifEmpty { normTarget.take(8) }
+        val plat = if (targetPlatform in setOf("macos", "windows", "android")) targetPlatform else "android"
+        val spkiDer = tlsIdentity.spkiDer()
+        val approverPin = ProtocolCrypto.base64Url(ProtocolCrypto.sha256(spkiDer))
+        val msg = ProtocolCrypto.memberAdmissionSigningInput(
+            spaceId = normSpace,
+            keyEpoch = keyEpoch,
+            targetDeviceId = normTarget,
+            targetTlsSpkiSha256 = targetSpkiPin,
+            approverDeviceId = normSelf,
+            approverTlsSpkiSha256 = approverPin,
+        )
+        val sigDer = tlsIdentity.signEcdsaSha256(msg)
+        return SignedMemberRecord(
+            spaceId = normSpace,
+            keyEpoch = keyEpoch,
+            deviceId = normTarget,
+            deviceName = cleanName,
+            platform = plat,
+            tlsSpkiSha256 = targetSpkiPin,
+            approverDeviceId = normSelf,
+            approverSpkiDer = ProtocolCrypto.base64Url(spkiDer),
+            signature = ProtocolCrypto.base64Url(sigDer),
+            updatedAt = now,
+        )
+    }
+
+    /** 为本机所有有效 sync_peers 确保存在当前纪元的 entity_kind='member' 背书记录，并清理已撤销/不存在的旧背书。 */
+    suspend fun ensureLocalMemberAttestations(): Boolean {
+        val state = syncDao.state() ?: return false
+        val keys = currentKeys() ?: return false
+        if (state.spaceId.isBlank() || state.keyEpoch < 1L) return false
+
+        val normSpace = state.spaceId.lowercase()
+        val normSelf = deviceId.lowercase()
+        val now = ProtocolTime.now()
+        val nowMs = System.currentTimeMillis()
+        val expectedKeys = HashSet<String>()
+
+        val anyQueued = db.inImmediateTransaction {
+            var queued = false
+            val activePeers = syncDao.activePeers()
+            for (peer in activePeers) {
+                if (peer.deviceId.equals(normSelf, ignoreCase = true)) continue
+                val syncKey = ProtocolCrypto.memberSyncKey(normSpace, peer.deviceId, normSelf)
+                expectedKeys += syncKey
+                val existing = syncDao.syncItem(syncKey)
+                val existingPayload = if (existing != null) syncDao.payload(syncKey) else null
+                if (existing != null && existing.prepState == "ready" && existingPayload?.keyEpoch == state.keyEpoch) {
+                    continue
+                }
+                val lamport = nextLamport(now)
+                val localSeq = nextLocalSeq(now)
+                val itemKey = ProtocolCrypto.itemKey(syncKey, keys.itemKeySecret)
+                syncDao.upsertSyncItem(
+                    (existing ?: SyncItemEntity(syncKey = syncKey, entityKind = "member", origin = "local", updatedAt = now)).copy(
+                        entityKind = "member",
+                        itemId = peer.deviceId.lowercase(),
+                        itemKey = itemKey,
+                        isPresent = true,
+                        isSensitive = false,
+                        isProtected = true,
+                        syncEligible = true,
+                        contentVerSeq = lamport,
+                        contentVerDevice = normSelf,
+                        presenceVerSeq = lamport,
+                        presenceVerDevice = normSelf,
+                        localSeq = localSeq,
+                        payloadUpdatedAtMs = nowMs,
+                        prepState = "pending_state",
+                        prepError = null,
+                        historyBackfill = false,
+                        updatedAt = now,
+                    ),
+                )
+                queued = true
+            }
+            for (sk in syncDao.listMemberSyncKeys()) {
+                if (sk !in expectedKeys) syncDao.deleteSyncItem(sk)
+            }
+            queued
+        }
+        if (anyQueued) sealPendingItems(limit = 32)
+        return anyQueued
+    }
+
+    /** 唯一成员背书验签与落库入口（同时供 entity_kind='member' 入站同步、bootstrap.members 与 X-Member-Ticket 调用）。 */
+    suspend fun verifyAndApplySignedMember(
+        record: SignedMemberRecord,
+        allowOverwriteDifferentPin: Boolean = false,
+    ): SyncPeerEntity? {
+        val state = syncDao.state() ?: return null
+        if (state.spaceId.isBlank() || state.keyEpoch < 1L) return null
+        val normSpace = state.spaceId.lowercase()
+        val normTarget = record.deviceId.trim().lowercase()
+        val normApprover = record.approverDeviceId.trim().lowercase()
+        val normSelf = deviceId.trim().lowercase()
+        if (!record.spaceId.trim().equals(normSpace, ignoreCase = true) ||
+            record.keyEpoch != state.keyEpoch ||
+            !ProtocolValidation.canonicalUuid(normTarget) ||
+            !ProtocolValidation.canonicalUuid(normApprover) ||
+            normTarget == normApprover ||
+            normTarget == normSelf
+        ) {
+            return null
+        }
+        val targetPinBytes = runCatching { ProtocolCrypto.decodeBase64Url(record.tlsSpkiSha256) }.getOrNull() ?: return null
+        if (targetPinBytes.size != 32) return null
+
+        val approver = syncDao.activePeer(normApprover) ?: return null
+        if (!ProtocolCrypto.verifyMemberAdmission(
+                spaceId = normSpace,
+                keyEpoch = state.keyEpoch,
+                targetDeviceId = normTarget,
+                targetTlsSpkiSha256 = record.tlsSpkiSha256,
+                approverDeviceId = normApprover,
+                expectedApproverPin = approver.tlsSpkiSha256,
+                approverSpkiDerB64 = record.approverSpkiDer,
+                signatureB64 = record.signature,
+            )
+        ) {
+            return null
+        }
+
+        val cleanName = record.deviceName.trim().take(80).ifEmpty { normTarget.take(8) }
+        val plat = if (record.platform in setOf("macos", "windows", "android")) record.platform else "android"
+        val applied = db.inImmediateTransaction {
+            val rem = syncDao.removedPeer(normTarget)
+            if (rem != null && rem.removedAtMs > 0L && (rem.restoredAtMs == null || rem.removedAtMs > rem.restoredAtMs)) {
+                return@inImmediateTransaction null
+            }
+            val existing = syncDao.peer(normTarget)
+            if (existing != null) {
+                val samePin = ProtocolCrypto.constantTimeEquals(
+                    ProtocolCrypto.decodeBase64Url(existing.tlsSpkiSha256),
+                    targetPinBytes,
+                )
+                if (!samePin && !allowOverwriteDifferentPin) {
+                    return@inImmediateTransaction null
+                }
+                // 已存在、未撤销且指纹与代次均已对齐：跳过冗余写库，避免旧背书覆盖最新设备名或触发无效重刷
+                if (samePin && existing.authenticatedEpoch >= state.keyEpoch) {
+                    return@inImmediateTransaction null
+                }
+            }
+            val nextPeer = SyncPeerEntity(
+                deviceId = normTarget,
+                deviceName = cleanName,
+                platform = plat,
+                tlsSpkiSha256 = record.tlsSpkiSha256,
+                authenticatedEpoch = state.keyEpoch,
+                lanHost = existing?.lanHost,
+                lanPort = existing?.lanPort,
+                lastSeenAt = existing?.lastSeenAt,
+            )
+            syncDao.upsertPeer(nextPeer)
+            syncDao.activePeer(normTarget)
+        }
+        if (applied != null) ensureLocalMemberAttestations()
+        return applied
+    }
+
+    /** 切换同步空间或同空间重配（100% 保留本地剪贴板历史；跨空间清旧成员，同空间重配保留其他有效成员）。 */
     suspend fun switchSpace(
         spaceId: String,
         spaceName: String,
@@ -1335,6 +1571,9 @@ class SyncRepository(
         groupKey: ByteArray,
         hubToken: String?,
         initialPeer: SyncPeerEntity? = null,
+        bootstrapMembers: List<SignedMemberRecord> = emptyList(),
+        selfTicketJson: String? = null,
+        removedDevices: List<HubRemovedPeerWire> = emptyList(),
     ) {
         require(ProtocolValidation.canonicalUuid(spaceId) && keyEpoch in 1..Int.MAX_VALUE && groupKey.size == 32)
         val normalizedSpaceId = spaceId.lowercase()
@@ -1342,10 +1581,41 @@ class SyncRepository(
         val newKeys = ProtocolCrypto.deriveKeys(groupKey, normalizedSpaceId, keyEpoch)
         db.inImmediateTransaction {
             val now = ProtocolTime.now()
-            syncDao.switchSpaceState(normalizedSpaceId, spaceName.take(80), keyEpoch, now)
-            rebuildSpaceIndexInTx(newKeys, clearPeers = true, now = now)
-            if (initialPeer != null) syncDao.upsertPeer(initialPeer)
+            val nowMs = System.currentTimeMillis()
+            val existing = syncDao.state()
+            val isSameSpace = existing != null && existing.spaceId.equals(normalizedSpaceId, ignoreCase = true)
+            if (!isSameSpace) {
+                syncDao.switchSpaceState(normalizedSpaceId, spaceName.take(80), keyEpoch, selfTicketJson, now)
+                rebuildSpaceIndexInTx(newKeys, clearPeers = true, now = now)
+            } else {
+                // 同空间重新配对绝不清空其他有效成员与既有同步进度
+                if (keyEpoch > existing.keyEpoch) {
+                    syncDao.rotateKeyEpoch(normalizedSpaceId, existing.keyEpoch, keyEpoch, now)
+                    syncDao.rotatePeerEpochs(existing.keyEpoch, keyEpoch)
+                    rebuildSpaceIndexInTx(newKeys, clearPeers = false, now = now)
+                }
+                if (selfTicketJson != null) {
+                    syncDao.setAdmissionTicket(selfTicketJson, now)
+                }
+            }
+            if (initialPeer != null) {
+                syncDao.upsertPeer(initialPeer)
+                syncDao.restoreRemovedPeer(initialPeer.deviceId.lowercase(), nowMs, now)
+            }
         }
+        if (removedDevices.isNotEmpty()) {
+            val filteredRemoved = removedDevices.filterNot { r ->
+                r.deviceId.equals(deviceId, ignoreCase = true) &&
+                    (r.restoredAtMs == null || r.removedAtMs > r.restoredAtMs)
+            }
+            if (filteredRemoved.isNotEmpty()) {
+                mergeRemovedPeers(filteredRemoved)
+            }
+        }
+        for (member in bootstrapMembers) {
+            verifyAndApplySignedMember(member, allowOverwriteDifferentPin = false)
+        }
+        ensureLocalMemberAttestations()
     }
 
     /** 应用云端空间重置屏障：清除云端进度，把当前所有本地条目的 pushed_local_seq 对齐到 local_seq，并将 hub 游标推进到 max(latestSeq, prunedThroughSeq)。 */
@@ -1452,31 +1722,37 @@ class SyncRepository(
         localRevoked
     }
 
-    suspend fun revokePeer(deviceId: String) = db.inImmediateTransaction {
-        val now = ProtocolTime.now()
-        val nowMs = System.currentTimeMillis()
-        val existing = syncDao.removedPeer(deviceId)
-        val peer = syncDao.peer(deviceId)
-        syncDao.upsertRemovedPeer(
-            SyncRemovedPeerEntity(
-                deviceId = deviceId,
-                tlsSpkiSha256 = peer?.tlsSpkiSha256 ?: existing?.tlsSpkiSha256,
-                removedAtMs = maxOf(nowMs, (existing?.restoredAtMs ?: 0L) + 1L),
-                restoredAtMs = existing?.restoredAtMs,
-                updatedAt = now,
-            ),
-        )
+    suspend fun revokePeer(deviceId: String) {
+        db.inImmediateTransaction {
+            val now = ProtocolTime.now()
+            val nowMs = System.currentTimeMillis()
+            val existing = syncDao.removedPeer(deviceId)
+            val peer = syncDao.peer(deviceId)
+            syncDao.upsertRemovedPeer(
+                SyncRemovedPeerEntity(
+                    deviceId = deviceId,
+                    tlsSpkiSha256 = peer?.tlsSpkiSha256 ?: existing?.tlsSpkiSha256,
+                    removedAtMs = maxOf(nowMs, (existing?.restoredAtMs ?: 0L) + 1L),
+                    restoredAtMs = existing?.restoredAtMs,
+                    updatedAt = now,
+                ),
+            )
+        }
+        ensureLocalMemberAttestations()
     }
 
-    suspend fun restorePeer(deviceId: String) = db.inImmediateTransaction {
-        val now = ProtocolTime.now()
-        val nowMs = System.currentTimeMillis()
-        val existing = syncDao.removedPeer(deviceId) ?: return@inImmediateTransaction
-        syncDao.upsertRemovedPeer(
-            existing.copy(
-                restoredAtMs = maxOf(nowMs, existing.removedAtMs + 1L),
-                updatedAt = now,
-            ),
-        )
+    suspend fun restorePeer(deviceId: String) {
+        db.inImmediateTransaction {
+            val now = ProtocolTime.now()
+            val nowMs = System.currentTimeMillis()
+            val existing = syncDao.removedPeer(deviceId) ?: return@inImmediateTransaction
+            syncDao.upsertRemovedPeer(
+                existing.copy(
+                    restoredAtMs = maxOf(nowMs, existing.removedAtMs + 1L),
+                    updatedAt = now,
+                ),
+            )
+        }
+        ensureLocalMemberAttestations()
     }
 }

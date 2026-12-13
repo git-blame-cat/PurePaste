@@ -46,10 +46,12 @@ public sealed class HubClient : IAsyncDisposable
     private ClientWebSocket? _activeSocket;
     private int _connectionState = (int)HubConnectionState.Connecting;
     private string? _lastServerVersion;
+    private int _supportsMemberEntity;
 
     public HubConnectionState ConnectionState => (HubConnectionState)Volatile.Read(ref _connectionState);
     public bool IsConnected => ConnectionState == HubConnectionState.Connected;
     public string? LastServerVersion => Volatile.Read(ref _lastServerVersion);
+    public bool SupportsMemberEntity => Volatile.Read(ref _supportsMemberEntity) != 0;
 
     private void SetConnectionState(HubConnectionState next)
     {
@@ -105,6 +107,10 @@ public sealed class HubClient : IAsyncDisposable
             ?? throw new InvalidDataException("invalid_health");
         if (health.ProtocolVersion != 3) throw new InvalidDataException("unsupported_protocol_version");
         Volatile.Write(ref _lastServerVersion, string.IsNullOrWhiteSpace(health.ServerVersion) ? null : health.ServerVersion.Trim());
+        var supportsMember = health.Capabilities is not null
+            && health.Capabilities.TryGetValue(ProtocolV3Constants.MemberEntityCapability, out var cap)
+            && cap;
+        Volatile.Write(ref _supportsMemberEntity, supportsMember ? 1 : 0);
         return health;
     }
 
@@ -338,6 +344,7 @@ public sealed class HubClient : IAsyncDisposable
         _activeSocket = ws;
         ws.Options.CollectHttpResponseDetails = true;
         ws.Options.SetRequestHeader("X-PurePaste-Protocol", "3");
+        ws.Options.SetRequestHeader(ProtocolV3Constants.CapabilitiesHeader, ProtocolV3Constants.MemberEntityCapability);
         ws.Options.SetRequestHeader("Authorization", "Bearer " + _configuration.Token);
         ws.Options.SetRequestHeader("X-Device-Id", _identity.DeviceId);
         ws.Options.SetRequestHeader("X-Space-Id", state.SpaceId);
@@ -463,6 +470,7 @@ public sealed class HubClient : IAsyncDisposable
     {
         var state = await _database.GetSyncStateAsync(ct);
         request.Headers.Add("X-PurePaste-Protocol", "3");
+        request.Headers.Add(ProtocolV3Constants.CapabilitiesHeader, ProtocolV3Constants.MemberEntityCapability);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _configuration.Token);
         request.Headers.Add("X-Device-Id", _identity.DeviceId);
         request.Headers.Add("X-Space-Id", state.SpaceId);

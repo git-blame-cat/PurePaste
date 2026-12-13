@@ -22,6 +22,14 @@ data class ActiveLanRoute(
 class PeerDirectory {
     private val lock = Any()
     private val routes = ConcurrentHashMap<String, ActiveLanRoute>()
+    private val memberEntityCapable = ConcurrentHashMap<String, Boolean>()
+
+    fun setMemberEntityCapable(deviceId: String, capable: Boolean) {
+        if (deviceId.isNotBlank()) memberEntityCapable[deviceId.lowercase()] = capable
+    }
+
+    fun supportsMemberEntity(deviceId: String): Boolean =
+        deviceId.isNotBlank() && memberEntityCapable[deviceId.lowercase()] == true
 
     private val onlinePeerIdsMutable = MutableStateFlow<Set<String>>(emptySet())
     val onlinePeerIds: StateFlow<Set<String>> = onlinePeerIdsMutable.asStateFlow()
@@ -118,6 +126,7 @@ class PeerDirectory {
     fun clearAllOnline() {
         synchronized(lock) {
             routes.clear()
+            memberEntityCapable.clear()
             discoveredMutable.value = emptyList()
             publishOnlineLocked()
         }

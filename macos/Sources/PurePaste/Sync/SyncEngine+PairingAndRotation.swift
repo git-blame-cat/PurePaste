@@ -50,7 +50,12 @@ extension SyncEngine {
                 let req = try JSONDecoder.protocolV3.decode(PairConfirmBody.self, from: body)
                 try await pairing.handleConfirm(req, currentEpoch: activeKeyEpoch)
                 incomingPairRequest = nil
-                refreshCachedPairedPeers()
+                if req.accepted {
+                    _ = try? db.ensureLocalMemberAttestations(keys: keys)
+                    handlePeersDiscoveredOrUpdated()
+                } else {
+                    refreshCachedPairedPeers()
+                }
                 onSyncStatusChanged?()
                 if req.accepted {
                     scheduleSyncPump()
@@ -376,6 +381,7 @@ extension SyncEngine {
         let lower = peerId.lowercased()
         let spki = db.listSyncPeers(includeRevoked: true).first(where: { $0.deviceId == lower })?.tlsSPKISHA256
         try db.setPeerRevoked(deviceId: lower, spki: spki, revoked: true)
+        _ = try? db.ensureLocalMemberAttestations(keys: keys)
         peerDirectory.markPeerOffline(lower)
         publishPeerDirectoryState()
         refreshCachedPairedPeers()
@@ -388,6 +394,7 @@ extension SyncEngine {
 
     func restorePeer(_ peerId: String) throws {
         try db.setPeerRevoked(deviceId: peerId.lowercased(), spki: nil, revoked: false)
+        _ = try? db.ensureLocalMemberAttestations(keys: keys)
         refreshCachedPairedPeers()
         onSyncStatusChanged?()
         scheduleSyncPump()

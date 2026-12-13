@@ -7,8 +7,12 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.security.KeyFactory
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.Signature
+import java.security.interfaces.ECPublicKey
+import java.security.spec.X509EncodedKeySpec
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -54,6 +58,68 @@ object ProtocolCrypto {
     fun imageSyncKey(contentHash: String): String = uuidV5(SYNC_KEY_UUIDV5_NAMESPACE, "image:${contentHash.lowercase()}")
 
     fun spaceSyncKey(spaceId: String): String = uuidV5(SYNC_KEY_UUIDV5_NAMESPACE, "space:${spaceId.lowercase()}")
+
+    fun memberSyncKey(spaceId: String, targetDeviceId: String, approverDeviceId: String): String =
+        uuidV5(SYNC_KEY_UUIDV5_NAMESPACE, "member:${spaceId.lowercase()}:${targetDeviceId.lowercase()}:${approverDeviceId.lowercase()}")
+
+    fun memberAdmissionSigningInput(
+        spaceId: String,
+        keyEpoch: Long,
+        targetDeviceId: String,
+        targetTlsSpkiSha256: String,
+        approverDeviceId: String,
+        approverTlsSpkiSha256: String,
+    ): ByteArray = listOf(
+        "purepaste-member-admission-v3",
+        "3",
+        spaceId.lowercase(),
+        keyEpoch.toString(),
+        targetDeviceId.lowercase(),
+        targetTlsSpkiSha256,
+        approverDeviceId.lowercase(),
+        approverTlsSpkiSha256,
+    ).joinToString("\n").toByteArray(Charsets.UTF_8)
+
+    fun verifyMemberAdmission(
+        spaceId: String,
+        keyEpoch: Long,
+        targetDeviceId: String,
+        targetTlsSpkiSha256: String,
+        approverDeviceId: String,
+        expectedApproverPin: String,
+        approverSpkiDerB64: String,
+        signatureB64: String,
+    ): Boolean {
+        val normTarget = targetDeviceId.lowercase()
+        val normApprover = approverDeviceId.lowercase()
+        if (spaceId.isBlank() || keyEpoch < 1L || normTarget.isBlank() || normApprover.isBlank() || normTarget == normApprover) {
+            return false
+        }
+        return runCatching {
+            val spkiDer = decodeBase64Url(approverSpkiDerB64)
+            val sigDer = decodeBase64Url(signatureB64)
+            val expectedPinBytes = decodeBase64Url(expectedApproverPin)
+            if (spkiDer.isEmpty() || sigDer.isEmpty() || expectedPinBytes.size != 32) return@runCatching false
+            val actualPinBytes = sha256(spkiDer)
+            if (!constantTimeEquals(actualPinBytes, expectedPinBytes)) return@runCatching false
+
+            val pub = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(spkiDer)) as? ECPublicKey
+                ?: return@runCatching false
+            if (pub.params.order.bitLength() != 256) return@runCatching false
+            val msg = memberAdmissionSigningInput(
+                spaceId = spaceId,
+                keyEpoch = keyEpoch,
+                targetDeviceId = normTarget,
+                targetTlsSpkiSha256 = targetTlsSpkiSha256,
+                approverDeviceId = normApprover,
+                approverTlsSpkiSha256 = expectedApproverPin,
+            )
+            val verifier = Signature.getInstance("SHA256withECDSA")
+            verifier.initVerify(pub)
+            verifier.update(msg)
+            verifier.verify(sigDer)
+        }.getOrDefault(false)
+    }
 
     fun filesTreeContentHash(entries: List<FilesTreeManifestEntry>): String {
         val sorted = entries.sortedWith { a, b -> compareUnsignedUtf8(a.relPath, b.relPath) }

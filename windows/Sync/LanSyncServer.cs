@@ -436,7 +436,7 @@ public sealed class LanSyncServer : IAsyncDisposable
 
             return (request.Method, path) switch
             {
-                ("GET", "/lan/v3/health") or ("GET", "/v3/health") => LanHttpResponse.Json(200, HealthPayload()),
+                ("GET", "/lan/v3/health") or ("GET", "/v3/health") => BuildHealthResponse(),
                 ("POST", "/lan/v3/pair/request") => HandlePairRequest(request),
                 ("POST", "/lan/v3/pair/reveal") => LanHttpResponse.Json(200, _pairing.Reveal(DeserializeJson<PairReveal>(request.Body))),
                 ("POST", "/lan/v3/pair/approve") => HandlePairApprove(request),
@@ -591,6 +591,13 @@ public sealed class LanSyncServer : IAsyncDisposable
         return LanHttpResponse.JsonError(404, "not_found", "未知接口路径");
     }
 
+    private LanHttpResponse BuildHealthResponse()
+    {
+        var resp = LanHttpResponse.Json(200, HealthPayload());
+        resp.Headers[ProtocolV3Constants.CapabilitiesHeader] = ProtocolV3Constants.MemberEntityCapability;
+        return resp;
+    }
+
     private object HealthPayload() => new
     {
         protocol_version = 3,
@@ -602,6 +609,7 @@ public sealed class LanSyncServer : IAsyncDisposable
         device_name = _identity.DeviceName,
         platform = "windows",
         lan_port = Port,
+        capabilities = new { member_entity = true },
         server_time = Rfc3339Milliseconds.Now()
     };
 
@@ -645,8 +653,14 @@ public sealed class LanSyncServer : IAsyncDisposable
             ? await SyncTransportHelpers.ApplyLanAcksAsync(_store, req.Acks, targetId, _blobs.CompleteLanServe, ct)
             : 0;
 
+        var pushedMembers = new List<HubSyncPushItem>();
         foreach (var push in req.Items)
         {
+            if (push.EntityKind == "member")
+            {
+                pushedMembers.Add(push);
+                continue;
+            }
             try
             {
                 var env = SyncCrypto.FromBase64Url(push.Envelope);
@@ -660,6 +674,29 @@ public sealed class LanSyncServer : IAsyncDisposable
                 }
             }
             catch { }
+        }
+        if (pushedMembers.Count > 0)
+        {
+            await SyncTransportHelpers.ApplyMemberFixedPointAsync(pushedMembers, async push =>
+            {
+                try
+                {
+                    var env = SyncCrypto.FromBase64Url(push.Envelope);
+                    var outcome = await _store.MergeRemoteEnvelopeAsync(
+                        push.EntityKind, push.ItemKey, push.Deleted, push.Protected, env, targetId, 0, null, new HashSet<string>(), _autoDownloadLimitBytes(), ct);
+                    if (outcome is not null)
+                    {
+                        mergedSyncKeyByItemKey[push.ItemKey] = outcome.SyncKey;
+                        if (outcome.Changed)
+                        {
+                            mergedOutcomes.Add(outcome);
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+                return false;
+            });
         }
 
         var sidecarReadyKeys = await SyncTransportHelpers.IngestSidecarBlobsAsync(
@@ -680,9 +717,13 @@ public sealed class LanSyncServer : IAsyncDisposable
 
         await _store.SealPendingItemsAsync(32, ct);
         var state = await _database.GetSyncStateAsync(ct);
+        var peerSupportsMemberEntity = ProtocolV3Constants.HasCapability(
+            request.Header(ProtocolV3Constants.CapabilitiesHeader), ProtocolV3Constants.MemberEntityCapability);
+        _peerDirectory.SetMemberEntityCapable(peerId, peerSupportsMemberEntity);
         var limit = Math.Clamp(req.Pull.Limit, 1, 100);
         var upperBound = req.Pull.BeforeSeq is { } bs ? Math.Min(bs, preWriteLocalSeq + 1) : preWriteLocalSeq + 1;
-        var pullItems = await _store.ItemsForPeerPullAsync(state.KeyEpoch, req.Pull.AfterSeq, upperBound, _allowSensitive(), limit + 1, ct);
+        var pullItems = await _store.ItemsForPeerPullAsync(
+            state.KeyEpoch, req.Pull.AfterSeq, upperBound, _allowSensitive(), limit + 1, ct, includeMembers: peerSupportsMemberEntity);
         var hasMore = pullItems.Count > limit;
         var page = hasMore ? pullItems.Take(limit).ToArray() : pullItems;
         var nextBefore = hasMore && page.Count > 0 ? page[^1].LocalSeq : (long?)null;
@@ -705,9 +746,11 @@ public sealed class LanSyncServer : IAsyncDisposable
             if (anyInboundChanges) _onWakeSync();
         };
 
-        return outBytes.Count > 0
+        var response = outBytes.Count > 0
             ? LanHttpResponse.Bytes(200, ProtocolV3Constants.SyncBundleContentType, SyncBundleCodec.Encode(respJson, outBytes), afterSend)
             : LanHttpResponse.Bytes(200, "application/json", respJson, afterSend);
+        response.Headers[ProtocolV3Constants.CapabilitiesHeader] = ProtocolV3Constants.MemberEntityCapability;
+        return response;
     }
 
     internal Task<(List<HubSyncPushItem> Wires, List<LanSidecarBlobMeta> Meta, List<byte[]> Blobs)> BuildLanPushWireBatchAsync(
@@ -801,13 +844,32 @@ public sealed class LanSyncServer : IAsyncDisposable
         if (epoch != state.KeyEpoch && !isRotationRetry && !isPendingKnock)
             return (false, null, LanHttpResponse.JsonError(401, "epoch_mismatch", "密钥纪元不匹配"));
 
-        var peer = await _store.FindPeerAsync(deviceId, ct);
-        if (peer is null || !DeviceCertificateStore.FixedPin(cert, peer.SpkiPin))
-            return (false, null, LanHttpResponse.JsonError(401, "peer_not_trusted", "设备未受信任或证书指纹不匹配"));
-
         var lanKey = _vault.TryGet(state.SpaceId, epoch, "lan_auth_key");
         if (lanKey is null || !SyncCrypto.VerifyLanHmac(sig, request.Method, request.RawTarget, timestamp, deviceId, state.SpaceId, epoch, lanKey, DateTimeOffset.UtcNow))
             return (false, null, LanHttpResponse.JsonError(401, "invalid_signature", "LAN 签名校验失败"));
+
+        var peer = await _store.FindPeerAsync(deviceId, ct);
+        if (peer is null && epoch == state.KeyEpoch && request.Path == "/lan/v3/sync")
+        {
+            var rawTicket = request.Header(ProtocolV3Constants.MemberTicketHeader);
+            if (!string.IsNullOrWhiteSpace(rawTicket))
+            {
+                try
+                {
+                    var ticketBytes = SyncCrypto.FromBase64Url(rawTicket.Trim());
+                    var ticket = JsonSerializer.Deserialize<SignedMemberRecord>(ticketBytes, ProtocolV3Constants.JsonOptions);
+                    if (ticket is not null
+                        && string.Equals(ticket.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase)
+                        && DeviceCertificateStore.FixedPin(cert, ticket.TlsSpkiSha256))
+                    {
+                        peer = await _store.VerifyAndApplySignedMemberAsync(ticket, allowOverwriteDifferentPin: false, ct);
+                    }
+                }
+                catch { }
+            }
+        }
+        if (peer is null || !DeviceCertificateStore.FixedPin(cert, peer.SpkiPin))
+            return (false, null, LanHttpResponse.JsonError(401, "peer_not_trusted", "设备未受信任或证书指纹不匹配"));
 
         var host = NormalizeIp(request.RemoteIpAddress);
         var advPort = int.TryParse(request.Header("X-Lan-Port"), NumberStyles.None, CultureInfo.InvariantCulture, out var p) && p is >= 1 and <= 65535

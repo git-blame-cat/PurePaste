@@ -246,12 +246,14 @@ struct HubHealth: Codable, Sendable {
     let cryptoProfile: Int
     let envelopeVersion: Int
     let serverVersion: String?
+    let capabilities: [String: Bool]?
     let quota: Quota
     let serverTime: String
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"; case supportedProtocolVersions = "supported_protocol_versions"
         case cryptoProfile = "crypto_profile"; case envelopeVersion = "envelope_version"
         case serverVersion = "server_version"
+        case capabilities
         case quota; case serverTime = "server_time"
     }
 
@@ -430,6 +432,7 @@ actor HubClient {
     private var webSocket: URLSessionWebSocketTask?
     private var pingTask: Task<Void, Never>?
     private var generation: UInt64 = 0
+    private(set) var supportsMemberEntity: Bool = false
 
     init(baseURL: URL, deviceId: String, spaceId: String, keyEpoch: Int, token: String, tlsSpkiPin: String? = nil) throws {
         guard baseURL.scheme?.lowercased() == "https" else { throw HubClientError.insecureURL }
@@ -467,6 +470,7 @@ actor HubClient {
 
     private func applyProtocolHeaders(to req: inout URLRequest, auth: Bool) {
         req.setValue("\(ProtocolV3.protocolVersion)", forHTTPHeaderField: "X-PurePaste-Protocol")
+        req.setValue(ProtocolV3.memberEntityCapability, forHTTPHeaderField: ProtocolV3.capabilitiesHeader)
         if auth {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue(deviceId, forHTTPHeaderField: "X-Device-Id")
@@ -528,6 +532,7 @@ actor HubClient {
         let req = try makeRequest(path: "/v3/health", method: "GET", auth: false)
         let health: HubHealth = try await sendJSON(req)
         try health.validate()
+        supportsMemberEntity = health.capabilities?[ProtocolV3.memberEntityCapability] == true
         return health
     }
 

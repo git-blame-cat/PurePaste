@@ -188,13 +188,16 @@ interface SyncDao {
     @Query("UPDATE sync_state SET local_seq_high_water = local_seq_high_water + 1, updated_at = :now WHERE singleton_id = 1")
     suspend fun bumpLocalSeq(now: String): Int
 
-    @Query("UPDATE sync_state SET space_id = :spaceId, space_name = :spaceName, key_epoch = :keyEpoch, space_reset_generation = 0, storage_generation = storage_generation + 1, updated_at = :now WHERE singleton_id = 1")
-    suspend fun switchSpaceState(spaceId: String, spaceName: String, keyEpoch: Long, now: String): Int
+    @Query("UPDATE sync_state SET space_id = :spaceId, space_name = :spaceName, key_epoch = :keyEpoch, space_reset_generation = 0, storage_generation = storage_generation + 1, admission_ticket = :admissionTicket, updated_at = :now WHERE singleton_id = 1")
+    suspend fun switchSpaceState(spaceId: String, spaceName: String, keyEpoch: Long, admissionTicket: String?, now: String): Int
+
+    @Query("UPDATE sync_state SET admission_ticket = :admissionTicket, updated_at = :now WHERE singleton_id = 1")
+    suspend fun setAdmissionTicket(admissionTicket: String?, now: String): Int
 
     @Query("UPDATE sync_state SET space_name = :spaceName, updated_at = :now WHERE singleton_id = 1")
     suspend fun updateSpaceName(spaceName: String, now: String): Int
 
-    @Query("UPDATE sync_state SET key_epoch = :toEpoch, storage_generation = storage_generation + 1, updated_at = :now WHERE singleton_id = 1 AND space_id = :spaceId AND key_epoch = :fromEpoch")
+    @Query("UPDATE sync_state SET key_epoch = :toEpoch, storage_generation = storage_generation + 1, admission_ticket = NULL, updated_at = :now WHERE singleton_id = 1 AND space_id = :spaceId AND key_epoch = :fromEpoch")
     suspend fun rotateKeyEpoch(spaceId: String, fromEpoch: Long, toEpoch: Long, now: String): Int
 
     @Query("UPDATE sync_state SET space_reset_generation = MAX(space_reset_generation, :gen), updated_at = :now WHERE singleton_id = 1")
@@ -306,6 +309,15 @@ interface SyncDao {
     @Query("DELETE FROM sync_items WHERE entity_kind = 'space'")
     suspend fun deleteSpaceSyncItems()
 
+    @Query("DELETE FROM sync_items WHERE entity_kind = 'member'")
+    suspend fun deleteMemberSyncItems()
+
+    @Query("SELECT sync_key FROM sync_items WHERE entity_kind = 'member'")
+    suspend fun listMemberSyncKeys(): List<String>
+
+    @Query("UPDATE sync_items SET hub_rev = MAX(hub_rev, :hubRev), updated_at = :now WHERE sync_key = :syncKey AND entity_kind = 'member'")
+    suspend fun adoptMemberHubRev(syncKey: String, hubRev: Long, now: String): Int
+
     @Query("SELECT * FROM sync_items WHERE prep_state = 'pending_state' ORDER BY local_seq ASC LIMIT :limit")
     suspend fun pendingStateItems(limit: Int = 64): List<SyncItemEntity>
 
@@ -316,6 +328,7 @@ interface SyncDao {
         LEFT JOIN sync_item_targets t ON t.sync_key = si.sync_key AND t.target_id = :targetId
         WHERE si.prep_state = 'ready'
           AND sp.key_epoch = :keyEpoch
+          AND (:includeMembers = 1 OR si.entity_kind <> 'member')
           AND (si.sync_eligible = 1 OR sp.sealed_deleted = 1)
           AND (:allowSensitive = 1 OR si.is_sensitive = 0 OR sp.sealed_deleted = 1)
           AND (t.pushed_local_seq IS NULL OR t.pushed_local_seq < si.local_seq)
@@ -324,7 +337,7 @@ interface SyncDao {
         LIMIT :limit
         """,
     )
-    suspend fun itemsToPush(targetId: String, keyEpoch: Long, allowSensitive: Boolean, now: String, limit: Int = 100): List<SyncItemEntity>
+    suspend fun itemsToPush(targetId: String, keyEpoch: Long, allowSensitive: Boolean, now: String, limit: Int = 100, includeMembers: Boolean = false): List<SyncItemEntity>
 
     @Query(
         """
@@ -332,6 +345,7 @@ interface SyncDao {
         JOIN sync_item_payloads sp ON sp.sync_key = si.sync_key
         WHERE si.prep_state = 'ready'
           AND sp.key_epoch = :keyEpoch
+          AND (:includeMembers = 1 OR si.entity_kind <> 'member')
           AND si.local_seq > :sinceSeq
           AND (:beforeSeq IS NULL OR si.local_seq < :beforeSeq)
           AND (si.sync_eligible = 1 OR sp.sealed_deleted = 1)
@@ -340,7 +354,7 @@ interface SyncDao {
         LIMIT :limit
         """,
     )
-    suspend fun itemsForPeerPull(keyEpoch: Long, sinceSeq: Long, beforeSeq: Long?, allowSensitive: Boolean, limit: Int = 100): List<SyncItemEntity>
+    suspend fun itemsForPeerPull(keyEpoch: Long, sinceSeq: Long, beforeSeq: Long?, allowSensitive: Boolean, limit: Int = 100, includeMembers: Boolean = false): List<SyncItemEntity>
 
     @Query("SELECT * FROM sync_items WHERE is_present = 1 AND needs_blob_pull = 1 ORDER BY updated_at DESC LIMIT :limit")
     suspend fun itemsNeedingBlobPull(limit: Int = 32): List<SyncItemEntity>
@@ -477,7 +491,9 @@ interface SyncDao {
     @Query(
         """
         INSERT INTO sync_item_targets(sync_key, target_id, confirmed_content, pushed_local_seq, remote_seq, pending_complete_ack, last_error, attempts, next_retry_at, updated_at)
-        SELECT si.sync_key, 'hub', 'none', si.local_seq, 0, 0, NULL, 0, NULL, :now
+        SELECT si.sync_key, 'hub', 'none',
+               CASE WHEN si.entity_kind IN ('space', 'member') THEN 0 ELSE si.local_seq END,
+               0, 0, NULL, 0, NULL, :now
         FROM sync_items si
         WHERE 1=1
         ON CONFLICT(sync_key, target_id) DO UPDATE SET
@@ -519,7 +535,7 @@ interface SyncDao {
         SyncTargetCursorEntity::class,
         SyncRemovedPeerEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class PurePasteDatabase : RoomDatabase() {
@@ -537,6 +553,7 @@ abstract class PurePasteDatabase : RoomDatabase() {
                 .addMigrations(
                     AuthoritativeSchemaV3.migration5To7,
                     AuthoritativeSchemaV3.migration6To7,
+                    AuthoritativeSchemaV3.migration7To8,
                 )
                 .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                 .addCallback(object : Callback() {
@@ -569,6 +586,11 @@ private object AuthoritativeSchemaV3 {
     }
     val migration6To7 = object : Migration(6, 7) {
         override fun migrate(connection: SQLiteConnection) = migrateV6ToV7(connection)
+    }
+    val migration7To8 = object : Migration(7, 8) {
+        override fun migrate(connection: SQLiteConnection) {
+            connection.execSQL("ALTER TABLE sync_state ADD COLUMN admission_ticket TEXT")
+        }
     }
 
     /** v6 → v7 无损范式化升级：7 张同步事实表、4 态 prep_state 双向 CHECK、清理冗余/死列、抹平残留 'downloading'。 */

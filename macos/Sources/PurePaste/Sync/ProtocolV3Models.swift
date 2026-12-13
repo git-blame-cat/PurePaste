@@ -27,6 +27,16 @@ enum ProtocolV3 {
     static let blobChunkBytes = 4 * 1024 * 1024
     static let syncBatchCount = 100
     static let syncBundleContentType = "application/vnd.purepaste.sync-bundle-v3"
+    static let capabilitiesHeader = "X-PurePaste-Capabilities"
+    static let memberEntityCapability = "member_entity"
+    static let memberTicketHeader = "X-Member-Ticket"
+
+    static func hasCapability(_ headerValue: String?, _ capability: String) -> Bool {
+        guard let raw = headerValue, !raw.isEmpty else { return false }
+        return raw.split(separator: ",").contains {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(capability) == .orderedSame
+        }
+    }
 
     static func protocolError(code: String, message: String) -> Data {
         let obj: [String: Any] = [
@@ -316,6 +326,50 @@ struct SpaceSnapshotPayload: Codable, Sendable, Equatable {
         case syncKey = "sync_key"
         case isPresent = "is_present"
         case versions, space, blobs
+    }
+}
+
+struct SignedMemberRecord: Codable, Sendable, Equatable {
+    var spaceId: String
+    var keyEpoch: Int
+    var deviceId: String
+    var deviceName: String
+    var platform: String
+    var tlsSPKISHA256: String
+    var approverDeviceId: String
+    var approverSPKIDER: String
+    var signature: String
+    var updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case spaceId = "space_id"
+        case keyEpoch = "key_epoch"
+        case deviceId = "device_id"
+        case deviceName = "device_name"
+        case platform
+        case tlsSPKISHA256 = "tls_spki_sha256"
+        case approverDeviceId = "approver_device_id"
+        case approverSPKIDER = "approver_spki_der"
+        case signature
+        case updatedAt = "updated_at"
+    }
+}
+
+struct MemberSnapshotPayload: Codable, Sendable, Equatable {
+    var payloadVersion: Int = 3
+    var entityKind: String = "member"
+    var syncKey: String
+    var isPresent: Bool = true
+    var versions: CRDTGroupVersions
+    var member: SignedMemberRecord
+    var blobs: [SnapshotBlobDescriptor] = []
+
+    enum CodingKeys: String, CodingKey {
+        case payloadVersion = "payload_version"
+        case entityKind = "entity_kind"
+        case syncKey = "sync_key"
+        case isPresent = "is_present"
+        case versions, member, blobs
     }
 }
 
@@ -1196,6 +1250,9 @@ struct PairBootstrapPayload: Codable, Sendable {
     var approverDeviceName: String
     var approverPlatform: String
     var approverTLSSPKISHA256: String
+    var members: [SignedMemberRecord]?
+    var selfTicket: SignedMemberRecord?
+    var removedDevices: [RemovedDeviceRecord]?
 
     enum CodingKeys: String, CodingKey {
         case spaceId = "space_id"
@@ -1209,6 +1266,9 @@ struct PairBootstrapPayload: Codable, Sendable {
         case approverDeviceName = "approver_device_name"
         case approverPlatform = "approver_platform"
         case approverTLSSPKISHA256 = "approver_tls_spki_sha256"
+        case members
+        case selfTicket = "self_ticket"
+        case removedDevices = "removed_devices"
     }
 }
 

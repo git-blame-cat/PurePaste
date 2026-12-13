@@ -113,8 +113,16 @@ class HubClient(
     private var reconnect: Job? = null
     private var attempt = 0
     @Volatile private var stopped = true
+    @Volatile private var hubSupportsMemberEntity = false
+    @Volatile private var healthProbedBaseUrl: String? = null
     private val connectionStateMutable = MutableStateFlow(HubConnectionState.CONNECTING)
     val connectionState: StateFlow<HubConnectionState> = connectionStateMutable.asStateFlow()
+
+    fun supportsMemberEntity(): Boolean = hubSupportsMemberEntity
+    fun hasProbedHealthForCurrentHub(): Boolean {
+        val activeBase = config?.baseUrl?.trimEnd('/') ?: return false
+        return activeBase.equals(healthProbedBaseUrl, ignoreCase = true)
+    }
 
     private fun setConnectionState(next: HubConnectionState) {
         connectionStateMutable.value = next
@@ -206,6 +214,11 @@ class HubClient(
             if (!resp.isSuccessful) throw ProtocolFailure("hub_health_${resp.code}")
             val parsed = ProtocolJson.codec.decodeFromString<HubHealthResponse>(resp.body?.string().orEmpty())
             require(parsed.protocolVersion == 3) { "unsupported_protocol_version" }
+            val activeBase = config?.baseUrl?.trimEnd('/')
+            if (overrideBaseUrl == null || overrideBaseUrl.trimEnd('/').equals(activeBase, ignoreCase = true)) {
+                hubSupportsMemberEntity = parsed.capabilities[MEMBER_ENTITY_CAPABILITY] == true
+                healthProbedBaseUrl = (overrideBaseUrl ?: activeBase)?.trimEnd('/')
+            }
             parsed
         }
     }
@@ -527,6 +540,7 @@ class HubClient(
 
     private fun authorizedRequest(cfg: HubConfig, url: String): Request.Builder = Request.Builder().url(url)
         .header("X-PurePaste-Protocol", "3")
+        .header(CAPABILITIES_HEADER, MEMBER_ENTITY_CAPABILITY)
         .header("X-Device-Id", cfg.deviceId)
         .header("X-Space-Id", cfg.spaceId)
         .header("X-Key-Epoch", cfg.keyEpoch.toString())

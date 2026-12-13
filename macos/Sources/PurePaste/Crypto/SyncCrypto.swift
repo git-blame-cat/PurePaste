@@ -106,6 +106,90 @@ enum SyncCrypto {
         uuidV5(namespace: syncKeyNamespace, name: "space:\(spaceId.lowercased())")
     }
 
+    static func memberSyncKey(spaceId: String, targetDeviceId: String, approverDeviceId: String) -> String {
+        uuidV5(
+            namespace: syncKeyNamespace,
+            name: "member:\(spaceId.lowercased()):\(targetDeviceId.lowercased()):\(approverDeviceId.lowercased())"
+        )
+    }
+
+    static func memberAdmissionSigningInput(
+        spaceId: String,
+        keyEpoch: Int,
+        targetDeviceId: String,
+        targetTLSSPKISHA256: String,
+        approverDeviceId: String,
+        approverTLSSPKISHA256: String
+    ) -> Data {
+        let canonical = [
+            "purepaste-member-admission-v3",
+            "3",
+            spaceId.lowercased(),
+            "\(keyEpoch)",
+            targetDeviceId.lowercased(),
+            targetTLSSPKISHA256,
+            approverDeviceId.lowercased(),
+            approverTLSSPKISHA256
+        ].joined(separator: "\n")
+        return Data(canonical.utf8)
+    }
+
+    static func signMemberAdmission(
+        identity: DeviceIdentity,
+        spaceId: String,
+        keyEpoch: Int,
+        targetDeviceId: String,
+        targetTLSSPKISHA256: String,
+        approverDeviceId: String
+    ) throws -> (approverSPKIDERB64: String, signatureB64: String) {
+        let privateKey = try P256.Signing.PrivateKey(derRepresentation: identity.privateKeyDER)
+        let spkiDER = privateKey.publicKey.derRepresentation
+        let approverPin = base64UrlEncode(Data(SHA256.hash(data: spkiDER)))
+        let msg = memberAdmissionSigningInput(
+            spaceId: spaceId, keyEpoch: keyEpoch,
+            targetDeviceId: targetDeviceId, targetTLSSPKISHA256: targetTLSSPKISHA256,
+            approverDeviceId: approverDeviceId, approverTLSSPKISHA256: approverPin
+        )
+        let sig = try privateKey.signature(for: msg)
+        return (base64UrlEncode(spkiDER), base64UrlEncode(sig.derRepresentation))
+    }
+
+    static func verifyMemberAdmission(
+        spaceId: String,
+        keyEpoch: Int,
+        targetDeviceId: String,
+        targetTLSSPKISHA256: String,
+        approverDeviceId: String,
+        expectedApproverPin: String,
+        approverSPKIDERB64: String,
+        signatureB64: String
+    ) -> Bool {
+        let normTarget = targetDeviceId.lowercased()
+        let normApprover = approverDeviceId.lowercased()
+        guard !spaceId.isEmpty, keyEpoch >= 1, !normTarget.isEmpty, !normApprover.isEmpty, normTarget != normApprover else {
+            return false
+        }
+        guard let spkiDER = strictBase64UrlDecode(approverSPKIDERB64), !spkiDER.isEmpty,
+              let sigDER = strictBase64UrlDecode(signatureB64), !sigDER.isEmpty,
+              let expectedPinBytes = strictBase64UrlDecode(expectedApproverPin), expectedPinBytes.count == 32 else {
+            return false
+        }
+        let actualPinBytes = Data(SHA256.hash(data: spkiDER))
+        guard secureCompare(actualPinBytes, expectedPinBytes) else { return false }
+        do {
+            let publicKey = try P256.Signing.PublicKey(derRepresentation: spkiDER)
+            let sig = try P256.Signing.ECDSASignature(derRepresentation: sigDER)
+            let msg = memberAdmissionSigningInput(
+                spaceId: spaceId, keyEpoch: keyEpoch,
+                targetDeviceId: normTarget, targetTLSSPKISHA256: targetTLSSPKISHA256,
+                approverDeviceId: normApprover, approverTLSSPKISHA256: expectedApproverPin
+            )
+            return publicKey.isValidSignature(sig, for: msg)
+        } catch {
+            return false
+        }
+    }
+
     static func filesTreeContentHash(entries: [(isDir: Bool, relPath: String, fileSHA256: String)]) -> String {
         let sorted = entries.sorted { lhs, rhs in
             lhs.relPath.utf8.lexicographicallyPrecedes(rhs.relPath.utf8)

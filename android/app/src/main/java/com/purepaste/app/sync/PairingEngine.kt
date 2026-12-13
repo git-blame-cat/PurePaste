@@ -235,7 +235,8 @@ class PairingEngine(
     private val commits: PairCommitStore,
     private val guards: PairRequestGuardStore,
     private val db: PurePasteDatabase,
-    private val bootstrapProvider: suspend () -> ByteArray,
+    private val bootstrapProvider: suspend (String, String, String, String) -> ByteArray,
+    private val onPeerCommitted: suspend () -> Unit = {},
 ) {
     data class ApprovalRequest(val requestId: String, val deviceName: String, val platform: String, val sas: String?)
     private data class Session(
@@ -388,7 +389,11 @@ class PairingEngine(
         }
         if (!session.locallyApproved) return json(202, JSONObject().put("protocol_version", 3).put("state", "pending"))
         val transcript = ProtocolCrypto.hex(material.transcriptHash)
-        val bootstrap = ProtocolCrypto.seal(bootstrapProvider(), material.pairKey, ProtocolCrypto.pairBootstrapAad(id, transcript))
+        val bootstrap = ProtocolCrypto.seal(
+            bootstrapProvider(session.applicant.deviceId, session.name, session.platform, session.applicant.tlsSpki),
+            material.pairKey,
+            ProtocolCrypto.pairBootstrapAad(id, transcript),
+        )
         val trueHash = ProtocolCrypto.sha256(material.confirm(true, id)); val falseHash = ProtocolCrypto.sha256(material.confirm(false, id))
         val expires = ProtocolTime.plusSeconds(ProtocolTime.now(), 600)
         commits.write(PairCommit(id, transcript, session.applicant.deviceId, session.name, session.platform, session.applicant.tlsSpki, bootstrap, trueHash, falseHash, expires, "pending", 0, ProtocolCrypto.sha256(proof)))
@@ -421,6 +426,7 @@ class PairingEngine(
             db.syncDao().restoreRemovedPeer(commit.applicantDeviceId.lowercase(), nowMs, now)
             commits.write(commit.copy(state = "committed"))
             guards.finish(id, "committed")
+            runCatching { onPeerCommitted() }
             return json(200, JSONObject().put("protocol_version", 3).put("status", "committed").put("state", "committed"))
         }
         if (commit.state != "pending") return if ((commit.state == "committed") == accepted) json(200, JSONObject().put("protocol_version", 3).put("status", commit.state).put("state", commit.state)) else ProtocolValidator.error(409, "confirm_conflict")
@@ -432,6 +438,7 @@ class PairingEngine(
             db.syncDao().restoreRemovedPeer(commit.applicantDeviceId.lowercase(), nowMs, now)
             commits.write(commit.copy(state = "committed"))
             guards.finish(id, "committed")
+            runCatching { onPeerCommitted() }
         } else { commits.write(commit.copy(state = "aborted")); guards.finish(id, "aborted") }
         val finalState = if (accepted) "committed" else "aborted"
         return json(200, JSONObject().put("protocol_version", 3).put("status", finalState).put("state", finalState))
@@ -578,7 +585,53 @@ class PairingApplicantEngine(
                 lanPort = peerPort,
                 lastSeenAt = ProtocolTime.now(),
             )
-            syncRepository.switchSpace(spaceId, bootstrap.optString("space_name", "我的同步空间"), epoch, groupKey, hubToken, targetPeer)
+            val bootstrapMembers = mutableListOf<SignedMemberRecord>()
+            bootstrap.optJSONArray("members")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val elem = arr.optJSONObject(i) ?: continue
+                    runCatching {
+                        ProtocolJson.codec.decodeFromString(SignedMemberRecord.serializer(), elem.toString())
+                    }.onSuccess { bootstrapMembers += it }
+                }
+            }
+            val selfTicketJson = bootstrap.optJSONObject("self_ticket")?.let { obj ->
+                runCatching {
+                    val parsed = ProtocolJson.codec.decodeFromString(SignedMemberRecord.serializer(), obj.toString())
+                    if (parsed.spaceId.equals(spaceId, ignoreCase = true) &&
+                        parsed.keyEpoch == epoch &&
+                        parsed.deviceId.equals(deviceId, ignoreCase = true) &&
+                        parsed.approverDeviceId.equals(peerDeviceId, ignoreCase = true)
+                    ) {
+                        ProtocolJson.codec.encodeToString(SignedMemberRecord.serializer(), parsed)
+                    } else {
+                        null
+                    }
+                }.getOrNull()
+            }
+            val bootstrapRemoved = mutableListOf<HubRemovedPeerWire>()
+            bootstrap.optJSONArray("removed_devices")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val elem = arr.optJSONObject(i) ?: continue
+                    val rDid = elem.optString("device_id", "")
+                    val rSpki = elem.optString("tls_spki_sha256", "")
+                    val rAt = elem.optLong("removed_at_ms", 0L)
+                    val restored = if (elem.has("restored_at_ms") && !elem.isNull("restored_at_ms")) elem.optLong("restored_at_ms") else null
+                    if (rDid.isNotBlank() && rSpki.isNotBlank() && rAt > 0L) {
+                        bootstrapRemoved += HubRemovedPeerWire(rDid, rSpki, rAt, restored)
+                    }
+                }
+            }
+            syncRepository.switchSpace(
+                spaceId = spaceId,
+                spaceName = bootstrap.optString("space_name", "我的同步空间"),
+                keyEpoch = epoch,
+                groupKey = groupKey,
+                hubToken = hubToken,
+                initialPeer = targetPeer,
+                bootstrapMembers = bootstrapMembers,
+                selfTicketJson = selfTicketJson,
+                removedDevices = bootstrapRemoved,
+            )
             updateHubConfig(hubUrl, hubPin)
             JSONObject().put("protocol_version", 3).put("request_id", requestId).put("accepted", true)
                 .put("confirm_proof", ProtocolCrypto.base64Url(material.confirm(true, requestId))).toString().toByteArray()

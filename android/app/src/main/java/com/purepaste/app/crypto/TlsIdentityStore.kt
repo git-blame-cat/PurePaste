@@ -11,6 +11,7 @@ import java.security.KeyStore
 import java.security.Principal
 import java.security.PrivateKey
 import java.security.SecureRandom
+import java.security.Signature
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
 import java.util.Date
@@ -40,8 +41,18 @@ class TlsIdentityStore(context: Context) {
         cachedSpkiSha256 ?: ProtocolCrypto.sha256(certificate().publicKey.encoded).also { cachedSpkiSha256 = it }
     }
 
+    fun spkiDer(): ByteArray = certificate().publicKey.encoded
     fun spkiSha256Base64Url(): String = ProtocolCrypto.base64Url(spkiSha256())
     fun okHttpPin(): String = "sha256/" + Base64.encodeToString(spkiSha256(), Base64.NO_WRAP)
+
+    fun signEcdsaSha256(message: ByteArray): ByteArray {
+        ensureIdentity()
+        val privateKey = keyStore.getKey(alias, null) as PrivateKey
+        val sig = Signature.getInstance("SHA256withECDSA")
+        sig.initSign(privateKey)
+        sig.update(message)
+        return sig.sign()
+    }
 
     /** 显式单别名 KeyManager：服务端空 CA 列表或 KeyStore 含多条旧密钥时也始终稳定送出 v3 自签 P-256 证书。 */
     private fun explicitKeyManagers(): Array<KeyManager> {

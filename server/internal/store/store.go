@@ -222,7 +222,7 @@ CREATE TABLE IF NOT EXISTS hub_items_v3 (
     space_id               TEXT NOT NULL,
     item_key               TEXT NOT NULL,
     seq                    INTEGER NOT NULL CHECK(seq >= 1),
-    entity_kind            TEXT NOT NULL CHECK(entity_kind IN ('item', 'group', 'space')),
+    entity_kind            TEXT NOT NULL CHECK(entity_kind IN ('item', 'group', 'space', 'member')),
     key_epoch              INTEGER NOT NULL CHECK(key_epoch >= 1),
     hub_rev                INTEGER NOT NULL CHECK(hub_rev >= 1),
     deleted                INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0, 1)),
@@ -301,19 +301,19 @@ CREATE TABLE IF NOT EXISTS hub_blob_chunks_v3 (
 		!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 		return fmt.Errorf("migrate hub_space_meta_v3.last_rotation_id: %w", err)
 	}
-	// 既有库若 hub_items_v3 仍只允许 ('item', 'group')，在关闭外键级联状态下原子重建放行 'space'
-	if err := s.migrateHubItemsEntityKindSpace(); err != nil {
+	// 既有库若 hub_items_v3 尚未放行 'member'，在关闭外键级联状态下原子重建放行 ('item', 'group', 'space', 'member')
+	if err := s.migrateHubItemsEntityKind(); err != nil {
 		return err
 	}
 	return nil
 }
 
-func (s *Store) migrateHubItemsEntityKindSpace() error {
+func (s *Store) migrateHubItemsEntityKind() error {
 	var tableSQL string
 	if err := s.db.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='hub_items_v3'`).Scan(&tableSQL); err != nil {
 		return fmt.Errorf("inspect hub_items_v3 schema: %w", err)
 	}
-	if strings.Contains(tableSQL, "'space'") {
+	if strings.Contains(tableSQL, "'member'") {
 		return nil
 	}
 	conn, err := s.db.Conn(context.Background())
@@ -337,7 +337,7 @@ func (s *Store) migrateHubItemsEntityKindSpace() error {
 			space_id               TEXT NOT NULL,
 			item_key               TEXT NOT NULL,
 			seq                    INTEGER NOT NULL CHECK(seq >= 1),
-			entity_kind            TEXT NOT NULL CHECK(entity_kind IN ('item', 'group', 'space')),
+			entity_kind            TEXT NOT NULL CHECK(entity_kind IN ('item', 'group', 'space', 'member')),
 			key_epoch              INTEGER NOT NULL CHECK(key_epoch >= 1),
 			hub_rev                INTEGER NOT NULL CHECK(hub_rev >= 1),
 			deleted                INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0, 1)),

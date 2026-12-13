@@ -337,6 +337,24 @@ public sealed class PairingService
                     throw new InvalidDataException("invalid_hub_url");
                 SecureEndpoint.RequireHttps(hubUri, "hub_url");
             }
+            var now = Rfc3339Milliseconds.Now();
+            var activePeers = _store.ListActivePeersDetailedAsync().GetAwaiter().GetResult();
+            var members = new List<SignedMemberRecord>();
+            foreach (var p in activePeers)
+            {
+                if (string.Equals(p.DeviceId, s.Request.DeviceId, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.DeviceId, _identity.DeviceId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                members.Add(_store.BuildSignedMemberRecord(data.SpaceId, data.KeyEpoch, p.DeviceId, p.DeviceName, p.Platform, p.SpkiPin, now));
+            }
+            var selfTicket = _store.BuildSignedMemberRecord(
+                data.SpaceId, data.KeyEpoch, s.Request.DeviceId, s.Request.DeviceName, s.Request.Platform, s.Request.TlsSpkiSha256, now);
+            var removedDevices = _store.ListRemovedPeersAsync().GetAwaiter().GetResult()
+                .Where(r => !(string.Equals(r.DeviceId, s.Request.DeviceId, StringComparison.OrdinalIgnoreCase)
+                              && (r.RestoredAtMs is null || r.RemovedAtMs > r.RestoredAtMs.Value)))
+                .Select(r => new HubRemovedPeerWire(r.DeviceId, r.TlsSpkiSha256, r.RemovedAtMs, r.RestoredAtMs))
+                .ToArray();
+
             var plain = JsonSerializer.SerializeToUtf8Bytes(new
             {
                 space_id = data.SpaceId,
@@ -361,7 +379,10 @@ public sealed class PairingService
                 approver_device_name = data.ApproverDeviceName,
                 approver_platform = "windows",
                 approver_tls_spki_sha256 = data.ApproverTlsSpki,
-                approver_tls_spki = data.ApproverTlsSpki
+                approver_tls_spki = data.ApproverTlsSpki,
+                members,
+                self_ticket = selfTicket,
+                removed_devices = removedDevices
             });
             var transcriptHex = Convert.ToHexStringLower(s.Transcript);
             s.Bootstrap = SyncCrypto.SealEnvelope(
@@ -414,6 +435,7 @@ public sealed class PairingService
                 throw new InvalidOperationException("pair_bootstrap_epoch_changed_repair_required");
             await _store.UpsertPeerAsync(record.DeviceId, record.DeviceName, record.Platform, record.Pin, record.KeyEpoch, ct);
             await _store.RestorePeerAsync(record.DeviceId, ct);
+            await _store.EnsureLocalMemberAttestationsAsync(ct);
         }
 
         var updated = record with
