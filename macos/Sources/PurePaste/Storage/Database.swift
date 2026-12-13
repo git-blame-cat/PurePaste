@@ -204,8 +204,23 @@ final class Database: @unchecked Sendable {
 
     // MARK: - Protocol Suite v3 Schema 初始化
 
+    private static func resolveSchemaURL() -> URL? {
+        if let mainURL = Bundle.main.url(forResource: "schema", withExtension: "sql") {
+            return mainURL
+        }
+        // 兼容 swift run / swift test 非打包直跑：从源码路径回溯仓库根目录 spec/schema.sql
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // Storage
+            .deletingLastPathComponent() // PurePaste
+            .deletingLastPathComponent() // Sources
+            .deletingLastPathComponent() // macos
+            .deletingLastPathComponent() // repo root
+        let devURL = repoRoot.appendingPathComponent("spec/schema.sql")
+        return FileManager.default.fileExists(atPath: devURL.path) ? devURL : nil
+    }
+
     private func initializeSchema() throws {
-        guard let schemaURL = Bundle.module.url(forResource: "schema", withExtension: "sql"),
+        guard let schemaURL = Self.resolveSchemaURL(),
               let schema = try? String(contentsOf: schemaURL, encoding: .utf8) else {
             throw databaseError("缺少权威 schema.sql 资源", connection: writeDB)
         }

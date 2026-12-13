@@ -19,33 +19,16 @@ SIGNING_IDENTITY="${PUREPASTE_SIGNING_IDENTITY:-Mac Development: PurePaste Self-
 rm -rf "${APP_DIR}" "${OUT_DIR}"/PurePaste-*-arm64.zip "${OUT_DIR}"/PurePaste-*-arm64.dmg "${OUT_DIR}"/PurePaste-*-arm64.*.sha256
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
-# 同步权威 spec/schema.sql 到 macOS 资源目录（内容未变不刷时间戳，避免触发增量构建失效）
-SCHEMA_DST="${MACOS_DIR}/Sources/PurePaste/Storage/schema.sql"
-if ! cmp -s "${ROOT_DIR}/spec/schema.sql" "${SCHEMA_DST}" 2>/dev/null; then
-  cp "${ROOT_DIR}/spec/schema.sql" "${SCHEMA_DST}"
+SCHEMA_SRC="${ROOT_DIR}/spec/schema.sql"
+if [[ ! -f "${SCHEMA_SRC}" ]]; then
+  echo "Error: 缺少权威 ${SCHEMA_SRC}。" >&2
+  exit 1
 fi
 
 swift build --package-path "${MACOS_DIR}" -c "${BUILD_CONFIG}" --arch arm64
 SWIFT_BIN_DIR="$(swift build --package-path "${MACOS_DIR}" -c "${BUILD_CONFIG}" --arch arm64 --show-bin-path)"
 cp "${SWIFT_BIN_DIR}/PurePaste" "${APP_DIR}/Contents/MacOS/PurePaste"
-
-shopt -s nullglob
-resource_bundles=("${SWIFT_BIN_DIR}"/*.bundle)
-shopt -u nullglob
-if [[ ${#resource_bundles[@]} -eq 0 ]]; then
-  echo "Error: SwiftPM 构建目录中没有资源 bundle，拒绝生成缺少 schema.sql 的应用包。" >&2
-  exit 1
-fi
-
-EXPECTED_RESOURCE_BUNDLE="${SWIFT_BIN_DIR}/PurePaste_PurePaste.bundle"
-if [[ ! -d "${EXPECTED_RESOURCE_BUNDLE}" || ( ! -f "${EXPECTED_RESOURCE_BUNDLE}/Contents/Resources/schema.sql" && ! -f "${EXPECTED_RESOURCE_BUNDLE}/schema.sql" ) ]]; then
-  echo "Error: 缺少 PurePaste_PurePaste.bundle 或其中的 schema.sql。" >&2
-  exit 1
-fi
-
-for resource_bundle in "${resource_bundles[@]}"; do
-  cp -R "${resource_bundle}" "${APP_DIR}/Contents/Resources/"
-done
+cp "${SCHEMA_SRC}" "${APP_DIR}/Contents/Resources/schema.sql"
 
 for asset in PurePaste.icns tray-mac.png copy.mp3; do
   if [[ -f "${MACOS_DIR}/Resources/${asset}" ]]; then

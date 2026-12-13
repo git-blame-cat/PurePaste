@@ -18,6 +18,21 @@ if [[ "${binary_archs}" != "arm64" ]]; then
   exit 1
 fi
 
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+APP_SCHEMA="${APP_PATH}/Contents/Resources/schema.sql"
+if [[ ! -f "${APP_SCHEMA}" ]]; then
+  echo "Error: 缺少 ${APP_SCHEMA}，应用启动将无法初始化数据库。" >&2
+  exit 1
+fi
+if ! cmp -s "${ROOT_DIR}/spec/schema.sql" "${APP_SCHEMA}"; then
+  echo "Error: ${APP_SCHEMA} 与权威 spec/schema.sql 不一致。" >&2
+  exit 1
+fi
+if strings "${APP_PATH}/Contents/MacOS/PurePaste" | grep -Fq "could not load resource bundle:"; then
+  echo "Error: 检测到 SwiftPM Bundle.module 致命硬编码查找逻辑，拒绝发布。" >&2
+  exit 1
+fi
+
 # macOS CI 虚拟机在 DMG 刚生成后偶发因 diskimagesiod / Spotlight 占用报 Resource temporarily unavailable，做有界退避重试。
 run_hdiutil_with_retry() {
   local attempt

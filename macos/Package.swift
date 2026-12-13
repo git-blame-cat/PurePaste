@@ -19,9 +19,6 @@ let package = Package(
                 .product(name: "libzstd", package: "zstd")
             ],
             path: "Sources/PurePaste",
-            resources: [
-                .process("Storage/schema.sql")
-            ],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("AppKit"),
