@@ -4,10 +4,10 @@
         xmlns:local="clr-namespace:PurePaste.Views"
         Title="PurePaste 设置" Width="880" Height="680" MinWidth="780" MinHeight="560"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="True"
-        FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"
+        FontFamily="{StaticResource PurePasteFontFamily}"
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
-        TextOptions.TextRenderingMode="Auto"
+        TextOptions.TextRenderingMode="ClearType"
         TextOptions.TextFormattingMode="Display">
     <Window.Resources>
         <!-- 动态浅/深色 macOS System Settings 调色板（由 ApplySettingsTheme 运行时刷新） -->

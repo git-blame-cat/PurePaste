@@ -70,6 +70,8 @@ public partial class App : Application
     public string? HubServerVersion => _runtime?.HubServerVersion;
     public long HubAppliedSeq => _runtime?.HubAppliedSeq ?? 0;
     public long HubLatestSeq => _runtime?.HubLatestSeq ?? 0;
+    public HubDevicesResponse? LastCloudDevices => _runtime?.LastCloudDevices;
+    public string ActiveSpaceName => _runtime?.ActiveSpaceName ?? "我的同步空间";
     public int LocalPort => _runtime?.LocalPort ?? 0;
     public int OnlinePeerCount => _runtime?.OnlinePeerCount ?? 0;
     public IReadOnlySet<string> OnlinePeerIds => _runtime?.OnlinePeerIds ?? (IReadOnlySet<string>)new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -88,6 +90,7 @@ public partial class App : Application
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "PurePaste");
             Directory.CreateDirectory(DataRoot);
+            AppLog.Initialize(DataRoot);
 
             Identity = LocalIdentityStore.LoadOrCreate(DataRoot);
             _settings = RuntimeSettingsStore.Load(DataRoot);
@@ -469,6 +472,7 @@ public partial class App : Application
     {
         if (_store is null) throw new InvalidOperationException("同步存储尚未初始化");
         var effective = await _store.UpdateSpaceNameAsync(newName, ct);
+        _runtime?.SetActiveSpaceName(effective);
         _runtime?.Signal();
         SyncStatusUpdated?.Invoke();
         return effective;

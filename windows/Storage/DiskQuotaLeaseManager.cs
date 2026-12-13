@@ -450,7 +450,7 @@ public sealed class DiskQuotaLeaseManager
             };
             if (olderThanCutoff is not null) parameters.Add(("$cutoff", olderThanCutoff));
 
-            var row = await PurePasteDatabase.QueryOneAsync(c, null, $"""
+            var rowOpt = await PurePasteDatabase.QueryOneStructAsync(c, null, $"""
                 SELECT i.sync_key, i.kind, i.content, i.thumbnail_file
                 FROM clipboard_items i
                 LEFT JOIN sync_items si ON si.sync_key = i.sync_key
@@ -465,7 +465,7 @@ public sealed class DiskQuotaLeaseManager
                 r => (Key: r.GetString(0), Kind: r.GetString(1),
                     Content: PurePasteDatabase.NullableStr(r, 2), Thumbnail: PurePasteDatabase.NullableStr(r, 3)),
                 ct, parameters.ToArray());
-            if (row == default) return null;
+            if (rowOpt is not { } row) return null;
 
             var paths = await PurePasteDatabase.QueryListAsync(c, null,
                 "SELECT local_path FROM sync_item_blobs WHERE sync_key = $key AND optional = 0 AND local_path IS NOT NULL",

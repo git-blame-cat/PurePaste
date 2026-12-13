@@ -479,8 +479,8 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     private static readonly Brush MutedActionDark = UiHelpers.FrozenBrush(Color.FromArgb(0x78, 0xFF, 0xFF, 0xFF));
     private static readonly Brush HoverActionLight = UiHelpers.FrozenBrush(Color.FromArgb(0xD9, 0x17, 0x17, 0x17));
     private static readonly Brush HoverActionDark = UiHelpers.FrozenBrush(Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF));
-    private static readonly Brush LightCardBg = UiHelpers.FrozenBrush(Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF));
-    private static readonly Brush DarkCardBg = UiHelpers.FrozenBrush(Color.FromArgb(0xE6, 0x24, 0x25, 0x29));
+    private static readonly Brush LightCardBg = UiHelpers.FrozenBrush(Color.FromRgb(0xFF, 0xFF, 0xFF));
+    private static readonly Brush DarkCardBg = UiHelpers.FrozenBrush(Color.FromRgb(0x26, 0x26, 0x26));
     private static readonly Brush LightCheckerboard = CreateCheckerboard(Color.FromRgb(0xF4, 0xF4, 0xF5), Color.FromRgb(0xFF, 0xFF, 0xFF));
     private static readonly Brush DarkCheckerboard = CreateCheckerboard(Color.FromRgb(0x2B, 0x2B, 0x30), Color.FromRgb(0x23, 0x23, 0x27));
     private static readonly Brush LightBodyText = UiHelpers.FrozenBrush(Color.FromRgb(0x17, 0x17, 0x17));

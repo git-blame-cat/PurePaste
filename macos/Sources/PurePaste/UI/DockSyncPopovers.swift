@@ -368,6 +368,7 @@ struct DockCloudPopoverView: View {
     @ObservedObject var sync: SyncEngine
     @ObservedObject var ui: DockUIState
     @ObservedObject var inspector: CloudInspectorModel
+    @Environment(\.colorScheme) private var colorScheme
 
     init(vm: AppViewModel, sync: SyncEngine, ui: DockUIState) {
         self.vm = vm
@@ -470,13 +471,47 @@ struct DockCloudPopoverView: View {
             }
 
             if cloudConfigured {
-                Picker("视图", selection: $ui.cloudTab) {
-                    Text("概览").tag(0)
-                    Text("设备 (\(inspector.devices.count))").tag(1)
-                    Text("记录 (\(inspector.totalRecords > 0 ? Int(inspector.totalRecords) : inspector.records.count))").tag(2)
+                // 对齐 Windows 分段切换器：浅色白底黑字 / 深色柔白透底，避免原生蓝底选中块过于刺眼
+                let tabs: [(Int, String)] = [
+                    (0, "概览"),
+                    (1, "设备 (\(inspector.devices.count))"),
+                    (2, "记录 (\(inspector.totalRecords > 0 ? Int(inspector.totalRecords) : inspector.records.count))")
+                ]
+                HStack(spacing: 2) {
+                    ForEach(tabs, id: \.0) { tag, title in
+                        let selected = ui.cloudTab == tag
+                        Button {
+                            ui.cloudTab = tag
+                        } label: {
+                            Text(title)
+                                .font(.system(size: 11.5, weight: .regular))
+                                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4.5)
+                                .padding(.horizontal, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(
+                                            selected
+                                                ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color.white)
+                                                : Color.clear
+                                        )
+                                        .shadow(
+                                            color: selected && colorScheme != .dark ? Color.black.opacity(0.06) : .clear,
+                                            radius: 1.5,
+                                            y: 0.5
+                                        )
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                .padding(2.5)
+                .background(
+                    Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
             }
 
             if !cloudConfigured || ui.cloudTab == 0 {

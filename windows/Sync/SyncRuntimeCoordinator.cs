@@ -39,6 +39,8 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     private readonly ConcurrentDictionary<string, (Task Done, bool ForceManual)> _inFlightDownloads = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, int> _optionalIconAttempts = new(StringComparer.Ordinal);
 
+    private sealed record CachedCloudDevices(long HubGeneration, HubDevicesResponse Response);
+
     private RuntimeSettings _settings = new();
     private long _generation;
     private long _hubGeneration;
@@ -47,6 +49,8 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     private long _lastObservedRemovedAtMs;
     private int _leavingAfterRemoval;
     private volatile bool _hubEpochStale;
+    private volatile CachedCloudDevices? _lastCloudDevices;
+    private volatile string _activeSpaceName = "我的同步空间";
     private CancellationTokenSource? _lanCts;
     private CancellationTokenSource? _hubCts;
     private LanSyncServer? _lanServer;
@@ -101,8 +105,14 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     public string? HubServerVersion => _hub?.LastServerVersion;
     public long HubAppliedSeq => Interlocked.Read(ref _hubAppliedSeq);
     public long HubLatestSeq => Interlocked.Read(ref _hubLatestSeq);
+    public HubDevicesResponse? LastCloudDevices =>
+        _lastCloudDevices is { } cached && cached.HubGeneration == HubGeneration ? cached.Response : null;
+    public string ActiveSpaceName => _activeSpaceName;
     public int OnlinePeerCount => _peerDirectory.OnlineCount;
     public IReadOnlySet<string> OnlinePeerIds => _peerDirectory.OnlinePeerIds();
+
+    public void SetActiveSpaceName(string? name) =>
+        _activeSpaceName = string.IsNullOrWhiteSpace(name) ? "我的同步空间" : name.Trim();
 
     public void UpdateSettings(RuntimeSettings settings) => _settings = settings;
 
@@ -152,7 +162,10 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
 
     public async Task<HubDevicesResponse> ListHubDevicesAsync(CancellationToken ct)
     {
+        var gen = HubGeneration;
         var resp = await RequireHub().ListDevicesAsync(ct);
+        if (HubGeneration == gen)
+            _lastCloudDevices = new CachedCloudDevices(gen, resp);
         var anyRenamed = false;
         foreach (var d in resp.Devices ?? [])
         {
@@ -172,6 +185,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     public async Task RevokeHubDeviceAsync(string deviceId, CancellationToken ct)
     {
         await RequireHub().RevokeDeviceAsync(deviceId, ct);
+        _lastCloudDevices = null;
         if (!string.Equals(deviceId, _identity.DeviceId, StringComparison.OrdinalIgnoreCase))
         {
             await _store.RevokePeerAsync(deviceId, ct);
@@ -372,6 +386,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
         var state = await _database.GetSyncStateAsync(ct);
         if (string.IsNullOrWhiteSpace(state.SpaceId)) throw new InvalidOperationException("space_not_initialized");
         var reset = await hub.ResetSpaceAsync(state.SpaceId, ct);
+        _lastCloudDevices = null;
         await _database.ApplyCloudSpaceResetAsync(reset.SpaceResetGeneration, reset.LatestSeq, reset.PrunedThroughSeq, ct);
         _onDataChanged?.Invoke();
     }
@@ -596,7 +611,9 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     private void BuildHubLocked(SyncState state, string expectedSpaceId)
     {
         var hubGen = Interlocked.Increment(ref _hubGeneration);
+        _lastCloudDevices = null;
         _hubEpochStale = false;
+        SetActiveSpaceName(state.SpaceName);
         var hubConfig = CreateHub(state);
         if (hubConfig is null) return;
 
@@ -689,6 +706,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
     private async Task StopHubLockedAsync()
     {
         Interlocked.Increment(ref _hubGeneration);
+        _lastCloudDevices = null;
         _hubEpochStale = false;
         await StopLoopAsync(_hubCts, _hubLoop);
         _hubCts = null;

@@ -78,9 +78,8 @@ internal class HubSyncRunner(
                 }
             }
         }
-        if (!hub.hasProbedHealthForCurrentHub()) {
-            runCatching { hub.health() }
-        }
+        // 每次 WS 握手/重连都重探 /v3/health 刷新服务端能力位（对齐 Windows / macOS，防止服务端原地升级后能力位长期滞后）
+        runCatching { hub.health() }
         runCatching { hubManagement.refreshCurrentDevice(deviceNameProvider(), BuildConfig.VERSION_NAME) }
             .onFailure { err ->
                 when ((err as? ProtocolFailure)?.code) {

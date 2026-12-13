@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Interop;
 using Microsoft.Win32;
+using PurePaste.Views;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfControl = System.Windows.Controls.Control;
 
@@ -25,6 +26,8 @@ public static class WindowMaterialService
 
     public static void AttachMica(Window window)
     {
+        UiHelpers.ApplyStandardTypography(window);
+
         void Refresh()
         {
             var hwnd = new WindowInteropHelper(window).Handle;

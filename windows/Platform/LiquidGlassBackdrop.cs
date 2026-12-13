@@ -14,9 +14,9 @@ namespace PurePaste.Platform;
 
 /// <summary>
 /// Win10 / Win11 统一 macOS Liquid Glass 质感参数与弹出前高速预模糊采样器：
-/// - 供 Dock 主底栏（22px 矢量大圆角）与气泡浮窗（18px 大圆角 + 一体化 45° 箭头）共享同一套玻璃参数；
-/// - Show() 前直接完成 1/4 降采样 + 3 遍滑动窗口盒式高斯模糊并输出冻结 BitmapSource（<1ms），
-///   彻底消除实时 GPU BlurEffect/BitmapCache 的首帧色卡闪烁，并将显存占用降至 1/16。
+/// - 供 Dock 主底栏（26px 矢量大圆角）与气泡浮窗（18px 大圆角 + 一体化 45° 箭头）共享同一套玻璃参数；
+/// - Show() 前直接完成 1/2 降采样 + 3 遍滑动窗口盒式高斯模糊并输出冻结 BitmapSource（~1.5ms），
+///   兼顾高通透细腻渐变与零首帧色卡闪烁。
 /// </summary>
 public static class LiquidGlassBackdrop
 {
@@ -24,8 +24,8 @@ public static class LiquidGlassBackdrop
 
     public static Brush TintBrush(bool dark, bool allowGlass) => UiHelpers.FrozenBrush((dark, allowGlass) switch
     {
-        (false, true) => Color.FromArgb(0x2A, 0xFA, 0xFC, 0xFF),
-        (true, true) => Color.FromArgb(0x64, 0x1E, 0x1F, 0x24),
+        (false, true) => Color.FromArgb(0x12, 0xFA, 0xFC, 0xFF),
+        (true, true) => Color.FromArgb(0x3A, 0x1E, 0x1F, 0x24),
         (false, false) => Color.FromArgb(0xF6, 0xF5, 0xF7, 0xFA),
         (true, false) => Color.FromArgb(0xF6, 0x1F, 0x20, 0x24),
     });
@@ -36,9 +36,9 @@ public static class LiquidGlassBackdrop
 
     public static Brush OuterRimBrush(bool dark) => UiHelpers.FrozenBrush(dark
         ? Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF)
-        : Color.FromArgb(0x28, 0x00, 0x00, 0x00));
+        : Color.FromArgb(0x1C, 0x00, 0x00, 0x00));
 
-    public static double ShadowOpacity(bool dark) => dark ? 0.50 : 0.20;
+    public static double ShadowOpacity(bool dark) => dark ? 0.48 : 0.16;
 
     /// <summary>
     /// 等待 WPF 合成器至少提交指定帧数（默认 2 帧）后再揭幕 DWMWA_CLOAK 窗口，
@@ -106,10 +106,10 @@ public static class LiquidGlassBackdrop
                 g.CopyFromScreen(px, py, 0, 0, new System.Drawing.Size(pw, ph), CopyPixelOperation.SourceCopy);
             }
 
-            // 1/4 降采样（4×4 均值滤波）+ ArrayPool 零 LOH 复用后再执行 3 遍滑动窗口盒式模糊：
-            // 对 Radius=52（σ≈17.3 DIP）强柔焦视觉等价，CPU 模糊降至 <1ms，纹理上传与内存占用降至原来的 1/4。
-            var bw = Math.Max(2, pw / 4);
-            var bh = Math.Max(2, ph / 4);
+            // 1/2 降采样（2×2 均值滤波）+ ArrayPool 零 GC 复用后再执行 3 遍滑动窗口盒式模糊：
+            // 相比 1/4 降采样像素量提升 4 倍，消除放大插值导致的玻璃发糊与边缘阶梯感。
+            var bw = Math.Max(2, pw / 2);
+            var bh = Math.Max(2, ph / 2);
             var byteLen = bw * bh * 4;
             var bufA = ArrayPool<byte>.Shared.Rent(byteLen);
             var bufB = ArrayPool<byte>.Shared.Rent(byteLen);
@@ -125,35 +125,22 @@ public static class LiquidGlassBackdrop
                     {
                         for (var y = 0; y < bh; y++)
                         {
-                            var yBase = y * 4;
+                            var yBase = y * 2;
                             var r0 = srcBase + Math.Min(yBase, ph - 1) * srcStride;
                             var r1 = srcBase + Math.Min(yBase + 1, ph - 1) * srcStride;
-                            var r2 = srcBase + Math.Min(yBase + 2, ph - 1) * srcStride;
-                            var r3 = srcBase + Math.Min(yBase + 3, ph - 1) * srcStride;
                             var dstRow = dstBase + y * bw * 4;
                             for (var x = 0; x < bw; x++)
                             {
-                                var xBase = x * 4;
+                                var xBase = x * 2;
                                 var x0 = Math.Min(xBase, pw - 1) * 4;
                                 var x1 = Math.Min(xBase + 1, pw - 1) * 4;
-                                var x2 = Math.Min(xBase + 2, pw - 1) * 4;
-                                var x3 = Math.Min(xBase + 3, pw - 1) * 4;
                                 var d = x * 4;
-                                var bSum = r0[x0] + r0[x1] + r0[x2] + r0[x3]
-                                    + r1[x0] + r1[x1] + r1[x2] + r1[x3]
-                                    + r2[x0] + r2[x1] + r2[x2] + r2[x3]
-                                    + r3[x0] + r3[x1] + r3[x2] + r3[x3];
-                                var gSum = r0[x0 + 1] + r0[x1 + 1] + r0[x2 + 1] + r0[x3 + 1]
-                                    + r1[x0 + 1] + r1[x1 + 1] + r1[x2 + 1] + r1[x3 + 1]
-                                    + r2[x0 + 1] + r2[x1 + 1] + r2[x2 + 1] + r2[x3 + 1]
-                                    + r3[x0 + 1] + r3[x1 + 1] + r3[x2 + 1] + r3[x3 + 1];
-                                var rSum = r0[x0 + 2] + r0[x1 + 2] + r0[x2 + 2] + r0[x3 + 2]
-                                    + r1[x0 + 2] + r1[x1 + 2] + r1[x2 + 2] + r1[x3 + 2]
-                                    + r2[x0 + 2] + r2[x1 + 2] + r2[x2 + 2] + r2[x3 + 2]
-                                    + r3[x0 + 2] + r3[x1 + 2] + r3[x2 + 2] + r3[x3 + 2];
-                                dstRow[d] = (byte)((bSum + 8) >> 4);
-                                dstRow[d + 1] = (byte)((gSum + 8) >> 4);
-                                dstRow[d + 2] = (byte)((rSum + 8) >> 4);
+                                var bSum = r0[x0] + r0[x1] + r1[x0] + r1[x1];
+                                var gSum = r0[x0 + 1] + r0[x1 + 1] + r1[x0 + 1] + r1[x1 + 1];
+                                var rSum = r0[x0 + 2] + r0[x1 + 2] + r1[x0 + 2] + r1[x1 + 2];
+                                dstRow[d] = (byte)((bSum + 2) >> 2);
+                                dstRow[d + 1] = (byte)((gSum + 2) >> 2);
+                                dstRow[d + 2] = (byte)((rSum + 2) >> 2);
                                 dstRow[d + 3] = 0xFF;
                             }
                         }
@@ -164,8 +151,8 @@ public static class LiquidGlassBackdrop
                     bmp.UnlockBits(bmpData);
                 }
 
-                // 3 遍盒式模糊标准差 σ ≈ r + 0.5；在 1/4 缩放下匹配 ~17–21 DIP 的高斯柔焦
-                var r = Math.Clamp((int)Math.Round(4.8 * sx), 3, Math.Max(3, Math.Min(16, Math.Min(bw, bh) - 1)));
+                // 1/2 缩放下 3 遍盒式模糊等效 ~7 DIP 高斯柔焦，保留细腻柔和轮廓与高通透液态玻璃感
+                var r = Math.Clamp((int)Math.Round(3.6 * sx), 3, Math.Max(3, Math.Min(16, Math.Min(bw, bh) - 1)));
                 fixed (byte* pA = bufA)
                 fixed (byte* pB = bufB)
                 {
@@ -173,6 +160,18 @@ public static class LiquidGlassBackdrop
                     {
                         BoxBlurHorizontal(pA, pB, bw, bh, r);
                         BoxBlurVertical(pB, pA, bw, bh, r);
+                    }
+
+                    // 模拟 macOS Liquid Glass 色彩提纯（约 1.4× 饱和度增强），消除均值模糊后的发灰发闷感
+                    var pixelCount = bw * bh;
+                    for (var i = 0; i < pixelCount; i++)
+                    {
+                        var d = i * 4;
+                        int b = pA[d], g = pA[d + 1], red = pA[d + 2];
+                        var luma = (red * 54 + g * 183 + b * 19) >> 8;
+                        pA[d] = (byte)Math.Clamp(luma + (((b - luma) * 358) >> 8), 0, 255);
+                        pA[d + 1] = (byte)Math.Clamp(luma + (((g - luma) * 358) >> 8), 0, 255);
+                        pA[d + 2] = (byte)Math.Clamp(luma + (((red - luma) * 358) >> 8), 0, 255);
                     }
                 }
 

@@ -955,11 +955,27 @@ public partial class DockWindow
 
     private void Card_MouseLeave(object sender, MouseEventArgs e)
     {
-        if (sender is Border { DataContext: ClipboardCardModel model }) model.SetHovered(false);
+        if (sender is Border { DataContext: ClipboardCardModel model })
+        {
+            model.SetHovered(false);
+            model.SetFooterHovered(false);
+        }
         _hoverCard = null;
         _hoverCardElement = null;
         _hoverTimer?.Stop();
         ScheduleCloseNonInteractivePreview();
+    }
+
+    private void ClearHoverState()
+    {
+        if (_hoverCard is not null)
+        {
+            _hoverCard.SetHovered(false);
+            _hoverCard.SetFooterHovered(false);
+            _hoverCard = null;
+        }
+        _hoverCardElement = null;
+        _hoverTimer?.Stop();
     }
 
     private void CardFooter_MouseEnter(object sender, MouseEventArgs e)
@@ -983,11 +999,12 @@ public partial class DockWindow
     }
 
     private void HeightThumb_DragCompleted(object sender, DragCompletedEventArgs e) =>
-        AppHost.SaveDockHeight(Height - ShadowPadTop - ShadowPadBottom);
+        AppHost.SaveDockHeight(Height - ShadowPadTop - EffectiveShadowPadBottom);
 
     private void Window_Deactivated(object sender, EventArgs e)
     {
         UpdateCtrlLinkState(false);
+        ClearHoverState();
         if (!_isDockOpen || _isRevealing || _isPinned) return;
         if (_activePopover is { IsVisible: true }) return;
         if (_previewWindow is { IsVisible: true, IsInteractive: true }) return;

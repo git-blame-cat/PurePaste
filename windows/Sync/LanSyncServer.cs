@@ -9,6 +9,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using PurePaste.Crypto;
+using PurePaste.Platform;
 using PurePaste.Storage;
 
 namespace PurePaste.Sync;
@@ -673,7 +674,10 @@ public sealed class LanSyncServer : IAsyncDisposable
                     mergedSyncKeyByItemKey[push.ItemKey] = outcome.SyncKey;
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                AppLog.Warn("LanServer", $"merge inbound item failed kind={push.EntityKind} peer={peerId}", ex);
+            }
         }
         if (pushedMembers.Count > 0)
         {
@@ -694,7 +698,10 @@ public sealed class LanSyncServer : IAsyncDisposable
                         }
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("LanServer", $"merge inbound member failed peer={peerId}", ex);
+                }
                 return false;
             });
         }

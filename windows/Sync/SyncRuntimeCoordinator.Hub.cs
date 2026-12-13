@@ -1,4 +1,5 @@
 using PurePaste.Crypto;
+using PurePaste.Platform;
 using PurePaste.Storage;
 
 namespace PurePaste.Sync;
@@ -39,7 +40,7 @@ public sealed partial class SyncRuntimeCoordinator
             catch (DeviceRevokedException) { break; }
             catch (KeyEpochStaleException) { EnterHubEpochStaleState(hubGeneration); break; }
             catch (HubUnauthorizedException) { break; }
-            catch { }
+            catch (Exception ex) { AppLog.Warn("SyncHub", "hub sync loop error", ex); }
 
             await SyncTransportHelpers.WaitSignalOrDelayAsync(_hubWake, TimeSpan.FromSeconds(15), ct);
         }
@@ -459,8 +460,9 @@ public sealed partial class SyncRuntimeCoordinator
             await OnRemoteMergedAsync(outcome);
             return (outcome.Changed, outcome.NeedRepush, false);
         }
-        catch
+        catch (Exception ex)
         {
+            AppLog.Warn("SyncHub", $"merge hub item failed kind={item.EntityKind} seq={item.Seq}", ex);
             return (false, false, true);
         }
     }
@@ -468,6 +470,7 @@ public sealed partial class SyncRuntimeCoordinator
     private async Task OnHubSpaceResetAsync(HubSpaceResetInfo reset, long hubGeneration)
     {
         if (HubGeneration != hubGeneration) return;
+        _lastCloudDevices = null;
         await _database.ApplyCloudSpaceResetAsync(reset.SpaceResetGeneration, reset.LatestSeq, reset.PrunedThroughSeq);
         _onDataChanged?.Invoke();
         SignalHub();

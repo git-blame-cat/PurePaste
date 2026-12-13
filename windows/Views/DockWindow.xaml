@@ -6,10 +6,10 @@
         WindowStyle="None" AllowsTransparency="True" ResizeMode="NoResize"
         Background="Transparent"
         Topmost="True" ShowInTaskbar="False"
-        FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"
+        FontFamily="{StaticResource PurePasteFontFamily}"
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
-        TextOptions.TextRenderingMode="Auto"
+        TextOptions.TextRenderingMode="ClearType"
         TextOptions.TextFormattingMode="Display"
         PreviewKeyDown="Window_PreviewKeyDown"
         PreviewKeyUp="Window_PreviewKeyUp"
@@ -302,23 +302,23 @@
         </ContextMenu>
     </Window.Resources>
 
-    <!-- 1:1 对齐 macOS Liquid Glass：独立底层阴影兄弟层（父级零 Effect 彻底杜绝 ClearType 字体与图标发糊）+ 22px 矢量大圆角预模糊毛玻璃 -->
-    <Grid x:Name="DockShadowHost" Margin="14,14,14,10" Background="Transparent">
-        <Border x:Name="DockShadowLayer" CornerRadius="22" Background="#FFF5F7FA" IsHitTestVisible="False">
+    <!-- 1:1 对齐 macOS FloatingPanelController / DockView：左右各留 16px、底部 0px 直贴屏底、四角统一 26px 大圆角 -->
+    <Grid x:Name="DockShadowHost" Margin="16,14,16,0" Background="Transparent">
+        <Border x:Name="DockShadowLayer" CornerRadius="26" Background="#FFF5F7FA" IsHitTestVisible="False">
             <Border.Effect>
-                <DropShadowEffect x:Name="DockDropShadow" Color="Black" BlurRadius="24" ShadowDepth="5"
-                                  Direction="270" Opacity="0.20" RenderingBias="Quality" />
+                <DropShadowEffect x:Name="DockDropShadow" Color="Black" BlurRadius="16" ShadowDepth="2"
+                                  Direction="270" Opacity="0.16" RenderingBias="Quality" />
             </Border.Effect>
         </Border>
         <Grid x:Name="DockGlassFrame" SizeChanged="DockGlassFrame_SizeChanged">
-            <!-- 1. 矢量 22px 大圆角裁剪宿主（弹出前 CPU 预模糊冻结位图 + 柔雾层 + 顶栏与卡片） -->
+            <!-- 1. 矢量 26px 大圆角裁剪宿主（弹出前 1/2 降采样预模糊冻结位图 + 柔雾层 + 顶栏与卡片） -->
             <Grid x:Name="DockGlassClipHost">
                 <Canvas IsHitTestVisible="False">
                     <Image x:Name="DockBackdropBlurImage" Stretch="Fill" IsHitTestVisible="False"
                            RenderOptions.BitmapScalingMode="Linear" />
                 </Canvas>
                 <Border x:Name="DockGlassTintLayer" IsHitTestVisible="False" />
-                <Grid>
+                <Grid RenderOptions.ClearTypeHint="Enabled" TextOptions.TextRenderingMode="ClearType">
             <Grid.RowDefinitions>
                 <RowDefinition Height="52" />
                 <RowDefinition Height="*" />
@@ -338,7 +338,7 @@
                             Background="#14808080" Padding="9,4" MinHeight="24"
                             ToolTip="清除当前筛选" Click="ClearActiveFilters_Click">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock x:Name="ActiveFilterChipText" FontSize="11.5" FontWeight="Medium" Opacity="0.78" VerticalAlignment="Center" />
+                            <TextBlock x:Name="ActiveFilterChipText" FontSize="12" FontWeight="Medium" VerticalAlignment="Center" />
                             <local:LucideIcon Glyph="X" Size="10" StrokeThickness="2.2" Margin="5,0,0,0" Opacity="0.7" />
                         </StackPanel>
                     </Button>
@@ -507,8 +507,8 @@
                 </StackPanel>
             </Grid>
 
-            <!-- 横向 1:1 正方形虚拟化卡片条 + 空状态占位（ScrollViewer 全宽贴边滚动，首尾 16px 呼吸间距置于滚动内容内部，彻底消除右侧提前截断） -->
-            <Grid Grid.Row="1" Margin="0,0,0,10" SizeChanged="CardStrip_SizeChanged">
+            <!-- 横向 1:1 正方形虚拟化卡片条 + 空状态占位（呼吸间距与阴影缓冲置于滚动内容内部，彻底消除卡片投影与首尾被截断） -->
+            <Grid Grid.Row="1" Margin="0" SizeChanged="CardStrip_SizeChanged">
                 <ListBox x:Name="CardList"
                          Padding="0"
                          Background="Transparent" BorderThickness="0"
@@ -533,53 +533,46 @@
                     </ListBox.Template>
                     <ListBox.ItemsPanel>
                         <ItemsPanelTemplate>
-                            <VirtualizingStackPanel Orientation="Horizontal" Margin="16,0,4,0" />
+                            <VirtualizingStackPanel Orientation="Horizontal" Margin="22,4,10,10" />
                         </ItemsPanelTemplate>
                     </ListBox.ItemsPanel>
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <!-- 外层 2px 选中蓝框壳（18px 圆角，宽度随高度自适应 1:1 正方形） -->
+                            <!-- 卡片根容器：1:1 对齐 macOS 实心蓝底壳 + 1.6px 常驻内边距 + 16px 同心圆卡片本体，零叠边锯齿/零渗色 -->
                             <Border Width="{Binding CardShellWidth, RelativeSource={RelativeSource AncestorType=Window}}"
                                     Height="{Binding CardShellHeight, RelativeSource={RelativeSource AncestorType=Window}}"
-                                    Margin="0,0,12,0" CornerRadius="18" Padding="2"
+                                    Margin="0,0,10,0" Background="Transparent"
                                     ContextMenu="{StaticResource CardContextMenu}"
                                     MouseLeftButtonDown="Card_MouseLeftButtonDown"
                                     MouseDown="Card_MouseDown"
                                     MouseEnter="Card_MouseEnter"
                                     MouseLeave="Card_MouseLeave"
                                     ContextMenuOpening="Card_ContextMenuOpening">
-                                <Border.Style>
-                                    <Style TargetType="Border">
-                                        <Setter Property="Background" Value="Transparent" />
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                <Setter Property="Background" Value="#007AFF" />
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </Border.Style>
-
                                 <Grid>
-                                    <!-- 独立底层阴影兄弟层：避免 DropShadowEffect 包裹文字容器导致卡片内 ClearType 字体发糊 -->
-                                    <Border CornerRadius="16" IsHitTestVisible="False">
+                                    <!-- 1. 独立底层阴影兄弟层：1:1 对齐 macOS（静息无阴影，悬停黑影 0.10，选中蓝影 0.22），不包裹文字确保 ClearType 锐利 -->
+                                    <Border IsHitTestVisible="False">
                                         <Border.Style>
                                             <Style TargetType="Border">
+                                                <Setter Property="Margin" Value="3" />
+                                                <Setter Property="CornerRadius" Value="14.5" />
                                                 <Setter Property="Background" Value="Transparent" />
                                                 <Setter Property="Effect" Value="{x:Null}" />
                                                 <Style.Triggers>
                                                     <DataTrigger Binding="{Binding IsHovered}" Value="True">
-                                                        <Setter Property="Background" Value="#01000000" />
+                                                        <Setter Property="Background" Value="#FFFFFFFF" />
                                                         <Setter Property="Effect">
                                                             <Setter.Value>
-                                                                <DropShadowEffect Color="#000000" Opacity="0.12" BlurRadius="10" ShadowDepth="2" Direction="270" />
+                                                                <DropShadowEffect Color="#000000" Opacity="0.10" BlurRadius="9" ShadowDepth="2" Direction="270" />
                                                             </Setter.Value>
                                                         </Setter>
                                                     </DataTrigger>
                                                     <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                        <Setter Property="Background" Value="#007AFF" />
+                                                        <Setter Property="Margin" Value="1.6" />
+                                                        <Setter Property="CornerRadius" Value="16" />
+                                                        <Setter Property="Background" Value="#FFFFFFFF" />
                                                         <Setter Property="Effect">
                                                             <Setter.Value>
-                                                                <DropShadowEffect Color="#007AFF" Opacity="0.26" BlurRadius="12" ShadowDepth="3" Direction="270" />
+                                                                <DropShadowEffect Color="#007AFF" Opacity="0.22" BlurRadius="12" ShadowDepth="3" Direction="270" />
                                                             </Setter.Value>
                                                         </Setter>
                                                     </DataTrigger>
@@ -588,18 +581,35 @@
                                         </Border.Style>
                                     </Border>
 
-                                    <!-- 内层 16px 圆角卡片本体（实底区域恢复 ClearType 锐利字体渲染） -->
-                                    <Border CornerRadius="16" BorderBrush="#14000000" BorderThickness="0.6"
-                                            TextOptions.TextRenderingMode="Auto"
-                                            RenderOptions.ClearTypeHint="Enabled">
-                                    <Grid>
+                                    <!-- 2. 1:1 对齐 macOS 的独立实心选中底壳兄弟层：仅选中态挂载 2× 超采样 BitmapCache 消除低 PPI 屏圆弧锯齿，且不包裹文字层 -->
+                                    <Border CornerRadius="17.6" SnapsToDevicePixels="False" IsHitTestVisible="False">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="Background" Value="Transparent" />
+                                                <Setter Property="CacheMode" Value="{x:Null}" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                        <Setter Property="Background" Value="#007AFF" />
+                                                        <Setter Property="CacheMode">
+                                                            <Setter.Value>
+                                                                <BitmapCache RenderAtScale="2" EnableClearType="False" SnapsToDevicePixels="False" />
+                                                            </Setter.Value>
+                                                        </Setter>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                    </Border>
+
+                                    <!-- 3. 16px 圆角卡片本体（Margin=1.6 在 125% 下四边恒定 2px，直接压在实心蓝底之上，ClearType 完全独立锐利） -->
+                                    <Grid Margin="1.6" RenderOptions.ClearTypeHint="Enabled">
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="46" />
                                             <RowDefinition Height="*" />
                                         </Grid.RowDefinitions>
 
                                         <!-- 1. 46px 彩色渐变顶栏 -->
-                                        <Border Grid.Row="0" CornerRadius="15.5,15.5,0,0" Padding="14,5,10,5">
+                                        <Border Grid.Row="0" CornerRadius="16,16,0,0" Padding="14,5,10,5" SnapsToDevicePixels="False">
                                             <Border.Background>
                                                 <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
                                                     <GradientStop Color="{Binding AccentStart}" Offset="0" />
@@ -628,7 +638,7 @@
                                                                FontSize="10" Margin="0,3,0,0" TextTrimming="CharacterEllipsis" />
                                                 </StackPanel>
 
-                                                <!-- 38×38 来源应用图标（无图标时白底圆角徽章） -->
+                                                <!-- 38×38 来源应用图标（真实图标直接铺满对齐 macOS，无图标时显示白底圆角徽章） -->
                                                 <Grid Grid.Column="1" Width="38" Height="38" VerticalAlignment="Center" HorizontalAlignment="Right"
                                                       ToolTip="{Binding SourceTooltip}">
                                                     <Border Width="34" Height="34" CornerRadius="9" Background="#F0FFFFFF"
@@ -637,18 +647,16 @@
                                                         <local:LucideIcon Glyph="{Binding FallbackHeaderGlyph}" Size="16" StrokeThickness="2"
                                                                           IconBrush="{Binding AccentStartBrush}" />
                                                     </Border>
-                                                    <Border Width="34" Height="34" CornerRadius="8.5" Background="#F2FFFFFF"
-                                                            Padding="3.5" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                            Visibility="{Binding RealIconVisibility}">
-                                                        <Image Source="{Binding SourceAppIcon}" Stretch="Uniform"
-                                                               RenderOptions.BitmapScalingMode="HighQuality" />
-                                                    </Border>
+                                                    <Image Width="34" Height="34" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                           Source="{Binding SourceAppIcon}" Stretch="Uniform"
+                                                           RenderOptions.BitmapScalingMode="HighQuality"
+                                                           Visibility="{Binding RealIconVisibility}" />
                                                 </Grid>
                                             </Grid>
                                         </Border>
 
                                         <!-- 2. 下半段内容区 + 28px 底栏（图片卡自动铺 16×16 棋盘格） -->
-                                        <Border Grid.Row="1" CornerRadius="0,0,15.5,15.5"
+                                        <Border Grid.Row="1" CornerRadius="0,0,16,16" SnapsToDevicePixels="False"
                                                 Background="{Binding CardBodyBackground}">
                                             <Grid>
                                                 <Grid.RowDefinitions>
@@ -857,8 +865,8 @@
 
                                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
                                                                         Visibility="{Binding ShortcutHintVisibility}" Margin="3,0,2,0">
-                                                                <TextBlock Text="≡" FontSize="9" Foreground="#A3A3A3" Opacity="0.78" VerticalAlignment="Center" Margin="0,0,2,0" />
-                                                                <TextBlock Text="{Binding ShortcutHintNumber}" FontFamily="Consolas" FontSize="10.5"
+                                                                <TextBlock Text="≡" FontSize="10" Foreground="#A3A3A3" VerticalAlignment="Center" Margin="0,0,2,0" />
+                                                                <TextBlock Text="{Binding ShortcutHintNumber}" FontFamily="{StaticResource PurePasteMonoFontFamily}" FontSize="11"
                                                                            Foreground="#A3A3A3" VerticalAlignment="Center" />
                                                             </StackPanel>
                                                         </StackPanel>
@@ -899,7 +907,6 @@
                                             </Grid>
                                         </Border>
                                     </Grid>
-                                    </Border>
                                 </Grid>
                             </Border>
                         </DataTemplate>
@@ -914,14 +921,14 @@
                                       Opacity="0.42" Margin="0,0,0,8" />
                     <TextBlock x:Name="EmptyStateText"
                                Text="暂无剪贴板记录，复制任意内容即可自动收录"
-                               FontSize="12.5" Opacity="0.56" HorizontalAlignment="Center" />
+                               FontSize="12" HorizontalAlignment="Center" />
                 </StackPanel>
             </Grid>
                 </Grid>
-                <Border x:Name="DockInnerHighlight" CornerRadius="22" BorderThickness="1.2" IsHitTestVisible="False" />
+                <Border x:Name="DockInnerHighlight" CornerRadius="26" BorderThickness="1.0" IsHitTestVisible="False" />
             </Grid>
-            <!-- 2. 外圈 0.9px 细腻玻璃轮廓描边 -->
-            <Border x:Name="DockOuterRim" CornerRadius="22" BorderThickness="0.9" IsHitTestVisible="False" />
+            <!-- 2. 外圈 0.75px 细腻玻璃轮廓描边（1:1 对齐 macOS DockView 26px 圆角描边） -->
+            <Border x:Name="DockOuterRim" CornerRadius="26" BorderThickness="0.75" IsHitTestVisible="False" />
         </Grid>
     </Grid>
 </Window>

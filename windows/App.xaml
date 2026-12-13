@@ -4,6 +4,9 @@
              ThemeMode="System"
              ShutdownMode="OnExplicitShutdown">
     <Application.Resources>
+        <!-- 全端统一字体：优先 Microsoft YaHei UI，确保 Win10/Win11 下中英文与数字基线、字重一致 -->
+        <FontFamily x:Key="PurePasteFontFamily">Microsoft YaHei UI, Segoe UI Variable Text, Segoe UI</FontFamily>
+        <FontFamily x:Key="PurePasteMonoFontFamily">Consolas, Microsoft YaHei UI</FontFamily>
         <!-- 兼容 DockWindow/OnboardingWindow 引用，直接映射到 .NET 10 Fluent 动态主题色，不覆写任何 Fluent 内置 Card/Control 刷子与控件样式 -->
         <SolidColorBrush x:Key="ApplicationPageBackgroundThemeBrush" Color="{DynamicResource ApplicationBackgroundColor}" />
     </Application.Resources>

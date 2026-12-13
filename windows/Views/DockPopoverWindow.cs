@@ -30,9 +30,9 @@ namespace PurePaste.Views;
 /// </summary>
 public sealed class DockGlassPopupWindow : Window
 {
-    private const double ShadowPadX = 18;
-    private const double ShadowPadTop = 14;
-    private const double ShadowPadBottom = 22;
+    private const double ShadowPadX = 22;
+    private const double ShadowPadTop = 18;
+    private const double ShadowPadBottom = 24;
     private const double CornerRadius = 18;
     private const double ArrowHalfWidth = 16;
     private const double ArrowHeight = 11;
@@ -57,6 +57,10 @@ public sealed class DockGlassPopupWindow : Window
     private bool _deferInitialReveal;
     private bool _revealStarted;
     private bool _closed;
+    private readonly CancellationTokenSource _closedCts = new();
+    private readonly CancellationToken _closedToken;
+
+    public CancellationToken ClosedToken => _closedToken;
 
     public DockGlassPopupWindow(Window owner, UIElement body, double width, double maxHeight, bool nonActivating = false)
     {
@@ -76,13 +80,15 @@ public sealed class DockGlassPopupWindow : Window
         MaxHeight = _maxBodyHeight + ShadowPadTop + ShadowPadBottom + ArrowHeight;
         _nonActivating = nonActivating;
 
+        _closedToken = _closedCts.Token;
         _dark = WindowMaterialService.IsDarkMode();
-        UseLayoutRounding = true;
-        SnapsToDevicePixels = true;
-        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
-        TextOptions.SetTextRenderingMode(this, TextRenderingMode.Auto);
-        FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
-        Foreground = UiHelpers.FrozenBrush(_dark ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x17, 0x17, 0x17));
+        UiHelpers.ApplyStandardTypography(this);
+        Foreground = UiHelpers.PrimaryTextBrush(_dark);
+        // 隔离 .NET 10 Fluent 主题默认 Button 最小高度，防止浮窗内小胶囊按钮、圆形图标与分段 Tab 被纵向撑高
+        var popupButtonStyle = new Style(typeof(Button));
+        popupButtonStyle.Setters.Add(new Setter(MinHeightProperty, 0.0));
+        popupButtonStyle.Setters.Add(new Setter(MinWidthProperty, 0.0));
+        Resources[typeof(Button)] = popupButtonStyle;
 
         // 1. 弹出前预模糊的桌面冻结位图（零实时 BlurEffect/BitmapCache 首帧闪烁）
         _backdropBlurImage = new Image
@@ -114,6 +120,8 @@ public sealed class DockGlassPopupWindow : Window
             Padding = new Thickness(14, 12, 14, 12),
             Child = body
         };
+        RenderOptions.SetClearTypeHint(_contentWrap, ClearTypeHint.Enabled);
+        TextOptions.SetTextRenderingMode(_contentWrap, TextRenderingMode.ClearType);
 
         // 3.5 内圈 1px 玻璃高光（置于零布局 Canvas 中，避免 Path 包围盒锁死容器无法缩高）
         _innerHighlightPath = new Path
@@ -156,8 +164,8 @@ public sealed class DockGlassPopupWindow : Window
             Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
-                BlurRadius = 24,
-                ShadowDepth = 6,
+                BlurRadius = 18,
+                ShadowDepth = 4,
                 Direction = 270,
                 Opacity = LiquidGlassBackdrop.ShadowOpacity(_dark),
                 RenderingBias = RenderingBias.Quality
@@ -187,7 +195,12 @@ public sealed class DockGlassPopupWindow : Window
             }
         };
 
-        Closed += (_, _) => _closed = true;
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            try { _closedCts.Cancel(); } catch { }
+            _closedCts.Dispose();
+        };
         Deactivated += (_, _) =>
         {
             if (!_closed && !_nonActivating && owner is DockWindow dock)
@@ -288,14 +301,17 @@ public sealed class DockGlassPopupWindow : Window
         _arrowCenterX = Math.Clamp(anchorCenterX - cardLeft, CornerRadius + ArrowHalfWidth + 6, cardW - CornerRadius - ArrowHalfWidth - 6);
         RebuildBubbleGeometry(cardBodyH);
 
-        // 预采一条覆盖最大可伸展高度的背景条：异步内容回填或切换 Tab 向上伸展时零重采、像素严格对齐
+        // 预采一条覆盖最大可伸展高度的背景条（四边严格钳位在屏幕边界内，杜绝屏外纯黑渗入）
         var maxTotalH = _maxBodyHeight + (_showArrow ? ArrowHeight : 0);
+        var stripLeft = Math.Max(screenBounds.Left, cardLeft - 20);
+        var stripRight = Math.Min(screenBounds.Right, cardLeft + cardW + 20);
         var stripTop = _showArrow
             ? Math.Max(screenBounds.Top, targetBottomY - maxTotalH - 20)
-            : cardTop - 20;
-        var stripBottom = (_showArrow ? targetBottomY : cardTop + maxTotalH) + 20;
-        var stripH = Math.Max(totalH + 40, stripBottom - stripTop);
-        CaptureBackdropStrip(cardLeft - 20, stripTop, cardW + 40, stripH, cardTop, sx, sy);
+            : Math.Max(screenBounds.Top, cardTop - 20);
+        var stripBottom = Math.Min(screenBounds.Bottom, (_showArrow ? targetBottomY : cardTop + maxTotalH) + 20);
+        var stripW = Math.Max(4, stripRight - stripLeft);
+        var stripH = Math.Max(totalH, stripBottom - stripTop);
+        CaptureBackdropStrip(stripLeft, stripTop, stripW, stripH, cardLeft, cardTop, sx, sy);
 
         Left = cardLeft - ShadowPadX;
         Top = cardTop - ShadowPadTop;
@@ -320,7 +336,11 @@ public sealed class DockGlassPopupWindow : Window
         var cardTop = Math.Max(screenBounds.Top + 14, dockVisualTop - cardH - gap);
 
         RebuildBubbleGeometry(cardH);
-        CaptureBackdropStrip(cardLeft - 20, cardTop - 20, cardW + 40, cardH + 40, cardTop, sx, sy);
+        var stripLeft = Math.Max(screenBounds.Left, cardLeft - 20);
+        var stripTop = Math.Max(screenBounds.Top, cardTop - 20);
+        var stripRight = Math.Min(screenBounds.Right, cardLeft + cardW + 20);
+        var stripBottom = Math.Min(screenBounds.Bottom, cardTop + cardH + 20);
+        CaptureBackdropStrip(stripLeft, stripTop, Math.Max(4, stripRight - stripLeft), Math.Max(4, stripBottom - stripTop), cardLeft, cardTop, sx, sy);
 
         Left = cardLeft - ShadowPadX;
         Top = cardTop - ShadowPadTop;
@@ -386,7 +406,7 @@ public sealed class DockGlassPopupWindow : Window
     }
 
     private void CaptureBackdropStrip(
-        double stripLeft, double stripTop, double stripWidth, double stripHeight, double initialCardTop, double sx, double sy)
+        double stripLeft, double stripTop, double stripWidth, double stripHeight, double initialCardLeft, double initialCardTop, double sx, double sy)
     {
         var bmp = LiquidGlassBackdrop.CaptureScreenRegion(stripLeft, stripTop, stripWidth, stripHeight, sx, sy);
         _backdropBlurImage.Source = bmp;
@@ -399,7 +419,7 @@ public sealed class DockGlassPopupWindow : Window
         _hasBackdropStrip = true;
         _backdropBlurImage.Width = stripWidth;
         _backdropBlurImage.Height = stripHeight;
-        Canvas.SetLeft(_backdropBlurImage, -20);
+        Canvas.SetLeft(_backdropBlurImage, stripLeft - initialCardLeft);
         Canvas.SetTop(_backdropBlurImage, stripTop - initialCardTop);
     }
 }
@@ -430,8 +450,8 @@ internal static class DockPopovers
         header.Children.Add(rightBtns);
 
         var titleCluster = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        titleCluster.Children.Add(new TextBlock { Text = "局域网同步", FontSize = 13.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
-        var ratioBadgeText = new TextBlock { FontSize = 11, FontFamily = new FontFamily("Consolas"), FontWeight = FontWeights.Medium };
+        titleCluster.Children.Add(new TextBlock { Text = "局域网同步", FontSize = 14, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        var ratioBadgeText = new TextBlock { FontSize = 11, FontFamily = UiHelpers.MonoFontFamily, FontWeight = FontWeights.Medium };
         var ratioBadge = new Border
         {
             CornerRadius = new CornerRadius(9),
@@ -543,7 +563,7 @@ internal static class DockPopovers
                     {
                         Text = $"本机：{app.Identity.DeviceName} · 端口 {app.LocalPort}",
                         FontSize = 11,
-                        Opacity = 0.68,
+                        Foreground = UiHelpers.SecondaryTextBrush(dark),
                         Margin = new Thickness(0, 3, 0, 0)
                     });
                 }
@@ -553,7 +573,7 @@ internal static class DockPopovers
                     {
                         Text = "开启后可在同一局域网内直连同步剪贴板与大文件。",
                         FontSize = 11,
-                        Opacity = 0.68,
+                        Foreground = UiHelpers.SecondaryTextBrush(dark),
                         TextWrapping = TextWrapping.Wrap,
                         Margin = new Thickness(0, 3, 0, 6)
                     });
@@ -580,7 +600,7 @@ internal static class DockPopovers
                                 Children =
                                 {
                                     new TextBlock { Text = "暂未配对同空间设备", FontSize = 12, FontWeight = FontWeights.Medium, HorizontalAlignment = HorizontalAlignment.Center },
-                                    new TextBlock { Text = "确保设备在同一局域网，并在同步设置中完成配对", FontSize = 11, Opacity = 0.65, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) }
+                                    new TextBlock { Text = "确保设备在同一局域网，并在同步设置中完成配对", FontSize = 11, Foreground = UiHelpers.SecondaryTextBrush(dark), TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) }
                                 }
                             }
                         });
@@ -620,12 +640,12 @@ internal static class DockPopovers
                     row.Children.Add(platIcon);
 
                     var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-                    info.Children.Add(new TextBlock { Text = p.DeviceName, FontSize = 12.5, FontWeight = FontWeights.Medium, TextTrimming = TextTrimming.CharacterEllipsis });
+                    info.Children.Add(new TextBlock { Text = p.DeviceName, FontSize = 12, FontWeight = FontWeights.Medium, TextTrimming = TextTrimming.CharacterEllipsis });
                     info.Children.Add(new TextBlock
                     {
                         Text = $"{FormatPlatform(p.Platform)} · {FormatRelativeTime(p.LastSeenAt)}",
-                        FontSize = 10.5,
-                        Opacity = 0.62
+                        FontSize = 11,
+                        Foreground = UiHelpers.SecondaryTextBrush(dark)
                     });
                     row.Children.Add(info);
                     cardStack.Children.Add(row);
@@ -677,17 +697,24 @@ internal static class DockPopovers
     {
         var dark = WindowMaterialService.IsDarkMode();
         var configured = app.CurrentSettings.EffectiveHubEnabled;
+        var cachedDevices = configured ? app.LastCloudDevices : null;
         var root = new StackPanel();
         var activeTab = 0; // 0=概览, 1=设备, 2=记录
         string? copiedChip = null;
-        HubSpaceStatus? hubStatus = null;
-        IReadOnlyList<HubDeviceItem> devices = [];
+        HubSpaceStatus? hubStatus = cachedDevices?.HubStatus;
+        IReadOnlyList<HubDeviceItem> devices = cachedDevices?.Devices ?? [];
         List<DecryptedCloudRecord> records = [];
-        int totalRecords = 0;
+        int totalRecords = hubStatus?.ItemCount ?? 0;
         long? nextBeforeSeq = null;
-        bool loading = false;
-        string? errorMsg = null;
-        string spaceTitle = "我的同步空间";
+        bool loadingSummary = false;
+        bool loadingRecords = false;
+        bool recordsLoaded = false;
+        string? summaryError = null;
+        string? recordsError = null;
+        string spaceTitle = app.ActiveSpaceName;
+        var previewThumbs = new Dictionary<string, BitmapImage?>(StringComparer.Ordinal);
+        var thumbLoadingKeys = new HashSet<string>(StringComparer.Ordinal);
+        var activeThumbHosts = new Dictionary<string, List<Border>>(StringComparer.Ordinal);
 
         // 顶栏：标题 + 连接态胶囊 + 重连/刷新/展开/设置
         var header = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
@@ -715,7 +742,7 @@ internal static class DockPopovers
                 _ => ("重连中", Color.FromArgb(0x24, 0xF5, 0x9E, 0x0B), Color.FromRgb(0xD9, 0x77, 0x06))
             };
         var titleCluster = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        titleCluster.Children.Add(new TextBlock { Text = "云端同步", FontSize = 13.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        titleCluster.Children.Add(new TextBlock { Text = "云端同步", FontSize = 14, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
         var statePill = SmallPill(badgeText, badgeBg, badgeFg);
         statePill.Margin = new Thickness(6, 0, 0, 0);
         titleCluster.Children.Add(statePill);
@@ -723,12 +750,14 @@ internal static class DockPopovers
         root.Children.Add(header);
 
         // 3-Tab 分段切换器（仅已配置时显示）
-        var tabBar = new Grid { Margin = new Thickness(0, 0, 0, 10), Visibility = configured ? Visibility.Visible : Visibility.Collapsed };
+        var tabBar = new Grid();
         var tabContainer = new Border
         {
             CornerRadius = new CornerRadius(8),
             Background = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x10, 0x00, 0x00, 0x00)),
-            Padding = new Thickness(2),
+            Padding = new Thickness(2.5),
+            Margin = new Thickness(0, 0, 0, 10),
+            Visibility = configured ? Visibility.Visible : Visibility.Collapsed,
             Child = tabBar
         };
         if (configured) root.Children.Add(tabContainer);
@@ -737,17 +766,75 @@ internal static class DockPopovers
         root.Children.Add(bodyHost);
 
         var popup = new DockGlassPopupWindow(owner, root, width: 392, maxHeight: 480);
+        if (configured && cachedDevices is null)
+            popup.DeferInitialReveal();
+
+        void UpdateRefreshButtonState()
+        {
+            var busy = loadingSummary || loadingRecords;
+            refreshBtn.IsEnabled = !busy;
+            refreshBtn.Opacity = busy ? 0.42 : 1.0;
+            refreshBtn.ToolTip = busy ? "正在刷新云端状态…" : "刷新云端状态与记录";
+        }
+
+        async Task EnsureCloudThumbnailAsync(DecryptedCloudRecord rec)
+        {
+            if (string.IsNullOrWhiteSpace(rec.ImageBlobId) || !rec.ImageBlobAvailable) return;
+            var key = rec.ImageBlobId;
+            if (!thumbLoadingKeys.Add(key)) return;
+            var ct = popup.ClosedToken;
+            try
+            {
+                var filePath = await app.LoadCloudRecordImageAsync(rec, ct);
+                if (ct.IsCancellationRequested || string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                {
+                    if (!ct.IsCancellationRequested) previewThumbs[key] = null;
+                    return;
+                }
+                var bmp = await Task.Run(() =>
+                {
+                    try
+                    {
+                        var img = new BitmapImage();
+                        img.BeginInit();
+                        img.CacheOption = BitmapCacheOption.OnLoad;
+                        img.DecodePixelWidth = 160;
+                        img.UriSource = new Uri(filePath, UriKind.Absolute);
+                        img.EndInit();
+                        img.Freeze();
+                        return img;
+                    }
+                    catch { return null; }
+                }, ct);
+                previewThumbs[key] = bmp;
+                if (!ct.IsCancellationRequested && bmp is not null && activeThumbHosts.TryGetValue(key, out var hosts))
+                {
+                    foreach (var host in hosts)
+                    {
+                        host.Child = new Image
+                        {
+                            Source = bmp,
+                            Stretch = Stretch.UniformToFill
+                        };
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch { previewThumbs[key] = null; }
+            finally { thumbLoadingKeys.Remove(key); }
+        }
 
         void RenderTabs()
         {
             if (!configured) return;
             tabBar.Children.Clear();
             tabBar.ColumnDefinitions.Clear();
+            var recordCount = totalRecords > 0 ? totalRecords : (hubStatus?.ItemCount ?? records.Count);
             var labels = new[]
             {
                 "概览",
                 $"设备 ({devices.Count})",
-                $"记录 ({(totalRecords > 0 ? totalRecords : records.Count)})"
+                $"记录 ({recordCount})"
             };
             for (var i = 0; i < 3; i++)
             {
@@ -756,22 +843,32 @@ internal static class DockPopovers
                 var selected = activeTab == idx;
                 var btn = new Button
                 {
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                    MinHeight = 0,
                     Content = new TextBlock
                     {
                         Text = labels[idx],
-                        FontSize = 11.5,
-                        FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal,
-                        Opacity = selected ? 1.0 : 0.72
+                        FontSize = 12,
+                        FontWeight = FontWeights.Normal,
+                        Foreground = selected ? UiHelpers.PrimaryTextBrush(dark) : UiHelpers.SecondaryTextBrush(dark)
                     },
                     Background = selected
-                        ? UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0xE8, 0xFF, 0xFF, 0xFF))
+                        ? UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x32, 0xFF, 0xFF, 0xFF) : Color.FromRgb(0xFF, 0xFF, 0xFF))
                         : Brushes.Transparent,
                     BorderThickness = new Thickness(0),
-                    Padding = new Thickness(6, 4, 6, 4),
+                    Padding = new Thickness(6, 4.5, 6, 4.5),
                     Cursor = Cursors.Hand,
                     Template = PlainButtonTemplate(6)
                 };
-                btn.Click += (_, _) => { activeTab = idx; RenderTabs(); RenderBody(); };
+                btn.Click += (_, _) =>
+                {
+                    activeTab = idx;
+                    RenderTabs();
+                    RenderBody();
+                    if (idx == 2 && !recordsLoaded && !loadingRecords)
+                        _ = LoadRecordsAsync(reset: true);
+                };
                 Grid.SetColumn(btn, idx);
                 tabBar.Children.Add(btn);
             }
@@ -780,6 +877,7 @@ internal static class DockPopovers
         void RenderBody()
         {
             bodyHost.Children.Clear();
+            activeThumbHosts.Clear();
             if (!configured || activeTab == 0)
             {
                 var isCatchingUp = configured && app.IsHubConnected && app.HubLatestSeq > app.HubAppliedSeq;
@@ -815,7 +913,7 @@ internal static class DockPopovers
                     Text = !configured
                         ? "未启用云端同步"
                         : (!app.IsHubConnected ? "正在等待重连…" : (isCatchingUp ? "正在同步云端变更…" : "云端已同步")),
-                    FontSize = 12.5,
+                    FontSize = 13,
                     FontWeight = FontWeights.SemiBold
                 });
                 info.Children.Add(headRow);
@@ -826,7 +924,7 @@ internal static class DockPopovers
                     var verLabel = string.IsNullOrWhiteSpace(ver)
                         ? (app.IsHubConnected ? "服务端版本未知 · 建议更新镜像" : "连接后读取服务端版本")
                         : (ver.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? $"服务端 {ver}" : $"服务端 v{ver}");
-                    info.Children.Add(new TextBlock { Text = verLabel, FontSize = 11, Opacity = 0.68, Margin = new Thickness(0, 3, 0, 5) });
+                    info.Children.Add(new TextBlock { Text = verLabel, FontSize = 11, Foreground = UiHelpers.SecondaryTextBrush(dark), Margin = new Thickness(0, 3, 0, 5) });
 
                     var url = app.CurrentSettings.HubUrl ?? string.Empty;
                     var isCopied = string.Equals(copiedChip, url, StringComparison.Ordinal);
@@ -835,7 +933,8 @@ internal static class DockPopovers
                         try { System.Windows.Clipboard.SetText(url); } catch { }
                         copiedChip = url;
                         RenderBody();
-                        await Task.Delay(1400);
+                        try { await Task.Delay(1400, popup.ClosedToken); }
+                        catch (OperationCanceledException) { return; }
                         if (copiedChip == url && popup.IsVisible) { copiedChip = null; RenderBody(); }
                     }));
                 }
@@ -845,7 +944,7 @@ internal static class DockPopovers
                     {
                         Text = "纯局域网模式下无需配置；开启后支持跨公网加密同步与离线中转。",
                         FontSize = 11,
-                        Opacity = 0.68,
+                        Foreground = UiHelpers.SecondaryTextBrush(dark),
                         TextWrapping = TextWrapping.Wrap,
                         Margin = new Thickness(0, 3, 0, 8)
                     });
@@ -864,7 +963,7 @@ internal static class DockPopovers
                     Child = sumRow
                 });
 
-                // 云端空间配额卡
+                // 云端存储配额卡（1:1 对齐 macOS CloudQuotaCardView）
                 if (hubStatus is { } st)
                 {
                     var ratio = st.MaxBytes > 0 ? Math.Clamp((double)st.UsedBytes / st.MaxBytes, 0, 1) : 0;
@@ -878,18 +977,27 @@ internal static class DockPopovers
 
                     var qStack = new StackPanel();
                     var qTop = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-                    var qPct = new TextBlock { Text = $"{pct}%", FontSize = 11, FontFamily = new FontFamily("Consolas"), FontWeight = FontWeights.SemiBold, Foreground = UiHelpers.FrozenBrush(barColor) };
+                    var qPct = new TextBlock
+                    {
+                        Text = $"{pct}%",
+                        FontSize = 11,
+                        FontFamily = UiHelpers.MonoFontFamily,
+                        FontWeight = FontWeights.Medium,
+                        Foreground = UiHelpers.SecondaryTextBrush(dark),
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
                     DockPanel.SetDock(qPct, Dock.Right);
                     qTop.Children.Add(qPct);
-                    qTop.Children.Add(new TextBlock { Text = $"云端空间配额 · {UiHelpers.FormatBytes(st.UsedBytes)} / {limitBytes}", FontSize = 11.5, FontWeight = FontWeights.Medium });
+                    qTop.Children.Add(new TextBlock { Text = "云端存储", FontSize = 12, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center });
                     qStack.Children.Add(qTop);
 
                     qStack.Children.Add(BuildRatioBar(ratio, barColor, height: 4));
                     qStack.Children.Add(new TextBlock
                     {
-                        Text = $"记录 {st.ItemCount}/{limitItems} · 附件 {st.BlobCount} · {retText}",
-                        FontSize = 10.5,
-                        Opacity = 0.65,
+                        Text = $"已用 {UiHelpers.FormatBytes(st.UsedBytes)} / {limitBytes} · 记录 {st.ItemCount}/{limitItems} · 附件 {st.BlobCount} · {retText}",
+                        FontSize = 11,
+                        Foreground = UiHelpers.SecondaryTextBrush(dark),
+                        TextWrapping = TextWrapping.Wrap,
                         Margin = new Thickness(0, 6, 0, 0)
                     });
                     bodyHost.Children.Add(new Border
@@ -901,16 +1009,30 @@ internal static class DockPopovers
                         Child = qStack
                     });
                 }
-                else if (configured && loading)
+                else if (configured && string.IsNullOrWhiteSpace(summaryError))
                 {
-                    bodyHost.Children.Add(new TextBlock { Text = "正在读取云端空间配额…", FontSize = 11.5, Opacity = 0.65, Margin = new Thickness(4, 6, 4, 6) });
+                    bodyHost.Children.Add(new Border
+                    {
+                        CornerRadius = new CornerRadius(10),
+                        Background = CardTint(dark, strong: false),
+                        Padding = new Thickness(10, 9, 10, 9),
+                        Margin = new Thickness(0, 0, 0, 6),
+                        MinHeight = 62,
+                        Child = new TextBlock
+                        {
+                            Text = "正在读取云端空间配额…",
+                            FontSize = 12,
+                            Foreground = UiHelpers.SecondaryTextBrush(dark),
+                            VerticalAlignment = VerticalAlignment.Center
+                        }
+                    });
                 }
 
-                if (!string.IsNullOrWhiteSpace(errorMsg))
+                if (!string.IsNullOrWhiteSpace(summaryError))
                 {
                     bodyHost.Children.Add(new TextBlock
                     {
-                        Text = errorMsg,
+                        Text = summaryError,
                         FontSize = 11,
                         Foreground = UiHelpers.FrozenBrush(Color.FromRgb(0xEF, 0x44, 0x44)),
                         TextWrapping = TextWrapping.Wrap,
@@ -922,14 +1044,14 @@ internal static class DockPopovers
 
             if (activeTab == 1)
             {
-                if (loading && devices.Count == 0)
+                if (loadingSummary && devices.Count == 0)
                 {
-                    bodyHost.Children.Add(new TextBlock { Text = "正在加载云端设备…", FontSize = 11.5, Opacity = 0.65, Margin = new Thickness(4, 10, 4, 10) });
+                    bodyHost.Children.Add(new TextBlock { Text = "正在加载云端设备…", FontSize = 12, Foreground = UiHelpers.SecondaryTextBrush(dark), Margin = new Thickness(4, 10, 4, 10) });
                     return;
                 }
                 if (devices.Count == 0)
                 {
-                    bodyHost.Children.Add(new TextBlock { Text = "暂无已登记的云端设备。", FontSize = 12, Opacity = 0.65, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 14) });
+                    bodyHost.Children.Add(new TextBlock { Text = "暂无已登记的云端设备。", FontSize = 12, Foreground = UiHelpers.SecondaryTextBrush(dark), HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 14) });
                     return;
                 }
                 var listStack = new StackPanel();
@@ -955,9 +1077,17 @@ internal static class DockPopovers
                     row.Children.Add(iconBox);
 
                     var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-                    info.Children.Add(new TextBlock { Text = isSelf ? $"{d.DeviceName}（本机）" : d.DeviceName, FontSize = 12, FontWeight = FontWeights.Medium, TextTrimming = TextTrimming.CharacterEllipsis });
+                    var nameRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    nameRow.Children.Add(new TextBlock { Text = d.DeviceName, FontSize = 12, FontWeight = FontWeights.Medium, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center });
+                    if (isSelf)
+                    {
+                        var selfPill = SmallPill("本机", Color.FromArgb(0x24, 0x00, 0x7A, 0xFF), Color.FromRgb(0x00, 0x7A, 0xFF));
+                        selfPill.Margin = new Thickness(5, 0, 0, 0);
+                        nameRow.Children.Add(selfPill);
+                    }
+                    info.Children.Add(nameRow);
                     var ver = string.IsNullOrWhiteSpace(d.AppVersion) ? "" : $" · {(d.AppVersion.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? d.AppVersion : "v" + d.AppVersion)}";
-                    info.Children.Add(new TextBlock { Text = $"{FormatPlatform(d.Platform)}{ver} · {FormatRelativeTime(d.LastSeenAt)}", FontSize = 10.5, Opacity = 0.62 });
+                    info.Children.Add(new TextBlock { Text = $"{FormatPlatform(d.Platform)}{ver} · {FormatRelativeTime(d.LastSeenAt)}", FontSize = 11, Foreground = UiHelpers.SecondaryTextBrush(dark) });
                     row.Children.Add(info);
 
                     listStack.Children.Add(new Border
@@ -973,22 +1103,34 @@ internal static class DockPopovers
                 return;
             }
 
-            // Tab 2: 端到端加密只读记录
+            // Tab 2: 端到端加密只读记录（按需加载，不驻留静态缓存）
             bodyHost.Children.Add(new TextBlock
             {
-                Text = $"共 {(totalRecords > 0 ? totalRecords : records.Count)} 条云端记录（端到端加密只读视图）",
+                Text = $"共 {(totalRecords > 0 ? totalRecords : (hubStatus?.ItemCount ?? records.Count))} 条云端记录（端到端加密只读视图）",
                 FontSize = 11,
-                Opacity = 0.68,
+                Foreground = UiHelpers.SecondaryTextBrush(dark),
                 Margin = new Thickness(2, 0, 2, 6)
             });
-            if (loading && records.Count == 0)
+            if (loadingRecords && records.Count == 0)
             {
-                bodyHost.Children.Add(new TextBlock { Text = "正在端到端解密云端记录…", FontSize = 11.5, Opacity = 0.65, Margin = new Thickness(4, 10, 4, 10) });
+                bodyHost.Children.Add(new TextBlock { Text = "正在端到端解密云端记录…", FontSize = 12, Foreground = UiHelpers.SecondaryTextBrush(dark), Margin = new Thickness(4, 10, 4, 10) });
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(recordsError) && records.Count == 0)
+            {
+                bodyHost.Children.Add(new TextBlock
+                {
+                    Text = recordsError,
+                    FontSize = 11,
+                    Foreground = UiHelpers.FrozenBrush(Color.FromRgb(0xEF, 0x44, 0x44)),
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(2, 6, 2, 6)
+                });
                 return;
             }
             if (records.Count == 0)
             {
-                bodyHost.Children.Add(new TextBlock { Text = "云端暂无剪贴板记录。", FontSize = 12, Opacity = 0.65, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 14) });
+                bodyHost.Children.Add(new TextBlock { Text = "云端暂无剪贴板记录。", FontSize = 12, Foreground = UiHelpers.SecondaryTextBrush(dark), HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 14) });
                 return;
             }
 
@@ -996,13 +1138,32 @@ internal static class DockPopovers
             foreach (var rec in records)
             {
                 var cardStack = new StackPanel();
-                var top = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
-                var meta = new TextBlock { Text = $"#{rec.Seq} · {rec.ContentDeviceName} · {FormatRelativeTime(rec.CreatedAt)}", FontSize = 10.5, Opacity = 0.62 };
+                var top = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+                var meta = new TextBlock { Text = $"#{rec.Seq} · {rec.ContentDeviceName} · {FormatRelativeTime(rec.CreatedAt)}", FontSize = 11, Foreground = UiHelpers.SecondaryTextBrush(dark), VerticalAlignment = VerticalAlignment.Center };
                 DockPanel.SetDock(meta, Dock.Right);
                 top.Children.Add(meta);
-                var kindLbl = rec.Kind switch { "image" => "图片", "files" => "文件", _ => rec.SubKind is "html" or "rtf" ? "富文本" : "文本" };
-                var pills = new StackPanel { Orientation = Orientation.Horizontal };
-                pills.Children.Add(SmallPill(kindLbl, Color.FromArgb(0x22, 0x00, 0x7A, 0xFF), Color.FromRgb(0x00, 0x7A, 0xFF)));
+                var (kindLbl, kindTint) = rec.Kind switch
+                {
+                    "image" => ("图片", Color.FromRgb(0x0E, 0xA5, 0xE9)),
+                    "files" => ("文件", Color.FromRgb(0xF5, 0x9E, 0x0B)),
+                    _ => rec.SubKind switch
+                    {
+                        "html" => ("富文本", Color.FromRgb(0x8B, 0x5C, 0xF6)),
+                        "rtf" => ("RTF", Color.FromRgb(0x8B, 0x5C, 0xF6)),
+                        "url" => ("链接", Color.FromRgb(0x16, 0xA3, 0x4A)),
+                        _ => ("文本", Color.FromRgb(0x16, 0xA3, 0x4A))
+                    }
+                };
+                var pills = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                pills.Children.Add(SmallPill(kindLbl, Color.FromArgb(0x24, kindTint.R, kindTint.G, kindTint.B), kindTint));
+                if (rec.IsFavorite)
+                {
+                    pills.Children.Add(new LucideIcon { Glyph = "Star", Size = 11, StrokeThickness = 2.0, Filled = true, IconBrush = UiHelpers.FrozenBrush(Color.FromRgb(0xF5, 0x9E, 0x0B)), Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
+                }
+                if (rec.IsPinned)
+                {
+                    pills.Children.Add(new LucideIcon { Glyph = "Pin", Size = 11, StrokeThickness = 2.0, IconBrush = UiHelpers.FrozenBrush(Color.FromRgb(0x16, 0x77, 0xFF)), Margin = new Thickness(4, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
+                }
                 if (rec.IsSensitive)
                 {
                     var sp = SmallPill("敏感", Color.FromArgb(0x22, 0xEF, 0x44, 0x44), Color.FromRgb(0xDC, 0x26, 0x26));
@@ -1012,11 +1173,70 @@ internal static class DockPopovers
                 top.Children.Add(pills);
                 cardStack.Children.Add(top);
 
-                var bodyText = rec.IsSensitive && app.CurrentSettings.RedactSecrets
+                var isRedacted = rec.IsSensitive && app.CurrentSettings.RedactSecrets;
+                var bodyText = isRedacted
                     ? "•••••• 敏感内容已脱敏"
                     : (!string.IsNullOrWhiteSpace(rec.Summary) ? rec.Summary : (rec.FileName ?? rec.Content));
                 if (bodyText.Length > 140) bodyText = bodyText[..140] + "…";
-                cardStack.Children.Add(new TextBlock { Text = bodyText, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, LineHeight = 17 });
+
+                if (rec.Kind == "image" && !isRedacted)
+                {
+                    var imgRow = new DockPanel();
+                    var thumbHost = new Border
+                    {
+                        Width = 48,
+                        Height = 48,
+                        CornerRadius = new CornerRadius(6),
+                        ClipToBounds = true,
+                        Background = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x16, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x0D, 0x00, 0x00, 0x00)),
+                        Margin = new Thickness(0, 0, 8, 0),
+                        Child = new LucideIcon { Glyph = "Image", Size = 16, StrokeThickness = 1.8, IconBrush = UiHelpers.SecondaryTextBrush(dark) }
+                    };
+                    if (!string.IsNullOrWhiteSpace(rec.ImageBlobId) && previewThumbs.TryGetValue(rec.ImageBlobId, out var cachedBmp))
+                    {
+                        if (cachedBmp is not null)
+                            thumbHost.Child = new Image { Source = cachedBmp, Stretch = Stretch.UniformToFill };
+                    }
+                    else if (!string.IsNullOrWhiteSpace(rec.ImageBlobId) && rec.ImageBlobAvailable)
+                    {
+                        if (!activeThumbHosts.TryGetValue(rec.ImageBlobId, out var hosts))
+                        {
+                            hosts = [];
+                            activeThumbHosts[rec.ImageBlobId] = hosts;
+                        }
+                        hosts.Add(thumbHost);
+                        _ = EnsureCloudThumbnailAsync(rec);
+                    }
+                    DockPanel.SetDock(thumbHost, Dock.Left);
+                    imgRow.Children.Add(thumbHost);
+
+                    var imgInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                    imgInfo.Children.Add(new TextBlock { Text = bodyText, FontSize = 12, TextWrapping = TextWrapping.Wrap, LineHeight = 17, MaxHeight = 36, TextTrimming = TextTrimming.CharacterEllipsis });
+                    if (rec.SizeBytes > 0)
+                    {
+                        imgInfo.Children.Add(new TextBlock
+                        {
+                            Text = UiHelpers.FormatBytes(rec.SizeBytes),
+                            FontSize = 11,
+                            FontFamily = UiHelpers.MonoFontFamily,
+                            Foreground = UiHelpers.SecondaryTextBrush(dark),
+                            Margin = new Thickness(0, 2, 0, 0)
+                        });
+                    }
+                    imgRow.Children.Add(imgInfo);
+                    cardStack.Children.Add(imgRow);
+                }
+                else
+                {
+                    cardStack.Children.Add(new TextBlock
+                    {
+                        Text = bodyText,
+                        FontSize = 12,
+                        Foreground = isRedacted ? UiHelpers.SecondaryTextBrush(dark) : UiHelpers.PrimaryTextBrush(dark),
+                        TextWrapping = TextWrapping.Wrap,
+                        LineHeight = 18
+                    });
+                }
 
                 recStack.Children.Add(new Border
                 {
@@ -1033,58 +1253,123 @@ internal static class DockPopovers
                 var moreBtn = SubtlePillButton("加载更多记录");
                 moreBtn.HorizontalAlignment = HorizontalAlignment.Center;
                 moreBtn.Margin = new Thickness(0, 4, 0, 4);
-                moreBtn.Click += async (_, _) => await LoadCloudAsync(reset: false);
+                moreBtn.Click += async (_, _) => await LoadRecordsAsync(reset: false);
                 recStack.Children.Add(moreBtn);
+            }
+            if (!string.IsNullOrWhiteSpace(recordsError))
+            {
+                recStack.Children.Add(new TextBlock
+                {
+                    Text = recordsError,
+                    FontSize = 11,
+                    Foreground = UiHelpers.FrozenBrush(Color.FromRgb(0xEF, 0x44, 0x44)),
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(2, 4, 2, 0)
+                });
             }
             bodyHost.Children.Add(new ScrollViewer { MaxHeight = 250, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = recStack });
         }
 
-        async Task LoadCloudAsync(bool reset)
+        async Task LoadSummaryAsync()
         {
-            if (!configured || loading) return;
-            loading = true;
-            errorMsg = null;
-            RenderBody();
+            if (!configured || loadingSummary || popup.ClosedToken.IsCancellationRequested) return;
+            loadingSummary = true;
+            summaryError = null;
+            UpdateRefreshButtonState();
+            var ct = popup.ClosedToken;
             try
             {
-                var state = await app.GetSyncStateAsync();
+                var state = await app.GetSyncStateAsync(ct);
                 spaceTitle = string.IsNullOrWhiteSpace(state.SpaceName) ? "我的同步空间" : state.SpaceName;
-
-                if (reset)
-                {
-                    var devResp = await app.ListHubDevicesAsync();
-                    hubStatus = devResp.HubStatus;
-                    devices = devResp.Devices ?? [];
-                    records.Clear();
-                    nextBeforeSeq = null;
-                }
-
-                var page = await app.FetchDecryptedCloudRecordsAsync(reset ? null : nextBeforeSeq, 20);
-                hubStatus = page.HubStatus;
-                totalRecords = page.Total;
-                records.AddRange(page.Records);
-                nextBeforeSeq = page.HasMore ? page.NextBeforeSeq : null;
+                var devResp = await app.ListHubDevicesAsync(ct);
+                hubStatus = devResp.HubStatus ?? hubStatus;
+                devices = devResp.Devices ?? [];
+                if (hubStatus is not null && !recordsLoaded)
+                    totalRecords = hubStatus.ItemCount;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
             }
             catch (Exception ex)
             {
-                errorMsg = "刷新云端状态失败：" + ex.Message;
+                summaryError = "刷新云端状态失败：" + ex.Message;
             }
             finally
             {
-                loading = false;
-                RenderTabs();
-                RenderBody();
+                loadingSummary = false;
+                if (!ct.IsCancellationRequested)
+                {
+                    UpdateRefreshButtonState();
+                    RenderTabs();
+                    RenderBody();
+                    popup.MarkInitialContentReady();
+                }
             }
         }
 
-        reconnectBtn.Click += async (_, _) => { app.ReconnectHubOnly(); await Task.Delay(350); await LoadCloudAsync(reset: true); };
-        refreshBtn.Click += async (_, _) => await LoadCloudAsync(reset: true);
+        async Task LoadRecordsAsync(bool reset)
+        {
+            if (!configured || loadingRecords || popup.ClosedToken.IsCancellationRequested) return;
+            loadingRecords = true;
+            recordsError = null;
+            UpdateRefreshButtonState();
+            if (reset && records.Count == 0 && activeTab == 2)
+                RenderBody();
+            var ct = popup.ClosedToken;
+            try
+            {
+                var page = await app.FetchDecryptedCloudRecordsAsync(reset ? null : nextBeforeSeq, 20, ct);
+                hubStatus = page.HubStatus ?? hubStatus;
+                totalRecords = page.Total;
+                if (reset) records = [.. page.Records];
+                else records.AddRange(page.Records);
+                nextBeforeSeq = page.HasMore ? page.NextBeforeSeq : null;
+                recordsLoaded = true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                recordsError = "读取云端记录失败：" + ex.Message;
+            }
+            finally
+            {
+                loadingRecords = false;
+                if (!ct.IsCancellationRequested)
+                {
+                    UpdateRefreshButtonState();
+                    RenderTabs();
+                    RenderBody();
+                }
+            }
+        }
+
+        async Task RefreshCurrentAsync()
+        {
+            foreach (var failedKey in previewThumbs.Where(kv => kv.Value is null).Select(kv => kv.Key).ToArray())
+                previewThumbs.Remove(failedKey);
+            await LoadSummaryAsync();
+            if (!popup.ClosedToken.IsCancellationRequested && (activeTab == 2 || recordsLoaded))
+                await LoadRecordsAsync(reset: true);
+        }
+
+        reconnectBtn.Click += async (_, _) =>
+        {
+            app.ReconnectHubOnly();
+            try { await Task.Delay(350, popup.ClosedToken); }
+            catch (OperationCanceledException) { return; }
+            await RefreshCurrentAsync();
+        };
+        refreshBtn.Click += async (_, _) => await RefreshCurrentAsync();
         openFullBtn.Click += (_, _) => { popup.Close(); app.ShowCloudStatus(); };
         settingsBtn.Click += (_, _) => { popup.Close(); app.ShowSettings(4); };
 
         RenderTabs();
         RenderBody();
-        if (configured) popup.Loaded += async (_, _) => await LoadCloudAsync(reset: true);
+        if (configured) popup.Loaded += async (_, _) => await LoadSummaryAsync();
         return popup;
     }
 
@@ -1107,7 +1392,7 @@ internal static class DockPopovers
         header.Children.Add(rightActions);
 
         var titleCluster = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        titleCluster.Children.Add(new TextBlock { Text = "传输中心", FontSize = 13.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        titleCluster.Children.Add(new TextBlock { Text = "传输中心", FontSize = 14, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
         var activeCountBadge = SmallPill("", Color.FromArgb(0x24, 0x16, 0x77, 0xFF), Color.FromRgb(0x16, 0x77, 0xFF));
         activeCountBadge.Margin = new Thickness(6, 0, 0, 0);
         activeCountBadge.Visibility = Visibility.Collapsed;
@@ -1153,7 +1438,7 @@ internal static class DockPopovers
                 var ratio = Math.Clamp((double)app.HubAppliedSeq / Math.Max(1, app.HubLatestSeq), 0, 1);
                 var catchStack = new StackPanel();
                 var top = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-                var seqTxt = new TextBlock { Text = $"{app.HubAppliedSeq} / {app.HubLatestSeq}", FontSize = 10.5, FontFamily = new FontFamily("Consolas"), Opacity = 0.72 };
+                var seqTxt = new TextBlock { Text = $"{app.HubAppliedSeq} / {app.HubLatestSeq}", FontSize = 11, FontFamily = UiHelpers.MonoFontFamily, Foreground = UiHelpers.SecondaryTextBrush(dark) };
                 DockPanel.SetDock(seqTxt, Dock.Right);
                 top.Children.Add(seqTxt);
                 var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -1186,8 +1471,8 @@ internal static class DockPopovers
                     Margin = new Thickness(0, 0, 0, 8),
                     Child = new LucideIcon { Glyph = "ArrowUpDown", Size = 15, StrokeThickness = 1.9, IconBrush = UiHelpers.FrozenBrush(Color.FromRgb(0x8E, 0x8E, 0x93)) }
                 });
-                empty.Children.Add(new TextBlock { Text = "暂无文件传输", FontSize = 12.5, FontWeight = FontWeights.Medium, HorizontalAlignment = HorizontalAlignment.Center });
-                empty.Children.Add(new TextBlock { Text = "大文件与超 512 KB 图片的同步进度会显示在这里", FontSize = 11, Opacity = 0.65, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) });
+                empty.Children.Add(new TextBlock { Text = "暂无文件传输", FontSize = 13, FontWeight = FontWeights.Medium, HorizontalAlignment = HorizontalAlignment.Center });
+                empty.Children.Add(new TextBlock { Text = "大文件与超 512 KB 图片的同步进度会显示在这里", FontSize = 11, Foreground = UiHelpers.SecondaryTextBrush(dark), TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) });
                 listStack.Children.Add(empty);
                 return;
             }
@@ -1196,10 +1481,10 @@ internal static class DockPopovers
             {
                 if (items.Length == 0) return;
                 var secHeader = new DockPanel { Margin = new Thickness(2, 2, 2, 5) };
-                var cnt = new TextBlock { Text = items.Length.ToString(), FontSize = 10.5, FontFamily = new FontFamily("Consolas"), Opacity = 0.52 };
+                var cnt = new TextBlock { Text = items.Length.ToString(), FontSize = 11, FontFamily = UiHelpers.MonoFontFamily, Foreground = UiHelpers.MutedTextBrush(dark) };
                 DockPanel.SetDock(cnt, Dock.Right);
                 secHeader.Children.Add(cnt);
-                secHeader.Children.Add(new TextBlock { Text = title, FontSize = 11, FontWeight = FontWeights.Medium, Opacity = 0.68 });
+                secHeader.Children.Add(new TextBlock { Text = title, FontSize = 11, FontWeight = FontWeights.Medium, Foreground = UiHelpers.SecondaryTextBrush(dark) });
                 listStack.Children.Add(secHeader);
 
                 foreach (var t in items.Take(10))
@@ -1298,9 +1583,8 @@ internal static class DockPopovers
                     info.Children.Add(new TextBlock
                     {
                         Text = subText,
-                        FontSize = 10.5,
-                        Opacity = isFailed ? 1.0 : 0.65,
-                        Foreground = isFailed ? UiHelpers.FrozenBrush(Color.FromRgb(0xFF, 0x4D, 0x4F)) : owner.Foreground,
+                        FontSize = 11,
+                        Foreground = isFailed ? UiHelpers.FrozenBrush(Color.FromRgb(0xFF, 0x4D, 0x4F)) : UiHelpers.SecondaryTextBrush(dark),
                         TextTrimming = TextTrimming.CharacterEllipsis
                     });
                     row.Children.Add(info);
@@ -1373,7 +1657,7 @@ internal static class DockPopovers
         var root = new StackPanel();
 
         var header = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
-        var title = new TextBlock { Text = "新建分组", FontSize = 13.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+        var title = new TextBlock { Text = "新建分组", FontSize = 14, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
         var manageLink = SubtleLinkButton("管理分组");
         DockPanel.SetDock(manageLink, Dock.Right);
         header.Children.Add(manageLink);
@@ -1501,7 +1785,7 @@ internal static class DockPopovers
         Background = UiHelpers.FrozenBrush(bg),
         Padding = new Thickness(6, 2, 6, 2),
         VerticalAlignment = VerticalAlignment.Center,
-        Child = new TextBlock { Text = text, FontSize = 10.5, FontWeight = FontWeights.Medium, Foreground = UiHelpers.FrozenBrush(fg) }
+        Child = new TextBlock { Text = text, FontSize = 11, FontWeight = FontWeights.Medium, Foreground = UiHelpers.FrozenBrush(fg) }
     };
 
     private static Button CircleActionIcon(string glyph, string tooltip, bool dark) => new()
@@ -1531,7 +1815,7 @@ internal static class DockPopovers
             : UiHelpers.FrozenBrush(dark ? Color.FromRgb(0xD4, 0xD4, 0xD4) : Color.FromRgb(0x52, 0x52, 0x52));
         var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         row.Children.Add(new LucideIcon { Glyph = copied ? "CircleCheck" : "Copy", Size = 10.5, StrokeThickness = 2.0, IconBrush = fg, Margin = new Thickness(0, 0, 4, 0) });
-        row.Children.Add(new TextBlock { Text = label, FontFamily = new FontFamily("Consolas"), FontSize = 10.5, Foreground = fg, MaxWidth = 260, TextTrimming = TextTrimming.CharacterEllipsis });
+        row.Children.Add(new TextBlock { Text = label, FontFamily = UiHelpers.MonoFontFamily, FontSize = 11, Foreground = fg, MaxWidth = 260, TextTrimming = TextTrimming.CharacterEllipsis });
 
         var btn = new Button
         {
@@ -1602,11 +1886,11 @@ internal static class DockPopovers
                 CornerRadius = new CornerRadius(5),
                 Background = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x16, 0x00, 0x00, 0x00)),
                 Padding = new Thickness(7, 2, 7, 2),
-                Child = new TextBlock { Text = key, FontFamily = new FontFamily("Consolas"), FontSize = 11, FontWeight = FontWeights.SemiBold }
+                Child = new TextBlock { Text = key, FontFamily = UiHelpers.MonoFontFamily, FontSize = 11, FontWeight = FontWeights.SemiBold }
             };
             DockPanel.SetDock(badge, Dock.Right);
             row.Children.Add(badge);
-            row.Children.Add(new TextBlock { Text = desc, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Opacity = 0.86 });
+            row.Children.Add(new TextBlock { Text = desc, FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
             stack.Children.Add(row);
         }
         return stack;

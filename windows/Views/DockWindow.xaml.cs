@@ -20,13 +20,13 @@ namespace PurePaste.Views;
 
 public partial class DockWindow : Window, INotifyPropertyChanged
 {
-    internal const double ShadowPadX = 14;
+    internal const double ShadowPadX = 16;
     internal const double ShadowPadTop = 14;
-    internal const double ShadowPadBottom = 10;
-    private const double DockCornerRadius = 22;
+    private const double DockCornerRadius = 26;
     private const double BackdropBleed = 28;
     private const double MinVisualHeight = 250;
     private const double MaxVisualHeight = 680;
+    private double EffectiveShadowPadBottom => _settings.WindowPosition == "屏幕居中" ? 14 : 0;
 
     private static readonly string[] Scopes = ["全部", "文本", "图片", "文件", "收藏"];
     private readonly ObservableCollection<ClipboardCardModel> _items = [];
@@ -122,7 +122,8 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         TextCompositionManager.AddPreviewTextInputUpdateHandler(SearchBox, SearchBox_PreviewTextInputUpdate);
         TextCompositionManager.AddPreviewTextInputHandler(SearchBox, SearchBox_PreviewTextInputCommit);
         CardList.ItemsSource = _items;
-        Height = Math.Clamp(settings.DockHeight, MinVisualHeight, MaxVisualHeight) + ShadowPadTop + ShadowPadBottom;
+        SyncShadowHostInsets();
+        Height = Math.Clamp(settings.DockHeight, MinVisualHeight, MaxVisualHeight) + ShadowPadTop + EffectiveShadowPadBottom;
         ShowInTaskbar = settings.ShowTaskbarIcon;
         SourceInitialized += OnSourceInitialized;
         Closed += OnClosed;
@@ -251,8 +252,9 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             : Color.FromArgb(0x20, 0x00, 0x00, 0x00));
         SearchBox.Foreground = primaryText;
         SearchBox.CaretBrush = primaryText;
-        EmptyStateText.Foreground = primaryText;
-        EmptyStateIcon.IconBrush = primaryText;
+        ActiveFilterChipText.Foreground = UiHelpers.SecondaryTextBrush(dark);
+        EmptyStateText.Foreground = UiHelpers.SecondaryTextBrush(dark);
+        EmptyStateIcon.IconBrush = UiHelpers.SecondaryTextBrush(dark);
 
         Resources["DockMenuBg"] = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0xFA, 0x24, 0x25, 0x29) : Color.FromArgb(0xFA, 0xFF, 0xFF, 0xFF));
         Resources["DockMenuBorder"] = UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x1F, 0x00, 0x00, 0x00));
@@ -272,9 +274,13 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     public void ApplySettings(RuntimeSettings settings)
     {
+        var prevBottom = EffectiveShadowPadBottom;
         _settings = settings;
         _sort = settings.DefaultSort;
         ShowInTaskbar = settings.ShowTaskbarIcon;
+        SyncShadowHostInsets();
+        if (Math.Abs(EffectiveShadowPadBottom - prevBottom) > 0.5)
+            Height = Math.Clamp(Height - ShadowPadTop - prevBottom, MinVisualHeight, MaxVisualHeight) + ShadowPadTop + EffectiveShadowPadBottom;
         _shortcuts?.Configure(settings);
         UpdateSyncToolbarIcons();
         UpdateActiveFilterChip();
@@ -420,10 +426,18 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             await ReloadAsync(refreshFilters: false, immediate: true);
     }
 
+    private void SyncShadowHostInsets()
+    {
+        var bottom = EffectiveShadowPadBottom;
+        DockShadowHost.Margin = new Thickness(ShadowPadX, ShadowPadTop, ShadowPadX, bottom);
+        MinHeight = MinVisualHeight + ShadowPadTop + bottom;
+        MaxHeight = MaxVisualHeight + ShadowPadTop + bottom;
+    }
+
     private void EnsureDockGlassClip()
     {
         var w = Math.Max(100, Width - ShadowPadX * 2);
-        var h = Math.Max(100, Height - ShadowPadTop - ShadowPadBottom);
+        var h = Math.Max(100, Height - ShadowPadTop - EffectiveShadowPadBottom);
         var clip = new RectangleGeometry(new Rect(0, 0, w, h), DockCornerRadius, DockCornerRadius);
         clip.Freeze();
         DockGlassClipHost.Clip = clip;
@@ -674,8 +688,8 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     private void CardStrip_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        // 1:1 对齐 macOS / EcoPaste 正方形大卡片比例：卡片宽高随底栏高度等比舒展
-        var h = Math.Max(186, e.NewSize.Height - 4);
+        // 1:1 对齐 macOS / EcoPaste 正方形大卡片比例：扣除内部上下 4+10px 阴影缓冲后等比舒展
+        var h = Math.Max(186, e.NewSize.Height - 14);
         var w = Math.Max(184, h - 2);
         CardShellHeight = h;
         CardShellWidth = w;
@@ -808,13 +822,13 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     {
         if (!_hasBackdropStrip) return;
         var visualTop = Top + ShadowPadTop;
-        var visualH = Math.Max(100, Height - ShadowPadTop - ShadowPadBottom);
-        var neededH = visualH + BackdropBleed * 2;
-        if (visualTop - BackdropBleed < _capturedStripTop || neededH > _capturedStripHeight)
+        var visualH = Math.Max(100, Height - ShadowPadTop - EffectiveShadowPadBottom);
+        var visualBottom = visualTop + visualH;
+        if (visualTop < _capturedStripTop || visualBottom > _capturedStripTop + _capturedStripHeight)
         {
             // 罕见场景向上拖高超出本次实际高度采样时，平滑拉伸已模糊背景避免露边或重采闪烁
-            DockBackdropBlurImage.Height = Math.Max(_capturedStripHeight, neededH);
-            Canvas.SetTop(DockBackdropBlurImage, -BackdropBleed);
+            DockBackdropBlurImage.Height = Math.Max(_capturedStripHeight, visualH);
+            Canvas.SetTop(DockBackdropBlurImage, 0);
         }
         else
         {
@@ -862,12 +876,15 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         var visualLeft = targetLeft + ShadowPadX;
         var visualTop = targetTop + ShadowPadTop;
         var visualW = Math.Max(100, targetWidth - ShadowPadX * 2);
-        var visualH = Math.Max(100, targetHeight - ShadowPadTop - ShadowPadBottom);
+        var visualH = Math.Max(100, targetHeight - ShadowPadTop - EffectiveShadowPadBottom);
 
-        var stripLeft = visualLeft - BackdropBleed;
+        // 四边严格钳位在当前显示器物理边界内，杜绝 CopyFromScreen 越界读回屏外纯黑 RGB(0,0,0) 并模糊渗入底边/侧边
+        var stripLeft = Math.Max(screenBounds.Left, visualLeft - BackdropBleed);
         var stripTop = Math.Max(screenBounds.Top, visualTop - BackdropBleed);
-        var stripW = visualW + BackdropBleed * 2;
-        var stripH = (visualTop + visualH + BackdropBleed) - stripTop;
+        var stripRight = Math.Min(screenBounds.Right, visualLeft + visualW + BackdropBleed);
+        var stripBottom = Math.Min(screenBounds.Bottom, visualTop + visualH + BackdropBleed);
+        var stripW = Math.Max(4, stripRight - stripLeft);
+        var stripH = Math.Max(4, stripBottom - stripTop);
 
         var bmp = LiquidGlassBackdrop.CaptureScreenRegion(stripLeft, stripTop, stripW, stripH, sx, sy);
         DockBackdropBlurImage.Source = bmp;
@@ -881,7 +898,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         _hasBackdropStrip = true;
         DockBackdropBlurImage.Width = stripW;
         DockBackdropBlurImage.Height = stripH;
-        Canvas.SetLeft(DockBackdropBlurImage, -BackdropBleed);
+        Canvas.SetLeft(DockBackdropBlurImage, stripLeft - visualLeft);
         Canvas.SetTop(DockBackdropBlurImage, stripTop - visualTop);
     }
 
@@ -900,7 +917,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         {
             return (Left, Top, Width);
         }
-        // 1:1 对齐 macOS Liquid Glass：左右各留 14px、底部浮起 10px，呈现完整四角 22px 悬浮大圆角底栏
+        // 1:1 对齐 macOS FloatingPanelController / DockView：左右各留 16px、底部 0px 直贴屏底、四角统一 26px 大圆角
         var totalW = visualWidth + ShadowPadX * 2;
         return (screenBounds.Left, screenBounds.Bottom - Height, totalW);
     }
@@ -1005,6 +1022,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         _imeCompositionText = string.Empty;
         CloseActivePopover();
         CloseHoverPreview();
+        ClearHoverState();
         UpdateCtrlLinkState(false);
 
         // 常驻不调用 Hide() 拆建分层窗，改为透明 + 穿透 + 移至屏幕外常驻，彻底消除再次唤出首帧闪烁

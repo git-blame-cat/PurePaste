@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using PurePaste.Crypto;
+using PurePaste.Platform;
 using PurePaste.Storage;
 
 namespace PurePaste.Sync;
@@ -22,7 +23,7 @@ public sealed partial class SyncStore
 
     public Task<PeerRoute?> FindPeerAsync(string deviceId, CancellationToken ct = default) =>
         _database.ReadAsync(c => PurePasteDatabase.QueryOneAsync(c, null,
-            $"{ActivePeerSelectSql} AND p.device_id = $id LIMIT 1",
+            $"{ActivePeerSelectSql} AND lower(p.device_id) = lower($id) LIMIT 1",
             ReadPeerRoute, ct, ("$id", deviceId)), ct);
 
     public Task<IReadOnlyList<ActivePeerDetail>> ListActivePeersDetailedAsync(CancellationToken ct = default) =>
@@ -151,17 +152,24 @@ public sealed partial class SyncStore
             || string.Equals(normTarget, normSelf, StringComparison.OrdinalIgnoreCase)
             || !DeviceCertificateStore.IsCanonicalPin(record.TlsSpkiSha256 ?? string.Empty, out _))
         {
+            if (!string.Equals(normTarget, normSelf, StringComparison.OrdinalIgnoreCase))
+                AppLog.Warn("SyncMember", $"rejected invalid_fields target={normTarget} approver={normApprover} epoch={record.KeyEpoch}/{state.KeyEpoch}");
             return null;
         }
 
         // 批准方必须在本机有效 sync_peers 中且未撤销
         var approver = await FindPeerAsync(normApprover, ct);
-        if (approver is null) return null;
+        if (approver is null)
+        {
+            AppLog.Warn("SyncMember", $"deferred approver_unknown target={normTarget} approver={normApprover}");
+            return null;
+        }
 
         if (!SyncCrypto.VerifyMemberAdmission(
                 normSpace, state.KeyEpoch, normTarget, record.TlsSpkiSha256!,
                 normApprover, approver.SpkiPin, record.ApproverSpkiDer ?? string.Empty, record.Signature ?? string.Empty))
         {
+            AppLog.Warn("SyncMember", $"rejected signature_invalid target={normTarget} approver={normApprover}");
             return null;
         }
 
@@ -178,16 +186,23 @@ public sealed partial class SyncStore
                 WHERE lower(device_id) = $id AND (restored_at_ms IS NULL OR removed_at_ms > restored_at_ms)
                 LIMIT 1
                 """, ct, ("$id", normTarget)) is not null;
-            if (targetRevoked) return (PeerRoute?)null;
+            if (targetRevoked)
+            {
+                AppLog.Warn("SyncMember", $"rejected target_revoked target={normTarget}");
+                return (PeerRoute?)null;
+            }
 
-            var existingPeer = await PurePasteDatabase.QueryOneAsync(c, tx,
+            var existingPeer = await PurePasteDatabase.QueryOneStructAsync(c, tx,
                 "SELECT tls_spki_sha256, authenticated_epoch FROM sync_peers WHERE lower(device_id) = $id LIMIT 1",
                 r => (Pin: r.GetString(0), Epoch: r.GetInt64(1)), ct, ("$id", normTarget));
             if (existingPeer is { } existing)
             {
                 var samePin = DeviceCertificateStore.FixedPinText(existing.Pin, record.TlsSpkiSha256!);
                 if (!samePin && !allowOverwriteDifferentPin)
+                {
+                    AppLog.Warn("SyncMember", $"rejected pin_conflict target={normTarget}");
                     return (PeerRoute?)null;
+                }
                 // 已存在、未撤销且指纹与代次均已对齐：跳过冗余写库，避免旧背书覆盖最新设备名或触发无效重刷
                 if (samePin && existing.Epoch >= state.KeyEpoch)
                     return (PeerRoute?)null;
@@ -212,7 +227,10 @@ public sealed partial class SyncStore
         }, ct);
 
         if (applied is not null)
+        {
+            AppLog.Info("SyncMember", $"admitted target={normTarget} ({cleanName}/{plat}) approver={normApprover}");
             await EnsureLocalMemberAttestationsAsync(ct);
+        }
         return applied;
     }
 

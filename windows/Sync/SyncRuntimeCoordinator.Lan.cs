@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using PurePaste.Crypto;
+using PurePaste.Platform;
 using PurePaste.Storage;
 
 namespace PurePaste.Sync;
@@ -56,10 +57,16 @@ public sealed partial class SyncRuntimeCoordinator
                             _peerDirectory.RecordOutboundSuccess(effectiveRoute.DeviceId, effectiveRoute.Host, effectiveRoute.Port);
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-                        catch
+                        catch (Exception ex)
                         {
+                            var wasOnline = _peerDirectory.TryGetVerifiedRoute(peer.DeviceId, out _);
                             _peerDirectory.MarkOffline(peer.DeviceId);
                             if (_peerClients.TryRemove(peer.DeviceId, out var stale)) stale.Dispose();
+                            if (wasOnline)
+                            {
+                                AppLog.Warn("SyncLan", $"peer went offline peer={peer.DeviceId}", ex);
+                                _onDataChanged?.Invoke();
+                            }
                         }
                         finally
                         {
@@ -294,7 +301,10 @@ public sealed partial class SyncRuntimeCoordinator
                         anyChanged = true;
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("SyncLan", $"merge pulled item failed kind={pull.EntityKind} peer={peer.DeviceId}", ex);
+                }
             }
             if (pulledMembers.Count > 0)
             {
@@ -313,7 +323,10 @@ public sealed partial class SyncRuntimeCoordinator
                             return true;
                         }
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        AppLog.Warn("SyncLan", $"merge pulled member failed peer={peer.DeviceId}", ex);
+                    }
                     return false;
                 });
             }
@@ -458,6 +471,7 @@ public sealed partial class SyncRuntimeCoordinator
                 if (_peerDirectory.RecordMdns(peer.DeviceId, peer.Host, peer.Port))
                 {
                     await _store.RefreshInboundRouteAsync(peer.DeviceId, peer.Host, peer.Port, CancellationToken.None);
+                    _onDataChanged?.Invoke();
                     SignalLan();
                 }
             }

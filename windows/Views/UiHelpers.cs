@@ -1,13 +1,43 @@
 using System.Globalization;
+using System.Windows;
 using System.Windows.Media;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
 
 namespace PurePaste.Views;
 
-/// <summary>Windows 视图层共享的画刷、字节、时间与平台图标格式化工具。</summary>
+/// <summary>Windows 视图层共享的字体、画刷、字节、时间与平台图标格式化工具。</summary>
 internal static class UiHelpers
 {
+    private static readonly FontFamily FallbackUiFontFamily = new("Microsoft YaHei UI, Segoe UI Variable Text, Segoe UI");
+    private static readonly FontFamily FallbackMonoFontFamily = new("Consolas, Microsoft YaHei UI");
+
+    public static FontFamily UiFontFamily =>
+        Application.Current?.TryFindResource("PurePasteFontFamily") as FontFamily ?? FallbackUiFontFamily;
+
+    public static FontFamily MonoFontFamily =>
+        Application.Current?.TryFindResource("PurePasteMonoFontFamily") as FontFamily ?? FallbackMonoFontFamily;
+
+    private static readonly Brush LightPrimaryText = FrozenBrush(Color.FromRgb(0x17, 0x17, 0x17));
+    private static readonly Brush DarkPrimaryText = FrozenBrush(Color.FromRgb(0xF5, 0xF5, 0xF5));
+    private static readonly Brush LightSecondaryText = FrozenBrush(Color.FromRgb(0x5C, 0x60, 0x66));
+    private static readonly Brush DarkSecondaryText = FrozenBrush(Color.FromRgb(0xA6, 0xAA, 0xB0));
+    private static readonly Brush LightMutedText = FrozenBrush(Color.FromRgb(0x78, 0x7D, 0x85));
+    private static readonly Brush DarkMutedText = FrozenBrush(Color.FromRgb(0x8C, 0x91, 0x99));
+
+    public static Brush PrimaryTextBrush(bool dark) => dark ? DarkPrimaryText : LightPrimaryText;
+    public static Brush SecondaryTextBrush(bool dark) => dark ? DarkSecondaryText : LightSecondaryText;
+    public static Brush MutedTextBrush(bool dark) => dark ? DarkMutedText : LightMutedText;
+
+    public static void ApplyStandardTypography(Window window)
+    {
+        window.FontFamily = UiFontFamily;
+        window.UseLayoutRounding = true;
+        window.SnapsToDevicePixels = true;
+        TextOptions.SetTextFormattingMode(window, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(window, TextRenderingMode.ClearType);
+    }
+
     public static Brush FrozenBrush(Color color)
     {
         var brush = new SolidColorBrush(color);

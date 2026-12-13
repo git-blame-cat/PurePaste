@@ -92,10 +92,10 @@ public sealed class PurePasteDatabase : IAsyncDisposable
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync(ct);
 
-        var (localSeq, lamport) = await QueryOneAsync(
+        var (localSeq, lamport) = (await QueryOneStructAsync(
             connection, tx,
             "SELECT local_seq_high_water, lamport_high_water FROM sync_state WHERE singleton_id = 1",
-            r => (r.GetInt64(0), r.GetInt64(1)), ct);
+            r => (r.GetInt64(0), r.GetInt64(1)), ct)) ?? (0L, 0L);
 
         var missingItems = await QueryListAsync(connection, tx, """
             SELECT i.sync_key, i.id, i.content_device_id, i.is_sensitive,
@@ -481,11 +481,21 @@ public sealed class PurePasteDatabase : IAsyncDisposable
 
     internal static async Task<T?> QueryOneAsync<T>(
         SqliteConnection c, SqliteTransaction? tx, string sql, Func<SqliteDataReader, T> map, CancellationToken ct,
-        params (string Name, object? Value)[] parameters)
+        params (string Name, object? Value)[] parameters) where T : class
     {
         await using var cmd = BuildCommand(c, tx, sql, parameters);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
-        return await reader.ReadAsync(ct) ? map(reader) : default;
+        return await reader.ReadAsync(ct) ? map(reader) : null;
+    }
+
+    /// <summary>值类型单行查询专用入口：强制返回真实 Nullable&lt;T&gt;，从编译期杜绝无约束泛型 T? 对 struct 返回 default 误判非空。</summary>
+    internal static async Task<T?> QueryOneStructAsync<T>(
+        SqliteConnection c, SqliteTransaction? tx, string sql, Func<SqliteDataReader, T> map, CancellationToken ct,
+        params (string Name, object? Value)[] parameters) where T : struct
+    {
+        await using var cmd = BuildCommand(c, tx, sql, parameters);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? map(reader) : null;
     }
 
     internal static string? NullableStr(SqliteDataReader r, int ordinal) => r.IsDBNull(ordinal) ? null : r.GetString(ordinal);

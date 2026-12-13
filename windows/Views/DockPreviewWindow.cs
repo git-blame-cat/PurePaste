@@ -88,12 +88,8 @@ public sealed class DockPreviewWindow : Window
         Topmost = true;
         ShowActivated = !nonActivating;
         Background = Brushes.Transparent;
-        UseLayoutRounding = true;
-        SnapsToDevicePixels = true;
-        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
-        TextOptions.SetTextRenderingMode(this, TextRenderingMode.Auto);
-        FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
-        Foreground = UiHelpers.FrozenBrush(_dark ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x17, 0x17, 0x17));
+        UiHelpers.ApplyStandardTypography(this);
+        Foreground = UiHelpers.PrimaryTextBrush(_dark);
 
         var surfaceBrush = UiHelpers.FrozenBrush(_dark ? Color.FromRgb(0x1E, 0x1E, 0x1E) : Color.FromRgb(0xFF, 0xFF, 0xFF));
         var borderBrush = UiHelpers.FrozenBrush(_dark ? Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
@@ -141,6 +137,8 @@ public sealed class DockPreviewWindow : Window
             ClipToBounds = true,
             Child = cardLayout
         };
+        RenderOptions.SetClearTypeHint(_cardBody, ClearTypeHint.Enabled);
+        TextOptions.SetTextRenderingMode(_cardBody, TextRenderingMode.ClearType);
 
         // 底部指向选中卡片中心的 14×14 菱形箭头（与主体卡片共享同一阴影容器，无缝融合）
         _arrowDiamond = new Border
@@ -993,7 +991,7 @@ public sealed class DockPreviewWindow : Window
     {
         var doc = new FlowDocument
         {
-            FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI"),
+            FontFamily = UiHelpers.UiFontFamily,
             FontSize = 14,
             LineHeight = 22,
             Foreground = UiHelpers.FrozenBrush(dark ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x17, 0x17, 0x17)),
