@@ -12,12 +12,15 @@ class PurePastePreferences private constructor(context: Context) : SharedPrefere
     private val appContext = context.applicationContext
     private val app = appContext.getSharedPreferences("purepaste_ui", Context.MODE_PRIVATE)
     private val policy = appContext.getSharedPreferences("purepaste_policy", Context.MODE_PRIVATE)
+    // 同步运行时将 hub_url / lan_enabled 写入 purepaste_meta，纳入同一监听确保配对或轮换后主页云端/局域网状态实时刷新
+    private val meta = appContext.getSharedPreferences("purepaste_meta", Context.MODE_PRIVATE)
     private val generationMutable = MutableStateFlow(0)
     val generation = generationMutable.asStateFlow()
 
     init {
         app.registerOnSharedPreferenceChangeListener(this)
         policy.registerOnSharedPreferenceChangeListener(this)
+        meta.registerOnSharedPreferenceChangeListener(this)
     }
 
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
@@ -51,7 +54,7 @@ class PurePastePreferences private constructor(context: Context) : SharedPrefere
             .putString(Keys.ANDROID_MODE, mode)
             .putBoolean(Keys.ANDROID_MODE_SELECTED, modeSelected)
             .apply {
-                if (mode == "full") {
+                if (mode == "full" && Settings.canDrawOverlays(appContext)) {
                     putBoolean(Keys.OVERLAY_GESTURE, true)
                 }
             }

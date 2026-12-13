@@ -31,9 +31,9 @@ const (
 	wsInlineMaxBytes       = 128 * 1024
 )
 
-// ServerVersion 由版本迭代维护；BuildCommit / BuildTime 可在 Docker/CI 构建时通过 -ldflags 注入。
+// ServerVersion / BuildCommit / BuildTime 在 Docker/CI 构建时由根目录 VERSION 与提交信息通过 -ldflags 注入。
 var (
-	ServerVersion = "3.0.5"
+	ServerVersion = "dev"
 	BuildCommit   = ""
 	BuildTime     = ""
 )

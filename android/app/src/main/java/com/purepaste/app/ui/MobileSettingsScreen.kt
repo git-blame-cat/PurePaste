@@ -142,13 +142,19 @@ internal fun MobileSettingsScreen(
             modifier = Modifier.fillMaxSize().padding(padding),
         ) { targetDetail ->
             val pageScroll = rememberScrollState()
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(pageScroll)
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .verticalScroll(pageScroll),
+                contentAlignment = Alignment.TopCenter,
             ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 720.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                 when (targetDetail) {
                     null -> {
                         val modeBadge = when {
@@ -268,6 +274,7 @@ internal fun MobileSettingsScreen(
                     )
                 }
                 Spacer(Modifier.height(16.dp))
+                }
             }
         }
     }

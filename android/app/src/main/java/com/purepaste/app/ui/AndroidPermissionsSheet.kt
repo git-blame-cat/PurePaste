@@ -48,8 +48,8 @@ fun AndroidPermissionsScreen(
 
     fun switchToMode(target: AndroidRunMode, closeOnSuccess: Boolean = false) {
         if (busyAction != null) return
-        if (target == AndroidRunMode.FULL && (!status.rootAuthorized || !status.overlayGranted)) {
-            Toast.makeText(context, "请先完成下方 Root 与悬浮窗权限授权", Toast.LENGTH_SHORT).show()
+        if (target == AndroidRunMode.FULL && !status.rootAuthorized) {
+            Toast.makeText(context, "请先完成下方 Root 权限授权", Toast.LENGTH_SHORT).show()
             return
         }
         busyAction = target.value
@@ -87,13 +87,14 @@ fun AndroidPermissionsScreen(
                     color = colors.surfaceBg,
                     shadowElevation = 6.dp,
                 ) {
-                    val canEnableFull = status.rootAuthorized && status.overlayGranted
+                    val canEnableFull = status.rootAuthorized
                     val primaryMode = if (canEnableFull) AndroidRunMode.FULL else AndroidRunMode.BASIC
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .navigationBarsPadding()
                             .padding(horizontal = 14.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
                         Button(
                             onClick = { switchToMode(primaryMode, closeOnSuccess = true) },
@@ -101,7 +102,7 @@ fun AndroidPermissionsScreen(
                             shape = CircleShape,
                             colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
                             contentPadding = PaddingValues(vertical = 0.dp),
-                            modifier = Modifier.fillMaxWidth().height(42.dp),
+                            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth().height(42.dp),
                         ) {
                             if (busyAction != null) {
                                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
@@ -118,14 +119,20 @@ fun AndroidPermissionsScreen(
             }
         },
     ) { padding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(11.dp),
+                .verticalScroll(rememberScrollState()),
+            contentAlignment = Alignment.TopCenter,
         ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 720.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(11.dp),
+            ) {
             Text(
                 text = "点击下方卡片随时切换运行模式，授权返回后自动重新检测权限状态。",
                 fontSize = 11.5.sp,
@@ -139,10 +146,10 @@ fun AndroidPermissionsScreen(
                 val basicSelected = status.modeSelected && status.mode == AndroidRunMode.BASIC
                 ModeOptionCard(
                     title = "完整模式",
-                    subtitle = "Root 后台静默监听 + 底角手势呼出浮窗 + 自动粘贴",
+                    subtitle = "Root 后台静默监听 + 自动粘贴（配合悬浮窗可底角呼出）",
                     icon = LucideIcons.Zap,
                     selected = fullSelected,
-                    hint = if (fullSelected) "当前" else if (status.rootAuthorized && status.overlayGranted) "点击切换" else "需 Root",
+                    hint = if (fullSelected) "当前" else if (status.rootAuthorized) "点击切换" else "需 Root",
                     colors = colors,
                     modifier = Modifier.weight(1f),
                     onClick = { if (!fullSelected) switchToMode(AndroidRunMode.FULL) },
@@ -164,7 +171,7 @@ fun AndroidPermissionsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 PermissionItemCard(
                     title = "Root 权限",
-                    description = "用于后台全系统剪贴板监听、无感底角上滑手势与自动模拟粘贴",
+                    description = "用于后台全系统剪贴板监听、自动模拟粘贴与无感底角手势",
                     badgeText = status.rootStatus.label,
                     badgeColor = when (status.rootStatus) {
                         RootAuthStatus.AUTHORIZED -> colors.success
@@ -185,17 +192,6 @@ fun AndroidPermissionsScreen(
                         }
                     },
                 )
-                PermissionItemCard(
-                    title = "悬浮窗权限",
-                    description = "用于在任意应用上方弹出剪贴板抽屉面板与手势感应区",
-                    badgeText = if (status.overlayGranted) "已授权" else "待授权",
-                    badgeColor = if (status.overlayGranted) colors.success else colors.warning,
-                    actionLabel = if (status.overlayGranted) "已就绪" else "前往授权",
-                    actionEnabled = !status.overlayGranted && busyAction == null,
-                    primaryAction = !status.overlayGranted,
-                    colors = colors,
-                    onClick = { AndroidModeManager.requestOverlayPermission(context) },
-                )
             }
 
             // 3. 实时运行状态监控
@@ -210,7 +206,7 @@ fun AndroidPermissionsScreen(
                         if (status.mode == AndroidRunMode.FULL) {
                             RuntimeStatusRow("Root 后台剪贴板监听", status.clipboardMonitorRunning, colors)
                             HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
-                            RuntimeStatusRow("Root 全局底角手势监控", status.gestureMonitorRunning, colors)
+                            RuntimeStatusRow("悬浮底角手势监控", status.gestureMonitorRunning, colors)
                         } else {
                             RuntimeStatusRow("前台剪贴板监听", status.foregroundCaptureRunning, colors)
                         }
@@ -221,6 +217,16 @@ fun AndroidPermissionsScreen(
             // 4. 推荐与可选系统权限
             SectionLabel("推荐与可选系统权限")
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PermissionItemCard(
+                    title = "悬浮窗权限",
+                    description = "用于在任意应用上方悬浮呼出剪贴板抽屉与手势触发（两种模式均可选，不影响后台监听与同步）",
+                    badgeText = if (status.overlayGranted) "已授权" else "可选",
+                    badgeColor = if (status.overlayGranted) colors.success else colors.muted,
+                    actionLabel = if (status.overlayGranted) "已就绪" else "去设置",
+                    actionEnabled = !status.overlayGranted && busyAction == null,
+                    colors = colors,
+                    onClick = { AndroidModeManager.requestOverlayPermission(context) },
+                )
                 PermissionItemCard(
                     title = "所有文件访问权限",
                     description = "便于直接读取、同步与导出本机大文件及目录",
@@ -273,6 +279,7 @@ fun AndroidPermissionsScreen(
                 )
             }
             Spacer(Modifier.height(16.dp))
+            }
         }
     }
 }

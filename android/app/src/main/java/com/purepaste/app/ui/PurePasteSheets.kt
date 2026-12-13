@@ -13,6 +13,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -582,25 +586,28 @@ internal fun ClipboardCardListPage(
         }
     } else {
         val syncEnv = rememberSyncCardEnv(runtime)
-        val listState = rememberLazyListState()
+        val gridState = rememberLazyGridState()
         val topKey = items.firstOrNull()?.let { "${it.id}:${it.updatedAt}" }
         var previousTopKey by remember(query) { mutableStateOf<String?>(null) }
         LaunchedEffect(query) {
-            listState.scrollToItem(0)
+            gridState.scrollToItem(0)
         }
         LaunchedEffect(topKey) {
-            if (topKey != null && previousTopKey != null && topKey != previousTopKey && listState.firstVisibleItemIndex <= 2) {
-                listState.scrollToItem(0)
+            if (topKey != null && previousTopKey != null && topKey != previousTopKey && gridState.firstVisibleItemIndex <= 4) {
+                gridState.scrollToItem(0)
             }
             previousTopKey = topKey
         }
-        LazyColumn(
-            state = listState,
+        // 手机竖屏自动 1 列、平板竖屏 2 列、平板横屏 4 列，主页与悬浮抽屉统一自适应
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 300.dp),
+            state = gridState,
             modifier = if (compact) modifier else modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = if (compact) 14.dp else 18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp),
         ) {
-            items(items, key = { it.id }) { item ->
+            gridItems(items, key = { it.id }) { item ->
                 SharedClipboardCard(
                     item = item,
                     runtime = runtime,

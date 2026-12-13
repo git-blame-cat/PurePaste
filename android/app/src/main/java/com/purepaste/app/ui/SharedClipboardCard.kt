@@ -264,11 +264,8 @@ fun SharedClipboardCard(
         label = "card_press_scale",
     )
 
-    val sizeModifier = if (compact) {
-        Modifier.fillMaxWidth().height(118.dp)
-    } else {
-        Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-    }
+    // 固定合理卡片高度（手机单列与原 16:9 约 206dp 视觉一致，平板多列避免宽屏按比例撑爆整屏）
+    val sizeModifier = Modifier.fillMaxWidth().height(if (compact) 118.dp else 208.dp)
 
     Surface(
         modifier = modifier

@@ -143,25 +143,23 @@ object AndroidModeManager {
     suspend fun selectMode(context: Context, mode: AndroidRunMode): Pair<Boolean, String> {
         val app = context.applicationContext
         val prefs = PurePastePreferences.get(app)
+        val firstSelection = !prefs.boolean(PurePastePreferences.ANDROID_MODE_SELECTED, false)
         if (mode == AndroidRunMode.FULL) {
             if (rootStatus != RootAuthStatus.AUTHORIZED) {
                 val (ok, msg) = authorizeRoot(app)
                 if (!ok) return false to msg
             }
-            if (!Settings.canDrawOverlays(app)) {
-                refreshStatus(app)
-                return false to "完整模式需要先授予悬浮窗权限"
+            // 首次进入完整模式时按悬浮窗授权状态决定是否默认开启手势，未授权不阻断完整模式
+            if (firstSelection) {
+                prefs.putBoolean(PurePastePreferences.OVERLAY_GESTURE, Settings.canDrawOverlays(app))
             }
-            prefs.putBoolean(PurePastePreferences.OVERLAY_GESTURE, true)
-        } else {
-            prefs.putBoolean(PurePastePreferences.OVERLAY_GESTURE, false)
         }
         prefs.putString(PurePastePreferences.ANDROID_MODE, mode.value)
         prefs.putBoolean(PurePastePreferences.ANDROID_MODE_SELECTED, true)
         modeChangedListener?.invoke(mode)
         reconcileBackgroundServices(app)
         refreshStatus(app)
-        return true to if (mode == AndroidRunMode.FULL) "已切换至完整模式（Root 后台监听 + 手势唤起）" else "已切换至基础模式（免 Root 前台采集）"
+        return true to if (mode == AndroidRunMode.FULL) "已切换至完整模式（Root 后台监听）" else "已切换至基础模式（免 Root 前台采集）"
     }
 
     /** 统一协调单前台服务保活：开启悬浮手势时仅由 PurePasteOverlayService 保活并停掉冗余 KeepAliveService；未开悬浮手势时才回退到 KeepAliveService。 */

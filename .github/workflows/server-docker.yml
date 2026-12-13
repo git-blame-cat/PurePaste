@@ -27,6 +27,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Resolve build metadata
+        id: build_meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(tr -d '[:space:]' < VERSION)"
+          test -n "${APP_VERSION}"
+          echo "version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "image_name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/purepaste-hub" >> "$GITHUB_OUTPUT"
+
       - name: Set up Go 1.27
         uses: actions/setup-go@v5
         with:
@@ -43,9 +54,8 @@ jobs:
           set -euo pipefail
           mkdir -p ../artifacts/server
           SHORT_SHA="${GITHUB_SHA::7}"
-          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           go build -trimpath \
-            -ldflags="-s -w -X purepaste.local/server/internal/hub.BuildCommit=${SHORT_SHA} -X purepaste.local/server/internal/hub.BuildTime=${BUILD_TIME}" \
+            -ldflags="-s -w -X purepaste.local/server/internal/hub.ServerVersion=${{ steps.build_meta.outputs.version }} -X purepaste.local/server/internal/hub.BuildCommit=${SHORT_SHA} -X purepaste.local/server/internal/hub.BuildTime=${{ steps.build_meta.outputs.build_time }}" \
             -o ../artifacts/server/purepaste-hub-linux-amd64 ./cmd/hub
 
       - name: Upload Hub binary
@@ -55,13 +65,6 @@ jobs:
           path: |
             artifacts/server/purepaste-hub-linux-amd64
           if-no-files-found: error
-
-      - name: Resolve lowercase image name
-        id: image
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/purepaste-hub" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -78,7 +81,7 @@ jobs:
         id: metadata
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.image.outputs.name }}
+          images: ${{ steps.build_meta.outputs.image_name }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
@@ -93,6 +96,8 @@ jobs:
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
           build-args: |
+            BUILD_VERSION=${{ steps.build_meta.outputs.version }}
             BUILD_COMMIT=${{ github.sha }}
+            BUILD_TIME=${{ steps.build_meta.outputs.build_time }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
