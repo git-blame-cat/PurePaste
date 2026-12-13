@@ -235,7 +235,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
         popover.behavior = .transient
         popover.delegate = self
 
-        let hostingController = NSHostingController(rootView: content())
+        let hostingController = NSHostingController(rootView: content().background(.regularMaterial))
         hostingController.sizingOptions = .preferredContentSize
         popover.contentViewController = hostingController
 

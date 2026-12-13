@@ -22,12 +22,14 @@ public static class LiquidGlassBackdrop
 {
     public const double BlurRadius = 52.0;
 
-    public static Brush TintBrush(bool dark, bool allowGlass) => UiHelpers.FrozenBrush((dark, allowGlass) switch
+    public static Brush TintBrush(bool dark, bool allowGlass, bool isPopover = false) => UiHelpers.FrozenBrush((dark, allowGlass, isPopover) switch
     {
-        (false, true) => Color.FromArgb(0x12, 0xFA, 0xFC, 0xFF),
-        (true, true) => Color.FromArgb(0x3A, 0x1E, 0x1F, 0x24),
-        (false, false) => Color.FromArgb(0xF6, 0xF5, 0xF7, 0xFA),
-        (true, false) => Color.FromArgb(0xF6, 0x1F, 0x20, 0x24),
+        (false, true, false) => Color.FromArgb(0x12, 0xFA, 0xFC, 0xFF),
+        (false, true, true) => Color.FromArgb(0x8C, 0xFA, 0xFC, 0xFF),
+        (true, true, false) => Color.FromArgb(0x3A, 0x1E, 0x1F, 0x24),
+        (true, true, true) => Color.FromArgb(0xA6, 0x1C, 0x1D, 0x22),
+        (false, false, _) => Color.FromArgb(0xF6, 0xF5, 0xF7, 0xFA),
+        (true, false, _) => Color.FromArgb(0xF6, 0x1F, 0x20, 0x24),
     });
 
     public static Brush InnerHighlightBrush(bool dark) => UiHelpers.FrozenBrush(dark

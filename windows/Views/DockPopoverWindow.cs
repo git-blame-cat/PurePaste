@@ -102,11 +102,11 @@ public sealed class DockGlassPopupWindow : Window
         Canvas.SetTop(_backdropBlurImage, -20);
         blurCanvas.Children.Add(_backdropBlurImage);
 
-        // 2. 与 Dock 主底栏 100% 一致的柔雾叠色层
+        // 2. 气泡浮窗单层柔雾叠色层（比主栏略厚，保证深浅壁纸下文字均清晰）
         var allowGlass = WindowMaterialService.IsTransparencyAllowed();
         var tintLayer = new Border
         {
-            Background = LiquidGlassBackdrop.TintBrush(_dark, allowGlass),
+            Background = LiquidGlassBackdrop.TintBrush(_dark, allowGlass, isPopover: true),
             IsHitTestVisible = false
         };
 
