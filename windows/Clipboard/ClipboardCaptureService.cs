@@ -103,20 +103,23 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
         WriteDataObjectAsync(data => { data.SetText(text); return (text, null, null, null); }, isSensitive, cancellationToken);
 
     public Task WriteImageAsync(
-        BitmapSource image,
+        byte[] rawBytes,
         CancellationToken cancellationToken = default,
         bool isSensitive = false,
-        byte[]? pngBytes = null) =>
+        bool registerInbound = false) =>
         WriteDataObjectAsync(data =>
         {
-            var encodedPng = pngBytes is { Length: > 8 } && IsPngHeader(pngBytes)
-                ? pngBytes
-                : EncodePng(image);
+            using var ms = new MemoryStream(rawBytes, writable: false);
+            var decoded = BitmapFrame.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            // 在剪贴板 STA 线程内直接完成解码并脱离原解码器转为纯像素 Bgr32，彻底避免跨线程访问 JpegBitmapDecoder 崩溃
+            var opaque = FlattenToOpaqueBgr32(decoded);
+            if (registerInbound) _guard.RegisterAttributed(null, opaque);
+            var encodedPng = IsPngHeader(rawBytes) ? rawBytes : EncodePng(opaque);
             // 1. 写入标准无损 PNG 流（Antigravity / Electron / Chromium / Office / 微信优先直读，彻底解决 Invalid Media）
             data.SetData("PNG", new MemoryStream(encodedPng, writable: false), autoConvert: false);
             // 2. 同时写入白底合成的规范 Bgr32 位图/DIB，兼容画图等传统 Win32 软件并消除 32bpp Alpha 异常
-            data.SetImage(FlattenToOpaqueBgr32(image));
-            return (null, image, null, null);
+            data.SetImage(opaque);
+            return (null, opaque, null, null);
         }, isSensitive, cancellationToken);
 
     public Task WriteFilesAsync(string[] files, CancellationToken cancellationToken = default, string? contentHash = null) =>
@@ -723,13 +726,13 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
         && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
         && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A;
 
-    /// <summary>将含 Alpha 通道的图片在白底合成为标准 Bgr32，避免 WPF SetImage 导出异常 32bpp DIB 导致第三方软件黑底或解析失败。</summary>
+    /// <summary>将任意解码图像在白底合成为独立无解码器引用的标准 Bgr32，避免跨线程访问解码器或 32bpp Alpha 异常。</summary>
     private static BitmapSource FlattenToOpaqueBgr32(BitmapSource source)
     {
         var w = source.PixelWidth;
         var h = source.PixelHeight;
         if (w <= 0 || h <= 0) return source;
-        if (source.Format == System.Windows.Media.PixelFormats.Bgr32 || source.Format == System.Windows.Media.PixelFormats.Bgr24)
+        if (source is not BitmapFrame && source.Format == System.Windows.Media.PixelFormats.Bgr32)
             return source;
 
         var bgra = source.Format == System.Windows.Media.PixelFormats.Bgra32

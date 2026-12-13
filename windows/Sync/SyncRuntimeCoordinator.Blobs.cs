@@ -213,23 +213,6 @@ public sealed partial class SyncRuntimeCoordinator
         if (!outcome.Changed) return;
         if (outcome.EntityKind == "member")
         {
-            try
-            {
-                var state = await _database.GetSyncStateAsync();
-                if (!string.IsNullOrWhiteSpace(state.SpaceId))
-                {
-                    var peers = await _store.GetPeerRoutesAsync();
-                    foreach (var p in peers)
-                    {
-                        if (_peerDirectory.TryGetDiscovered(p.DeviceId, state.SpaceId, out var host, out var port)
-                            && _peerDirectory.RecordMdns(p.DeviceId, host, port))
-                        {
-                            await _store.RefreshInboundRouteAsync(p.DeviceId, host, port);
-                        }
-                    }
-                }
-            }
-            catch { }
             SignalLan();
             _onDataChanged?.Invoke();
             return;

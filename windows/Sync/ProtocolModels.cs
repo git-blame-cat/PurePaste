@@ -361,7 +361,7 @@ public sealed class SyncWindowCursor
 
 // --- 两段纯函数卡片状态投影 ---
 
-public enum CardSyncStatus { Idle, Queued, Metadata, Partial, Complete, Syncing, Error }
+public enum CardSyncStatus { Idle, Queued, Metadata, Complete, Syncing, Error }
 public enum CardSyncAction { None, Upload, Download, Retry }
 
 public sealed record CardStatusInput(
@@ -378,7 +378,6 @@ public sealed record CardStatusInput(
     bool CloudBlobAvailable = false,
     bool PushedUpToDate = true,
     string ConfirmedContent = "none",
-    bool AllOnlinePeersComplete = true,
     string? AnyPeerError = null,
     string? ActiveTransferDirection = null,
     double? ActiveTransferProgress = null);
@@ -407,10 +406,12 @@ public static class CardStatusProjection
                 return new(CardSyncStatus.Error, CardSyncAction.Retry, $"局域网：{input.AnyPeerError}（点击重试）");
             return new(CardSyncStatus.Idle, CardSyncAction.None, "局域网：来源设备暂不在线");
         }
+        // 单条事实稳态：任一未撤销对端已确认完成且追平当前版本（且本地文件就绪）即常绿，不因其他设备上下线或补拉历史倒退
+        if (input.ConfirmedContent == "complete" && input.PushedUpToDate)
+            return new(CardSyncStatus.Complete, CardSyncAction.None,
+                input.HasRequiredBlob ? "局域网：文件已就绪" : "局域网：已同步");
         if (!input.HasOnlinePeer)
         {
-            if (input.ConfirmedContent == "complete" && input.PushedUpToDate && (!input.HasRequiredBlob || input.LocalAvailable))
-                return new(CardSyncStatus.Complete, CardSyncAction.None, "局域网：已同步到对端");
             if (input.ConfirmedContent == "metadata")
                 return new(CardSyncStatus.Metadata, CardSyncAction.None, "局域网：已推送元数据（对端离线）");
             return new(CardSyncStatus.Idle, CardSyncAction.None, "局域网：暂无在线设备");
@@ -421,21 +422,9 @@ public static class CardStatusProjection
                 return new(CardSyncStatus.Error, CardSyncAction.Retry, $"局域网：{input.AnyPeerError}（点击重试）");
             return new(CardSyncStatus.Queued, CardSyncAction.None, "局域网：排队同步中");
         }
-        if (!input.HasRequiredBlob)
-        {
-            if (input.ConfirmedContent == "complete")
-                return input.AllOnlinePeersComplete
-                    ? new(CardSyncStatus.Complete, CardSyncAction.None, "局域网：已同步")
-                    : new(CardSyncStatus.Partial, CardSyncAction.None, "局域网：部分设备已同步");
-            return new(CardSyncStatus.Queued, CardSyncAction.None, "局域网：等待对端确认");
-        }
-        if (input.ConfirmedContent == "complete")
-            return input.AllOnlinePeersComplete
-                ? new(CardSyncStatus.Complete, CardSyncAction.None, "局域网：文件已就绪")
-                : new(CardSyncStatus.Partial, CardSyncAction.None, "局域网：部分设备已获取文件");
         if (input.ConfirmedContent == "metadata")
             return new(CardSyncStatus.Metadata, CardSyncAction.None, "局域网：已送达卡片元数据，等待对端拉取文件");
-        return new(CardSyncStatus.Queued, CardSyncAction.None, "局域网：等待同步");
+        return new(CardSyncStatus.Queued, CardSyncAction.None, "局域网：等待对端确认");
     }
 
     public static CardStatusOutput ProjectHub(CardStatusInput input)

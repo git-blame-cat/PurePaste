@@ -596,7 +596,7 @@ struct ClipboardCardView: View, Equatable {
     private func syncColor(for status: CardSyncStatus) -> Color {
         switch status {
         case .complete: Color(hex: colorScheme == .dark ? "#49AA19" : "#52C41A")
-        case .metadata, .partial, .syncing: Color(hex: "#1677FF")
+        case .metadata, .syncing: Color(hex: "#1677FF")
         case .queued: Color.primary.opacity(0.65)
         case .error: Color(hex: "#FF4D4F")
         case .idle: Color.primary.opacity(0.45)

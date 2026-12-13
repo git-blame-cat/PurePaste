@@ -431,16 +431,20 @@ extension Database {
             }
 
             guard !items.isEmpty else { return items }
+            let remoteUndownloadedKeys = Set(
+                items.filter { $0.syncFacts.origin == "remote" && $0.syncFacts.hasRequiredBlob && !$0.syncFacts.localAvailable }
+                    .map(\.syncKey)
+            )
             let lanSummaries = batchLoadLANTargetSummariesReadUnlocked(
                 syncKeys: items.map(\.syncKey),
                 localSeqBySyncKey: localSeqBySyncKey,
+                remoteUndownloadedKeys: remoteUndownloadedKeys,
                 onlinePeerIds: onlinePeerIds
             )
             for idx in items.indices {
                 if let fact = lanSummaries[items[idx].syncKey] {
                     items[idx].syncFacts.lanConfirmedContent = fact.bestConfirmed
                     items[idx].syncFacts.lanPushedUpToDate = fact.pushedUpToDate
-                    items[idx].syncFacts.lanAllOnlineComplete = fact.allOnlineComplete
                     items[idx].syncFacts.lanLastError = fact.lastError
                 }
             }
@@ -451,8 +455,9 @@ extension Database {
     private func batchLoadLANTargetSummariesReadUnlocked(
         syncKeys: [String],
         localSeqBySyncKey: [String: Int64],
+        remoteUndownloadedKeys: Set<String>,
         onlinePeerIds: Set<String>
-    ) -> [String: (bestConfirmed: String, pushedUpToDate: Bool, allOnlineComplete: Bool, lastError: String?)] {
+    ) -> [String: (bestConfirmed: String, pushedUpToDate: Bool, lastError: String?)] {
         guard !syncKeys.isEmpty else { return [:] }
         var rowsByKey: [String: [(peerId: String, confirmed: String, pushedSeq: Int64, err: String?)]] = [:]
         let placeholders = Array(repeating: "?", count: syncKeys.count).joined(separator: ",")
@@ -473,26 +478,25 @@ extension Database {
             switch c { case "complete": 2; case "metadata": 1; default: 0 }
         }
         let normalizedOnline = Set(onlinePeerIds.map { $0.lowercased() })
-        var out: [String: (String, Bool, Bool, String?)] = [:]
+        var out: [String: (String, Bool, String?)] = [:]
         out.reserveCapacity(syncKeys.count)
         for sk in syncKeys {
             let rows = rowsByKey[sk] ?? []
             let localSeq = localSeqBySyncKey[sk] ?? 0
-            if normalizedOnline.isEmpty {
-                let best = rows.max(by: { rank($0.confirmed) < rank($1.confirmed) })?.confirmed ?? "none"
-                let pushed = rows.contains { $0.confirmed == "complete" && $0.pushedSeq >= localSeq }
-                out[sk] = (best, pushed, false, nil)
-            } else {
+            // 远端未下载大文件仅检查当前在线对端持源情况，确保可下载蓝态真实有效
+            if remoteUndownloadedKeys.contains(sk) {
                 let onlineRows = rows.filter { normalizedOnline.contains($0.peerId.lowercased()) }
                 let best = onlineRows.max(by: { rank($0.confirmed) < rank($1.confirmed) })?.confirmed ?? "none"
-                let allPushed = normalizedOnline.allSatisfy { pid in
-                    onlineRows.first(where: { $0.peerId.lowercased() == pid }).map { $0.pushedSeq >= localSeq } ?? false
-                }
-                let allComplete = normalizedOnline.allSatisfy { pid in
-                    onlineRows.first(where: { $0.peerId.lowercased() == pid })?.confirmed == "complete"
-                }
                 let err = onlineRows.compactMap(\.err).first
-                out[sk] = (best, allPushed, allComplete, err)
+                out[sk] = (best, false, err)
+            } else if rows.contains(where: { $0.confirmed == "complete" && $0.pushedSeq >= localSeq }) {
+                // 单条事实 ANY 聚合：任一未撤销对端已确认 complete 且追平 localSeq 即常绿
+                out[sk] = ("complete", true, nil)
+            } else {
+                let best = rows.max(by: { rank($0.confirmed) < rank($1.confirmed) })?.confirmed ?? "none"
+                let anyPushed = rows.contains { $0.pushedSeq >= localSeq }
+                let err = rows.filter { normalizedOnline.contains($0.peerId.lowercased()) }.compactMap(\.err).first
+                out[sk] = (best, anyPushed, err)
             }
         }
         return out

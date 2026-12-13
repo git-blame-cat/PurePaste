@@ -1021,7 +1021,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     private Brush BadgeBrush(CardSyncStatus status) => UiHelpers.FrozenBrush(status switch
     {
         CardSyncStatus.Complete => _isDark ? Color.FromRgb(0x49, 0xAA, 0x19) : Color.FromRgb(0x52, 0xC4, 0x1A),
-        CardSyncStatus.Partial or CardSyncStatus.Metadata or CardSyncStatus.Syncing => Color.FromRgb(0x16, 0x77, 0xFF),
+        CardSyncStatus.Metadata or CardSyncStatus.Syncing => Color.FromRgb(0x16, 0x77, 0xFF),
         CardSyncStatus.Queued => _isDark ? Color.FromArgb(0xA6, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0xA6, 0x17, 0x17, 0x17),
         CardSyncStatus.Error => Color.FromRgb(0xFF, 0x4D, 0x4F),
         _ => _isDark ? Color.FromArgb(0x73, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x73, 0x17, 0x17, 0x17)
@@ -1066,7 +1066,6 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
             CloudBlobAvailable: Row.BlobCloudAvailable,
             PushedUpToDate: Row.LanPushedUpToDate,
             ConfirmedContent: Row.LanConfirmedContent,
-            AllOnlinePeersComplete: Row.LanAllComplete,
             AnyPeerError: Row.LanLastError,
             ActiveTransferDirection: lanActive?.Direction,
             ActiveTransferProgress: lanActive?.Progress);
@@ -1078,7 +1077,6 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
             HasOnlinePeer = true,
             PushedUpToDate = Row.HubPushedUpToDate,
             ConfirmedContent = Row.HubConfirmedContent,
-            AllOnlinePeersComplete = true,
             AnyPeerError = Row.HubLastError,
             ActiveTransferDirection = hubActive?.Direction,
             ActiveTransferProgress = hubActive?.Progress

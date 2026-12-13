@@ -25,12 +25,14 @@ public sealed partial class SyncRuntimeCoordinator
                     // 对轮换期间离线的 LAN 对端自动补发密钥轮换包
                     await _rotation.RetryPendingLanDistributionsAsync(_store, _peerDirectory, _certificate, _lanServer.Port, ct);
 
+                    var syncState = await _database.GetSyncStateAsync(ct);
+                    var spaceId = syncState.SpaceId;
                     var peers = await _store.GetPeerRoutesAsync(ct);
                     var subnets = LanInterfaces.ValidIpv4Subnets();
                     var gateways = LanInterfaces.DefaultIpv4Gateways();
                     var localIps = subnets.Select(s => s.Address.ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-                    // 并发同步所有局域网对端：在线路由直接同步；离线设备先按「默认 IPv4 网关 + 同子网历史 IP」2s 单播探测（SPKI Pin + device_id 双重核验）
+                    // 并发同步所有局域网对端：在线路由直接同步；离线设备优先按「mDNS 候选地址 → 默认网关 → 同子网历史 IP」做 2s 真实 mTLS 探测
                     using var peerSem = new SemaphoreSlim(4, 4);
                     var peerTasks = peers.Select(async peer =>
                     {
@@ -45,7 +47,7 @@ public sealed partial class SyncRuntimeCoordinator
                             }
                             else
                             {
-                                var probed = await ProbeOfflinePeerRouteAsync(peer, gateways, subnets, localIps, ct);
+                                var probed = await ProbeOfflinePeerRouteAsync(peer, spaceId, gateways, subnets, localIps, ct);
                                 if (probed is null) return;
                                 effectiveRoute = probed;
                                 _peerDirectory.RecordOutboundSuccess(effectiveRoute.DeviceId, effectiveRoute.Host, effectiveRoute.Port);
@@ -59,13 +61,20 @@ public sealed partial class SyncRuntimeCoordinator
                         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
                         catch (Exception ex)
                         {
-                            var wasOnline = _peerDirectory.TryGetVerifiedRoute(peer.DeviceId, out _);
+                            var wasOnline = _peerDirectory.TryGetVerifiedRoute(peer.DeviceId, out var failedRoute);
                             _peerDirectory.MarkOffline(peer.DeviceId);
                             if (_peerClients.TryRemove(peer.DeviceId, out var stale)) stale.Dispose();
                             if (wasOnline)
                             {
                                 AppLog.Warn("SyncLan", $"peer went offline peer={peer.DeviceId}", ex);
                                 _onDataChanged?.Invoke();
+                                // 若 mDNS 已发现不同于失败端点的新地址/端口，立即单次边沿唤醒走 2s 实测探测完成秒切
+                                if (!string.IsNullOrWhiteSpace(spaceId)
+                                    && _peerDirectory.TryGetDiscovered(peer.DeviceId, spaceId, out var dHost, out var dPort)
+                                    && (!string.Equals(dHost, failedRoute.Host, StringComparison.OrdinalIgnoreCase) || dPort != failedRoute.Port))
+                                {
+                                    SignalLan();
+                                }
                             }
                         }
                         finally
@@ -92,9 +101,10 @@ public sealed partial class SyncRuntimeCoordinator
         }
     }
 
-    /// <summary>对离线已配对设备探测默认 IPv4 网关与同子网历史 IP（2s 超时 + SPKI Pin + device_id 双重核验）。</summary>
+    /// <summary>对离线已配对设备按「mDNS 候选地址 → 默认 IPv4 网关 → 同子网历史 IP」执行 2s 单播探测（SPKI Pin + device_id 双重核验）。</summary>
     private async Task<PeerRoute?> ProbeOfflinePeerRouteAsync(
         PeerRoute peer,
+        string? spaceId,
         IReadOnlyList<IPAddress> gateways,
         IReadOnlyList<(IPAddress Address, IPAddress Mask)> subnets,
         HashSet<string> localIps,
@@ -111,6 +121,12 @@ public sealed partial class SyncRuntimeCoordinator
             var clean = host.Trim();
             if (localIps.Contains(clean)) return;
             if (seen.Add($"{clean}:{port}")) candidates.Add((clean, port));
+        }
+
+        if (!string.IsNullOrWhiteSpace(spaceId)
+            && _peerDirectory.TryGetDiscovered(peer.DeviceId, spaceId, out var mdnsHost, out var mdnsPort))
+        {
+            AddCandidate(mdnsHost, mdnsPort);
         }
 
         foreach (var gw in gateways)
@@ -399,15 +415,15 @@ public sealed partial class SyncRuntimeCoordinator
         }
     }
 
-    /// <summary>淘汰超时 mDNS 路由；对超时（>=120s）非 mDNS 路由先发一次轻量 GET /lan/v3/health (2s 超时)，存活则续期，不可达则标记离线。</summary>
+    /// <summary>清理超时僵尸路由；对超过 120s 未复验的在线路由发一次轻量 GET /lan/v3/health (2s 超时)，存活则续期，不可达则标记离线。</summary>
     private async Task<bool> PruneAndProbeExpiredRoutesAsync(CancellationToken ct)
     {
-        var changed = _peerDirectory.PruneExpiredMdnsRoutes();
-        var expiredNonMdns = _peerDirectory.GetExpiredNonMdnsRoutes();
-        if (expiredNonMdns.Count == 0) return changed;
+        var changed = _peerDirectory.PruneExpiredRoutes();
+        var staleRoutes = _peerDirectory.GetRoutesNeedingProbe();
+        if (staleRoutes.Count == 0) return changed;
 
         var probeChanged = 0;
-        var tasks = expiredNonMdns.Select(async route =>
+        var tasks = staleRoutes.Select(async route =>
         {
             try
             {
@@ -455,7 +471,7 @@ public sealed partial class SyncRuntimeCoordinator
         if (Generation != generation) return;
         PeerDiscovered?.Invoke(peer);
         if (!string.Equals(peer.SpaceId, spaceId, StringComparison.OrdinalIgnoreCase)) return;
-        _peerDirectory.RecordDiscovered(peer.DeviceId, peer.SpaceId, peer.Host, peer.Port);
+        var discoveredChanged = _peerDirectory.RecordDiscovered(peer.DeviceId, peer.SpaceId, peer.Host, peer.Port);
         _ = Task.Run(async () =>
         {
             try
@@ -467,11 +483,12 @@ public sealed partial class SyncRuntimeCoordinator
                 {
                     _onDataChanged?.Invoke();
                 }
-                // 严格边沿触发：仅首次上线或 IP/端口变化时写库并唤醒 LAN，避免每 20s mDNS 广播电平写库/唤醒 Hub
-                if (_peerDirectory.RecordMdns(peer.DeviceId, peer.Host, peer.Port))
+                // 仅在发现新地址/端口变更且当前尚未在该端点在线时唤醒 LAN 2s 实测探测，不将未验证 mDNS 广播直接标为在线
+                var alreadyOnEndpoint = _peerDirectory.TryGetVerifiedRoute(peer.DeviceId, out var live)
+                    && string.Equals(live.Host, peer.Host, StringComparison.OrdinalIgnoreCase)
+                    && live.Port == peer.Port;
+                if (discoveredChanged && !alreadyOnEndpoint)
                 {
-                    await _store.RefreshInboundRouteAsync(peer.DeviceId, peer.Host, peer.Port, CancellationToken.None);
-                    _onDataChanged?.Invoke();
                     SignalLan();
                 }
             }

@@ -48,7 +48,6 @@ public sealed record ClipboardCardRow(
     bool BlobCloudAvailable,
     string LanConfirmedContent,
     bool LanPushedUpToDate,
-    bool LanAllComplete,
     string? LanLastError,
     string HubConfirmedContent,
     bool HubPushedUpToDate,
@@ -207,7 +206,7 @@ public sealed class WindowsUiStore
                     PurePasteDatabase.NullableStr(r, 21), PurePasteDatabase.NullableStr(r, 22),
                     r.GetString(23), r.GetString(24), PurePasteDatabase.NullableStr(r, 25), r.GetString(26),
                     r.GetString(27), r.GetBoolean(28), r.GetBoolean(30), r.GetBoolean(31), r.GetBoolean(32),
-                    "none", false, false, null,
+                    "none", false, null,
                     r.GetString(33), r.GetBoolean(34), PurePasteDatabase.NullableStr(r, 35),
                     r.GetInt32(36), r.GetString(37), PurePasteDatabase.NullableStr(r, 38), PurePasteDatabase.NullableStr(r, 39)),
                 LocalSeq: r.GetInt64(29)), ct, parameters.ToArray());
@@ -251,62 +250,63 @@ public sealed class WindowsUiStore
 
                 string lanConfirmed;
                 bool lanPushed;
-                bool lanAllComplete;
-                string? lanError;
+                string? lanError = null;
+                string? latestErrAt = null;
 
-                if (online.Count > 0)
-                {
-                    var byPeer = allTargets.ToDictionary(x => x.PeerId, StringComparer.OrdinalIgnoreCase);
-                    var maxRank = 0;
-                    var allPushed = true;
-                    var allComplete = true;
-                    string? latestErr = null;
-                    string? latestErrAt = null;
-
-                    foreach (var pid in online)
-                    {
-                        if (!byPeer.TryGetValue(pid, out var t))
-                        {
-                            allPushed = false;
-                            allComplete = false;
-                            continue;
-                        }
-                        var rank = t.Confirmed == "complete" ? 2 : t.Confirmed == "metadata" ? 1 : 0;
-                        if (rank > maxRank) maxRank = rank;
-                        if (t.PushedSeq < localSeq) allPushed = false;
-                        if (t.Confirmed != "complete") allComplete = false;
-                        if (!string.IsNullOrEmpty(t.LastError)
-                            && (latestErrAt is null || string.CompareOrdinal(t.UpdatedAt, latestErrAt) > 0))
-                        {
-                            latestErr = t.LastError;
-                            latestErrAt = t.UpdatedAt;
-                        }
-                    }
-
-                    lanConfirmed = maxRank == 2 ? "complete" : maxRank == 1 ? "metadata" : "none";
-                    lanPushed = allPushed;
-                    lanAllComplete = allComplete;
-                    lanError = latestErr;
-                }
-                else
+                // 远端未下载大文件仅检查当前在线对端是否持源，确保可点击下载态真实有效
+                if (baseRow.SyncOrigin == "remote" && baseRow.HasRequiredBlob && !baseRow.BlobLocalAvailable)
                 {
                     var maxRank = 0;
                     foreach (var t in allTargets)
                     {
+                        if (!online.Contains(t.PeerId)) continue;
                         var rank = t.Confirmed == "complete" ? 2 : t.Confirmed == "metadata" ? 1 : 0;
                         if (rank > maxRank) maxRank = rank;
+                        if (!string.IsNullOrEmpty(t.LastError)
+                            && (latestErrAt is null || string.CompareOrdinal(t.UpdatedAt, latestErrAt) > 0))
+                        {
+                            lanError = t.LastError;
+                            latestErrAt = t.UpdatedAt;
+                        }
                     }
                     lanConfirmed = maxRank == 2 ? "complete" : maxRank == 1 ? "metadata" : "none";
-                    lanPushed = allTargets.Any(t => t.Confirmed == "complete" && t.PushedSeq >= localSeq);
-                    lanAllComplete = false;
-                    lanError = null;
+                    lanPushed = false;
+                }
+                else
+                {
+                    // 单条事实 ANY 聚合：任一未撤销对端已确认 complete 且追平 localSeq 即常绿，不受新上线设备补拉影响
+                    var anyCompleteUpToDate = allTargets.Any(t => t.Confirmed == "complete" && t.PushedSeq >= localSeq);
+                    if (anyCompleteUpToDate)
+                    {
+                        lanConfirmed = "complete";
+                        lanPushed = true;
+                    }
+                    else
+                    {
+                        var maxRank = 0;
+                        var anyPushed = false;
+                        foreach (var t in allTargets)
+                        {
+                            var rank = t.Confirmed == "complete" ? 2 : t.Confirmed == "metadata" ? 1 : 0;
+                            if (rank > maxRank) maxRank = rank;
+                            if (t.PushedSeq >= localSeq) anyPushed = true;
+                            if (online.Contains(t.PeerId)
+                                && !string.IsNullOrEmpty(t.LastError)
+                                && (latestErrAt is null || string.CompareOrdinal(t.UpdatedAt, latestErrAt) > 0))
+                            {
+                                lanError = t.LastError;
+                                latestErrAt = t.UpdatedAt;
+                            }
+                        }
+                        lanConfirmed = maxRank == 2 ? "complete" : maxRank == 1 ? "metadata" : "none";
+                        lanPushed = anyPushed;
+                    }
                 }
 
                 result.Add(baseRow with
                 {
                     LanConfirmedContent = lanConfirmed,
                     LanPushedUpToDate = lanPushed,
-                    LanAllComplete = lanAllComplete,
                     LanLastError = lanError,
                 });
             }

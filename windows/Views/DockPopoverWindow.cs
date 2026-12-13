@@ -487,16 +487,21 @@ internal static class DockPopovers
 
         var popup = new DockGlassPopupWindow(owner, root, width: 356, maxHeight: 430);
         popup.DeferInitialReveal();
+        var loadSeq = 0;
 
         async Task LoadPeersAsync()
         {
-            peerStack.Children.Clear();
+            var seq = ++loadSeq;
+            var ct = popup.ClosedToken;
+            if (ct.IsCancellationRequested) return;
             try
             {
-                var syncState = await app.GetSyncStateAsync();
+                var syncState = await app.GetSyncStateAsync(ct);
                 var spaceTitle = string.IsNullOrWhiteSpace(syncState.SpaceName) ? "我的同步空间" : syncState.SpaceName;
                 var lanEnabled = app.CurrentSettings.EffectiveLanEnabled;
-                var peers = await app.UiStore.GetPeersAsync();
+                var peers = await app.UiStore.GetPeersAsync(ct);
+                if (ct.IsCancellationRequested || seq != loadSeq) return;
+                peerStack.Children.Clear();
                 var online = app.OnlinePeerIds;
                 var sorted = peers
                     .OrderByDescending(p => !p.IsRevoked && online.Contains(p.DeviceId))
@@ -659,8 +664,9 @@ internal static class DockPopovers
                             try { System.Windows.Clipboard.SetText(addr); } catch { }
                             copiedChip = addr;
                             await LoadPeersAsync();
-                            await Task.Delay(1400);
-                            if (copiedChip == addr && popup.IsVisible)
+                            try { await Task.Delay(1400, popup.ClosedToken); }
+                            catch (OperationCanceledException) { return; }
+                            if (copiedChip == addr && !popup.ClosedToken.IsCancellationRequested && popup.IsVisible)
                             {
                                 copiedChip = null;
                                 await LoadPeersAsync();
@@ -683,7 +689,13 @@ internal static class DockPopovers
             catch { }
         }
 
-        reconnectBtn.Click += async (_, _) => { app.ForceReconnect(); await Task.Delay(350); await LoadPeersAsync(); };
+        reconnectBtn.Click += async (_, _) =>
+        {
+            app.ForceReconnect();
+            try { await Task.Delay(350, popup.ClosedToken); }
+            catch (OperationCanceledException) { return; }
+            await LoadPeersAsync();
+        };
         settingsBtn.Click += (_, _) => { popup.Close(); app.ShowSettings(4); };
         popup.Loaded += async (_, _) =>
         {

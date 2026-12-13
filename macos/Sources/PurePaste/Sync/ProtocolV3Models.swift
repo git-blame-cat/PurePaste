@@ -620,14 +620,13 @@ struct CardStatusInput: Sendable, Equatable {
     var cloudBlobAvailable: Bool = false
     var pushedUpToDate: Bool = true
     var confirmedContent: String = "none" // none | metadata | complete
-    var allOnlinePeersComplete: Bool = true
     var anyPeerError: String? = nil
     var activeTransferDirection: String? = nil // nil | "upload" | "download"
     var activeTransferProgress: Double? = nil
 }
 
 enum CardSyncStatus: String, Sendable, Equatable {
-    case idle, queued, metadata, partial, complete, syncing, error
+    case idle, queued, metadata, complete, syncing, error
 }
 
 enum CardSyncAction: String, Sendable, Equatable {
@@ -663,10 +662,11 @@ enum CardStatusProjection {
             }
             return .init(status: .idle, action: .none, tooltip: "局域网：来源设备暂不在线")
         }
+        // 单条事实稳态：任一未撤销对端已确认完成且追平当前版本（且本地文件就绪）即常绿，不因其他设备上下线或补拉历史倒退
+        if input.confirmedContent == "complete", input.pushedUpToDate {
+            return .init(status: .complete, action: .none, tooltip: input.hasRequiredBlob ? "局域网：文件已就绪" : "局域网：已同步")
+        }
         if !input.hasOnlinePeer {
-            if input.confirmedContent == "complete", input.pushedUpToDate, (!input.hasRequiredBlob || input.localAvailable) {
-                return .init(status: .complete, action: .none, tooltip: "局域网：已同步到对端")
-            }
             if input.confirmedContent == "metadata" {
                 return .init(status: .metadata, action: .none, tooltip: "局域网：已推送元数据（对端离线）")
             }
@@ -678,23 +678,10 @@ enum CardStatusProjection {
             }
             return .init(status: .queued, action: .none, tooltip: "局域网：排队同步中")
         }
-        if !input.hasRequiredBlob {
-            if input.confirmedContent == "complete" {
-                return input.allOnlinePeersComplete
-                    ? .init(status: .complete, action: .none, tooltip: "局域网：已同步")
-                    : .init(status: .partial, action: .none, tooltip: "局域网：部分设备已同步")
-            }
-            return .init(status: .queued, action: .none, tooltip: "局域网：等待对端确认")
-        }
-        if input.confirmedContent == "complete" {
-            return input.allOnlinePeersComplete
-                ? .init(status: .complete, action: .none, tooltip: "局域网：文件已就绪")
-                : .init(status: .partial, action: .none, tooltip: "局域网：部分设备已获取文件")
-        }
         if input.confirmedContent == "metadata" {
             return .init(status: .metadata, action: .none, tooltip: "局域网：已送达卡片元数据，等待对端拉取文件")
         }
-        return .init(status: .queued, action: .none, tooltip: "局域网：等待同步")
+        return .init(status: .queued, action: .none, tooltip: "局域网：等待对端确认")
     }
 
     static func projectHub(_ input: CardStatusInput) -> CardStatusOutput {

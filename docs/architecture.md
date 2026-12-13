@@ -72,7 +72,7 @@ LAN 统一仅允许 **HTTPS HTTP/1.1 Keep-Alive**（TLS ≥ 1.2，支持时自�
 
 - **零副本流式分块**：基于 `HKDF-SHA256(enc_key, blob_id_bytes, info, 12)` 确定性 Chunk Nonce，上传前按块校验 `chunk_plaintext_sha256[i]`，不匹配即中止标 `blocked`；Android `external` SAF URI 校验 `S_ISREG`，不支持 `seek` 时自动降级单路顺序流式切块；单块 30 秒活跃超时。
 - **三层防回环**：新安装 `autoWriteClipboard` 默认 `false`；Android `persistCapture` 串行互斥锁；Windows 写前采样 `beforeSeq` + 多槽令牌队列；Marker 被 RDP/RustDesk 剥离时 5 秒近因窗口 + 文本哈希 / 图片 256-bit dHash + 灰度 MAE 双重校验；本地淘汰跳过 24h 未同步宽限期且仅删 `local_state='managed'`。
-- **两段纯函数卡片投影**：持久 DB 事实推导出 `Idle/Queued/Metadata/Partial/Complete/Error` 与动作 `None/Upload/Download/Retry`，叠加内存活跃传输表得出 `Syncing`；逻辑进入 `spec/test-vectors.json` 四端强断言。
+- **两段纯函数卡片投影**：持久 DB 事实推导出 `Idle/Queued/Metadata/Complete/Error` 与动作 `None/Upload/Download/Retry`（LAN 绿态按单条 `ANY` 事实判定，不因其他设备上线补拉倒退），叠加内存活跃传输表得出 `Syncing`；逻辑进入 `spec/test-vectors.json` 四端强断言。
 
 ### 3.5 中文搜索、异步缓存与平台边界
 

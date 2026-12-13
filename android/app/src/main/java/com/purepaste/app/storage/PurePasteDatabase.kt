@@ -42,7 +42,6 @@ internal const val LIST_COLUMNS = """
     COALESCE((SELECT MIN(sb.cloud_available) FROM sync_item_blobs b JOIN sync_blobs sb ON sb.blob_id = b.blob_id WHERE b.sync_key = i.sync_key AND b.optional = 0), 0) AS blob_cloud_available,
     'none' AS lan_confirmed_content,
     0 AS lan_pushed_up_to_date,
-    0 AS lan_all_complete,
     NULL AS lan_last_error,
     COALESCE(th.confirmed_content, 'none') AS hub_confirmed_content,
     CASE WHEN th.pushed_local_seq IS NOT NULL AND th.pushed_local_seq >= COALESCE(si.local_seq, 0) THEN 1 ELSE 0 END AS hub_pushed_up_to_date,

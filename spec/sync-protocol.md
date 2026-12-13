@@ -399,12 +399,13 @@ bootstrap_aad   = UTF8("pair:3:" + request_id + ":" + transcript_hash_hex + ":bo
 
 卡片右下角正交展示 LAN 图标与 Hub 图标，由同一套两段纯函数推导：
 
-- **Stage 1（持久化 DB 事实）**：产出 `(status: idle|queued|metadata|partial|complete|error, action: none|upload|download|retry)`；
+- **Stage 1（持久化 DB 事实）**：产出 `(status: idle|queued|metadata|complete|error, action: none|upload|download|retry)`；
 - **Stage 2（内存活跃传输表覆盖）**：若该 `(sync_key, channel)` 存在活跃上传/下载任务，覆盖为 `(status: syncing, action: none)`（蓝脉动，传输中不可重复点击触发）；
-- **两条硬红线**：
-  1. 仅在线 LAN peer 参与活跃状态判据（离线时历史已确认显示 `complete`/`metadata`，其余为 `idle` 灰态，绝不假性滞留 `queued`）；
-  2. 远端未下载大文件在本地落盘前始终显示可下载蓝态（`(metadata, download)`），绝不提前变绿；
-  3. 仅当 `action != none` 时图标可点击，分别触发手动上传（将 `cloud_blob_policy` 设为 `requested` 或手动推云）、手动下载或清除错误重试。
+- **三条硬红线**：
+  1. **单条事实稳态（`ANY` 语义）**：任一未撤销 LAN peer 已确认 `complete` 且追平当前 `local_seq`（且本地必需 Blob 已就绪）时，卡片 LAN 图标即为 `complete` 绿态并保持稳定，绝不因其他设备上下线或新上线补拉历史而倒退回 `queued`；从未被任何 LAN peer 确认的条目在无在线设备时显示 `idle` 灰态，绝不假性滞留 `queued`；
+  2. **远端未下载大文件保护**：远端未下载大文件在本地落盘前始终仅统计当前在线 LAN peer 持源情况，有在线持源时显示可下载蓝态（`(metadata, download)`），绝不提前变绿；
+  3. **按动作可点**：仅当 `action != none` 时图标可点击，分别触发手动上传（将 `cloud_blob_policy` 设为 `requested` 或手动推云）、手动下载或清除错误重试。
+- **LAN 在线判定边界**：具备系统级 mDNS 退网逐出机制的平台（macOS Bonjour `NWBrowser` / Android 15 `NsdManager`）可随系统发现与失联回调维护在线态；无系统级 mDNS 缓存逐出的平台（Windows）仅将 mDNS 发现作为候选地址线索唤醒探测，对端必须经真实 mTLS 握手（入站 `/lan/v3/*` 验签通过，或出站 `/lan/v3/health` / `/lan/v3/sync` 经 SPKI Pin + `device_id` 双校验成功）才进入在线路由表，避免休眠设备的缓存广播污染在线态。
 
 ---
 

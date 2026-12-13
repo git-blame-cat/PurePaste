@@ -400,7 +400,7 @@ data class SyncWindowCursor(
 
 // --- 两段纯函数卡片状态投影 ---
 
-enum class CardSyncStatus { IDLE, QUEUED, METADATA, PARTIAL, COMPLETE, SYNCING, ERROR }
+enum class CardSyncStatus { IDLE, QUEUED, METADATA, COMPLETE, SYNCING, ERROR }
 enum class CardSyncAction { NONE, UPLOAD, DOWNLOAD, RETRY }
 
 data class CardStatusInput(
@@ -417,7 +417,6 @@ data class CardStatusInput(
     val cloudBlobAvailable: Boolean = false,
     val pushedUpToDate: Boolean = true,
     val confirmedContent: String = "none",
-    val allOnlinePeersComplete: Boolean = true,
     val anyPeerError: String? = null,
     val activeTransferDirection: String? = null,
     val activeTransferProgress: Float? = null,
@@ -454,10 +453,14 @@ object CardStatusProjection {
             }
             return CardStatusOutput(CardSyncStatus.IDLE, CardSyncAction.NONE, "局域网：来源设备暂不在线")
         }
+        // 单条事实稳态：任一未撤销对端已确认完成且追平当前版本（且本地文件就绪）即常绿，不因其他设备上下线或补拉历史倒退
+        if (input.confirmedContent == "complete" && input.pushedUpToDate) {
+            return CardStatusOutput(
+                CardSyncStatus.COMPLETE, CardSyncAction.NONE,
+                if (input.hasRequiredBlob) "局域网：文件已就绪" else "局域网：已同步",
+            )
+        }
         if (!input.hasOnlinePeer) {
-            if (input.confirmedContent == "complete" && input.pushedUpToDate && (input.origin == "local" || !input.hasRequiredBlob || localReady)) {
-                return CardStatusOutput(CardSyncStatus.COMPLETE, CardSyncAction.NONE, "局域网：已同步到对端")
-            }
             if (input.confirmedContent == "metadata") {
                 return CardStatusOutput(CardSyncStatus.METADATA, CardSyncAction.NONE, "局域网：已推送元数据（对端离线）")
             }
@@ -469,27 +472,10 @@ object CardStatusProjection {
             }
             return CardStatusOutput(CardSyncStatus.QUEUED, CardSyncAction.NONE, "局域网：排队同步中")
         }
-        if (!input.hasRequiredBlob) {
-            if (input.confirmedContent == "complete") {
-                return if (input.allOnlinePeersComplete) {
-                    CardStatusOutput(CardSyncStatus.COMPLETE, CardSyncAction.NONE, "局域网：已同步")
-                } else {
-                    CardStatusOutput(CardSyncStatus.PARTIAL, CardSyncAction.NONE, "局域网：部分设备已同步")
-                }
-            }
-            return CardStatusOutput(CardSyncStatus.QUEUED, CardSyncAction.NONE, "局域网：等待对端确认")
-        }
-        if (input.confirmedContent == "complete") {
-            return if (input.allOnlinePeersComplete) {
-                CardStatusOutput(CardSyncStatus.COMPLETE, CardSyncAction.NONE, "局域网：文件已就绪")
-            } else {
-                CardStatusOutput(CardSyncStatus.PARTIAL, CardSyncAction.NONE, "局域网：部分设备已获取文件")
-            }
-        }
         if (input.confirmedContent == "metadata") {
             return CardStatusOutput(CardSyncStatus.METADATA, CardSyncAction.NONE, "局域网：已送达卡片元数据，等待对端拉取文件")
         }
-        return CardStatusOutput(CardSyncStatus.QUEUED, CardSyncAction.NONE, "局域网：等待同步")
+        return CardStatusOutput(CardSyncStatus.QUEUED, CardSyncAction.NONE, "局域网：等待对端确认")
     }
 
     fun projectHub(input: CardStatusInput): CardStatusOutput {

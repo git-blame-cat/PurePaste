@@ -890,7 +890,7 @@ private fun SyncStatusIconsInline(
 
     fun tintFor(state: CardSyncStatus): Color = when (state) {
         CardSyncStatus.COMPLETE -> Color(0xFF52C41A)
-        CardSyncStatus.METADATA, CardSyncStatus.PARTIAL, CardSyncStatus.SYNCING -> Color(0xFF1677FF)
+        CardSyncStatus.METADATA, CardSyncStatus.SYNCING -> Color(0xFF1677FF)
         CardSyncStatus.QUEUED -> Color(0xFF64748B)
         CardSyncStatus.ERROR -> Color(0xFFFF4D4F)
         CardSyncStatus.IDLE -> Color(0xFF94A3B8).copy(alpha = 0.55f)

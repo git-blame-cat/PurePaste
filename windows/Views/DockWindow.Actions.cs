@@ -22,76 +22,84 @@ public partial class DockWindow
 {
     private async Task ExecuteActionAsync(string action, ClipboardCardModel? model = null)
     {
-        model ??= Selected;
-        if (model is null) return;
-        var detail = await _uiStore.GetDetailAsync(model.Id);
-        if (detail is null) return;
-
-        switch (action)
+        ClipboardDetailRow? detail = null;
+        try
         {
-            case "复制":
-            case "复制纯文本":
-                if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
-                await WriteClipboardAsync(detail, action == "复制纯文本" || _settings.CopyPlain, false);
-                await _mutations.RecordReuseAsync(detail.Id, _settings.UpdateOnReuse);
-                PlayCopySound();
-                ShowCopiedFeedback(model.Id);
-                if (_settings.CopyThenHideWindow) HideDock();
-                else ScheduleReload();
-                break;
+            model ??= Selected;
+            if (model is null) return;
+            detail = await _uiStore.GetDetailAsync(model.Id);
+            if (detail is null) return;
 
-            case "粘贴":
-                if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
-                await PasteAsync(detail, _settings.PastePlain, detail.Kind == "files" && _settings.PasteFilesAsPath);
-                break;
+            switch (action)
+            {
+                case "复制":
+                case "复制纯文本":
+                    if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
+                    await WriteClipboardAsync(detail, action == "复制纯文本" || _settings.CopyPlain, false);
+                    await _mutations.RecordReuseAsync(detail.Id, _settings.UpdateOnReuse);
+                    PlayCopySound();
+                    ShowCopiedFeedback(model.Id);
+                    if (_settings.CopyThenHideWindow) HideDock();
+                    else ScheduleReload();
+                    break;
 
-            case "纯文本粘贴":
-                if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
-                await PasteAsync(detail, true, false);
-                break;
+                case "粘贴":
+                    if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
+                    await PasteAsync(detail, _settings.PastePlain, detail.Kind == "files" && _settings.PasteFilesAsPath);
+                    break;
 
-            case "粘贴路径":
-                if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
-                await PasteAsync(detail, true, true);
-                break;
+                case "纯文本粘贴":
+                    if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
+                    await PasteAsync(detail, true, false);
+                    break;
 
-            case "另存图片":
-                SaveImageToDisk(detail);
-                break;
+                case "粘贴路径":
+                    if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
+                    await PasteAsync(detail, true, true);
+                    break;
 
-            case "预览":
-                await OpenInteractivePreviewAsync(model);
-                break;
+                case "另存图片":
+                    SaveImageToDisk(detail);
+                    break;
 
-            case "打开链接":
-                OpenContent(detail, false);
-                break;
+                case "预览":
+                    await OpenInteractivePreviewAsync(model);
+                    break;
 
-            case "发邮件":
-                OpenContent(detail, true);
-                break;
+                case "打开链接":
+                    OpenContent(detail, false);
+                    break;
 
-            case "资源管理器":
-                RevealContent(detail);
-                break;
+                case "发邮件":
+                    OpenContent(detail, true);
+                    break;
 
-            case "备注":
-                await EditNoteAsync(model, detail);
-                break;
+                case "资源管理器":
+                    RevealContent(detail);
+                    break;
 
-            case "收藏":
-                if (await _mutations.UpdateMetadataAsync(model.Id, new Dictionary<string, object?> { ["is_favorite"] = !model.Row.IsFavorite }))
-                    await ReloadAsync();
-                break;
+                case "备注":
+                    await EditNoteAsync(model, detail);
+                    break;
 
-            case "置顶":
-                if (await _mutations.UpdateMetadataAsync(model.Id, new Dictionary<string, object?> { ["is_pinned"] = !model.Row.IsPinned }))
-                    await ReloadAsync();
-                break;
+                case "收藏":
+                    if (await _mutations.UpdateMetadataAsync(model.Id, new Dictionary<string, object?> { ["is_favorite"] = !model.Row.IsFavorite }))
+                        await ReloadAsync();
+                    break;
 
-            case "删除":
-                await DeleteAsync(model);
-                break;
+                case "置顶":
+                    if (await _mutations.UpdateMetadataAsync(model.Id, new Dictionary<string, object?> { ["is_pinned"] = !model.Row.IsPinned }))
+                        await ReloadAsync();
+                    break;
+
+                case "删除":
+                    await DeleteAsync(model);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("DockAction", $"action={action} kind={detail?.Kind ?? "unknown"} failed", ex);
         }
     }
 
@@ -147,10 +155,7 @@ public partial class DockWindow
         var imagePath = ResolveDataPath(detail.Content);
         if (!File.Exists(imagePath)) throw new FileNotFoundException("图片尚未下载。", imagePath);
         var rawBytes = await File.ReadAllBytesAsync(imagePath);
-        using var stream = new MemoryStream(rawBytes, writable: false);
-        var image = BitmapFrame.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-        image.Freeze();
-        await _capture.WriteImageAsync(image, default, detail.IsSensitive, rawBytes);
+        await _capture.WriteImageAsync(rawBytes, default, detail.IsSensitive);
     }
 
     private async Task PasteAsync(ClipboardDetailRow detail, bool plain, bool paths)

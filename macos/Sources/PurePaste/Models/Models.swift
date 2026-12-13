@@ -104,7 +104,6 @@ struct SyncItemFacts: Sendable, Hashable {
     var cloudBlobAvailable: Bool = false
     var lanConfirmedContent: String = "none"
     var lanPushedUpToDate: Bool = false
-    var lanAllOnlineComplete: Bool = false
     var lanLastError: String? = nil
     var hubConfirmedContent: String = "none"
     var hubPushedUpToDate: Bool = false
@@ -281,7 +280,6 @@ struct ClipboardItem: Identifiable, Sendable, Hashable {
             cloudBlobAvailable: syncFacts.cloudBlobAvailable,
             pushedUpToDate: syncFacts.lanPushedUpToDate,
             confirmedContent: syncFacts.lanConfirmedContent,
-            allOnlinePeersComplete: syncFacts.lanAllOnlineComplete,
             anyPeerError: syncFacts.lanLastError,
             activeTransferDirection: syncFacts.activeLanDirection,
             activeTransferProgress: syncFacts.activeLanProgress
@@ -303,7 +301,6 @@ struct ClipboardItem: Identifiable, Sendable, Hashable {
             cloudBlobAvailable: syncFacts.cloudBlobAvailable,
             pushedUpToDate: syncFacts.hubPushedUpToDate,
             confirmedContent: syncFacts.hubConfirmedContent,
-            allOnlinePeersComplete: syncFacts.hubConfirmedContent == "complete",
             anyPeerError: syncFacts.hubLastError,
             activeTransferDirection: syncFacts.activeHubDirection,
             activeTransferProgress: syncFacts.activeHubProgress

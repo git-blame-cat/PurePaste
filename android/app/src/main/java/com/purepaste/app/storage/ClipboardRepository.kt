@@ -104,39 +104,53 @@ class ClipboardRepository(
             val onlineActiveTargetIds = onlineIds.mapNotNullTo(HashSet(onlineIds.size)) { id ->
                 "peer:${id.lowercase(Locale.ROOT)}".takeIf { it in activeTargetIds }
             }
-            val hasOnline = onlineActiveTargetIds.isNotEmpty()
-            val scopeTargetIds = if (hasOnline) onlineActiveTargetIds else activeTargetIds
             val bySyncKey = HashMap<String, MutableList<SyncItemTargetEntity>>(rows.size)
             for (t in peerTargets) {
-                if (t.targetId in scopeTargetIds) {
+                if (t.targetId in activeTargetIds) {
                     bySyncKey.getOrPut(t.syncKey) { ArrayList(2) }.add(t)
                 }
             }
             if (bySyncKey.isEmpty()) return@combine rows
-            val totalOnline = scopeTargetIds.size.coerceAtLeast(1)
             rows.map { row ->
                 val list = bySyncKey[row.syncKey] ?: return@map row
+                val localReady = row.blobLocalAvailable || row.localState == "external"
+                // 远端未下载大文件仅检查当前在线对端持源情况，确保可下载蓝态真实有效
+                if (row.syncOrigin == "remote" && row.hasRequiredBlob && !localReady) {
+                    var best = "none"
+                    var lastErr: String? = null
+                    for (t in list) {
+                        if (t.targetId !in onlineActiveTargetIds) continue
+                        if (rankConfirmed(t.confirmedContent) > rankConfirmed(best)) best = t.confirmedContent
+                        if (lastErr == null && !t.lastError.isNullOrBlank()) lastErr = t.lastError
+                    }
+                    return@map row.copy(
+                        lanConfirmedContent = best,
+                        lanPushedUpToDate = false,
+                        lanLastError = lastErr,
+                    )
+                }
+                // 单条事实 ANY 聚合：任一未撤销对端已确认 complete 且追平 localSeq 即常绿
+                if (list.any { it.confirmedContent == "complete" && it.pushedLocalSeq >= row.syncLocalSeq }) {
+                    return@map row.copy(
+                        lanConfirmedContent = "complete",
+                        lanPushedUpToDate = true,
+                        lanLastError = null,
+                    )
+                }
                 var best = "none"
-                var pushedCount = 0
-                var completeCount = 0
-                var offlinePushed = false
+                var anyPushed = false
                 var lastErr: String? = null
                 for (t in list) {
                     if (rankConfirmed(t.confirmedContent) > rankConfirmed(best)) best = t.confirmedContent
-                    if (hasOnline) {
-                        if (t.pushedLocalSeq >= row.syncLocalSeq) pushedCount++
-                        if (t.confirmedContent == "complete") completeCount++
-                        if (lastErr == null && !t.lastError.isNullOrBlank()) lastErr = t.lastError
-                    } else if (t.confirmedContent == "complete" && t.pushedLocalSeq >= row.syncLocalSeq) {
-                        // 所有 LAN 对端当前离线时，保留非撤销对端的历史已确认事实，避免已同步卡片退化为灰色未同步
-                        offlinePushed = true
+                    if (t.pushedLocalSeq >= row.syncLocalSeq) anyPushed = true
+                    if (t.targetId in onlineActiveTargetIds && lastErr == null && !t.lastError.isNullOrBlank()) {
+                        lastErr = t.lastError
                     }
                 }
                 row.copy(
                     lanConfirmedContent = best,
-                    lanPushedUpToDate = if (hasOnline) pushedCount >= totalOnline else offlinePushed,
-                    lanAllComplete = hasOnline && completeCount >= totalOnline,
-                    lanLastError = if (hasOnline) lastErr else null,
+                    lanPushedUpToDate = anyPushed,
+                    lanLastError = lastErr,
                 )
             }
         }

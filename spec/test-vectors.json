@@ -68,6 +68,28 @@
       "name": "lan_remote_undownloaded_file_shows_downloadable_metadata"
     },
     {
+      "channel": "lan",
+      "expected": {
+        "action": "none",
+        "status": "complete"
+      },
+      "input": {
+        "active_transfer": null,
+        "channel_enabled": true,
+        "confirmed_content": "complete",
+        "has_online_peer": true,
+        "has_required_blob": false,
+        "is_eligible": true,
+        "local_available": true,
+        "local_state": "managed",
+        "origin": "local",
+        "prep_error": null,
+        "prep_state": "ready",
+        "pushed_up_to_date": true
+      },
+      "name": "lan_any_peer_confirmed_stays_complete"
+    },
+    {
       "channel": "hub",
       "expected": {
         "action": "upload",
