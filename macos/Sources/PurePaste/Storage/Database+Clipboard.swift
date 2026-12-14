@@ -606,16 +606,20 @@ extension Database {
         writeQueue.sync {
             let now = Self.timestamp(Date())
             try? transaction {
+                // 未开启「复制/粘贴后移至最前」时仅自增本地使用次数，不触发跨端重封同步
+                if !updateTimestamp {
+                    try exec("UPDATE clipboard_items SET use_count=use_count+1 WHERE id=?;", [.text(itemId)])
+                    return
+                }
                 guard let syncKey = try queryOneThrowing("SELECT sync_key FROM clipboard_items WHERE id=?;", [.text(itemId)], on: writeDB, { $0.text(0) }) else { return }
                 let rev = SyncCrypto.uuidV7()
-                if updateTimestamp {
-                    try exec("UPDATE clipboard_items SET use_count=use_count+1,updated_at=?,source_revision=? WHERE id=?;", [.text(now), .text(rev), .text(itemId)])
-                } else {
-                    try exec("UPDATE clipboard_items SET use_count=use_count+1,source_revision=? WHERE id=?;", [.text(rev), .text(itemId)])
-                }
+                let dev = localDeviceId.isEmpty ? "local" : localDeviceId
+                try exec(
+                    "UPDATE clipboard_items SET use_count=use_count+1,updated_at=?,updated_by_device_id=?,source_revision=? WHERE id=?;",
+                    [.text(now), .text(dev), .text(rev), .text(itemId)]
+                )
                 let lamport = try nextLamportUnlocked()
                 let localSeq = try nextLocalSeqUnlocked()
-                let dev = localDeviceId.isEmpty ? "local" : localDeviceId
                 try exec("""
                 UPDATE sync_items SET
                     content_ver_seq=?, content_ver_device=?, local_seq=?, payload_updated_at_ms=?,

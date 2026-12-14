@@ -129,7 +129,8 @@ final class AppViewModel: ObservableObject {
             })
             guard self.settings.autoWriteClipboard else { return }
             guard item.remoteFileState == nil else { return }
-            guard item.contentDeviceId.lowercased() != self.deviceId.lowercased() else { return }
+            let actorDeviceId = item.updatedByDeviceId.isEmpty ? item.contentDeviceId : item.updatedByDeviceId
+            guard actorDeviceId.lowercased() != self.deviceId.lowercased() else { return }
             guard abs(Date().timeIntervalSince(item.updatedAt)) <= 60 else { return }
             switch item.kind {
             case .text:

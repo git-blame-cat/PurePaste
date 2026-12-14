@@ -597,9 +597,12 @@ final class ClipboardEngine: ObservableObject {
 
         commitWriteToken(generation, from: oldCount, through: pb.changeCount)
         lastChangeCount = pb.changeCount
-        if recordReuse && settingsProvider().updateOnReuse {
-            db.markReused(itemId: item.id, updateTimestamp: true)
-            onItemReused?(item)
+        if recordReuse {
+            let refreshTime = settingsProvider().updateOnReuse
+            db.markReused(itemId: item.id, updateTimestamp: refreshTime)
+            if refreshTime {
+                onItemReused?(item)
+            }
         }
     }
 

@@ -373,7 +373,7 @@ class SyncRepository(
             val cur = clipboardDao.get(id) ?: return@inImmediateTransaction false
             val now = ProtocolTime.now()
             val nowMs = System.currentTimeMillis()
-            clipboardDao.incrementUseCountAndTime(id, now)
+            clipboardDao.incrementUseCountAndTime(id, now, deviceId)
             val lamport = nextLamport(now)
             val localSeq = nextLocalSeq(now)
             val old = syncDao.syncItem(cur.syncKey) ?: SyncItemEntity(

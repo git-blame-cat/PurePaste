@@ -39,8 +39,15 @@ public partial class DockWindow
                     await _mutations.RecordReuseAsync(detail.Id, _settings.UpdateOnReuse);
                     PlayCopySound();
                     ShowCopiedFeedback(model.Id);
-                    if (_settings.CopyThenHideWindow) HideDock();
-                    else ScheduleReload();
+                    if (_settings.CopyThenHideWindow)
+                    {
+                        HideDock();
+                        if (_settings.UpdateOnReuse) ScheduleReload(refreshFilters: false);
+                    }
+                    else
+                    {
+                        ScheduleReload(refreshFilters: false);
+                    }
                     break;
 
                 case "粘贴":
@@ -179,6 +186,8 @@ public partial class DockWindow
         await WriteClipboardAsync(detail, plain, paths);
         await _mutations.RecordReuseAsync(detail.Id, _settings.UpdateOnReuse);
         HideDock(restoreForeground: false);
+        // 隐藏后标脏不阻塞按键注入，确保下次唤出立即呈现移至首位后的顺序
+        if (_settings.UpdateOnReuse) ScheduleReload(refreshFilters: false);
 
         if (!await RestoreForegroundAsync(_returnForeground))
         {

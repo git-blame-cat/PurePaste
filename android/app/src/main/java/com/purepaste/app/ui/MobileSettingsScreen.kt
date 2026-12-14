@@ -655,7 +655,7 @@ private fun InteractionSettingsDetail(
     val copyPlain = remember(prefGen) { preferences.boolean(PurePastePreferences.COPY_PLAIN, false) }
     val pastePlain = remember(prefGen) { preferences.boolean(PurePastePreferences.PASTE_PLAIN, false) }
     val pastePath = remember(prefGen) { preferences.boolean(PurePastePreferences.PASTE_FILES_AS_PATH, false) }
-    val updateOnReuse = remember(prefGen) { preferences.boolean(PurePastePreferences.UPDATE_ON_REUSE, false) }
+    val updateOnReuse = remember(prefGen) { preferences.boolean(PurePastePreferences.UPDATE_ON_REUSE, true) }
     val autoFavorite = remember(prefGen) { preferences.boolean(PurePastePreferences.AUTO_FAVORITE, false) }
     val deleteConfirm = remember(prefGen) { preferences.boolean(PurePastePreferences.DELETE_CONFIRM, true) }
     val delFav = remember(prefGen) { preferences.boolean(PurePastePreferences.ALLOW_DELETE_FAVORITE, false) }
@@ -673,7 +673,7 @@ private fun InteractionSettingsDetail(
         SectionDivider(colors.hairline)
         SettingsSwitchRow("文件默认粘贴为路径", null, pastePath) { preferences.putBoolean(PurePastePreferences.PASTE_FILES_AS_PATH, it) }
         SectionDivider(colors.hairline)
-        SettingsSwitchRow("复用时置顶更新使用时间", "再次复制/粘贴已有条目时将其刷新至最前", updateOnReuse) { preferences.putBoolean(PurePastePreferences.UPDATE_ON_REUSE, it) }
+        SettingsSwitchRow("复制/粘贴后移至最前", "复用历史条目时自动移至列表首位并刷新使用时间", updateOnReuse) { preferences.putBoolean(PurePastePreferences.UPDATE_ON_REUSE, it) }
         SectionDivider(colors.hairline)
         SettingsSwitchRow("有备注时自动收藏", null, autoFavorite) { preferences.putBoolean(PurePastePreferences.AUTO_FAVORITE, it) }
         SectionDivider(colors.hairline)

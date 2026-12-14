@@ -219,16 +219,24 @@ struct ClipboardItem: Identifiable, Sendable, Hashable {
         return f
     }()
 
+    var displayUpdatedAt: String {
+        Self.formatDisplayDate(updatedAt)
+    }
+
     var displayCreatedAt: String {
+        Self.formatDisplayDate(createdAt)
+    }
+
+    private static func formatDisplayDate(_ date: Date) -> String {
         let cal = Calendar.current
-        Self.displayDateLock.lock()
-        defer { Self.displayDateLock.unlock() }
-        if cal.isDateInToday(createdAt) {
-            return Self.todayFormatter.string(from: createdAt)
-        } else if cal.component(.year, from: createdAt) == cal.component(.year, from: Date()) {
-            return Self.thisYearFormatter.string(from: createdAt)
+        displayDateLock.lock()
+        defer { displayDateLock.unlock() }
+        if cal.isDateInToday(date) {
+            return todayFormatter.string(from: date)
+        } else if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
+            return thisYearFormatter.string(from: date)
         } else {
-            return Self.fullDateFormatter.string(from: createdAt)
+            return fullDateFormatter.string(from: date)
         }
     }
 
@@ -522,7 +530,7 @@ struct AppSettings: Codable, Sendable, Equatable {
     var deletePinnedItems: Bool = false
     var deletePinnedConfirm: Bool = true
     var autoFavorite: Bool = false
-    var updateOnReuse: Bool = false
+    var updateOnReuse: Bool = true
     var defaultSort: ClipboardSort = .updatedAtDesc
     var alwaysShowItemActions: Bool = false
     var fileMaxCount: Int = 3

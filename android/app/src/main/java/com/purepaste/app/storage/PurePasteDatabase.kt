@@ -130,8 +130,8 @@ interface ClipboardDao {
     @Query("UPDATE clipboard_items SET use_count = use_count + 1 WHERE id = :id")
     suspend fun incrementUseCount(id: String): Int
 
-    @Query("UPDATE clipboard_items SET use_count = use_count + 1, updated_at = :now WHERE id = :id")
-    suspend fun incrementUseCountAndTime(id: String, now: String): Int
+    @Query("UPDATE clipboard_items SET use_count = use_count + 1, updated_at = :now, updated_by_device_id = :deviceId WHERE id = :id")
+    suspend fun incrementUseCountAndTime(id: String, now: String, deviceId: String): Int
 
     @Query("SELECT * FROM clipboard_items WHERE is_favorite = 0 AND is_pinned = 0")
     suspend fun normalClearCandidates(): List<ClipboardItemEntity>

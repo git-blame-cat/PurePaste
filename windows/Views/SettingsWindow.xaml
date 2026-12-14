@@ -773,7 +773,10 @@
                                 <Border Style="{StaticResource MacRowDivider}" />
                                 <DockPanel Margin="14,10">
                                     <CheckBox x:Name="UpdateOnReuse" DockPanel.Dock="Right" Style="{StaticResource MacSwitch}" Click="InstantToggle_Changed" />
-                                    <TextBlock Text="复用历史时刷新时间与计数" Style="{StaticResource MacRowTitle}" />
+                                    <StackPanel Margin="0,0,16,0">
+                                        <TextBlock Text="复制/粘贴后移至最前" Style="{StaticResource MacRowTitle}" />
+                                        <TextBlock Text="复用历史条目时自动移至列表首位并刷新使用时间" Style="{StaticResource MacRowSubtitle}" />
+                                    </StackPanel>
                                 </DockPanel>
                                 <Border Style="{StaticResource MacRowDivider}" />
                                 <DockPanel Margin="14,10">

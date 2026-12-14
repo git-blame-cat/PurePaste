@@ -145,7 +145,7 @@ struct ClipboardCardView: View, Equatable {
                                 .foregroundStyle(Color(hex: "#FCD34D"))
                         }
                     }
-                    Text("\(item.displayCreatedAt) · \(deviceLabel)")
+                    Text("\(item.displayUpdatedAt) · \(deviceLabel)")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.white.opacity(0.85))
                         .lineLimit(1)

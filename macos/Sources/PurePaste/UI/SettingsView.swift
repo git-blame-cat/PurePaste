@@ -737,7 +737,7 @@ struct SettingsView: View {
             Toggle("粘贴时去除富文本格式", isOn: $vm.settings.pastePlain)
             Toggle("文件默认粘贴为路径", isOn: $vm.settings.pasteFilesAsPath)
             SettingToggleRow("有备注时自动收藏", subtitle: "保存非空备注后自动将该条目设为收藏", isOn: $vm.settings.autoFavorite)
-            Toggle("复用历史时刷新时间与计数", isOn: $vm.settings.updateOnReuse)
+            SettingToggleRow("复制/粘贴后移至最前", subtitle: "复用历史条目时自动移至列表首位并刷新使用时间", isOn: $vm.settings.updateOnReuse)
             Toggle("复制音效", isOn: $vm.settings.copySound)
                 .onChange(of: vm.settings.copySound) { _, enabled in
                     if enabled { vm.clipboard.playCopySound() }

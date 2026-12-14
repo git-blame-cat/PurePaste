@@ -63,7 +63,7 @@ public sealed record RuntimeSettings
     public bool SpacePreview { get; init; } = true;
     public bool ShowOriginalPreview { get; init; } = true;
     public bool AutoFavorite { get; init; }
-    public bool UpdateOnReuse { get; init; }
+    public bool UpdateOnReuse { get; init; } = true;
     public string DefaultSort { get; init; } = "最近使用";
     public bool AlwaysShowCardActions { get; init; }
     public int FileCardItemLimit { get; init; } = 3;

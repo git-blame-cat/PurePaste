@@ -161,7 +161,7 @@ public partial class App : Application
                 _settings.AutoWriteClipboard
                 && capture is not null
                 && row is not null
-                && !string.Equals(row.ContentDeviceId, Identity.DeviceId, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(string.IsNullOrWhiteSpace(row.UpdatedByDeviceId) ? row.ContentDeviceId : row.UpdatedByDeviceId, Identity.DeviceId, StringComparison.OrdinalIgnoreCase)
                 && DateTimeOffset.TryParse(row.UpdatedAt, out var updatedAt)
                 && Math.Abs((DateTimeOffset.UtcNow - updatedAt).TotalSeconds) <= 60;
 

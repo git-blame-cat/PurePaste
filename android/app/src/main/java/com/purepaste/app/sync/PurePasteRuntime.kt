@@ -724,7 +724,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             else clipboard.writePlainText(item)
         }
         if (copied) {
-            val refreshTime = uiPreferences.getBoolean(PurePastePreferences.UPDATE_ON_REUSE, false)
+            val refreshTime = uiPreferences.getBoolean(PurePastePreferences.UPDATE_ON_REUSE, true)
             if (syncRepository.recordReuse(id, refreshTime)) wakeAll()
         }
         return copied
@@ -1097,7 +1097,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     }
 
     private fun isFreshRemoteItem(item: ClipboardItemEntity): Boolean =
-        !item.contentDeviceId.equals(deviceId, ignoreCase = true) &&
+        !(item.updatedByDeviceId.ifBlank { item.contentDeviceId }).equals(deviceId, ignoreCase = true) &&
             runCatching { kotlin.math.abs(System.currentTimeMillis() - Instant.parse(item.updatedAt).toEpochMilli()) <= 60_000L }
                 .getOrDefault(false)
 

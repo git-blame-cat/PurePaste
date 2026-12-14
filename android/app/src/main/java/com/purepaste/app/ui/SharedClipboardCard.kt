@@ -322,7 +322,7 @@ fun SharedClipboardCard(
                         }
                     }
                     Text(
-                        text = "${formatCardTime(item.createdAt)} · $originLabel",
+                        text = "${formatCardTime(item.updatedAt)} · $originLabel",
                         color = Color.White.copy(alpha = 0.85f),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Medium,
