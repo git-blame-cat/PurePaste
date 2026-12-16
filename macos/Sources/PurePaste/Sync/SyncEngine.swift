@@ -240,12 +240,15 @@ final class SyncEngine: ObservableObject {
         ) { [weak self] _ in Task { @MainActor in self?.handleWake() } }
 
         pathMonitor.pathUpdateHandler = { [weak self] path in
+            var seenInterfaces = Set<String>()
             let interfaces = path.availableInterfaces.compactMap { iface -> String? in
+                let label: String
                 switch iface.type {
-                case .wifi: return "Wi‑Fi(\(iface.name))"
-                case .wiredEthernet: return "有线网络(\(iface.name))"
+                case .wifi: label = "Wi‑Fi(\(iface.name))"
+                case .wiredEthernet: label = "有线网络(\(iface.name))"
                 default: return nil
                 }
+                return seenInterfaces.insert(label).inserted ? label : nil
             }
             let st = path.status == .satisfied ? "网络可用" : "网络不可用"
             let detail = ([st] + interfaces).joined(separator: " · ")
@@ -779,13 +782,19 @@ final class SyncEngine: ObservableObject {
                     do {
                         let bumpedSeq = try await blobService.uploadBlobToHub(work: work, hub: hub, keys: keys)
                         if bumpedSeq > 0 {
-                            hubLatestSeq = max(hubLatestSeq, bumpedSeq)
-                            // 若当前窗口闭合且紧邻本次冻结 bump，顺手推进游标避免下次 WS 触发多余拉取
-                            db.updateTargetCursor(targetId: "hub") { cur in
+                            // 若当前窗口闭合且紧邻本次冻结 bump，顺手推进游标避免下次 WS 触发多余拉取；
+                            // 同时同步内存 hubAppliedSeq，避免传输中心卡在 N-1 / N；若期间有他端并发写入则立即补拉缺口。
+                            let (appliedSeq, hasGap): (Int64, Bool) = db.updateTargetCursor(targetId: "hub") { cur in
                                 if cur.catchupBefore == nil && bumpedSeq == cur.syncedSeq + 1 {
                                     cur.syncedSeq = bumpedSeq
                                     cur.windowHigh = max(cur.windowHigh, bumpedSeq)
                                 }
+                                return (cur.syncedSeq, bumpedSeq > cur.syncedSeq)
+                            }
+                            hubLatestSeq = max(hubLatestSeq, bumpedSeq)
+                            updateCachedHubAppliedSeq(appliedSeq)
+                            if hasGap {
+                                scheduleHubPump()
                             }
                         }
                     } catch HubClientError.http(403, "device_revoked") {

@@ -115,6 +115,10 @@ final class PurePasteAppDelegate: NSObject, NSApplicationDelegate {
         pairApprovalPanel = nil
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        viewModel?.db.flushSettings()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if let vm = viewModel {
             if !vm.settings.onboardingCompleted {

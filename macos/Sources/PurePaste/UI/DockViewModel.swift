@@ -1,6 +1,15 @@
 import AppKit
 import SwiftUI
 
+/// 卡片条单一滚动指令：明确区分交互跟随动画与程序静默归位，避免多路 onChange 互相覆盖。
+struct CardScrollCommand: Equatable {
+    let targetId: String
+    let previousId: String?
+    let animated: Bool
+    let forceLeading: Bool
+    let token: UInt64
+}
+
 /// 应用全局状态协调器，连接 Database、ClipboardEngine、SyncEngine 与 FloatingPanelController。
 @MainActor
 final class AppViewModel: ObservableObject {
@@ -25,7 +34,7 @@ final class AppViewModel: ObservableObject {
     @Published var groupCreationRequested = false
     @Published var commandPressed = false
     @Published var isClipboardPaused = false
-    @Published var scrollResetToken = 0
+    @Published var scrollCommand: CardScrollCommand? = nil
     @Published var copiedFeedbackItemId: String? = nil
     @Published var deleteGroupCandidate: ClipboardGroup? = nil
     @Published var displayLimit: Int = 100
@@ -39,10 +48,10 @@ final class AppViewModel: ObservableObject {
     let updater: UpdateClient
     let deviceId: String
     var cardFramesInPanel: [String: CGRect] = [:]
-    private let previewAnchor = PreviewAnchorState()
     private var previewCardSize: NSSize = .zero
     private var lastPreviewAnchorX: CGFloat?
     private var lastSavedSettings: AppSettings
+    private var scrollCommandSeq: UInt64 = 0
     private var cleanupScheduleTask: Task<Void, Never>?
     private var searchDebounceTask: Task<Void, Never>?
     private var copiedFeedbackTask: Task<Void, Never>?
@@ -91,8 +100,7 @@ final class AppViewModel: ObservableObject {
             self.reloadItems(onComplete: { [weak self] in
                 guard let self else { return }
                 if self.sort == .updatedAtDesc, self.items.contains(where: { $0.id == item.id }) {
-                    self.selectedItemId = self.items.first?.id ?? item.id
-                    self.scrollResetToken &+= 1
+                    self.resetSelectionToFirst(fallbackId: item.id)
                 }
             })
             self.sync.notifyLocalMutation()
@@ -103,8 +111,7 @@ final class AppViewModel: ObservableObject {
                 guard let self else { return }
                 if self.settings.updateOnReuse, self.sort == .updatedAtDesc,
                    self.items.contains(where: { $0.id == item.id }) {
-                    self.selectedItemId = self.items.first?.id ?? item.id
-                    self.scrollResetToken &+= 1
+                    self.resetSelectionToFirst(fallbackId: item.id)
                 }
             })
             self.sync.notifyLocalMutation()
@@ -123,8 +130,7 @@ final class AppViewModel: ObservableObject {
             self.reloadItems(onComplete: { [weak self] in
                 guard let self else { return }
                 if self.sort == .updatedAtDesc {
-                    self.selectedItemId = self.items.first?.id ?? item.id
-                    self.scrollResetToken &+= 1
+                    self.resetSelectionToFirst(fallbackId: item.id)
                 }
             })
             guard self.settings.autoWriteClipboard else { return }
@@ -193,8 +199,7 @@ final class AppViewModel: ObservableObject {
             self.reloadItems(onComplete: { [weak self] in
                 guard let self else { return }
                 if self.settings.scrollToTopOnOpen {
-                    self.selectedItemId = self.items.first?.id
-                    self.scrollResetToken &+= 1
+                    self.resetSelectionToFirst()
                 }
             })
             if self.settings.searchDefaultFocus {
@@ -208,6 +213,12 @@ final class AppViewModel: ObservableObject {
             guard let self else { return }
             self.panelController.togglePanel(positionMode: self.settings.windowPosition)
         }
+        panel.applyGlassAppearance(
+            dockStyle: self.settings.dockGlassStyle,
+            dockClearBlur: self.settings.dockClearBlurRadius,
+            previewStyle: self.settings.previewGlassStyle,
+            previewClearBlur: self.settings.previewClearBlurRadius
+        )
         panel.onPanelHidden = { [weak self] in
             guard let self else { return }
             if self.settings.searchClearOnHide {
@@ -215,6 +226,10 @@ final class AppViewModel: ObservableObject {
             }
             self.commandPressed = false
             self.presentPreview(nil)
+            // 窗口已不可见时提前静默归位至首条，避免下次唤出时在屏幕前跳动回弹。
+            if self.settings.scrollToTopOnOpen {
+                self.resetSelectionToFirst()
+            }
         }
         panel.onTogglePauseClipboard = { [weak self] in
             guard let self else { return }
@@ -368,7 +383,7 @@ final class AppViewModel: ObservableObject {
             if let apps = result.apps { self.sourceApps = apps }
             self.totalCount = result.totalCount
             if self.selectedItemId == nil || !fetched.contains(where: { $0.id == self.selectedItemId }) {
-                self.selectedItemId = fetched.first?.id
+                self.resetSelectionToFirst()
             }
             onComplete?()
         }
@@ -456,14 +471,12 @@ final class AppViewModel: ObservableObject {
             cardSize: preferredSize,
             anchorCenterXInPanel: anchorX
         ) else { return }
-        previewAnchor.arrowOffsetX = placement.arrowOffsetX
         panelController.showPreview(
             rootView: PreviewSheet(
                 item: item,
                 db: db,
                 cardWidth: placement.cardWidth,
                 cardHeight: placement.cardHeight,
-                anchor: previewAnchor,
                 redactSecrets: settings.redactSecrets,
                 onCopy: { [weak self] in self?.copyItem(item) },
                 onClose: { [weak self] in self?.presentPreview(nil) }
@@ -481,7 +494,6 @@ final class AppViewModel: ObservableObject {
             cardSize: previewCardSize,
             anchorCenterXInPanel: rect.midX
         ) else { return }
-        previewAnchor.arrowOffsetX = placement.arrowOffsetX
         panelController.movePreviewWindow(to: placement.windowFrame)
     }
 
@@ -521,6 +533,8 @@ final class AppViewModel: ObservableObject {
         settings.storageCleanupTargetPercent = max(
             10, min(settings.storageCleanupTriggerPercent - 1, settings.storageCleanupTargetPercent)
         )
+        settings.dockClearBlurRadius = max(0, min(40, settings.dockClearBlurRadius))
+        settings.previewClearBlurRadius = max(0, min(40, settings.previewClearBlurRadius))
         if settings.retention.unit != .forever && settings.retention.value <= 0 {
             settings.retention.value = 30
         }
@@ -552,6 +566,18 @@ final class AppViewModel: ObservableObject {
         }
         if prev.dockIcon != current.dockIcon {
             NSApp.setActivationPolicy(current.dockIcon ? .regular : .accessory)
+        }
+        let glassChanged = prev.dockGlassStyle != current.dockGlassStyle
+            || prev.dockClearBlurRadius != current.dockClearBlurRadius
+            || prev.previewGlassStyle != current.previewGlassStyle
+            || prev.previewClearBlurRadius != current.previewClearBlurRadius
+        if glassChanged {
+            panelController.applyGlassAppearance(
+                dockStyle: current.dockGlassStyle,
+                dockClearBlur: current.dockClearBlurRadius,
+                previewStyle: current.previewGlassStyle,
+                previewClearBlur: current.previewClearBlurRadius
+            )
         }
 
         let syncChanged = prev.syncEnabled != current.syncEnabled
@@ -675,6 +701,38 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    /// 仅用于用户主动交互（点击卡片、方向键切换、传输定位）时的选中态平滑上浮与可视区跟随滚动。
+    func selectItemAnimated(_ id: String?) {
+        let previousId = selectedItemId
+        withAnimation(.easeOut(duration: 0.18)) {
+            selectedItemId = id
+        }
+        if let id {
+            issueScrollCommand(targetId: id, previousId: previousId, animated: true, forceLeading: false)
+        }
+    }
+
+    /// 程序静默归位至首条（窗口隐藏/唤出、新条目置顶、选中项被删回退），无动画且不与交互滚动竞争。
+    func resetSelectionToFirst(fallbackId: String? = nil) {
+        let previousId = selectedItemId
+        let targetId = items.first?.id ?? fallbackId
+        selectedItemId = targetId
+        if let targetId {
+            issueScrollCommand(targetId: targetId, previousId: previousId, animated: false, forceLeading: true)
+        }
+    }
+
+    private func issueScrollCommand(targetId: String, previousId: String?, animated: Bool, forceLeading: Bool) {
+        scrollCommandSeq &+= 1
+        scrollCommand = CardScrollCommand(
+            targetId: targetId,
+            previousId: previousId,
+            animated: animated,
+            forceLeading: forceLeading,
+            token: scrollCommandSeq
+        )
+    }
+
     func activeItem() -> ClipboardItem? {
         if let id = selectedItemId, let found = items.first(where: { $0.id == id }) {
             return found
@@ -794,7 +852,7 @@ final class AppViewModel: ObservableObject {
             guard !items.isEmpty else { return true }
             let curIdx = items.firstIndex(where: { $0.id == selectedItemId }) ?? 0
             let nextIdx = keyCode == 123 ? max(0, curIdx - 1) : min(items.count - 1, curIdx + 1)
-            selectedItemId = items[nextIdx].id
+            selectItemAnimated(items[nextIdx].id)
             if previewItem != nil { presentPreview(items[nextIdx]) }
             return true
         }

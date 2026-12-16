@@ -825,6 +825,27 @@ struct SettingsView: View {
             .disabled(vm.settings.selectRangeOnOpen == .favorite)
         }
 
+        Section("窗口玻璃外观") {
+            windowGlassStyleRows(
+                title: "主面板材质",
+                regularSubtitle: "使用 macOS 原生标准磨砂，无需额外柔焦",
+                clearSubtitle: "清透玻璃可自定义下方柔焦半径（置顶主面板可实时预览）",
+                blurTitle: "主面板柔焦半径",
+                defaultBlur: 10,
+                style: $vm.settings.dockGlassStyle,
+                blurRadius: $vm.settings.dockClearBlurRadius
+            )
+            windowGlassStyleRows(
+                title: "预览框材质",
+                regularSubtitle: "使用 macOS 原生标准磨砂，无需额外柔焦",
+                clearSubtitle: "独立内容预览浮窗使用清透玻璃，可自定义下方柔焦半径",
+                blurTitle: "预览框柔焦半径",
+                defaultBlur: 14,
+                style: $vm.settings.previewGlassStyle,
+                blurRadius: $vm.settings.previewClearBlurRadius
+            )
+        }
+
         Section("历史保留与配额") {
             Picker("保留周期单位", selection: Binding(
                 get: { vm.settings.retention.unit },
@@ -915,6 +936,57 @@ struct SettingsView: View {
                 Text(ui.cacheCleanupFeedback)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func windowGlassStyleRows(
+        title: String,
+        regularSubtitle: String,
+        clearSubtitle: String,
+        blurTitle: String,
+        defaultBlur: Int,
+        style: Binding<WindowGlassStyle>,
+        blurRadius: Binding<Int>
+    ) -> some View {
+        SettingLabeledRow(
+            title,
+            subtitle: style.wrappedValue == .regular ? regularSubtitle : clearSubtitle
+        ) {
+            Picker("", selection: style) {
+                ForEach(WindowGlassStyle.allCases, id: \.self) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(width: 170)
+        }
+
+        if style.wrappedValue == .clear && FloatingPanelController.supportsDynamicBlurRadius {
+            SettingLabeledRow(
+                blurTitle,
+                subtitle: "数值越小越通透（默认 \(defaultBlur)）"
+            ) {
+                HStack(spacing: 10) {
+                    Slider(
+                        value: Binding(
+                            get: { Double(blurRadius.wrappedValue) },
+                            set: { blurRadius.wrappedValue = Int($0.rounded()) }
+                        ),
+                        in: 0...40,
+                        step: 1
+                    )
+                    .frame(width: 140)
+                    Text("\(blurRadius.wrappedValue)")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, alignment: .trailing)
+                    Button("重置") { blurRadius.wrappedValue = defaultBlur }
+                        .controlSize(.small)
+                        .disabled(blurRadius.wrappedValue == defaultBlur)
+                }
             }
         }
     }

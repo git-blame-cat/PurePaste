@@ -921,7 +921,7 @@ public partial class DockWindow
     private void Card_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (sender is not Border { DataContext: ClipboardCardModel model }) return;
-        SelectById(model.Id);
+        SelectById(model.Id, animated: true);
         // 按住 Ctrl 点击 URL/Email 卡片直接外部打开，不触发粘贴/复制
         if ((_ctrlPressed || Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) && model.IsActionableLink)
         {
@@ -1158,7 +1158,7 @@ public partial class DockWindow
         if (_items.Count == 0) return;
         var index = Selected is null ? 0 : _items.IndexOf(Selected);
         index = Math.Clamp(index + delta, 0, _items.Count - 1);
-        SelectById(_items[index].Id);
+        SelectById(_items[index].Id, animated: true);
         CardList.ScrollIntoView(_items[index]);
     }
 

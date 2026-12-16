@@ -427,6 +427,18 @@ enum WindowOpenCategorySelection: String, Codable, CaseIterable, Sendable {
     }
 }
 
+enum WindowGlassStyle: String, Codable, CaseIterable, Sendable {
+    case clear
+    case regular
+
+    var title: String {
+        switch self {
+        case .clear: "清透玻璃"
+        case .regular: "标准磨砂"
+        }
+    }
+}
+
 enum RetentionUnit: String, Codable, CaseIterable, Sendable {
     case hours
     case days
@@ -543,6 +555,10 @@ struct AppSettings: Codable, Sendable, Equatable {
     var selectCategoryOnOpen: WindowOpenCategorySelection = .preserve
     var selectGroupOnOpen: String = "preserve"
     var windowHeight: Double = 340
+    var dockGlassStyle: WindowGlassStyle = .clear
+    var dockClearBlurRadius: Int = 10
+    var previewGlassStyle: WindowGlassStyle = .regular
+    var previewClearBlurRadius: Int = 14
     var searchDefaultFocus: Bool = false
     var searchClearOnHide: Bool = true
 

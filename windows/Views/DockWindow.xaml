@@ -265,7 +265,7 @@
 
         <Style x:Key="CardListBoxItemStyle" TargetType="ListBoxItem">
             <Setter Property="Padding" Value="0" />
-            <Setter Property="Margin" Value="0" />
+            <Setter Property="Margin" Value="{Binding CardContainerMargin}" />
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="BorderThickness" Value="0" />
             <Setter Property="FocusVisualStyle" Value="{x:Null}" />
@@ -276,6 +276,11 @@
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                    <Setter Property="Panel.ZIndex" Value="1" />
+                </DataTrigger>
+            </Style.Triggers>
         </Style>
 
         <!-- 全局共享卡片右键菜单，避免为每张卡片视觉树重复实例化 16 个 MenuItem -->
@@ -330,7 +335,7 @@
                    DragDelta="HeightThumb_DragDelta" DragCompleted="HeightThumb_DragCompleted" />
 
             <!-- 1:1 对齐 macOS DockView / EcoPaste HeaderDesktopBar 顶栏 -->
-            <Grid Grid.Row="0" Margin="20,0,20,0">
+            <Grid Grid.Row="0" Margin="20,0,20,0" Panel.ZIndex="10">
                 <!-- 左侧：仅激活附加筛选/非默认排序时克制展示清除胶囊，默认完全空白 -->
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
                     <Button x:Name="ActiveFilterChip" Visibility="Collapsed"
@@ -507,11 +512,11 @@
                 </StackPanel>
             </Grid>
 
-            <!-- 横向 1:1 正方形虚拟化卡片条 + 空状态占位（呼吸间距与阴影缓冲置于滚动内容内部，彻底消除卡片投影与首尾被截断） -->
-            <Grid Grid.Row="1" Margin="0" SizeChanged="CardStrip_SizeChanged">
+            <!-- 横向 1:1 正方形虚拟化卡片条（向上借用顶栏按钮下方 12px 留白，内部 16px 顶部缓冲确保选中上浮 -12px 与阴影零裁切，且不改原卡片位置与尺寸） -->
+            <Grid Grid.Row="0" Grid.RowSpan="2" Margin="0,40,0,0" SizeChanged="CardStrip_SizeChanged">
                 <ListBox x:Name="CardList"
                          Padding="0"
-                         Background="Transparent" BorderThickness="0"
+                         Background="{x:Null}" BorderThickness="0"
                          ItemContainerStyle="{StaticResource CardListBoxItemStyle}"
                          ScrollViewer.HorizontalScrollBarVisibility="Hidden"
                          ScrollViewer.VerticalScrollBarVisibility="Disabled"
@@ -522,7 +527,7 @@
                     <ListBox.Template>
                         <ControlTemplate TargetType="ListBox">
                             <ScrollViewer x:Name="PART_ScrollViewer" Focusable="False" Padding="0"
-                                          Background="Transparent"
+                                          Background="{x:Null}"
                                           CanContentScroll="True"
                                           PanningMode="HorizontalOnly"
                                           HorizontalScrollBarVisibility="Hidden"
@@ -533,75 +538,108 @@
                     </ListBox.Template>
                     <ListBox.ItemsPanel>
                         <ItemsPanelTemplate>
-                            <VirtualizingStackPanel Orientation="Horizontal" Margin="22,4,10,10" />
+                            <VirtualizingStackPanel Orientation="Horizontal" Margin="0" />
                         </ItemsPanelTemplate>
                     </ListBox.ItemsPanel>
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <!-- 卡片根容器：1:1 对齐 macOS 实心蓝底壳 + 1.6px 常驻内边距 + 16px 同心圆卡片本体，零叠边锯齿/零渗色 -->
+                            <!-- 卡片根容器：1:1 对齐 macOS 选中上浮 -12px + 底部同色漫反射柔光 + 单层柔和主阴影 + 细轮廓线，不改原版布局尺寸 -->
                             <Border Width="{Binding CardShellWidth, RelativeSource={RelativeSource AncestorType=Window}}"
                                     Height="{Binding CardShellHeight, RelativeSource={RelativeSource AncestorType=Window}}"
                                     Margin="0,0,10,0" Background="Transparent"
                                     ContextMenu="{StaticResource CardContextMenu}"
+                                    Loaded="CardRoot_Loaded"
+                                    DataContextChanged="CardRoot_DataContextChanged"
                                     MouseLeftButtonDown="Card_MouseLeftButtonDown"
                                     MouseDown="Card_MouseDown"
                                     MouseEnter="Card_MouseEnter"
                                     MouseLeave="Card_MouseLeave"
                                     ContextMenuOpening="Card_ContextMenuOpening">
+                                <Border.RenderTransform>
+                                    <TranslateTransform Y="0" />
+                                </Border.RenderTransform>
                                 <Grid>
-                                    <!-- 1. 独立底层阴影兄弟层：1:1 对齐 macOS（静息无阴影，悬停黑影 0.10，选中蓝影 0.22），不包裹文字确保 ClearType 锐利 -->
-                                    <Border IsHitTestVisible="False">
+                                    <!-- 1. 独立底部内缩同色漫反射光晕兄弟层（仅选中态显示，与主阴影分离互不二次投影，不包裹文字确保 ClearType 锐利） -->
+                                    <Border Margin="7.6,15.6,7.6,2.6" CornerRadius="18"
+                                            Background="{Binding AccentGlowBrush}"
+                                            IsHitTestVisible="False">
+                                        <Border.RenderTransform>
+                                            <TranslateTransform Y="11" />
+                                        </Border.RenderTransform>
+                                        <Border.Effect>
+                                            <BlurEffect Radius="24" RenderingBias="Performance" />
+                                        </Border.Effect>
                                         <Border.Style>
                                             <Style TargetType="Border">
-                                                <Setter Property="Margin" Value="3" />
-                                                <Setter Property="CornerRadius" Value="14.5" />
-                                                <Setter Property="Background" Value="Transparent" />
-                                                <Setter Property="Effect" Value="{x:Null}" />
+                                                <Setter Property="Visibility" Value="Collapsed" />
                                                 <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                    </Border>
+
+                                    <!-- 2. 独立底层主投影兄弟层：纯实心底色 + 适度内缩（避免图片棋盘格投出花影与彩色顶栏抗锯齿白边），不包裹文字确保 ClearType 锐利 -->
+                                    <Border Margin="2.6" CornerRadius="15" Background="{Binding ShadowCasterBackground}" IsHitTestVisible="False">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="Effect">
+                                                    <Setter.Value>
+                                                        <DropShadowEffect Color="#000000" Opacity="0.05" BlurRadius="6" ShadowDepth="1" Direction="270" />
+                                                    </Setter.Value>
+                                                </Setter>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsDarkTheme}" Value="True">
+                                                        <Setter Property="Effect">
+                                                            <Setter.Value>
+                                                                <DropShadowEffect Color="#000000" Opacity="0.18" BlurRadius="6" ShadowDepth="1" Direction="270" />
+                                                            </Setter.Value>
+                                                        </Setter>
+                                                    </DataTrigger>
                                                     <DataTrigger Binding="{Binding IsHovered}" Value="True">
-                                                        <Setter Property="Background" Value="#FFFFFFFF" />
                                                         <Setter Property="Effect">
                                                             <Setter.Value>
-                                                                <DropShadowEffect Color="#000000" Opacity="0.10" BlurRadius="9" ShadowDepth="2" Direction="270" />
+                                                                <DropShadowEffect Color="#000000" Opacity="0.10" BlurRadius="10" ShadowDepth="2" Direction="270" />
                                                             </Setter.Value>
                                                         </Setter>
                                                     </DataTrigger>
+                                                    <MultiDataTrigger>
+                                                        <MultiDataTrigger.Conditions>
+                                                            <Condition Binding="{Binding IsHovered}" Value="True" />
+                                                            <Condition Binding="{Binding IsDarkTheme}" Value="True" />
+                                                        </MultiDataTrigger.Conditions>
+                                                        <Setter Property="Effect">
+                                                            <Setter.Value>
+                                                                <DropShadowEffect Color="#000000" Opacity="0.30" BlurRadius="10" ShadowDepth="2" Direction="270" />
+                                                            </Setter.Value>
+                                                        </Setter>
+                                                    </MultiDataTrigger>
                                                     <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                        <Setter Property="Margin" Value="1.6" />
-                                                        <Setter Property="CornerRadius" Value="16" />
-                                                        <Setter Property="Background" Value="#FFFFFFFF" />
                                                         <Setter Property="Effect">
                                                             <Setter.Value>
-                                                                <DropShadowEffect Color="#007AFF" Opacity="0.22" BlurRadius="12" ShadowDepth="3" Direction="270" />
+                                                                <DropShadowEffect Color="#0F172A" Opacity="0.20" BlurRadius="26" ShadowDepth="13" Direction="270" />
                                                             </Setter.Value>
                                                         </Setter>
                                                     </DataTrigger>
+                                                    <MultiDataTrigger>
+                                                        <MultiDataTrigger.Conditions>
+                                                            <Condition Binding="{Binding IsSelected}" Value="True" />
+                                                            <Condition Binding="{Binding IsDarkTheme}" Value="True" />
+                                                        </MultiDataTrigger.Conditions>
+                                                        <Setter Property="Effect">
+                                                            <Setter.Value>
+                                                                <DropShadowEffect Color="#000000" Opacity="0.56" BlurRadius="26" ShadowDepth="13" Direction="270" />
+                                                            </Setter.Value>
+                                                        </Setter>
+                                                    </MultiDataTrigger>
                                                 </Style.Triggers>
                                             </Style>
                                         </Border.Style>
                                     </Border>
 
-                                    <!-- 2. 1:1 对齐 macOS 的独立实心选中底壳兄弟层：仅选中态挂载 2× 超采样 BitmapCache 消除低 PPI 屏圆弧锯齿，且不包裹文字层 -->
-                                    <Border CornerRadius="17.6" SnapsToDevicePixels="False" IsHitTestVisible="False">
-                                        <Border.Style>
-                                            <Style TargetType="Border">
-                                                <Setter Property="Background" Value="Transparent" />
-                                                <Setter Property="CacheMode" Value="{x:Null}" />
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                        <Setter Property="Background" Value="#007AFF" />
-                                                        <Setter Property="CacheMode">
-                                                            <Setter.Value>
-                                                                <BitmapCache RenderAtScale="2" EnableClearType="False" SnapsToDevicePixels="False" />
-                                                            </Setter.Value>
-                                                        </Setter>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Border.Style>
-                                    </Border>
-
-                                    <!-- 3. 16px 圆角卡片本体（Margin=1.6 在 125% 下四边恒定 2px，直接压在实心蓝底之上，ClearType 完全独立锐利） -->
+                                    <!-- 3. 16px 圆角卡片本体（ClearType 完全独立锐利，无非整数倍缩放） -->
                                     <Grid Margin="1.6" RenderOptions.ClearTypeHint="Enabled">
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="46" />
@@ -907,23 +945,39 @@
                                             </Grid>
                                         </Border>
                                     </Grid>
+
+                                    <!-- 4. 极细圆角轮廓描边叠加层（1:1 对齐 macOS strokeBorder：静息 0.5px，选中 1.5px） -->
+                                    <Border Margin="1.6" CornerRadius="16" IsHitTestVisible="False" SnapsToDevicePixels="False">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="BorderThickness" Value="0.5" />
+                                                <Setter Property="BorderBrush" Value="{Binding IdleBorderBrush}" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                        <Setter Property="BorderThickness" Value="1.5" />
+                                                        <Setter Property="BorderBrush" Value="{Binding SelectedBorderBrush}" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                    </Border>
                                 </Grid>
                             </Border>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                 </ListBox>
-
-                <!-- 1:1 macOS 空状态占位（无记录 / 无匹配搜索结果） -->
-                <StackPanel x:Name="EmptyStatePanel" Visibility="Collapsed"
-                            HorizontalAlignment="Center" VerticalAlignment="Center"
-                            IsHitTestVisible="False">
-                    <local:LucideIcon x:Name="EmptyStateIcon" Glyph="Clipboard" Size="32" StrokeThickness="1.5"
-                                      Opacity="0.42" Margin="0,0,0,8" />
-                    <TextBlock x:Name="EmptyStateText"
-                               Text="暂无剪贴板记录，复制任意内容即可自动收录"
-                               FontSize="12" HorizontalAlignment="Center" />
-                </StackPanel>
             </Grid>
+
+            <!-- 1:1 macOS 空状态占位（保持在 Grid.Row="1" 垂直居中，不受卡片条上借 12px 影响） -->
+            <StackPanel x:Name="EmptyStatePanel" Grid.Row="1" Visibility="Collapsed"
+                        HorizontalAlignment="Center" VerticalAlignment="Center"
+                        IsHitTestVisible="False">
+                <local:LucideIcon x:Name="EmptyStateIcon" Glyph="Clipboard" Size="32" StrokeThickness="1.5"
+                                  Opacity="0.42" Margin="0,0,0,8" />
+                <TextBlock x:Name="EmptyStateText"
+                           Text="暂无剪贴板记录，复制任意内容即可自动收录"
+                           FontSize="12" HorizontalAlignment="Center" />
+            </StackPanel>
                 </Grid>
                 <Border x:Name="DockInnerHighlight" CornerRadius="26" BorderThickness="1.0" IsHitTestVisible="False" />
             </Grid>

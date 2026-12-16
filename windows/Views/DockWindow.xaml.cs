@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Brush = System.Windows.Media.Brush;
@@ -29,6 +30,8 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private double EffectiveShadowPadBottom => _settings.WindowPosition == "屏幕居中" ? 14 : 0;
 
     private static readonly string[] Scopes = ["全部", "文本", "图片", "文件", "收藏"];
+    private static readonly Duration CardLiftDuration = new(TimeSpan.FromMilliseconds(180));
+    private static readonly CubicEase CardLiftEase = CreateCardLiftEase();
     private readonly ObservableCollection<ClipboardCardModel> _items = [];
     private readonly WindowsUiStore _uiStore;
     private readonly ClipboardCaptureService _capture;
@@ -362,6 +365,13 @@ public partial class DockWindow : Window, INotifyPropertyChanged
                 Top = targetTop;
             }
 
+            if (!_dataDirty && !selectionChanged && shouldResetScroll && _items.Count > 0)
+            {
+                // 窗口仍透明时提前落位首卡与滚动条，避免显示首帧闪现旧选中态
+                SelectById(_items[0].Id, animated: false);
+                FindDescendant<ScrollViewer>(CardList)?.ScrollToHorizontalOffset(0);
+            }
+
             UpdateLayout();
             await LiquidGlassBackdrop.WaitForRenderedFramesAsync(Dispatcher, frames: 1, timeoutMs: 30);
             if (_showEpoch != epoch || !_isDockOpen) return;
@@ -381,11 +391,6 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         {
             var refreshFilters = _filtersDirty || selectionChanged;
             await ReloadAndOptionallyScrollTopAsync(shouldResetScroll, refreshFilters, immediate: true);
-        }
-        else if (shouldResetScroll && _items.Count > 0)
-        {
-            SelectById(_items[0].Id);
-            FindDescendant<ScrollViewer>(CardList)?.ScrollToHorizontalOffset(0);
         }
 
         if (_showEpoch == epoch && _isDockOpen)
@@ -688,8 +693,8 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     private void CardStrip_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        // 1:1 对齐 macOS / EcoPaste 正方形大卡片比例：扣除内部上下 4+10px 阴影缓冲后等比舒展
-        var h = Math.Max(186, e.NewSize.Height - 14);
+        // 1:1 对齐原版卡片高度（卡片条向上借用 12px 顶栏下方留白 + 内部上下 16+10px 缓冲，总扣减 26px，保持 H-66 尺寸不变）
+        var h = Math.Max(186, e.NewSize.Height - 26);
         var w = Math.Max(184, h - 2);
         CardShellHeight = h;
         CardShellWidth = w;
@@ -1031,6 +1036,13 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         DockBackdropBlurImage.Source = null;
         _hasBackdropStrip = false;
 
+        if (_settings.ScrollToTopOnOpen && _items.Count > 0)
+        {
+            // 隐藏后提前瞬时复位首卡与滚动条，避免再次唤出时出现跳回第一张的视觉过程
+            SelectById(_items[0].Id, animated: false);
+            FindDescendant<ScrollViewer>(CardList)?.ScrollToHorizontalOffset(0);
+        }
+
         if (_settings.ClearSearchOnHide)
         {
             SearchBox.Clear();
@@ -1043,8 +1055,65 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     private ClipboardCardModel? Selected => _items.FirstOrDefault(item => item.IsSelected);
 
-    private void SelectById(string? id)
+    private static CubicEase CreateCardLiftEase()
     {
-        foreach (var item in _items) item.IsSelected = item.Id == id;
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        ease.Freeze();
+        return ease;
+    }
+
+    private void CardRoot_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is Border border) SyncCardLift(border, animated: false);
+    }
+
+    private void CardRoot_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (sender is Border border) SyncCardLift(border, animated: false);
+    }
+
+    private static void SyncCardLift(Border cardRoot, bool animated)
+    {
+        if (cardRoot.RenderTransform is not TranslateTransform transform) return;
+        var targetY = cardRoot.DataContext is ClipboardCardModel { IsSelected: true } ? -12.0 : 0.0;
+        ApplyCardLift(transform, targetY, animated);
+    }
+
+    private static void ApplyCardLift(TranslateTransform transform, double targetY, bool animated)
+    {
+        if (!animated)
+        {
+            transform.BeginAnimation(TranslateTransform.YProperty, null);
+            transform.Y = targetY;
+            return;
+        }
+        var animation = new DoubleAnimation
+        {
+            To = targetY,
+            Duration = CardLiftDuration,
+            EasingFunction = CardLiftEase,
+            FillBehavior = FillBehavior.HoldEnd
+        };
+        transform.BeginAnimation(TranslateTransform.YProperty, animation, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    private void SyncCardLiftForItem(ClipboardCardModel item, bool animated)
+    {
+        if (CardList.ItemContainerGenerator.ContainerFromItem(item) is not DependencyObject container) return;
+        var presenter = FindDescendant<ContentPresenter>(container);
+        if (presenter is null || VisualTreeHelper.GetChildrenCount(presenter) == 0) return;
+        if (VisualTreeHelper.GetChild(presenter, 0) is Border cardRoot)
+            SyncCardLift(cardRoot, animated);
+    }
+
+    private void SelectById(string? id, bool animated = false)
+    {
+        foreach (var item in _items)
+        {
+            var next = item.Id == id;
+            if (item.IsSelected == next) continue;
+            item.IsSelected = next;
+            SyncCardLiftForItem(item, animated);
+        }
     }
 }

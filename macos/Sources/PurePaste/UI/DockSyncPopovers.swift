@@ -828,7 +828,7 @@ struct DockTransferPopoverView: View {
         .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         .onTapGesture {
             if let matched = vm.items.first(where: { $0.syncKey == task.syncKey }) {
-                vm.selectedItemId = matched.id
+                vm.selectItemAnimated(matched.id)
                 ui.showTransferPopover = false
             }
         }

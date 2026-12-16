@@ -567,6 +567,11 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         _ => "#3B82F6"
     };
     public Brush AccentStartBrush { get; }
+    public Brush AccentGlowBrush { get; }
+    public Brush SelectedBorderBrush { get; }
+    public Brush IdleBorderBrush { get; }
+    public bool IsDarkTheme => _isDark;
+    public Brush ShadowCasterBackground => _isDark ? DarkCardBg : LightCardBg;
     public Brush CardBodyBackground => (Row.Kind == "image" || _isSingleImageFile)
         ? (_isDark ? DarkCheckerboard : LightCheckerboard)
         : (_isDark ? DarkCardBg : LightCardBg);
@@ -686,6 +691,10 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
 
     public bool IsHovered => _isHovered;
 
+    public Thickness CardContainerMargin => _index == 0
+        ? new Thickness(22, 16, 0, 10)
+        : new Thickness(0, 16, 0, 10);
+
     public int Index
     {
         get => _index;
@@ -694,6 +703,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
             if (_index == value) return;
             _index = value;
             Changed();
+            Changed(nameof(CardContainerMargin));
             Changed(nameof(ShortcutHintVisibility));
             Changed(nameof(ShortcutHintNumber));
         }
@@ -730,7 +740,15 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         SearchQuery = searchQuery;
         ApplyLiveTransfer(liveTransfer, notify: false);
 
-        AccentStartBrush = ParseAccentBrush(AccentStart);
+        var accentColor = ParseAccentColor(AccentStart);
+        AccentStartBrush = UiHelpers.FrozenBrush(accentColor);
+        AccentGlowBrush = UiHelpers.FrozenBrush(Color.FromArgb(isDark ? (byte)0x80 : (byte)0x57, accentColor.R, accentColor.G, accentColor.B));
+        SelectedBorderBrush = isDark
+            ? UiHelpers.FrozenBrush(Color.FromArgb(0x47, 0xFF, 0xFF, 0xFF))
+            : UiHelpers.FrozenBrush(Color.FromArgb(0x52, accentColor.R, accentColor.G, accentColor.B));
+        IdleBorderBrush = isDark
+            ? UiHelpers.FrozenBrush(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF))
+            : UiHelpers.FrozenBrush(Color.FromArgb(0x0D, 0x00, 0x00, 0x00));
         var rootPrefix = Path.GetFullPath(dataRoot) + Path.DirectorySeparatorChar;
         var isLocalDevice = string.Equals(row.ContentDeviceId, localDeviceId, StringComparison.OrdinalIgnoreCase);
         var deviceLabel = isLocalDevice ? "本机" : row.ContentDeviceName;
@@ -926,15 +944,15 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         return null;
     }
 
-    private static Brush ParseAccentBrush(string hex)
+    private static Color ParseAccentColor(string hex)
     {
         try
         {
             if (ColorConverter.ConvertFromString(hex) is Color c)
-                return UiHelpers.FrozenBrush(c);
+                return c;
         }
         catch { }
-        return UiHelpers.FrozenBrush(Color.FromRgb(0x25, 0x63, 0xEB));
+        return Color.FromRgb(0x25, 0x63, 0xEB);
     }
 
     private static Brush CreateCheckerboard(Color c1, Color c2)

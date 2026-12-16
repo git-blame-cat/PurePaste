@@ -32,7 +32,7 @@ private struct DockCapsuleTabButton<Icon: View>: View {
             .padding(.vertical, 4)
             .background(
                 isActive
-                    ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color(hex: "#E5E7EB"))
+                    ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color.black.opacity(0.08))
                     : Color.clear,
                 in: Capsule()
             )
@@ -184,11 +184,6 @@ struct DockView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .coordinateSpace(name: "dockPanel")
         .background(Color.clear)
-        .overlay(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.14 : 0.42), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        )
         .sheet(item: $vm.editingNoteItem) { _ in
             VStack(alignment: .leading, spacing: 12) {
                 Text("编辑备注").font(.headline)
@@ -523,6 +518,7 @@ struct DockView: View {
         .frame(height: 52)
         .padding(.horizontal, 20)
         .background(Color.clear)
+        .zIndex(1)
     }
 
     private var cardListStrip: some View {
@@ -584,33 +580,31 @@ struct DockView: View {
                         .padding(.bottom, 10)
                     }
                 }
+                .scrollClipDisabled(true)
                 .contentMargins(.horizontal, 22, for: .scrollContent)
-                .onChange(of: vm.scrollResetToken) { _, _ in
-                    if let firstId = vm.items.first?.id {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(firstId, anchor: .leading)
-                        }
+                .onChange(of: vm.scrollCommand) { _, cmd in
+                    guard let cmd else { return }
+                    if cmd.forceLeading || !cmd.animated {
+                        proxy.scrollTo(cmd.targetId, anchor: .leading)
+                        return
                     }
-                }
-                .onChange(of: vm.selectedItemId) { oldId, newId in
-                    guard let newId else { return }
                     let viewportW = geo.size.width
                     let margin: CGFloat = 22
-                    if let rect = vm.cardFramesInPanel[newId] {
+                    if let rect = vm.cardFramesInPanel[cmd.targetId] {
                         // 已完整处于可视区域内时不滚动，让预览窗顺着卡片当前位置左右跟随
                         if rect.minX >= margin - 1 && rect.maxX <= viewportW - margin + 1 {
                             return
                         }
                         let anchor: UnitPoint = rect.minX < margin ? .leading : .trailing
                         withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(newId, anchor: anchor)
+                            proxy.scrollTo(cmd.targetId, anchor: anchor)
                         }
                     } else {
-                        let oldIdx = oldId.flatMap { id in vm.items.firstIndex(where: { $0.id == id }) } ?? 0
-                        let newIdx = vm.items.firstIndex(where: { $0.id == newId }) ?? 0
+                        let oldIdx = cmd.previousId.flatMap { id in vm.items.firstIndex(where: { $0.id == id }) } ?? 0
+                        let newIdx = vm.items.firstIndex(where: { $0.id == cmd.targetId }) ?? 0
                         let anchor: UnitPoint = newIdx < oldIdx ? .leading : .trailing
                         withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(newId, anchor: anchor)
+                            proxy.scrollTo(cmd.targetId, anchor: anchor)
                         }
                     }
                 }

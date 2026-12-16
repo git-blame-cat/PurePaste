@@ -112,6 +112,29 @@ struct ClipboardCardView: View, Equatable {
             && lhs.env == rhs.env
     }
 
+    private var cardAccentColor: Color {
+        Color(hex: item.sourceAppAccentStart)
+    }
+
+    private var cardBorderColor: Color {
+        let isDark = colorScheme == .dark
+        if isSelected {
+            return isDark ? Color.white.opacity(0.28) : cardAccentColor.opacity(0.32)
+        }
+        return isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+    }
+
+    private var cardBaseShadowColor: Color {
+        let isDark = colorScheme == .dark
+        if isSelected {
+            return isDark ? Color.black.opacity(0.56) : Color(hex: "#0F172A").opacity(0.20)
+        }
+        if hover.isHovered {
+            return Color.black.opacity(isDark ? 0.30 : 0.10)
+        }
+        return Color.black.opacity(isDark ? 0.18 : 0.05)
+    }
+
     var body: some View {
         let lanPres = item.lanPresentation(
             onlinePeerCount: env.onlinePeerCount,
@@ -313,11 +336,12 @@ struct ClipboardCardView: View, Equatable {
         }
         .frame(width: cardWidth, height: cardHeight)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .padding(2)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(isSelected ? Color(hex: "#007AFF") : Color.clear)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(cardBorderColor, lineWidth: isSelected ? 1.5 : 0.5)
+                .allowsHitTesting(false)
         )
+        .padding(2)
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named("dockPanel"))
         } action: { rect in
@@ -325,12 +349,27 @@ struct ClipboardCardView: View, Equatable {
         }
         .overlay(MiddleClickMonitor { vm.performMiddleClick(item) }.allowsHitTesting(false))
         .shadow(
-            color: isSelected
-                ? Color(hex: "#007AFF").opacity(0.22)
-                : (hover.isHovered ? Color.black.opacity(0.10) : Color.clear),
-            radius: isSelected ? 8 : (hover.isHovered ? 6 : 0),
-            y: isSelected ? 3 : (hover.isHovered ? 2 : 0)
+            color: cardBaseShadowColor,
+            radius: isSelected ? 18 : (hover.isHovered ? 6 : 3),
+            y: isSelected ? 13 : (hover.isHovered ? 2 : 1)
         )
+        .background(
+            Group {
+                if isSelected {
+                    // 独立底部内缩同色漫反射光晕（置于 .shadow 之后，互不二次投影，彻底消除方框感）
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(cardAccentColor.opacity(colorScheme == .dark ? 0.50 : 0.34))
+                        .padding(.horizontal, 6)
+                        .padding(.top, 14)
+                        .padding(.bottom, 1)
+                        .blur(radius: 18)
+                        .offset(y: 11)
+                }
+            }
+            .allowsHitTesting(false)
+        )
+        .offset(y: isSelected ? -12 : 0)
+        .zIndex(isSelected ? 1 : 0)
         .onHover { hovering in
             hover.isHovered = hovering
             hover.previewTask?.cancel()
@@ -342,7 +381,7 @@ struct ClipboardCardView: View, Equatable {
                 hover.previewTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(vm.settings.hoverDelayMs))
                     guard !Task.isCancelled, hover.isHovered else { return }
-                    vm.selectedItemId = item.id
+                    vm.selectItemAnimated(item.id)
                     vm.presentPreview(item)
                 }
             } else if vm.settings.hoverPreview, vm.previewItem?.id == item.id {
@@ -356,7 +395,7 @@ struct ClipboardCardView: View, Equatable {
             }
         }
         .onTapGesture(count: 1) {
-            vm.selectedItemId = item.id
+            vm.selectItemAnimated(item.id)
             if vm.previewItem != nil {
                 vm.presentPreview(item)
             }

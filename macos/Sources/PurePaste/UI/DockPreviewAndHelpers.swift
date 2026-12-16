@@ -244,7 +244,7 @@ struct DotGridBackground: View {
     var body: some View {
         Canvas { ctx, size in
             let step: CGFloat = 10
-            let dotColor = colorScheme == .dark ? Color.white.opacity(0.08) : Color(hex: "#E2E8F0")
+            let dotColor = colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
             var y: CGFloat = 5
             while y < size.height {
                 var x: CGFloat = 5
@@ -255,7 +255,6 @@ struct DotGridBackground: View {
                 y += step
             }
         }
-        .background(colorScheme == .dark ? Color(hex: "#1E1E1E") : Color.white)
     }
 }
 
@@ -456,10 +455,6 @@ enum PreviewLayoutHelper {
     }
 }
 
-final class PreviewAnchorState: ObservableObject {
-    @Published var arrowOffsetX: CGFloat = 340
-}
-
 final class PreviewState: ObservableObject {
     @Published var rendered = false
     @Published var copied = false
@@ -471,7 +466,6 @@ struct PreviewSheet: View {
     let db: Database
     var cardWidth: CGFloat = 680
     var cardHeight: CGFloat = 260
-    @ObservedObject var anchor: PreviewAnchorState
     var redactSecrets: Bool = true
     var onCopy: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
@@ -480,55 +474,14 @@ struct PreviewSheet: View {
     @StateObject private var state = PreviewState()
 
     var body: some View {
-        let surface = colorScheme == .dark ? Color(hex: "#1E1E1E") : Color.white
-        let borderColor = colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)
-
-        ZStack(alignment: .topLeading) {
-            ZStack(alignment: .topLeading) {
-                VStack(alignment: .leading, spacing: 0) {
-                    previewHeader
-                    previewBody
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    previewFooter
-                }
-                .frame(width: cardWidth, height: cardHeight)
-                .background(surface)
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .strokeBorder(borderColor, lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                )
-
-                // 底部指向选中卡片中心的 14×14 菱形箭头（盖住底部细边，与主体无缝融合）
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(surface)
-                    .frame(width: 14, height: 14)
-                    .rotationEffect(.degrees(45))
-                    .position(x: anchor.arrowOffsetX, y: cardHeight - 1)
-                    .allowsHitTesting(false)
-            }
-            .compositingGroup()
-            .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.55 : 0.20),
-                radius: 20,
-                y: 10
-            )
-            .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.08),
-                radius: 6,
-                y: 2
-            )
-            .offset(
-                x: FloatingPanelController.previewShadowInsetX,
-                y: FloatingPanelController.previewShadowInsetTop
-            )
+        VStack(alignment: .leading, spacing: 0) {
+            previewHeader
+            previewBody
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            previewFooter
         }
-        .frame(
-            width: cardWidth + FloatingPanelController.previewShadowInsetX * 2,
-            height: cardHeight + FloatingPanelController.previewShadowInsetTop + FloatingPanelController.previewShadowInsetBottom,
-            alignment: .topLeading
-        )
+        .frame(width: cardWidth, height: cardHeight)
+        .background(Color.clear)
         .task(id: item.id) {
             guard item.kind == .text else {
                 state.payload = nil
@@ -670,7 +623,7 @@ struct PreviewSheet: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(Color(hex: "#1677FF"))
                             .frame(width: 28, height: 28)
-                            .background(colorScheme == .dark ? Color(hex: "#262626") : Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         Text(rawUrl)
                             .font(.system(size: 13.5, design: .monospaced))
                             .lineSpacing(4)
@@ -746,7 +699,7 @@ struct PreviewSheet: View {
             Spacer()
         }
         .font(.system(size: 11.5, weight: .medium))
-        .foregroundStyle(colorScheme == .dark ? Color(hex: "#737373") : Color(hex: "#A3A3A3"))
+        .foregroundStyle(.secondary)
         .padding(.horizontal, 16)
         .frame(height: 28)
     }
@@ -794,14 +747,14 @@ private struct FilePreviewRow: View {
                     .lineLimit(1)
                 Text(isRemoteUnready ? "远端文件（未下载）" : (entry.exists ? entry.path : "原文件已移动或删除"))
                     .font(.system(size: 11))
-                    .foregroundStyle(Color(hex: "#A3A3A3"))
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
             Spacer(minLength: 8)
             Text(sizeState.text.isEmpty ? (entry.isDir ? "文件夹" : "文件") : sizeState.text)
                 .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(Color(hex: "#A3A3A3"))
+                .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -836,6 +789,8 @@ struct AttributedTextView: NSViewRepresentable {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.borderType = .noBorder
+        scroll.drawsBackground = false
+        scroll.backgroundColor = .clear
         let text = NSTextView()
         text.isEditable = false
         text.isSelectable = true

@@ -129,6 +129,9 @@ final class Database: @unchecked Sendable {
     let writeQueue = DispatchQueue(label: "com.purepaste.db.write", qos: .userInitiated)
     let readQueue = DispatchQueue(label: "com.purepaste.db.read", qos: .userInitiated)
     let cleanupGate = DispatchQueue(label: "com.purepaste.db.cleanup-gate")
+    private let settingsIOQueue = DispatchQueue(label: "com.purepaste.db.settings-io", qos: .utility)
+    private var settingsSaveWorkItem: DispatchWorkItem?
+    private var pendingSettingsToSave: AppSettings?
     var cleanupDebounceWorkItem: DispatchWorkItem?
     var cachedStorageBytes: Int64?
     var pendingAddedBytes: Int64 = 0
@@ -282,14 +285,41 @@ final class Database: @unchecked Sendable {
         decoded.captureOrder = decoded.orderedCaptureKinds
         decoded.storageCleanupTriggerPercent = max(50, min(100, decoded.storageCleanupTriggerPercent))
         decoded.storageCleanupTargetPercent = max(10, min(decoded.storageCleanupTriggerPercent - 1, decoded.storageCleanupTargetPercent))
+        decoded.dockClearBlurRadius = max(0, min(40, decoded.dockClearBlurRadius))
+        decoded.previewClearBlurRadius = max(0, min(40, decoded.previewClearBlurRadius))
         if decoded.retention.unit != .forever && decoded.retention.value <= 0 {
             decoded.retention.value = 30
         }
         return decoded
     }
 
+    /// 后台串行队列 + 150ms 合并防抖写盘，避免滑块拖拽或连续输入在主线程高频同步原子写文件。
     func saveSettings(_ settings: AppSettings) {
-        saveJSONFile(settings, name: "settings.json")
+        settingsIOQueue.async { [weak self] in
+            guard let self else { return }
+            self.pendingSettingsToSave = settings
+            self.settingsSaveWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, let latest = self.pendingSettingsToSave else { return }
+                self.pendingSettingsToSave = nil
+                self.settingsSaveWorkItem = nil
+                self.saveJSONFile(latest, name: "settings.json")
+            }
+            self.settingsSaveWorkItem = item
+            self.settingsIOQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: item)
+        }
+    }
+
+    /// 进程退出前同步刷盘待合并的设置快照，避免防抖窗口内退出丢失最新配置。
+    func flushSettings() {
+        settingsIOQueue.sync {
+            settingsSaveWorkItem?.cancel()
+            settingsSaveWorkItem = nil
+            if let latest = pendingSettingsToSave {
+                pendingSettingsToSave = nil
+                saveJSONFile(latest, name: "settings.json")
+            }
+        }
     }
 
     private static func merge(defaults: [String: Any], saved: [String: Any]) -> [String: Any] {

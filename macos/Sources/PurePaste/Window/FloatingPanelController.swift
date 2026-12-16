@@ -48,6 +48,41 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
     private var autoHideSuspendCount: Int = 0
     private var resizeStartMouseY: CGFloat?
     private var resizeStartHeight: CGFloat?
+    private var dockGlassStyle: WindowGlassStyle = .clear
+    private var dockClearBlurRadius: Int = 10
+    private var previewGlassStyle: WindowGlassStyle = .regular
+    private var previewClearBlurRadius: Int = 14
+
+    static var supportsDynamicBlurRadius: Bool { RoundedGlassContainerView.supportsCustomBlur }
+
+    /// 实时更新主 Dock 与独立预览框的材质风格及清透柔焦半径，按窗口独立 diff 刷新。
+    func applyGlassAppearance(
+        dockStyle: WindowGlassStyle,
+        dockClearBlur: Int,
+        previewStyle: WindowGlassStyle,
+        previewClearBlur: Int
+    ) {
+        let clampedDockBlur = max(0, min(40, dockClearBlur))
+        let clampedPreviewBlur = max(0, min(40, previewClearBlur))
+        let dockStyleChanged = dockGlassStyle != dockStyle
+        let dockChanged = dockStyleChanged || dockClearBlurRadius != clampedDockBlur
+        let previewStyleChanged = previewGlassStyle != previewStyle
+        let previewChanged = previewStyleChanged || previewClearBlurRadius != clampedPreviewBlur
+
+        dockGlassStyle = dockStyle
+        dockClearBlurRadius = clampedDockBlur
+        previewGlassStyle = previewStyle
+        previewClearBlurRadius = clampedPreviewBlur
+
+        if dockChanged, let panel, let container = panel.contentView as? RoundedGlassContainerView {
+            container.apply(style: dockGlassStyle, clearBlurRadius: dockClearBlurRadius)
+            if dockStyleChanged { panel.invalidateShadow() }
+        }
+        if previewChanged, let previewPanel, let container = previewPanel.contentView as? RoundedGlassContainerView {
+            container.apply(style: previewGlassStyle, clearBlurRadius: previewClearBlurRadius)
+            if previewStyleChanged { previewPanel.invalidateShadow() }
+        }
+    }
 
     var isPinned: Bool = false
     var hasActiveModal: Bool = false
@@ -99,15 +134,12 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
         p.delegate = self
 
         let bounds = p.contentRect(forFrameRect: p.frame)
-        let glassView = NSGlassEffectView(frame: bounds)
-        glassView.style = .regular
-        glassView.cornerRadius = 26
-        glassView.tintColor = nil
-        glassView.autoresizingMask = [.width, .height]
-        hosting.frame = glassView.bounds
-        glassView.contentView = hosting
+        let container = RoundedGlassContainerView(frame: bounds, cornerRadius: 26)
+        container.apply(style: dockGlassStyle, clearBlurRadius: dockClearBlurRadius)
+        hosting.frame = container.glassView.bounds
+        container.glassView.contentView = hosting
 
-        p.contentView = glassView
+        p.contentView = container
         let preventsSel = NSSelectorFromString("_setPreventsActivation:")
         if p.responds(to: preventsSel) {
             p.perform(preventsSel, with: NSNumber(value: true))
@@ -235,7 +267,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
         popover.behavior = .transient
         popover.delegate = self
 
-        let hostingController = NSHostingController(rootView: content().background(.regularMaterial))
+        let hostingController = NSHostingController(rootView: content())
         hostingController.sizingOptions = .preferredContentSize
         popover.contentViewController = hostingController
 
@@ -295,14 +327,8 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
 
     private func isPointInsidePanelOrPopovers(_ loc: NSPoint, panel: NSPanel) -> Bool {
         if panel.frame.contains(loc) { return true }
-        if let pf = previewPanel, pf.isVisible {
-            let visibleCard = NSRect(
-                x: pf.frame.minX + Self.previewShadowInsetX,
-                y: pf.frame.minY + Self.previewShadowInsetBottom,
-                width: max(0, pf.frame.width - Self.previewShadowInsetX * 2),
-                height: max(0, pf.frame.height - Self.previewShadowInsetTop - Self.previewShadowInsetBottom)
-            )
-            if visibleCard.contains(loc) { return true }
+        if let pf = previewPanel, pf.isVisible, pf.frame.contains(loc) {
+            return true
         }
         for child in panel.childWindows ?? [] where child.isVisible {
             if child.frame.contains(loc) { return true }
@@ -621,16 +647,12 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
         }
     }
 
-    // MARK: - 独立无焦点系统级预览浮窗（对齐 EcoPaste PreviewPanel：按内容自适应尺寸 + 指针锚定当前卡片）
+    // MARK: - 独立无焦点系统级预览浮窗（与主 Dock 统一原生 Liquid Glass 样式）
 
-    /// 预览透明窗四周留白，避免 SwiftUI 柔和阴影与底部下指箭头被裁切。
-    static let previewShadowInsetX: CGFloat = 28
-    static let previewShadowInsetTop: CGFloat = 22
-    static let previewShadowInsetBottom: CGFloat = 32
-    static let previewPanelGap: CGFloat = 14
+    static let previewPanelGap: CGFloat = 12
     static let previewHorizontalMargin: CGFloat = 32
 
-    func computePreviewPlacement(cardSize: NSSize, anchorCenterXInPanel: CGFloat?) -> (windowFrame: NSRect, cardWidth: CGFloat, cardHeight: CGFloat, arrowOffsetX: CGFloat)? {
+    func computePreviewPlacement(cardSize: NSSize, anchorCenterXInPanel: CGFloat?) -> (windowFrame: NSRect, cardWidth: CGFloat, cardHeight: CGFloat)? {
         guard let parentPanel = panel, parentPanel.isVisible else { return nil }
         let screenFrame = parentPanel.screen?.frame ?? NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let maxAvailW = max(320, screenFrame.width - Self.previewHorizontalMargin * 2)
@@ -657,14 +679,8 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
             cardBottom = min(screenFrame.maxY - cardH - 16, max(screenFrame.minY + 16, screenFrame.midY - cardH / 2))
         }
 
-        let arrowOffsetX = min(cardW - 24, max(24, anchorScreenX - cardLeft))
-        let windowFrame = NSRect(
-            x: cardLeft - Self.previewShadowInsetX,
-            y: cardBottom - Self.previewShadowInsetBottom,
-            width: cardW + Self.previewShadowInsetX * 2,
-            height: cardH + Self.previewShadowInsetTop + Self.previewShadowInsetBottom
-        )
-        return (windowFrame, cardW, cardH, arrowOffsetX)
+        let windowFrame = NSRect(x: cardLeft, y: cardBottom, width: cardW, height: cardH)
+        return (windowFrame, cardW, cardH)
     }
 
     func showPreview<Content: View>(rootView: Content, windowFrame: NSRect) {
@@ -685,19 +701,32 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             p.isOpaque = false
             p.backgroundColor = .clear
-            p.hasShadow = false
+            p.hasShadow = true
             p.ignoresMouseEvents = false
             self.previewPanel = p
             preview = p
+        }
+
+        let container: RoundedGlassContainerView
+        if let existingContainer = preview.contentView as? RoundedGlassContainerView {
+            container = existingContainer
+            container.frame = NSRect(origin: .zero, size: windowFrame.size)
+            container.apply(style: previewGlassStyle, clearBlurRadius: previewClearBlurRadius)
+        } else {
+            let created = RoundedGlassContainerView(frame: NSRect(origin: .zero, size: windowFrame.size), cornerRadius: 22)
+            created.apply(style: previewGlassStyle, clearBlurRadius: previewClearBlurRadius)
+            preview.contentView = created
+            container = created
         }
 
         let hosting = FirstMouseHostingView(rootView: rootView)
         hosting.autoresizingMask = [.width, .height]
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
-        hosting.frame = NSRect(origin: .zero, size: windowFrame.size)
-        preview.contentView = hosting
+        hosting.frame = container.glassView.bounds
+        container.glassView.contentView = hosting
         preview.setFrame(windowFrame, display: true)
+        preview.invalidateShadow()
         preview.orderFrontRegardless()
     }
 
@@ -877,6 +906,8 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
 private final class NonActivatingClipboardPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    // 锁定活跃玻璃外观：避免打开设置页等切走 keyWindow 时，NSGlassEffectView 退回失焦降级态（额外 +10 灰雾并关闭边缘折射）。
+    @objc var _hasActiveAppearance: Bool { true }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         frameRect
     }
@@ -885,6 +916,8 @@ private final class NonActivatingClipboardPanel: NSPanel {
 private final class NonActivatingPreviewPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+    // 预览窗永不抢焦点，同样锁定活跃玻璃外观以与主 Dock 呈现一致的清透 Liquid Glass 质感。
+    @objc var _hasActiveAppearance: Bool { true }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         frameRect
     }
@@ -892,6 +925,193 @@ private final class NonActivatingPreviewPanel: NSPanel {
 
 private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// 同窗圆角裁切的高斯模糊底层（基于 CoreAnimation CABackdropLayer，仅清透玻璃模式且半径 > 0 时启用）。
+/// 将 CABackdropLayer 挂为子层并在宿主 NSView 上显式开启 clipsToBounds，避免 macOS 14+ AppKit 重置 backingLayer 的 cornerRadius/masksToBounds。
+@MainActor
+private final class BackdropBlurLayerView: NSView {
+    private static let backdropLayerClass: CALayer.Type? = NSClassFromString("CABackdropLayer") as? CALayer.Type
+    private static let filterClass: NSObject.Type? = NSClassFromString("CAFilter") as? NSObject.Type
+    private static let filterWithTypeSel = NSSelectorFromString("filterWithType:")
+    private static let setWindowServerAwareSel = NSSelectorFromString("setWindowServerAware:")
+    private static let setEnabledSel = NSSelectorFromString("setEnabled:")
+    private static let setScaleSel = NSSelectorFromString("setScale:")
+
+    static var isAvailable: Bool {
+        guard backdropLayerClass != nil, let filterClass else { return false }
+        return filterClass.responds(to: filterWithTypeSel)
+    }
+
+    private let cornerRadius: CGFloat
+    private let backdropLayer: CALayer
+
+    init(frame: NSRect, cornerRadius: CGFloat) {
+        self.cornerRadius = cornerRadius
+        let bl = Self.backdropLayerClass?.init() ?? CALayer()
+        bl.cornerRadius = cornerRadius
+        bl.cornerCurve = .continuous
+        bl.masksToBounds = true
+        if bl.responds(to: Self.setWindowServerAwareSel) {
+            bl.setValue(true, forKey: "windowServerAware")
+        }
+        if bl.responds(to: Self.setScaleSel) {
+            bl.setValue(0.5, forKey: "scale")
+        }
+        if bl.responds(to: Self.setEnabledSel) {
+            bl.setValue(false, forKey: "enabled")
+        }
+        self.backdropLayer = bl
+        super.init(frame: frame)
+        wantsLayer = true
+        clipsToBounds = true
+        layer?.cornerRadius = cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+        bl.frame = bounds
+        layer?.addSublayer(bl)
+        isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.cornerRadius = cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+        backdropLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    func setBlurRadius(_ radius: Int) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let clamped = max(0, min(40, radius))
+        if clamped <= 0 {
+            backdropLayer.filters = nil
+            if backdropLayer.responds(to: Self.setEnabledSel) {
+                backdropLayer.setValue(false, forKey: "enabled")
+            }
+            isHidden = true
+            return
+        }
+
+        guard let filterClass = Self.filterClass,
+              filterClass.responds(to: Self.filterWithTypeSel),
+              let filter = filterClass.perform(Self.filterWithTypeSel, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject else {
+            backdropLayer.filters = nil
+            isHidden = true
+            return
+        }
+        filter.setValue(Double(clamped), forKey: "inputRadius")
+        filter.setValue(true, forKey: "inputNormalizeEdges")
+        backdropLayer.filters = [filter]
+        if backdropLayer.responds(to: Self.setEnabledSel) {
+            backdropLayer.setValue(true, forKey: "enabled")
+        }
+        backdropLayer.frame = bounds
+        isHidden = false
+    }
+}
+
+/// 单窗统一圆角玻璃容器：标准磨砂纯走原生 NSGlassEffectView(.regular)，清透玻璃按圆角叠加可控柔焦底层；
+/// 同时对容器自身与窗口根视图 NSNextStepFrame 施加相同连续圆角裁切，避免 NSGlassEffectView 内部 CABackdropLayer 触发直角阴影框线。
+@MainActor
+private final class RoundedGlassContainerView: NSView {
+    static var supportsCustomBlur: Bool { BackdropBlurLayerView.isAvailable }
+
+    private let cornerRadius: CGFloat
+    private var backdropView: BackdropBlurLayerView?
+    let glassView: NSGlassEffectView
+
+    init(frame: NSRect, cornerRadius: CGFloat) {
+        self.cornerRadius = cornerRadius
+        self.glassView = NSGlassEffectView(frame: NSRect(origin: .zero, size: frame.size))
+        super.init(frame: frame)
+        wantsLayer = true
+        clipsToBounds = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        autoresizingMask = [.width, .height]
+
+        glassView.cornerRadius = cornerRadius
+        glassView.tintColor = nil
+        glassView.autoresizingMask = [.width, .height]
+        addSubview(glassView)
+        applyCornerClipping()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyCornerClipping()
+    }
+
+    override func layout() {
+        super.layout()
+        applyCornerClipping()
+    }
+
+    private func applyCornerClipping() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.cornerRadius = cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+        if let frameView = superview {
+            frameView.wantsLayer = true
+            frameView.clipsToBounds = true
+            frameView.layer?.cornerRadius = cornerRadius
+            frameView.layer?.cornerCurve = .continuous
+            frameView.layer?.masksToBounds = true
+        }
+        CATransaction.commit()
+    }
+
+    func apply(style: WindowGlassStyle, clearBlurRadius: Int) {
+        let clampedBlur = max(0, min(40, clearBlurRadius))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        switch style {
+        case .regular:
+            removeBackdropView()
+            glassView.style = .regular
+        case .clear:
+            glassView.style = .clear
+            if clampedBlur > 0, BackdropBlurLayerView.isAvailable {
+                let view: BackdropBlurLayerView
+                if let existing = backdropView {
+                    view = existing
+                } else {
+                    let created = BackdropBlurLayerView(frame: bounds, cornerRadius: cornerRadius)
+                    created.autoresizingMask = [.width, .height]
+                    addSubview(created, positioned: .below, relativeTo: glassView)
+                    backdropView = created
+                    view = created
+                }
+                view.frame = bounds
+                view.setBlurRadius(clampedBlur)
+            } else {
+                removeBackdropView()
+            }
+        }
+        glassView.tintColor = nil
+        applyCornerClipping()
+        CATransaction.commit()
+    }
+
+    private func removeBackdropView() {
+        backdropView?.setBlurRadius(0)
+        backdropView?.removeFromSuperview()
+        backdropView = nil
+    }
 }
 
 /// 专供常驻搜索框使用的 Field Editor：直接拦截 IME 的 `setMarkedText` / `unmarkText` / `didChangeText`，
