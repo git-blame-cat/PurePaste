@@ -673,6 +673,12 @@ public partial class App : Application
         SyncStatusUpdated?.Invoke();
     }
 
+    public void PreviewDockGlass(int blurRadius, int tintOpacity) =>
+        _dockWindow?.ApplyGlassAppearance(blurRadius, tintOpacity);
+
+    public void PreviewDetailGlass(int blurRadius, int tintOpacity) =>
+        _dockWindow?.ApplyPreviewGlassAppearance(blurRadius, tintOpacity);
+
     public void ShowSettings() => ShowSettings(0);
 
     public void ShowSettings(int initialPage)

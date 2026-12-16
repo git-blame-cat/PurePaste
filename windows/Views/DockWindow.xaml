@@ -10,7 +10,7 @@
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
         TextOptions.TextRenderingMode="ClearType"
-        TextOptions.TextFormattingMode="Display"
+        TextOptions.TextFormattingMode="Ideal"
         PreviewKeyDown="Window_PreviewKeyDown"
         PreviewKeyUp="Window_PreviewKeyUp"
         Deactivated="Window_Deactivated">
@@ -265,7 +265,7 @@
 
         <Style x:Key="CardListBoxItemStyle" TargetType="ListBoxItem">
             <Setter Property="Padding" Value="0" />
-            <Setter Property="Margin" Value="{Binding CardContainerMargin}" />
+            <Setter Property="Margin" Value="{x:Static local:DockCardAppearance.ItemMargin}" />
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="BorderThickness" Value="0" />
             <Setter Property="FocusVisualStyle" Value="{x:Null}" />
@@ -277,6 +277,9 @@
                 </Setter.Value>
             </Setter>
             <Style.Triggers>
+                <DataTrigger Binding="{Binding Index}" Value="0">
+                    <Setter Property="Margin" Value="{x:Static local:DockCardAppearance.FirstItemMargin}" />
+                </DataTrigger>
                 <DataTrigger Binding="{Binding IsSelected}" Value="True">
                     <Setter Property="Panel.ZIndex" Value="1" />
                 </DataTrigger>
@@ -325,7 +328,7 @@
                 <Border x:Name="DockGlassTintLayer" IsHitTestVisible="False" />
                 <Grid RenderOptions.ClearTypeHint="Enabled" TextOptions.TextRenderingMode="ClearType">
             <Grid.RowDefinitions>
-                <RowDefinition Height="52" />
+                <RowDefinition Height="{x:Static local:DockCardAppearance.ToolbarHeight}" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
@@ -512,9 +515,10 @@
                 </StackPanel>
             </Grid>
 
-            <!-- 横向 1:1 正方形虚拟化卡片条（向上借用顶栏按钮下方 12px 留白，内部 16px 顶部缓冲确保选中上浮 -12px 与阴影零裁切，且不改原卡片位置与尺寸） -->
-            <Grid Grid.Row="0" Grid.RowSpan="2" Margin="0,40,0,0" SizeChanged="CardStrip_SizeChanged">
+            <!-- 让滚动视口覆盖整个玻璃面板，选中上浮时投影可以自然延伸到工具栏下方。 -->
+            <Grid Grid.Row="0" Grid.RowSpan="2" SizeChanged="CardStrip_SizeChanged">
                 <ListBox x:Name="CardList"
+                         SelectionChanged="CardList_SelectionChanged" IsSynchronizedWithCurrentItem="False"
                          Padding="0"
                          Background="{x:Null}" BorderThickness="0"
                          ItemContainerStyle="{StaticResource CardListBoxItemStyle}"
@@ -543,10 +547,8 @@
                     </ListBox.ItemsPanel>
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <!-- 卡片根容器：1:1 对齐 macOS 选中上浮 -12px + 底部同色漫反射柔光 + 单层柔和主阴影 + 细轮廓线，不改原版布局尺寸 -->
-                            <Border Width="{Binding CardShellWidth, RelativeSource={RelativeSource AncestorType=Window}}"
-                                    Height="{Binding CardShellHeight, RelativeSource={RelativeSource AncestorType=Window}}"
-                                    Margin="0,0,10,0" Background="Transparent"
+                            <Border Margin="{x:Static local:DockCardAppearance.BottomMargin}" Width="{Binding CardWidth, RelativeSource={RelativeSource AncestorType=Window}}"
+                                    Background="Transparent"
                                     ContextMenu="{StaticResource CardContextMenu}"
                                     Loaded="CardRoot_Loaded"
                                     DataContextChanged="CardRoot_DataContextChanged"
@@ -555,99 +557,25 @@
                                     MouseEnter="Card_MouseEnter"
                                     MouseLeave="Card_MouseLeave"
                                     ContextMenuOpening="Card_ContextMenuOpening">
-                                <Border.RenderTransform>
-                                    <TranslateTransform Y="0" />
-                                </Border.RenderTransform>
                                 <Grid>
-                                    <!-- 1. 独立底部内缩同色漫反射光晕兄弟层（仅选中态显示，与主阴影分离互不二次投影，不包裹文字确保 ClearType 锐利） -->
-                                    <Border Margin="7.6,15.6,7.6,2.6" CornerRadius="18"
+                                    <!-- 从后向前绘制。光晕和投影分别合成，外轮廓和卡身共用同一条连续曲线。 -->
+                                    <Border x:Name="CardGlow" Visibility="Collapsed" IsHitTestVisible="False"
+                                            Margin="{x:Static local:DockCardAppearance.GlowMargin}"
+                                            CornerRadius="{x:Static local:DockCardAppearance.GlowCornerRadius}"
                                             Background="{Binding AccentGlowBrush}"
-                                            IsHitTestVisible="False">
-                                        <Border.RenderTransform>
-                                            <TranslateTransform Y="11" />
-                                        </Border.RenderTransform>
-                                        <Border.Effect>
-                                            <BlurEffect Radius="24" RenderingBias="Performance" />
-                                        </Border.Effect>
-                                        <Border.Style>
-                                            <Style TargetType="Border">
-                                                <Setter Property="Visibility" Value="Collapsed" />
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                        <Setter Property="Visibility" Value="Visible" />
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Border.Style>
-                                    </Border>
-
-                                    <!-- 2. 独立底层主投影兄弟层：纯实心底色 + 适度内缩（避免图片棋盘格投出花影与彩色顶栏抗锯齿白边），不包裹文字确保 ClearType 锐利 -->
-                                    <Border Margin="2.6" CornerRadius="15" Background="{Binding ShadowCasterBackground}" IsHitTestVisible="False">
-                                        <Border.Style>
-                                            <Style TargetType="Border">
-                                                <Setter Property="Effect">
-                                                    <Setter.Value>
-                                                        <DropShadowEffect Color="#000000" Opacity="0.05" BlurRadius="6" ShadowDepth="1" Direction="270" />
-                                                    </Setter.Value>
-                                                </Setter>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding IsDarkTheme}" Value="True">
-                                                        <Setter Property="Effect">
-                                                            <Setter.Value>
-                                                                <DropShadowEffect Color="#000000" Opacity="0.18" BlurRadius="6" ShadowDepth="1" Direction="270" />
-                                                            </Setter.Value>
-                                                        </Setter>
-                                                    </DataTrigger>
-                                                    <DataTrigger Binding="{Binding IsHovered}" Value="True">
-                                                        <Setter Property="Effect">
-                                                            <Setter.Value>
-                                                                <DropShadowEffect Color="#000000" Opacity="0.10" BlurRadius="10" ShadowDepth="2" Direction="270" />
-                                                            </Setter.Value>
-                                                        </Setter>
-                                                    </DataTrigger>
-                                                    <MultiDataTrigger>
-                                                        <MultiDataTrigger.Conditions>
-                                                            <Condition Binding="{Binding IsHovered}" Value="True" />
-                                                            <Condition Binding="{Binding IsDarkTheme}" Value="True" />
-                                                        </MultiDataTrigger.Conditions>
-                                                        <Setter Property="Effect">
-                                                            <Setter.Value>
-                                                                <DropShadowEffect Color="#000000" Opacity="0.30" BlurRadius="10" ShadowDepth="2" Direction="270" />
-                                                            </Setter.Value>
-                                                        </Setter>
-                                                    </MultiDataTrigger>
-                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                        <Setter Property="Effect">
-                                                            <Setter.Value>
-                                                                <DropShadowEffect Color="#0F172A" Opacity="0.20" BlurRadius="26" ShadowDepth="13" Direction="270" />
-                                                            </Setter.Value>
-                                                        </Setter>
-                                                    </DataTrigger>
-                                                    <MultiDataTrigger>
-                                                        <MultiDataTrigger.Conditions>
-                                                            <Condition Binding="{Binding IsSelected}" Value="True" />
-                                                            <Condition Binding="{Binding IsDarkTheme}" Value="True" />
-                                                        </MultiDataTrigger.Conditions>
-                                                        <Setter Property="Effect">
-                                                            <Setter.Value>
-                                                                <DropShadowEffect Color="#000000" Opacity="0.56" BlurRadius="26" ShadowDepth="13" Direction="270" />
-                                                            </Setter.Value>
-                                                        </Setter>
-                                                    </MultiDataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Border.Style>
-                                    </Border>
-
-                                    <!-- 3. 16px 圆角卡片本体（ClearType 完全独立锐利，无非整数倍缩放） -->
-                                    <Grid Margin="1.6" RenderOptions.ClearTypeHint="Enabled">
+                                            Effect="{x:Static local:DockCardAppearance.GlowBlur}" />
+                                    <Path Data="{Binding Clip, ElementName=CardShape}" Stretch="Fill"
+                                          Fill="{Binding CardSurfaceBrush}" IsHitTestVisible="False"
+                                          Margin="{Binding CardShadow.Margin}" Effect="{Binding CardShadow.Effect}" />
+                                    <local:CardClipGrid x:Name="CardShape" IsHitTestVisible="False" />
+                                    <local:CardClipGrid x:Name="CardBody" RenderOptions.ClearTypeHint="Enabled">
                                         <Grid.RowDefinitions>
-                                            <RowDefinition Height="46" />
+                                            <RowDefinition Height="{x:Static local:DockCardAppearance.HeaderHeight}" />
                                             <RowDefinition Height="*" />
                                         </Grid.RowDefinitions>
 
-                                        <!-- 1. 46px 彩色渐变顶栏 -->
-                                        <Border Grid.Row="0" CornerRadius="16,16,0,0" Padding="14,5,10,5" SnapsToDevicePixels="False">
+                                        <!-- 彩色渐变顶栏 -->
+                                        <Border Grid.Row="0" Padding="14,5,10,5" SnapsToDevicePixels="False">
                                             <Border.Background>
                                                 <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
                                                     <GradientStop Color="{Binding AccentStart}" Offset="0" />
@@ -657,7 +585,7 @@
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="38" />
+                                                    <ColumnDefinition Width="{x:Static local:DockCardAppearance.IconColumn}" />
                                                 </Grid.ColumnDefinitions>
                                                 <StackPanel VerticalAlignment="Center" Margin="0,0,6,0">
                                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -676,16 +604,16 @@
                                                                FontSize="10" Margin="0,3,0,0" TextTrimming="CharacterEllipsis" />
                                                 </StackPanel>
 
-                                                <!-- 38×38 来源应用图标（真实图标直接铺满对齐 macOS，无图标时显示白底圆角徽章） -->
-                                                <Grid Grid.Column="1" Width="38" Height="38" VerticalAlignment="Center" HorizontalAlignment="Right"
+                                                <!-- 38 DIP 图标框内，应用主体和缺省徽章均约 31 DIP。 -->
+                                                <Grid Grid.Column="1" Width="{x:Static local:DockCardAppearance.IconSize}" Height="{x:Static local:DockCardAppearance.IconSize}" VerticalAlignment="Center" HorizontalAlignment="Right"
                                                       ToolTip="{Binding SourceTooltip}">
-                                                    <Border Width="34" Height="34" CornerRadius="9" Background="#F0FFFFFF"
+                                                    <Border Width="31" Height="31" CornerRadius="8" Background="#F0FFFFFF"
                                                             HorizontalAlignment="Center" VerticalAlignment="Center"
                                                             Visibility="{Binding FallbackIconVisibility}">
                                                         <local:LucideIcon Glyph="{Binding FallbackHeaderGlyph}" Size="16" StrokeThickness="2"
                                                                           IconBrush="{Binding AccentStartBrush}" />
                                                     </Border>
-                                                    <Image Width="34" Height="34" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                    <Image Width="{x:Static local:DockCardAppearance.IconSize}" Height="{x:Static local:DockCardAppearance.IconSize}" HorizontalAlignment="Center" VerticalAlignment="Center"
                                                            Source="{Binding SourceAppIcon}" Stretch="Uniform"
                                                            RenderOptions.BitmapScalingMode="HighQuality"
                                                            Visibility="{Binding RealIconVisibility}" />
@@ -694,7 +622,7 @@
                                         </Border>
 
                                         <!-- 2. 下半段内容区 + 28px 底栏（图片卡自动铺 16×16 棋盘格） -->
-                                        <Border Grid.Row="1" CornerRadius="0,0,16,16" SnapsToDevicePixels="False"
+                                        <Border Grid.Row="1" SnapsToDevicePixels="False"
                                                 Background="{Binding CardBodyBackground}">
                                             <Grid>
                                                 <Grid.RowDefinitions>
@@ -716,7 +644,7 @@
                                                         <local:HighlightedTextBlock Value="{Binding NoteText}"
                                                                                     Highlight="{Binding SearchQuery}"
                                                                                     Foreground="{Binding BodyTextBrush}"
-                                                                                    FontSize="13.5" LineHeight="20"
+                                                                                    FontSize="14" LineHeight="21"
                                                                                     TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
                                                     </DockPanel>
 
@@ -808,7 +736,7 @@
                                                                                     Cursor="{Binding LinkCursor}"
                                                                                     ToolTip="{Binding LinkTooltip}"
                                                                                     Foreground="{Binding BodyTextBrush}"
-                                                                                    FontSize="13.5" LineHeight="20"
+                                                                                    FontSize="14" LineHeight="21"
                                                                                     TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
                                                                                     Visibility="{Binding TextVisibility}" />
                                                     </Grid>
@@ -944,31 +872,27 @@
                                                 </Grid>
                                             </Grid>
                                         </Border>
-                                    </Grid>
-
-                                    <!-- 4. 极细圆角轮廓描边叠加层（1:1 对齐 macOS strokeBorder：静息 0.5px，选中 1.5px） -->
-                                    <Border Margin="1.6" CornerRadius="16" IsHitTestVisible="False" SnapsToDevicePixels="False">
-                                        <Border.Style>
-                                            <Style TargetType="Border">
-                                                <Setter Property="BorderThickness" Value="0.5" />
-                                                <Setter Property="BorderBrush" Value="{Binding IdleBorderBrush}" />
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                        <Setter Property="BorderThickness" Value="1.5" />
-                                                        <Setter Property="BorderBrush" Value="{Binding SelectedBorderBrush}" />
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Border.Style>
-                                    </Border>
+                                        <Canvas x:Name="IdleOutline" Grid.RowSpan="2" IsHitTestVisible="False" SnapsToDevicePixels="False">
+                                            <Path Data="{Binding Clip, ElementName=CardBody}" Stretch="None"
+                                                  StrokeThickness="1" Stroke="{Binding IdleBorderBrush}" />
+                                        </Canvas>
+                                    </local:CardClipGrid>
                                 </Grid>
                             </Border>
+                            <DataTemplate.Triggers>
+                                <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                    <Setter TargetName="CardGlow" Property="Visibility" Value="Visible" />
+                                    <Setter TargetName="CardShape" Property="Background" Value="{Binding SelectedBorderBrush}" />
+                                    <Setter TargetName="CardBody" Property="Inset" Value="{x:Static local:DockCardAppearance.SelectionInset}" />
+                                    <Setter TargetName="IdleOutline" Property="Visibility" Value="Collapsed" />
+                                </DataTrigger>
+                            </DataTemplate.Triggers>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                 </ListBox>
             </Grid>
 
-            <!-- 1:1 macOS 空状态占位（保持在 Grid.Row="1" 垂直居中，不受卡片条上借 12px 影响） -->
+            <!-- 空状态在工具栏下方的内容区居中。 -->
             <StackPanel x:Name="EmptyStatePanel" Grid.Row="1" Visibility="Collapsed"
                         HorizontalAlignment="Center" VerticalAlignment="Center"
                         IsHitTestVisible="False">

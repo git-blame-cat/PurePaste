@@ -797,6 +797,7 @@ public sealed class BlobTransferRuntime
             Directory.CreateDirectory(dir);
             var dst = Path.Combine(dir, actualSha + ".png");
             File.Move(tempFile, dst, true);
+            SourceIconFiles.NotifyPublished(dst);
             return dst;
         }
         if (blob.Role == "image")

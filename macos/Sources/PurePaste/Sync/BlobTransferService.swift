@@ -731,6 +731,7 @@ actor BlobTransferService {
                     try FileManager.default.moveItem(at: tempFile, to: dest)
                 }
                 publishedPath = dest.path
+                SourceIconFiles.notifyPublished(dest)
             } else if blob.role == "image" {
                 let rel = "images/\(actualSHA).png"
                 let dest = db.dataDir.appendingPathComponent(rel)

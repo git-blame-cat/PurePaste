@@ -36,6 +36,14 @@ public sealed record RuntimeSettings
     public string SettingsShortcut { get; init; } = "Alt+X";
     public bool TakeOverWinV { get; init; }
     public double DockHeight { get; init; } = 340;
+    public const int DefaultDockBlurRadius = 8;
+    public const int DefaultDockTintOpacity = 7;
+    public int DockGlassBlurRadius { get; init; } = DefaultDockBlurRadius;
+    public int DockGlassTintOpacity { get; init; } = DefaultDockTintOpacity;
+    public const int DefaultPreviewBlurRadius = 14;
+    public const int DefaultPreviewTintOpacity = 55;
+    public int PreviewGlassBlurRadius { get; init; } = DefaultPreviewBlurRadius;
+    public int PreviewGlassTintOpacity { get; init; } = DefaultPreviewTintOpacity;
     public string WindowPosition { get; init; } = "跟随鼠标";
     public bool ScrollToTopOnOpen { get; init; } = true;
     public string SelectRangeOnOpen { get; init; } = "preserve";

@@ -22,6 +22,26 @@ extension Database {
         }
     }
 
+    private static let missingAccent = "TRIM(COALESCE(accent_start,'')) = '' OR TRIM(COALESCE(accent_end,'')) = ''"
+
+    func iconsMissingAccents() -> [(id: String, hash: String)] {
+        readQueue.sync {
+            query("SELECT id,icon_hash FROM clipboard_apps WHERE icon_hash <> '' AND (\(Self.missingAccent))", on: readDB) { r in
+                (r.text(0), r.text(1))
+            }
+        }
+    }
+
+    // 采样期间同一应用可能已更新图标或同步了配色，提交时再次检查。
+    func fillMissingAccent(id: String, hash: String, start: String, end: String) {
+        writeQueue.sync {
+            try? exec("""
+            UPDATE clipboard_apps SET accent_start=?, accent_end=?, updated_at=?
+            WHERE id=? AND icon_hash=? AND (\(Self.missingAccent))
+            """, [.text(start), .text(end), .text(Self.timestamp(Date())), .text(id), .text(hash)])
+        }
+    }
+
     func listApps() -> [ClipboardAppRecord] {
         readQueue.sync {
             query("SELECT id,name,icon_hash,COALESCE(accent_start,'#2B8FF7'),COALESCE(accent_end,'#1B80F4'),platform FROM clipboard_apps;", on: readDB) { r in

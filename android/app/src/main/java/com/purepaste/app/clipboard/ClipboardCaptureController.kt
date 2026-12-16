@@ -7,7 +7,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.PersistableBundle
@@ -28,6 +27,7 @@ import com.purepaste.app.storage.ClipboardAppEntity
 import com.purepaste.app.storage.ClipboardItemEntity
 import com.purepaste.app.storage.StorageFiles
 import com.purepaste.app.sync.SafeZip
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -76,6 +76,7 @@ class ClipboardCaptureController(
     private val loopGuard: ClipboardLoopGuard,
     private val quotaLeases: ContentQuotaLeaseStore,
     private val hasOnlineLanPeer: () -> Boolean = { false },
+    private val findSourceApp: suspend (String) -> ClipboardAppEntity?,
     private val onShareDraftStarted: suspend (ClipboardItemEntity, ClipboardAppEntity?) -> Unit = { _, _ -> },
     private val onShareDraftAborted: suspend (String) -> Unit = {},
     private val onCaptured: suspend (CapturedClipboardItem) -> Unit,
@@ -823,63 +824,64 @@ class ClipboardCaptureController(
         return BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
     }
 
-    private fun sourceApp(packageName: String?): Pair<ClipboardAppEntity, File>? {
+    private suspend fun sourceApp(packageName: String?): Pair<ClipboardAppEntity, File>? {
         val id = packageName?.takeIf(String::isNotBlank) ?: return null
         sourceAppCache[id]?.takeIf { it.second.isFile }?.let { return it }
         return runCatching {
             val info = appContext.packageManager.getApplicationInfo(id, 0)
             val name = appContext.packageManager.getApplicationLabel(info).toString().take(80).ifBlank { id }
             val drawable = appContext.packageManager.getApplicationIcon(info)
-            val ownsSource = drawable !is BitmapDrawable
-            val source = (drawable as? BitmapDrawable)?.bitmap ?: Bitmap.createBitmap(
-                drawable.intrinsicWidth.coerceAtLeast(1), drawable.intrinsicHeight.coerceAtLeast(1), Bitmap.Config.ARGB_8888,
-            ).also { bmp -> drawable.setBounds(0, 0, bmp.width, bmp.height); drawable.draw(Canvas(bmp)) }
-            val bitmap = if (source.width > 128 || source.height > 128) {
-                val scale = minOf(128f / source.width, 128f / source.height)
-                Bitmap.createScaledBitmap(source, (source.width * scale).toInt().coerceAtLeast(1), (source.height * scale).toInt().coerceAtLeast(1), true)
-            } else source
-            val (accentStart, accentEnd) = extractAccentGradient(bitmap)
-            val bytes = ByteArrayOutputStream().use { out -> check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)); out.toByteArray() }
-            if (bitmap !== source) bitmap.recycle()
-            if (ownsSource) source.recycle()
+            // 自适应和矢量图标直接绘制到目标尺寸，小位图不放大。
+            val source = (drawable as? BitmapDrawable)?.bitmap
+            val width = source?.width ?: drawable.intrinsicWidth.coerceAtLeast(1)
+            val height = source?.height ?: drawable.intrinsicHeight.coerceAtLeast(1)
+            val scale = SourceIconFiles.MAX_PIXELS.toFloat() / max(width, height)
+            val targetWidth = (width * scale).toInt().coerceAtLeast(1)
+            val targetHeight = (height * scale).toInt().coerceAtLeast(1)
+            val bitmap = when {
+                source == null -> Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888).also { bmp ->
+                    drawable.setBounds(0, 0, bmp.width, bmp.height)
+                    drawable.draw(Canvas(bmp))
+                }
+                scale < 1f -> Bitmap.createScaledBitmap(source, targetWidth, targetHeight, true)
+                else -> source
+            }
+            val bytes = ByteArrayOutputStream().use { out ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out))
+                out.toByteArray()
+            }
             val hash = ProtocolCrypto.sha256Hex(bytes)
+            // 同一个应用的历史卡片共享配色，图标更新时才重新采样。
+            val saved = findSourceApp(id)
+            val (accentStart, accentEnd) = if (saved?.iconHash == hash &&
+                !saved.accentStart.isNullOrBlank() && !saved.accentEnd.isNullOrBlank()
+            ) {
+                saved.accentStart to saved.accentEnd
+            } else {
+                extractAccentGradient(bitmap)
+            }
+            if (bitmap !== source) bitmap.recycle()
             val directory = File(appContext.filesDir, "app-icons").apply { mkdirs() }
             val target = File(directory, "$hash.png")
             if (!target.isFile) {
                 val temporary = File(directory, ".$hash.tmp")
                 temporary.writeBytes(bytes)
                 java.nio.file.Files.move(temporary.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                SourceIconFiles.published(target)
             }
             val now = ProtocolTime.now()
             val pair = ClipboardAppEntity(id, name, hash, accentStart, accentEnd, "android", now, now) to target
             sourceAppCache[id] = pair
             pair
-        }.getOrNull()
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
     }
 
-    /** 从来源应用图标采样提取主色渐变，让不同 App 的卡片顶栏拥有 EcoPaste 原版辨识度。 */
     private fun extractAccentGradient(bitmap: Bitmap): Pair<String, String> {
-        val sample = Bitmap.createScaledBitmap(bitmap, 24, 24, true)
-        var bestR = 43; var bestG = 143; var bestB = 247; var bestScore = -1f
-        val hsv = FloatArray(3)
-        for (y in 0 until sample.height) {
-            for (x in 0 until sample.width) {
-                val pixel = sample.getPixel(x, y)
-                if (Color.alpha(pixel) < 160) continue
-                Color.colorToHSV(pixel, hsv)
-                val sat = hsv[1]; val value = hsv[2]
-                if (sat < 0.22f || value < 0.22f || value > 0.96f) continue
-                val score = sat * 0.7f + (1f - kotlin.math.abs(value - 0.62f)) * 0.3f
-                if (score > bestScore) {
-                    bestScore = score
-                    bestR = Color.red(pixel); bestG = Color.green(pixel); bestB = Color.blue(pixel)
-                }
-            }
-        }
+        val size = IconPalette.SAMPLE_SIZE
+        val sample = Bitmap.createScaledBitmap(bitmap, size, size, true)
+        val pixels = IntArray(size * size)
+        sample.getPixels(pixels, 0, size, 0, 0, size, size)
         if (sample !== bitmap) sample.recycle()
-        Color.RGBToHSV(bestR, bestG, bestB, hsv)
-        val startColor = Color.HSVToColor(floatArrayOf(hsv[0], hsv[1].coerceIn(0.45f, 0.85f), hsv[2].coerceIn(0.55f, 0.82f)))
-        val endColor = Color.HSVToColor(floatArrayOf((hsv[0] + 10f) % 360f, (hsv[1] + 0.08f).coerceIn(0.50f, 0.92f), (hsv[2] - 0.14f).coerceIn(0.38f, 0.70f)))
-        return String.format("#%06X", 0xFFFFFF and startColor) to String.format("#%06X", 0xFFFFFF and endColor)
+        return IconPalette.gradient(pixels)
     }
 }

@@ -515,7 +515,7 @@ struct DockView: View {
             }
             .offset(y: 1)
         }
-        .frame(height: 52)
+        .frame(height: DockCardAppearance.toolbarHeight)
         .padding(.horizontal, 20)
         .background(Color.clear)
         .zIndex(1)
@@ -523,12 +523,8 @@ struct DockView: View {
 
     private var cardListStrip: some View {
         GeometryReader { geo in
-            // 对齐 EcoPaste ListItemRow（aspect-square h-full px-[6px] pt-0 pb-2.5 + 外层 16px 边距）：
-            // 左右外距 22pt（contentMargins 不被 scrollTo 吃掉）、底部留 10pt、选中框壳间距 12pt（白卡间距 16pt）。
-            let shellWidth = max(184, geo.size.height - 12)
-            let shellHeight = max(186, geo.size.height - 10)
-            let cardWidth = shellWidth - 4
-            let cardHeight = shellHeight - 4
+            let size = DockCardAppearance.cardSize(stripHeight: geo.size.height)
+            let margin = DockCardAppearance.stripMargin
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     if vm.items.isEmpty {
@@ -540,7 +536,7 @@ struct DockView: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                         }
-                        .frame(width: max(geo.size.width - 44, 400), height: shellHeight)
+                        .frame(width: max(geo.size.width - 2 * margin, 400), height: size.height + 2 * DockCardAppearance.shell)
                     } else {
                         let cardEnv = CardRenderEnv(
                             deviceId: vm.deviceId,
@@ -556,7 +552,7 @@ struct DockView: View {
                             fileMaxCount: vm.settings.fileMaxCount,
                             groups: vm.groups
                         )
-                        LazyHStack(spacing: 12) {
+                        LazyHStack(spacing: DockCardAppearance.stripSpacing) {
                             ForEach(Array(vm.items.enumerated()), id: \.element.id) { index, item in
                                 ClipboardCardView(
                                     item: item,
@@ -564,8 +560,8 @@ struct DockView: View {
                                     isSelected: vm.selectedItemId == item.id,
                                     isCopiedFeedback: vm.copiedFeedbackItemId == item.id,
                                     isCommandLinkActive: vm.commandPressed && (item.subKind == .url || item.subKind == .email),
-                                    cardWidth: cardWidth,
-                                    cardHeight: cardHeight,
+                                    cardWidth: size.width,
+                                    cardHeight: size.height,
                                     env: cardEnv,
                                     vm: vm
                                 )
@@ -576,12 +572,11 @@ struct DockView: View {
                                 }
                             }
                         }
-                        .padding(.top, 0)
-                        .padding(.bottom, 10)
+                        .padding(.bottom, DockCardAppearance.bottomPadding)
                     }
                 }
                 .scrollClipDisabled(true)
-                .contentMargins(.horizontal, 22, for: .scrollContent)
+                .contentMargins(.horizontal, margin, for: .scrollContent)
                 .onChange(of: vm.scrollCommand) { _, cmd in
                     guard let cmd else { return }
                     if cmd.forceLeading || !cmd.animated {
@@ -589,7 +584,6 @@ struct DockView: View {
                         return
                     }
                     let viewportW = geo.size.width
-                    let margin: CGFloat = 22
                     if let rect = vm.cardFramesInPanel[cmd.targetId] {
                         // 已完整处于可视区域内时不滚动，让预览窗顺着卡片当前位置左右跟随
                         if rect.minX >= margin - 1 && rect.maxX <= viewportW - margin + 1 {

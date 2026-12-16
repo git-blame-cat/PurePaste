@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -11,7 +12,6 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
-using System.Windows.Shapes;
 using System.Windows.Threading;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
@@ -23,42 +23,33 @@ using PurePaste.Storage;
 
 namespace PurePaste.Views;
 
-/// <summary>
-/// 1:1 对齐 macOS PreviewSheet 的统一带底部箭头预览浮窗：
-/// - 同时承载「悬停预览（不抢焦点）」与「空格/右键详情预览（可交互、可滚动、支持左右键跟随切换）」；
-/// - 采用单层 AllowsTransparency 透明容器（主体为实色 22px 圆角卡片 + 底部 14×14 菱形箭头 + 柔和阴影），
-///   无需双 HWND，在 Win10 / Win11 下均零黑边、零裁切。
-/// </summary>
+/// <summary>悬停和空格共用的独立圆角玻璃预览窗。悬停不激活，空格预览支持选取、滚动和左右切换。</summary>
 public sealed class DockPreviewWindow : Window
 {
-    private const double ShadowInsetX = 22;
-    private const double ShadowInsetTop = 14;
-    private const double ShadowInsetBottom = 26;
+    private const double ShadowInsetX = 28;
+    private const double ShadowInsetTop = 20;
+    private const double ShadowInsetBottom = 36;
     private const double CardCornerRadius = 22;
 
     private readonly App _app;
     private readonly DockWindow _ownerDock;
     private readonly Func<ClipboardDetailRow, Task> _onCopy;
     private readonly bool _nonActivating;
-    private readonly Canvas _stage;
-    private readonly Grid _cardShadowHost;
-    private readonly Border _shadowCardShape;
-    private readonly Border _shadowArrowShape;
-    private readonly Grid _cardFrame;
-    private readonly Border _cardBody;
-    private readonly Border _arrowDiamond;
+    private readonly Image _backdropImage = new() { Stretch = Stretch.Fill };
+    private readonly Border _tint = new() { IsHitTestVisible = false };
+    private CapturedBackdropBuffer? _backdropRaw;
+    private Point _backdropOrigin;
+    private int _blurRadius;
+    private int _tintOpacity;
     private readonly DockPanel _headerPanel;
     private readonly Grid _contentHost;
     private readonly TextBlock _footerText;
     private readonly bool _dark;
 
-    private ClipboardCardRow _card;
+    private ClipboardCardRow _card => ((ClipboardCardModel)DataContext).Row;
     private ClipboardDetailRow _detail;
     private bool _renderHtml;
     private bool _copiedFeedback;
-    private double _cardWidth = 640;
-    private double _cardHeight = 280;
-    private IntPtr _hwnd;
     private int _loadGeneration;
 
     public string CurrentItemId => _detail.Id;
@@ -67,14 +58,15 @@ public sealed class DockPreviewWindow : Window
     public DockPreviewWindow(
         App app,
         DockWindow ownerDock,
-        ClipboardCardRow card,
+        RuntimeSettings settings,
+        ClipboardCardModel card,
         ClipboardDetailRow detail,
         Func<ClipboardDetailRow, Task> onCopy,
         bool nonActivating)
     {
         _app = app;
         _ownerDock = ownerDock;
-        _card = card;
+        DataContext = card;
         _detail = detail;
         _onCopy = onCopy;
         _nonActivating = nonActivating;
@@ -91,8 +83,8 @@ public sealed class DockPreviewWindow : Window
         UiHelpers.ApplyStandardTypography(this);
         Foreground = UiHelpers.PrimaryTextBrush(_dark);
 
-        var surfaceBrush = UiHelpers.FrozenBrush(_dark ? Color.FromRgb(0x1E, 0x1E, 0x1E) : Color.FromRgb(0xFF, 0xFF, 0xFF));
-        var borderBrush = UiHelpers.FrozenBrush(_dark ? Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
+        _blurRadius = settings.PreviewGlassBlurRadius;
+        _tintOpacity = settings.PreviewGlassTintOpacity;
 
         _headerPanel = new DockPanel
         {
@@ -128,93 +120,61 @@ public sealed class DockPreviewWindow : Window
         cardLayout.Children.Add(_contentHost);
         cardLayout.Children.Add(footerBar);
 
-        _cardBody = new Border
+        var host = new Grid { Margin = new Thickness(ShadowInsetX, ShadowInsetTop, ShadowInsetX, ShadowInsetBottom) };
+        var shadow = new System.Windows.Shapes.Path
         {
-            CornerRadius = new CornerRadius(CardCornerRadius),
-            Background = surfaceBrush,
-            BorderBrush = borderBrush,
-            BorderThickness = new Thickness(0.75),
-            ClipToBounds = true,
-            Child = cardLayout
-        };
-        RenderOptions.SetClearTypeHint(_cardBody, ClearTypeHint.Enabled);
-        TextOptions.SetTextRenderingMode(_cardBody, TextRenderingMode.ClearType);
-
-        // 底部指向选中卡片中心的 14×14 菱形箭头（与主体卡片共享同一阴影容器，无缝融合）
-        _arrowDiamond = new Border
-        {
-            Width = 14,
-            Height = 14,
-            CornerRadius = new CornerRadius(2),
-            Background = surfaceBrush,
-            BorderBrush = borderBrush,
-            BorderThickness = new Thickness(0, 0, 0.75, 0.75),
-            IsHitTestVisible = false,
-            RenderTransformOrigin = new Point(0.5, 0.5),
-            RenderTransform = new RotateTransform(45)
-        };
-
-        _cardFrame = new Grid();
-        _cardFrame.Children.Add(_cardBody);
-
-        // 独立底层阴影兄弟层（卡片矩形 + 14×14 箭头同步投射统一阴影，正文层零 Effect 不发糊）
-        _shadowCardShape = new Border
-        {
-            CornerRadius = new CornerRadius(CardCornerRadius),
-            Background = surfaceBrush,
-            IsHitTestVisible = false
-        };
-        _shadowArrowShape = new Border
-        {
-            Width = 14,
-            Height = 14,
-            CornerRadius = new CornerRadius(2),
-            Background = surfaceBrush,
-            IsHitTestVisible = false,
-            RenderTransformOrigin = new Point(0.5, 0.5),
-            RenderTransform = new RotateTransform(45)
-        };
-        var shadowCanvas = new Canvas
-        {
+            Fill = _dark ? Brushes.Black : Brushes.White,
             IsHitTestVisible = false,
             Effect = new DropShadowEffect
             {
-                Color = Colors.Black,
-                BlurRadius = 26,
-                ShadowDepth = 8,
-                Direction = 270,
-                Opacity = _dark ? 0.52 : 0.20,
-                RenderingBias = RenderingBias.Quality
+                Color = Colors.Black, BlurRadius = 28, ShadowDepth = 8, Direction = 270,
+                Opacity = LiquidGlassBackdrop.ShadowOpacity(_dark), RenderingBias = RenderingBias.Quality
             }
         };
-        shadowCanvas.Children.Add(_shadowCardShape);
-        shadowCanvas.Children.Add(_shadowArrowShape);
+        var glass = new Grid { Background = Brushes.Transparent };
+        var backdrop = new Canvas { IsHitTestVisible = false };
+        RenderOptions.SetBitmapScalingMode(_backdropImage, BitmapScalingMode.Linear);
+        backdrop.Children.Add(_backdropImage);
+        glass.Children.Add(backdrop);
+        glass.Children.Add(_tint);
+        glass.Children.Add(cardLayout);
+        RenderOptions.SetClearTypeHint(cardLayout, ClearTypeHint.Enabled);
 
-        var compositeCanvas = new Canvas();
-        compositeCanvas.Children.Add(_cardFrame);
-        compositeCanvas.Children.Add(_arrowDiamond);
-        System.Windows.Controls.Panel.SetZIndex(_cardFrame, 1);
-        System.Windows.Controls.Panel.SetZIndex(_arrowDiamond, 2);
-
-        _cardShadowHost = new Grid { Background = Brushes.Transparent };
-        _cardShadowHost.Children.Add(shadowCanvas);
-        _cardShadowHost.Children.Add(compositeCanvas);
-
-        _stage = new Canvas { Background = Brushes.Transparent };
-        Canvas.SetLeft(_cardShadowHost, ShadowInsetX);
-        Canvas.SetTop(_cardShadowHost, ShadowInsetTop);
-        _stage.Children.Add(_cardShadowHost);
-        Content = _stage;
+        var rim = new System.Windows.Shapes.Path
+        {
+            Stroke = LiquidGlassBackdrop.OuterRimBrush(_dark), StrokeThickness = 1.5,
+            IsHitTestVisible = false, SnapsToDevicePixels = false
+        };
+        // 轮廓独立于布局，阴影、玻璃和内描边共享同一条曲线。
+        var outline = new Canvas { IsHitTestVisible = false };
+        outline.Children.Add(rim);
+        glass.Children.Add(outline);
+        var shadowLayer = new Canvas { IsHitTestVisible = false };
+        shadowLayer.Children.Add(shadow);
+        host.Children.Add(shadowLayer);
+        host.Children.Add(glass);
+        host.SizeChanged += (_, e) =>
+        {
+            var shape = UiHelpers.ContinuousRect(e.NewSize, CardCornerRadius);
+            glass.Clip = shadow.Data = rim.Data = shape;
+        };
+        Content = host;
+        Closed += (_, _) =>
+        {
+            _loadGeneration++;
+            _backdropImage.Source = null;
+            _backdropRaw = null;
+        };
 
         SourceInitialized += (_, _) =>
         {
-            _hwnd = new WindowInteropHelper(this).Handle;
-            if (_nonActivating && _hwnd != IntPtr.Zero)
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (_nonActivating && hwnd != IntPtr.Zero)
             {
-                var ex = Win32Native.GetWindowLong(_hwnd, Win32Native.GWL_EXSTYLE)
+                var ex = Win32Native.GetWindowLong(hwnd, Win32Native.GWL_EXSTYLE)
                     | Win32Native.WS_EX_TOOLWINDOW
                     | Win32Native.WS_EX_NOACTIVATE;
-                Win32Native.SetWindowLong(_hwnd, Win32Native.GWL_EXSTYLE, ex);
+                Win32Native.SetWindowLong(hwnd, Win32Native.GWL_EXSTYLE, ex);
             }
         };
 
@@ -227,129 +187,112 @@ public sealed class DockPreviewWindow : Window
         RenderDetail(detail, resetHtmlToggle: true);
     }
 
-    public bool ContainsScreenPoint(int x, int y)
+    /// <summary>左右切换时复用当前窗口并跟随选中卡片。</summary>
+    public void UpdateDetail(ClipboardCardModel card, ClipboardDetailRow detail, FrameworkElement? anchorElement)
     {
-        var h = _hwnd != IntPtr.Zero ? _hwnd : new WindowInteropHelper(this).Handle;
-        return h != IntPtr.Zero && Win32Native.GetWindowRect(h, out var rect) && rect.Contains(x, y);
-    }
-
-    /// <summary>原地更新预览内容并重定位箭头（供左右方向键平滑切换卡片时调用，零闪屏）。</summary>
-    public void UpdateDetail(ClipboardCardRow card, ClipboardDetailRow detail, FrameworkElement? anchorElement, Rect screenBounds)
-    {
-        _card = card;
+        DataContext = card;
         _detail = detail;
         RenderDetail(detail, resetHtmlToggle: true);
-        PositionAboveCard(anchorElement, screenBounds);
+        PositionAboveCard(anchorElement);
     }
 
-    /// <summary>锚定到指定卡片正上方，并将底部菱形箭头精确对准卡片中心。</summary>
-    public void PositionAboveCard(FrameworkElement? anchor, Rect screenBounds, double gap = 10)
+    public void PositionAboveCard(FrameworkElement? anchor)
     {
-        var maxCardW = Math.Max(360, Math.Min(680, screenBounds.Width - 48));
-        var maxCardH = Math.Max(200, Math.Min(420, _ownerDock.Top - screenBounds.Top - gap - 20));
-        ComputePreferredSize(maxCardW, maxCardH, out _cardWidth, out _cardHeight);
+        var dpi = VisualTreeHelper.GetDpi(_ownerDock);
+        var monitor = System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(_ownerDock).Handle).Bounds;
+        var screenBounds = new Rect(monitor.Left / dpi.DpiScaleX, monitor.Top / dpi.DpiScaleY,
+            monitor.Width / dpi.DpiScaleX, monitor.Height / dpi.DpiScaleY);
+        var centerX = anchor is { IsLoaded: true } && PresentationSource.FromVisual(anchor) is not null
+            ? anchor.PointToScreen(new Point(anchor.ActualWidth / 2, 0)).X / dpi.DpiScaleX
+            : _ownerDock.Left + _ownerDock.Width / 2;
+        var dockTop = _ownerDock.Top + DockWindow.ShadowPadTop;
+        var bounds = PreviewBounds(PreferredSize(), screenBounds, centerX, dockTop);
 
-        _cardFrame.Width = _cardWidth;
-        _cardFrame.Height = _cardHeight;
-        _shadowCardShape.Width = _cardWidth;
-        _shadowCardShape.Height = _cardHeight;
-        _cardShadowHost.Width = _cardWidth;
-        _cardShadowHost.Height = _cardHeight + 8;
-
-        Width = _cardWidth + ShadowInsetX * 2;
-        Height = _cardHeight + ShadowInsetTop + ShadowInsetBottom;
-        _stage.Width = Width;
-        _stage.Height = Height;
-
-        double anchorCenterX;
-        double anchorTop;
-        if (anchor is not null && anchor.IsLoaded && PresentationSource.FromVisual(anchor) is not null)
+        // 先采样再显示。左右切换时只移动底图，避免把上一张预览截入下一张。
+        if (!IsVisible)
         {
-            var dpi = VisualTreeHelper.GetDpi(anchor);
-            var sx = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
-            var sy = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
-            var screenPt = anchor.PointToScreen(new Point(0, 0));
-            anchorCenterX = screenPt.X / sx + anchor.ActualWidth / 2.0;
-            anchorTop = Math.Min(screenPt.Y / sy, _ownerDock.Top);
+            var band = PreviewBounds(new System.Windows.Size(680, 600), screenBounds, centerX, dockTop);
+            var top = Math.Max(screenBounds.Top, band.Top - 16);
+            var bottom = Math.Min(screenBounds.Bottom, band.Bottom + 12);
+            _backdropOrigin = new Point(screenBounds.Left, top);
+            _backdropImage.Width = screenBounds.Width;
+            _backdropImage.Height = bottom - top;
+            _backdropRaw = LiquidGlassBackdrop.CaptureRawHalfRes(screenBounds.Left, top, screenBounds.Width,
+                bottom - top, dpi.DpiScaleX, dpi.DpiScaleY);
+            ApplyGlassAppearance(_blurRadius, _tintOpacity);
         }
-        else
-        {
-            anchorCenterX = _ownerDock.Left + _ownerDock.Width / 2.0;
-            anchorTop = _ownerDock.Top;
-        }
-
-        // 卡片本体左边界贴屏幕安全区，窗口整体偏移扣除左侧阴影留白
-        var cardLeft = Math.Clamp(anchorCenterX - _cardWidth / 2.0, screenBounds.Left + 16, screenBounds.Right - _cardWidth - 16);
-        var cardTop = Math.Max(screenBounds.Top + 14, anchorTop - _cardHeight - gap);
-
-        Left = cardLeft - ShadowInsetX;
-        Top = cardTop - ShadowInsetTop;
-
-        // 底部菱形箭头跟随锚点中心（限制在圆角安全区内，避免探出 22px 圆角）
-        var arrowOffsetX = Math.Clamp(anchorCenterX - cardLeft, 36, _cardWidth - 36);
-        var arrowVis = anchorTop >= cardTop + _cardHeight - 4 ? Visibility.Visible : Visibility.Collapsed;
-        Canvas.SetLeft(_arrowDiamond, arrowOffsetX - 7);
-        Canvas.SetTop(_arrowDiamond, _cardHeight - 7);
-        _arrowDiamond.Visibility = arrowVis;
-        Canvas.SetLeft(_shadowArrowShape, arrowOffsetX - 7);
-        Canvas.SetTop(_shadowArrowShape, _cardHeight - 7);
-        _shadowArrowShape.Visibility = arrowVis;
+        Canvas.SetLeft(_backdropImage, _backdropOrigin.X - bounds.Left);
+        Canvas.SetTop(_backdropImage, _backdropOrigin.Y - bounds.Top);
+        Width = bounds.Width + ShadowInsetX * 2;
+        Height = bounds.Height + ShadowInsetTop + ShadowInsetBottom;
+        Left = bounds.Left - ShadowInsetX;
+        Top = bounds.Top - ShadowInsetTop;
     }
 
-    private void ComputePreferredSize(double maxW, double maxH, out double width, out double height)
+    internal void ApplyGlassAppearance(int blurRadius, int tintOpacity)
     {
-        var redacted = _detail.IsSensitive && _app.CurrentSettings.RedactSecrets;
-        if (redacted)
-        {
-            width = Math.Min(460, maxW);
-            height = Math.Min(200, maxH);
-            return;
-        }
+        var allowGlass = _backdropRaw is not null && WindowMaterialService.IsTransparencyAllowed();
+        if (!allowGlass)
+            _backdropImage.Source = null;
+        else if (_backdropImage.Source is null || _blurRadius != blurRadius)
+            _backdropImage.Source = LiquidGlassBackdrop.RenderBlurred(_backdropRaw!, blurRadius);
 
-        if (_detail.SubKind == "color")
-        {
-            width = Math.Min(440, maxW);
-            height = Math.Min(260, maxH);
-            return;
-        }
+        _blurRadius = blurRadius;
+        _tintOpacity = tintOpacity;
+        _tint.Background = LiquidGlassBackdrop.TintBrush(_dark, _backdropImage.Source is not null,
+            tintOpacityPercent: tintOpacity);
+    }
 
+    internal static Rect PreviewBounds(System.Windows.Size preferred, Rect screen, double centerX, double dockTop)
+    {
+        const double margin = 32, gap = 12;
+        var width = Math.Min(preferred.Width, Math.Max(1, screen.Width - margin * 2));
+        var available = dockTop - gap - screen.Top - 16;
+        var height = Math.Min(preferred.Height, Math.Min(Math.Max(220, available), Math.Max(1, screen.Height - 32)));
+        var left = Math.Clamp(centerX - width / 2, screen.Left + margin, Math.Max(screen.Left + margin, screen.Right - margin - width));
+        var top = available >= height ? dockTop - gap - height : screen.Top + (screen.Height - height) / 2;
+        return new Rect(left, top, width, height);
+    }
+
+    private System.Windows.Size PreferredSize()
+    {
+        if (_detail.IsSensitive && _app.CurrentSettings.RedactSecrets) return new(460, 260);
         if (_detail.Kind == "image")
         {
-            width = Math.Min(560, maxW);
-            if (_card.Width is > 0 && _card.Height is > 0)
-            {
-                var ratio = (double)_card.Width.Value / _card.Height.Value;
-                var bodyH = Math.Clamp((width - 32) / Math.Max(0.35, ratio), 160, Math.Max(180, maxH - 68));
-                height = Math.Min(maxH, bodyH + 68);
-            }
-            else
-            {
-                height = Math.Min(340, maxH);
-            }
-            return;
+            if (_card.Width is not > 0 || _card.Height is not > 0) return new(560, 380);
+            var w = _card.Width.Value;
+            var h = _card.Height.Value;
+            var scale = Math.Min(1, Math.Min(648.0 / w, 360.0 / h));
+            return new(Math.Clamp(Math.Ceiling(w * scale) + 32, 460, 680),
+                       Math.Clamp(Math.Ceiling(h * scale) + 100, 260, 600));
         }
-
         if (_detail.Kind == "files")
-        {
-            var count = ParseFilePaths(_detail.Content).Length;
-            width = Math.Min(540, maxW);
-            height = Math.Clamp(68 + 16 + Math.Max(1, count) * 46, 170, Math.Min(380, maxH));
-            return;
-        }
+            return new(680, Math.Clamp(84 + ParseFilePaths(_detail.Content).Length * 44, 260, 600));
+        if (_detail.SubKind == "color") return new(480, 320);
+        if (_detail.SubKind == "url") return new(560, 260);
+        return new(680, TextPreviewHeight(_detail.Content));
+    }
 
-        if (_detail.SubKind == "url")
+    // 与 PreviewLayoutHelper 一致，按中西文字符宽度估算换行。超过高度上限就停止扫描。
+    internal static double TextPreviewHeight(string text)
+    {
+        var rows = 0;
+        var units = 0.0;
+        foreach (var rune in text.EnumerateRunes())
         {
-            width = Math.Min(560, maxW);
-            height = Math.Min(230, maxH);
-            return;
+            if (rune.Value == '\n')
+            {
+                rows += Math.Max(1, (int)Math.Ceiling(units / 36));
+                units = 0;
+            }
+            else if (rune.Value != '\r')
+            {
+                units += rune.IsAscii ? 0.56 : 1;
+            }
+            if (rows + units / 36 > 18) return 600;
         }
-
-        // 文本 / 富文本：短文本紧凑、长文本铺开
-        var len = _detail.Content.Length;
-        var lines = _detail.Content.Split('\n').Length;
-        width = len < 80 && lines <= 2 ? Math.Min(460, maxW) : Math.Min(640, maxW);
-        var estimatedH = 68 + 36 + Math.Max(lines, (int)Math.Ceiling(len / 44.0)) * 24;
-        height = Math.Clamp(estimatedH, 170, Math.Min(380, maxH));
+        rows += Math.Max(1, (int)Math.Ceiling(units / 36));
+        return Math.Clamp(92 + rows * 28, 260, 600);
     }
 
     private void RenderDetail(ClipboardDetailRow detail, bool resetHtmlToggle)
@@ -376,8 +319,8 @@ public sealed class DockPreviewWindow : Window
 
         var closeBtn = new Button
         {
-            Width = 22,
-            Height = 22,
+            Width = 20,
+            Height = 20,
             Margin = new Thickness(0, 0, 8, 0),
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
@@ -409,18 +352,18 @@ public sealed class DockPreviewWindow : Window
             leftCluster.Children.Add(new Border
             {
                 CornerRadius = new CornerRadius(6),
-                Background = UiHelpers.FrozenBrush(Color.FromArgb(0x1C, 0x16, 0x77, 0xFF)),
-                Padding = new Thickness(7, 2, 7, 2),
+                Background = UiHelpers.FrozenBrush(_dark ? Color.FromArgb(0x14, 255, 255, 255) : Color.FromArgb(0x0A, 0, 0, 0)),
+                Padding = new Thickness(8, 3, 8, 3),
                 Margin = new Thickness(8, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
                 {
                     Text = detail.Note,
-                    FontSize = 11,
+                    FontSize = 11.5,
                     FontWeight = FontWeights.Medium,
                     MaxWidth = 200,
                     TextTrimming = TextTrimming.CharacterEllipsis,
-                    Foreground = UiHelpers.FrozenBrush(Color.FromRgb(0x16, 0x77, 0xFF))
+                    Foreground = UiHelpers.SecondaryTextBrush(_dark)
                 }
             });
         }
@@ -532,8 +475,7 @@ public sealed class DockPreviewWindow : Window
             Height = 20,
             CornerRadius = new CornerRadius(4.5),
             ClipToBounds = true,
-            VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = string.IsNullOrWhiteSpace(_card.SourceAppName) ? "本机" : _card.SourceAppName
+            VerticalAlignment = VerticalAlignment.Center
         };
 
         var fallbackBrush = UiHelpers.FrozenBrush(Color.FromRgb(0x3B, 0x82, 0xF6));
@@ -557,33 +499,16 @@ public sealed class DockPreviewWindow : Window
             IconBrush = fallbackBrush
         };
 
-        if (!string.IsNullOrWhiteSpace(_card.SourceAppIconHash))
-        {
-            var iconPath = _app.ResolveDataPath(Path.Combine("app-icons", $"{_card.SourceAppIconHash}.png"));
-            if (File.Exists(iconPath))
-            {
-                var gen = _loadGeneration;
-                _ = BitmapMemoryCache.LoadAsync(iconPath, decodePixelWidth: 80).ContinueWith(t =>
-                {
-                    if (t.Status != TaskStatus.RanToCompletion || t.Result is null) return;
-                    var bmp = t.Result;
-                    Dispatcher.BeginInvoke(() =>
-                    {
-                        if (_loadGeneration != gen) return;
-                        holder.Background = Brushes.Transparent;
-                        holder.Child = new System.Windows.Controls.Image
-                        {
-                            Source = bmp,
-                            Width = 20,
-                            Height = 20,
-                            Stretch = Stretch.UniformToFill
-                        };
-                    });
-                }, TaskScheduler.Default);
-            }
-        }
-
-        return holder;
+        // 预览和卡片观察同一份图标，文件晚到时一起替换占位符。
+        var badge = new Grid { Width = 20, Height = 20 };
+        badge.SetBinding(ToolTipProperty, nameof(ClipboardCardModel.SourceAppLabel));
+        holder.SetBinding(VisibilityProperty, nameof(ClipboardCardModel.FallbackIconVisibility));
+        var icon = new Image { Stretch = Stretch.Uniform };
+        icon.SetBinding(Image.SourceProperty, nameof(ClipboardCardModel.SourceAppIcon));
+        RenderOptions.SetBitmapScalingMode(icon, BitmapScalingMode.HighQuality);
+        badge.Children.Add(holder);
+        badge.Children.Add(icon);
+        return badge;
     }
 
     private void RebuildBody(ClipboardDetailRow detail)
@@ -622,7 +547,7 @@ public sealed class DockPreviewWindow : Window
         if (detail.SubKind == "color")
         {
             var raw = detail.Content.Trim();
-            var panel = new Grid { Margin = new Thickness(20, 8, 20, 10) };
+            var panel = new Grid { Margin = new Thickness(20, 12, 20, 12) };
             panel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -634,7 +559,7 @@ public sealed class DockPreviewWindow : Window
                 Background = swatchBrush,
                 BorderBrush = UiHelpers.FrozenBrush(_dark ? Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x1C, 0x00, 0x00, 0x00)),
                 BorderThickness = new Thickness(1),
-                MaxHeight = 160
+                MaxHeight = 180
             };
             Grid.SetRow(swatchBorder, 0);
             panel.Children.Add(swatchBorder);
@@ -660,11 +585,11 @@ public sealed class DockPreviewWindow : Window
             if (Uri.TryCreate(normUrl, UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host))
                 host = uri.Host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? uri.Host[4..] : uri.Host;
 
-            var stack = new StackPanel { Margin = new Thickness(22, 10, 22, 10) };
+            var stack = new StackPanel { Margin = new Thickness(24, 16, 24, 16) };
             stack.Children.Add(new TextBlock
             {
                 Text = host,
-                FontSize = 15.5,
+                FontSize = 16,
                 FontWeight = FontWeights.SemiBold,
                 Margin = new Thickness(0, 0, 0, 10)
             });
@@ -725,7 +650,7 @@ public sealed class DockPreviewWindow : Window
         if (detail.Kind == "image")
         {
             var bg = new Border { Background = CreateDotGridBrush(_dark) };
-            var imgHost = new Grid { Margin = new Thickness(16, 8, 16, 8) };
+            var imgHost = new Grid { Margin = new Thickness(16) };
             var fullPath = _app.ResolveDataPath(detail.Content);
             var loading = new TextBlock
             {
@@ -750,22 +675,22 @@ public sealed class DockPreviewWindow : Window
                     {
                         if (_loadGeneration != gen) return;
                         imgHost.Children.Clear();
-                        var frame = new Border
+                        var image = new Image
                         {
-                            CornerRadius = new CornerRadius(8),
-                            BorderBrush = UiHelpers.FrozenBrush(_dark ? Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x18, 0x00, 0x00, 0x00)),
-                            BorderThickness = new Thickness(0.75),
-                            ClipToBounds = true,
+                            Source = bmp,
+                            MaxWidth = _card.Width is > 0 ? _card.Width.Value : bmp.PixelWidth,
+                            MaxHeight = Math.Min(360, _card.Height is > 0 ? _card.Height.Value : bmp.PixelHeight),
+                            Stretch = Stretch.Uniform,
                             HorizontalAlignment = HorizontalAlignment.Center,
-                            VerticalAlignment = VerticalAlignment.Center,
-                            Child = new System.Windows.Controls.Image
-                            {
-                                Source = bmp,
-                                Stretch = Stretch.Uniform,
-                                SnapsToDevicePixels = true
-                            }
+                            VerticalAlignment = VerticalAlignment.Center
                         };
-                        imgHost.Children.Add(frame);
+                        RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
+                        image.SizeChanged += (_, e) => image.Clip = UiHelpers.ContinuousRect(e.NewSize, 8);
+                        imgHost.Children.Add(new Grid
+                        {
+                            Effect = new DropShadowEffect { BlurRadius = 16, ShadowDepth = 3, Direction = 270, Opacity = 0.14 },
+                            Children = { image }
+                        });
                     });
                 }, TaskScheduler.Default);
             }
@@ -776,7 +701,7 @@ public sealed class DockPreviewWindow : Window
         {
             var paths = ParseFilePaths(detail.Content);
             var isRemoteUnready = string.Equals(detail.RemoteFileState, "available", StringComparison.OrdinalIgnoreCase);
-            var stack = new StackPanel { Margin = new Thickness(10, 4, 10, 6) };
+            var stack = new StackPanel { Margin = new Thickness(8) };
             var gen = _loadGeneration;
 
             foreach (var rawPath in paths)
@@ -799,7 +724,7 @@ public sealed class DockPreviewWindow : Window
                 {
                     Text = isDir ? "文件夹" : "文件",
                     FontFamily = new FontFamily("Consolas"),
-                    FontSize = 11.5,
+                    FontSize = 12,
                     Foreground = UiHelpers.FrozenBrush(Color.FromRgb(0xA3, 0xA3, 0xA3)),
                     VerticalAlignment = VerticalAlignment.Center,
                     Margin = new Thickness(10, 0, 0, 0)
@@ -811,7 +736,7 @@ public sealed class DockPreviewWindow : Window
                 var nameTb = new TextBlock
                 {
                     Text = name,
-                    FontSize = 12.5,
+                    FontSize = 12,
                     FontWeight = FontWeights.Medium,
                     TextTrimming = TextTrimming.CharacterEllipsis
                 };
@@ -829,7 +754,8 @@ public sealed class DockPreviewWindow : Window
                 var rowCard = new Border
                 {
                     CornerRadius = new CornerRadius(8),
-                    Padding = new Thickness(10, 6, 10, 6),
+                    MinHeight = 42,
+                    Padding = new Thickness(12, 6, 12, 6),
                     Margin = new Thickness(0, 1, 0, 1),
                     Opacity = missing ? 0.5 : 1.0,
                     ToolTip = isRemoteUnready ? name : rawPath,
@@ -880,8 +806,9 @@ public sealed class DockPreviewWindow : Window
 
         // 普通文本 / 代码：无边框可选中只读文本框（完美支持拖选与 Ctrl+C）
         var text = detail.Content.Length > 60_000 ? detail.Content[..60_000] + "\n…（文本过长，已截断预览）" : detail.Content;
-        var textBox = CreateSelectableTextBox(text, fontSize: 15, bold: false, mono: false);
-        textBox.Padding = new Thickness(20, 8, 20, 10);
+        var textBox = CreateSelectableTextBox(text, fontSize: 16.5, bold: false, mono: false);
+        textBox.Padding = new Thickness(22, 16, 22, 12);
+        TextBlock.SetLineHeight(textBox, 28);
         textBox.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         textBox.AcceptsReturn = true;
         _contentHost.Children.Add(textBox);
@@ -912,8 +839,8 @@ public sealed class DockPreviewWindow : Window
     {
         if (e.Key is Key.Escape or Key.Space)
         {
-            Close();
             e.Handled = true;
+            if (!e.IsRepeat) Close();
         }
         else if (e.Key is Key.Left or Key.Right)
         {
@@ -969,18 +896,16 @@ public sealed class DockPreviewWindow : Window
     {
         var group = new DrawingGroup();
         group.Children.Add(new GeometryDrawing(
-            UiHelpers.FrozenBrush(dark ? Color.FromRgb(0x1E, 0x1E, 0x1E) : Color.FromRgb(0xFF, 0xFF, 0xFF)),
+            UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x1A, 255, 255, 255) : Color.FromArgb(0x14, 0, 0, 0)),
             null,
-            new RectangleGeometry(new Rect(0, 0, 10, 10))));
-        group.Children.Add(new GeometryDrawing(
-            UiHelpers.FrozenBrush(dark ? Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF) : Color.FromRgb(0xE2, 0xE8, 0xF0)),
-            null,
-            new EllipseGeometry(new Point(5, 5), 0.9, 0.9)));
+            new EllipseGeometry(new Point(5, 5), 0.8, 0.8)));
 
         var brush = new DrawingBrush(group)
         {
             TileMode = TileMode.Tile,
             Viewport = new Rect(0, 0, 10, 10),
+            Viewbox = new Rect(0, 0, 10, 10),
+            ViewboxUnits = BrushMappingMode.Absolute,
             ViewportUnits = BrushMappingMode.Absolute
         };
         brush.Freeze();

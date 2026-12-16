@@ -225,6 +225,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     val clipboard = ClipboardCaptureController(
         context, scope, deviceId, ::resolvedDeviceName, policyStore::load, loopGuard, quotaLeases,
         hasOnlineLanPeer = { peerDirectory.onlinePeerIds.value.isNotEmpty() },
+        findSourceApp = database.clipboardDao()::app,
         onShareDraftStarted = syncRepository::insertPendingShareDraft,
         onShareDraftAborted = syncRepository::removePendingShareDraft,
     ) { captured ->

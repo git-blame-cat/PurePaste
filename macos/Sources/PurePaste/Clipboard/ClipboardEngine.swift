@@ -744,27 +744,22 @@ final class ClipboardEngine: ObservableObject {
         )
     }
 
-    /// 启动时用真实 32×32 像素主色提取算法刷新历史应用记录的渐变色，替代早期旧哈希色。
+    /// 启动时只补齐缺失的配色，保留已经从其他设备同步的颜色。
     func refreshExistingAppAccents() {
         let database = db
         let directory = db.dataDir
         Task.detached(priority: .utility) {
-            for app in database.listApps() {
-                guard let iconHash = app.iconHash else { continue }
-                let iconURL = directory.appendingPathComponent("app-icons/\(iconHash).png")
+            for (id, hash) in database.iconsMissingAccents() {
+                let iconURL = directory.appendingPathComponent("app-icons/\(hash).png")
                 guard let png = try? Data(contentsOf: iconURL) else { continue }
-                let (start, end) = Self.extractDominantGradient(fromPngData: png)
-                if start != app.accentStart || end != app.accentEnd {
-                    database.upsertApp(.init(
-                        id: app.id, name: app.name, iconHash: iconHash,
-                        accentStart: start, accentEnd: end, platform: app.platform
-                    ))
-                }
+                let (start, end) = SourceIconFiles.gradient(fromPngData: png)
+                database.fillMissingAccent(id: id, hash: hash, start: start, end: end)
             }
         }
     }
 
     private var capturedAppCache: [String: ClipboardAppRecord] = [:]
+    private var pendingAppIcons: Set<String> = []
 
     private func captureSourceApp(_ app: NSRunningApplication?) -> ClipboardAppRecord? {
         guard let app, let bundleId = app.bundleIdentifier else { return nil }
@@ -774,35 +769,41 @@ final class ClipboardEngine: ObservableObject {
             id: bundleId, name: name, iconHash: nil,
             accentStart: "#2B8FF7", accentEnd: "#1B80F4", platform: "macos"
         )
-        capturedAppCache[bundleId] = rec
-        guard let bundleURL = app.bundleURL else { return rec }
+        // 占位记录只供本次采集使用。并发采集复用正在进行的任务，失败后下次可重试。
+        guard !pendingAppIcons.contains(bundleId), let bundleURL = app.bundleURL else { return rec }
         let iconImage = NSWorkspace.shared.icon(forFile: bundleURL.path)
-        let pngData = Self.renderIconToPng(iconImage, size: 128)
+        guard let png = Self.renderIconToPng(iconImage, size: SourceIconFiles.maxPixels) else { return rec }
+
+        pendingAppIcons.insert(bundleId)
         let database = db
         let directory = db.dataDir
-        Task.detached(priority: .utility) { [weak self] in
-            guard let png = pngData else { return }
-            let hash = SyncCrypto.sha256Hex(png)
-            let path = directory.appendingPathComponent("app-icons/\(hash).png")
-            do {
-                if !FileManager.default.fileExists(atPath: path.path) {
-                    try png.write(to: path, options: .atomic)
+        Task { [weak self] in
+            let updated = await Task.detached(priority: .utility) { () -> ClipboardAppRecord? in
+                let hash = SyncCrypto.sha256Hex(png)
+                let path = directory.appendingPathComponent("app-icons/\(hash).png")
+                do {
+                    if !FileManager.default.fileExists(atPath: path.path) {
+                        try png.write(to: path, options: .atomic)
+                        SourceIconFiles.notifyPublished(path)
+                    }
+                } catch {
+                    Self.logger.error("来源应用图标原子落盘失败：\(error.localizedDescription, privacy: .public)")
+                    return nil
                 }
-            } catch {
-                Self.logger.error("来源应用图标原子落盘失败：\(error.localizedDescription, privacy: .public)")
-                return
-            }
-            let (start, end) = Self.extractDominantGradient(fromPngData: png)
-            let updated = ClipboardAppRecord(
-                id: bundleId, name: name, iconHash: hash,
-                accentStart: start, accentEnd: end, platform: "macos"
-            )
-            database.upsertApp(updated)
-            await MainActor.run {
-                self?.capturedAppCache[bundleId] = updated
-                self?.onSourceIconCaptured?(hash, "app-icons/\(hash).png")
-                self?.onSourceIconUpdated?(bundleId)
-            }
+                let (start, end) = SourceIconFiles.gradient(fromPngData: png)
+                let record = ClipboardAppRecord(
+                    id: bundleId, name: name, iconHash: hash,
+                    accentStart: start, accentEnd: end, platform: "macos"
+                )
+                database.upsertApp(record)
+                return record
+            }.value
+            guard let self else { return }
+            self.pendingAppIcons.remove(bundleId)
+            guard let updated, let hash = updated.iconHash else { return }
+            self.capturedAppCache[bundleId] = updated
+            self.onSourceIconCaptured?(hash, "app-icons/\(hash).png")
+            self.onSourceIconUpdated?(bundleId)
         }
         return rec
     }
@@ -819,144 +820,6 @@ final class ClipboardEngine: ObservableObject {
         image.draw(in: NSRect(x: 0, y: 0, width: size, height: size), from: .zero, operation: .copy, fraction: 1.0)
         NSGraphicsContext.restoreGraphicsState()
         return rep.representation(using: .png, properties: [:])
-    }
-
-    /// 1:1 复刻原 EcoPaste dominantColor.ts：32×32 像素采样 + 12 色相桶加权 + 单色深灰识别 + Apple 渐变协调。
-    nonisolated static func extractDominantGradient(fromPngData pngData: Data) -> (String, String) {
-        let defaultGradient = ("#2B8FF7", "#1B80F4")
-        let darkMonochrome = ("#1E293B", "#0F172A")
-
-        guard let src = CGImageSourceCreateWithData(pngData as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-            return defaultGradient
-        }
-
-        let size = 32
-        var pixels = [UInt8](repeating: 0, count: size * size * 4)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: size,
-            height: size,
-            bitsPerComponent: 8,
-            bytesPerRow: size * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        ) else {
-            return defaultGradient
-        }
-        ctx.interpolationQuality = .medium
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
-
-        var buckets = [(r: Double, g: Double, b: Double, weight: Double)](repeating: (0, 0, 0, 0), count: 12)
-        var totalSampled = 0
-        var totalDarkNeutral = 0
-        var totalColored = 0
-
-        for idx in stride(from: 0, to: pixels.count, by: 4) {
-            let a = Int(pixels[idx + 3])
-            if a < 100 { continue }
-            totalSampled += 1
-
-            let alphaF = Double(a) / 255.0
-            let r = min(255.0, Double(pixels[idx]) / alphaF)
-            let g = min(255.0, Double(pixels[idx + 1]) / alphaF)
-            let b = min(255.0, Double(pixels[idx + 2]) / alphaF)
-
-            let maxC = max(r, g, b)
-            let minC = min(r, g, b)
-            let delta = maxC - minC
-            let brightness = (r + g + b) / 3.0
-
-            if delta < 22 && brightness < 120 {
-                totalDarkNeutral += 1
-            }
-
-            let (h, s, l) = rgbToHsl(r: r, g: g, b: b)
-            if delta < 25 || s < 15 || l < 12 || l > 92 { continue }
-
-            totalColored += 1
-            let bucketIdx = min(11, Int(floor(h / 30.0)))
-            let weight = (s / 100.0) * 2.0 + (delta / 255.0)
-            buckets[bucketIdx].r += r * weight
-            buckets[bucketIdx].g += g * weight
-            buckets[bucketIdx].b += b * weight
-            buckets[bucketIdx].weight += weight
-        }
-
-        if totalColored < 8 && Double(totalDarkNeutral) > Double(totalSampled) * 0.1 {
-            return darkMonochrome
-        }
-
-        var bestIdx = -1
-        var maxWeight = 0.0
-        for i in 0..<buckets.count where buckets[i].weight > maxWeight {
-            maxWeight = buckets[i].weight
-            bestIdx = i
-        }
-        guard bestIdx >= 0, maxWeight > 0 else {
-            return defaultGradient
-        }
-
-        let best = buckets[bestIdx]
-        let avgR = best.r / best.weight
-        let avgG = best.g / best.weight
-        let avgB = best.b / best.weight
-        return harmonizeAppleGradient(r: avgR, g: avgG, b: avgB)
-    }
-
-    nonisolated private static func rgbToHsl(r: Double, g: Double, b: Double) -> (h: Double, s: Double, l: Double) {
-        let rf = r / 255.0
-        let gf = g / 255.0
-        let bf = b / 255.0
-        let maxV = max(rf, gf, bf)
-        let minV = min(rf, gf, bf)
-        let l = (maxV + minV) / 2.0
-        var h = 0.0
-        var s = 0.0
-        if maxV != minV {
-            let d = maxV - minV
-            s = l > 0.5 ? d / (2.0 - maxV - minV) : d / (maxV + minV)
-            if maxV == rf {
-                h = (gf - bf) / d + (gf < bf ? 6.0 : 0.0)
-            } else if maxV == gf {
-                h = (bf - rf) / d + 2.0
-            } else {
-                h = (rf - gf) / d + 4.0
-            }
-            h /= 6.0
-        }
-        return (h * 360.0, s * 100.0, l * 100.0)
-    }
-
-    nonisolated private static func hslToHex(h: Double, s: Double, l: Double) -> String {
-        let sf = s / 100.0
-        let lf = l / 100.0
-        let c = (1.0 - abs(2.0 * lf - 1.0)) * sf
-        let x = c * (1.0 - abs(((h / 60.0).truncatingRemainder(dividingBy: 2.0)) - 1.0))
-        let m = lf - c / 2.0
-        let (r1, g1, b1): (Double, Double, Double)
-        switch h {
-        case 0..<60: (r1, g1, b1) = (c, x, 0)
-        case 60..<120: (r1, g1, b1) = (x, c, 0)
-        case 120..<180: (r1, g1, b1) = (0, c, x)
-        case 180..<240: (r1, g1, b1) = (0, x, c)
-        case 240..<300: (r1, g1, b1) = (x, 0, c)
-        default: (r1, g1, b1) = (c, 0, x)
-        }
-        let ri = max(0, min(255, Int(round((r1 + m) * 255.0))))
-        let gi = max(0, min(255, Int(round((g1 + m) * 255.0))))
-        let bi = max(0, min(255, Int(round((b1 + m) * 255.0))))
-        return String(format: "#%02X%02X%02X", ri, gi, bi)
-    }
-
-    nonisolated private static func harmonizeAppleGradient(r: Double, g: Double, b: Double) -> (String, String) {
-        var (h, s, _) = rgbToHsl(r: r, g: g, b: b)
-        s = max(78.0, min(95.0, s))
-        if h >= 38.0 && h <= 65.0 {
-            h = 36.0
-        }
-        return (hslToHex(h: h, s: s, l: 58.0), hslToHex(h: h, s: s, l: 51.0))
     }
 
     private func classifyPlainText(_ text: String) -> ClipboardSubKind? {

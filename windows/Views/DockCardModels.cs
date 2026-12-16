@@ -106,95 +106,6 @@ public sealed record GroupTabModel(string Id, string Name, string Icon, bool IsA
     public FontWeight TabFontWeight => FontWeights.Medium;
 }
 
-/// <summary>有界异步 LRU 图片内存缓存：避免在 WPF UI 线程执行同步磁盘读取，后台解码并冻结 BitmapImage。</summary>
-internal static class BitmapMemoryCache
-{
-    private const int MaxEntries = 256;
-    private static readonly object Gate = new();
-    private static readonly Dictionary<string, LinkedListNode<(string Key, BitmapImage? Value)>> Map = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly LinkedList<(string Key, BitmapImage? Value)> Lru = new();
-
-    private static string CacheKey(string fullPath, int decodePixelWidth) =>
-        decodePixelWidth > 0 ? $"{fullPath}|{decodePixelWidth}" : fullPath;
-
-    public static bool TryGetCached(string? fullPath, out BitmapImage? value, int decodePixelWidth = 0)
-    {
-        value = null;
-        if (string.IsNullOrWhiteSpace(fullPath)) return false;
-        var key = CacheKey(fullPath, decodePixelWidth);
-        lock (Gate)
-        {
-            if (!Map.TryGetValue(key, out var node)) return false;
-            Lru.Remove(node);
-            Lru.AddFirst(node);
-            value = node.Value.Value;
-            return true;
-        }
-    }
-
-    public static Task<BitmapImage?> LoadAsync(string? fullPath, int decodePixelWidth = 0, CancellationToken ct = default)
-    {
-        if (string.IsNullOrWhiteSpace(fullPath)) return Task.FromResult<BitmapImage?>(null);
-        if (TryGetCached(fullPath, out var cached, decodePixelWidth)) return Task.FromResult(cached);
-        var key = CacheKey(fullPath, decodePixelWidth);
-        return Task.Run(() =>
-        {
-            ct.ThrowIfCancellationRequested();
-            BitmapImage? decoded = null;
-            if (File.Exists(fullPath))
-            {
-                try
-                {
-                    var bytes = File.ReadAllBytes(fullPath);
-                    using var ms = new MemoryStream(bytes);
-                    var img = new BitmapImage();
-                    img.BeginInit();
-                    img.CacheOption = BitmapCacheOption.OnLoad;
-                    if (decodePixelWidth > 0) img.DecodePixelWidth = decodePixelWidth;
-                    img.StreamSource = ms;
-                    img.EndInit();
-                    img.Freeze();
-                    decoded = img;
-                }
-                catch { }
-            }
-            Put(key, decoded);
-            return decoded;
-        }, ct);
-    }
-
-    private static void Put(string key, BitmapImage? value)
-    {
-        lock (Gate)
-        {
-            if (Map.TryGetValue(key, out var existing))
-            {
-                existing.Value = (key, value);
-                Lru.Remove(existing);
-                Lru.AddFirst(existing);
-                return;
-            }
-            var node = new LinkedListNode<(string, BitmapImage?)>((key, value));
-            Lru.AddFirst(node);
-            Map[key] = node;
-            while (Lru.Count > MaxEntries && Lru.Last is { } oldest)
-            {
-                Lru.RemoveLast();
-                Map.Remove(oldest.Value.Key);
-            }
-        }
-    }
-
-    public static void Invalidate()
-    {
-        lock (Gate)
-        {
-            Map.Clear();
-            Lru.Clear();
-        }
-    }
-}
-
 /// <summary>按扩展名/目录缓存系统原生文件图标（SHGetFileInfoW），线程安全且支持零 IO 缓存查询。</summary>
 internal static class ShellFileIconCache
 {
@@ -464,6 +375,16 @@ internal static partial class CssSwatchParser
     private static partial Regex BuildColorTokenRegex();
 }
 
+/// <summary>仅跟踪会改变卡片内容、操作或同步标记的设置。</summary>
+internal readonly record struct CardSettings(
+    int FileCardItemLimit, bool RedactSecrets, bool ShowOriginalPreview, bool AlwaysShowCardActions,
+    bool SyncSensitive, bool EffectiveLanEnabled, bool EffectiveHubEnabled)
+{
+    internal static CardSettings From(RuntimeSettings settings) => new(
+        Math.Max(1, settings.FileCardItemLimit), settings.RedactSecrets, settings.ShowOriginalPreview,
+        settings.AlwaysShowCardActions, settings.SyncSensitive, settings.EffectiveLanEnabled, settings.EffectiveHubEnabled);
+}
+
 public sealed class ClipboardCardModel : INotifyPropertyChanged
 {
     private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -479,10 +400,6 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     private static readonly Brush MutedActionDark = UiHelpers.FrozenBrush(Color.FromArgb(0x78, 0xFF, 0xFF, 0xFF));
     private static readonly Brush HoverActionLight = UiHelpers.FrozenBrush(Color.FromArgb(0xD9, 0x17, 0x17, 0x17));
     private static readonly Brush HoverActionDark = UiHelpers.FrozenBrush(Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF));
-    private static readonly Brush LightCardBg = UiHelpers.FrozenBrush(Color.FromRgb(0xFF, 0xFF, 0xFF));
-    private static readonly Brush DarkCardBg = UiHelpers.FrozenBrush(Color.FromRgb(0x26, 0x26, 0x26));
-    private static readonly Brush LightCheckerboard = CreateCheckerboard(Color.FromRgb(0xF4, 0xF4, 0xF5), Color.FromRgb(0xFF, 0xFF, 0xFF));
-    private static readonly Brush DarkCheckerboard = CreateCheckerboard(Color.FromRgb(0x2B, 0x2B, 0x30), Color.FromRgb(0x23, 0x23, 0x27));
     private static readonly Brush LightBodyText = UiHelpers.FrozenBrush(Color.FromRgb(0x17, 0x17, 0x17));
     private static readonly Brush DarkBodyText = UiHelpers.FrozenBrush(Color.FromRgb(0xF5, 0xF5, 0xF5));
 
@@ -502,9 +419,9 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     private bool _isCopiedFeedback;
     private bool _isCtrlLinkActive;
     private int _index;
-    private BitmapImage? _sourceAppIcon;
-    private BitmapImage? _thumbnailImage;
-    private readonly RuntimeSettings _settings;
+    private BitmapSource? _sourceAppIcon;
+    private BitmapSource? _thumbnailImage;
+    private readonly CardSettings _settings;
     private readonly bool _hasOnlineLanPeer;
     private readonly string _localDeviceId;
     private readonly bool _isDark;
@@ -512,6 +429,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
 
     public ClipboardCardRow Row { get; }
     public string Id => Row.Id;
+    public string SourceAppLabel => string.IsNullOrWhiteSpace(Row.SourceAppName) ? "本机" : Row.SourceAppName;
     public string TypeLabel => Row.SubKind switch
     {
         "html" or "rtf" => "富文本",
@@ -570,17 +488,17 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     public Brush AccentGlowBrush { get; }
     public Brush SelectedBorderBrush { get; }
     public Brush IdleBorderBrush { get; }
-    public bool IsDarkTheme => _isDark;
-    public Brush ShadowCasterBackground => _isDark ? DarkCardBg : LightCardBg;
+    public DockCardAppearance.Shadow CardShadow => DockCardAppearance.ShadowFor(_isDark, IsSelected, _isHovered);
+    public Brush CardSurfaceBrush => DockCardAppearance.Surface(_isDark);
     public Brush CardBodyBackground => (Row.Kind == "image" || _isSingleImageFile)
-        ? (_isDark ? DarkCheckerboard : LightCheckerboard)
-        : (_isDark ? DarkCardBg : LightCardBg);
+        ? DockCardAppearance.Checkerboard(_isDark)
+        : CardSurfaceBrush;
     public Brush BodyTextBrush => _isDark ? DarkBodyText : LightBodyText;
 
-    public BitmapImage? SourceAppIcon
+    public BitmapSource? SourceAppIcon
     {
         get => _sourceAppIcon;
-        private set
+        internal set
         {
             if (ReferenceEquals(_sourceAppIcon, value)) return;
             _sourceAppIcon = value;
@@ -592,7 +510,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     public Visibility RealIconVisibility => SourceAppIcon is not null ? Visibility.Visible : Visibility.Collapsed;
     public Visibility FallbackIconVisibility => SourceAppIcon is null ? Visibility.Visible : Visibility.Collapsed;
 
-    public BitmapImage? ThumbnailImage
+    public BitmapSource? ThumbnailImage
     {
         get => _thumbnailImage;
         private set
@@ -689,12 +607,6 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         ? null
         : Row.SubKind == "email" ? "按住 Ctrl 点击写邮件" : "按住 Ctrl 点击打开链接";
 
-    public bool IsHovered => _isHovered;
-
-    public Thickness CardContainerMargin => _index == 0
-        ? new Thickness(22, 16, 0, 10)
-        : new Thickness(0, 16, 0, 10);
-
     public int Index
     {
         get => _index;
@@ -703,7 +615,6 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
             if (_index == value) return;
             _index = value;
             Changed();
-            Changed(nameof(CardContainerMargin));
             Changed(nameof(ShortcutHintVisibility));
             Changed(nameof(ShortcutHintNumber));
         }
@@ -712,11 +623,12 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     public bool IsSelected
     {
         get => _isSelected;
-        set
+        internal set
         {
             if (_isSelected == value) return;
             _isSelected = value;
             Changed();
+            Changed(nameof(CardShadow));
         }
     }
 
@@ -732,7 +644,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         int index)
     {
         Row = row;
-        _settings = settings;
+        _settings = CardSettings.From(settings);
         _hasOnlineLanPeer = hasOnlineLanPeer;
         _localDeviceId = localDeviceId;
         _isDark = isDark;
@@ -740,25 +652,18 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         SearchQuery = searchQuery;
         ApplyLiveTransfer(liveTransfer, notify: false);
 
-        var accentColor = ParseAccentColor(AccentStart);
-        AccentStartBrush = UiHelpers.FrozenBrush(accentColor);
-        AccentGlowBrush = UiHelpers.FrozenBrush(Color.FromArgb(isDark ? (byte)0x80 : (byte)0x57, accentColor.R, accentColor.G, accentColor.B));
-        SelectedBorderBrush = isDark
-            ? UiHelpers.FrozenBrush(Color.FromArgb(0x47, 0xFF, 0xFF, 0xFF))
-            : UiHelpers.FrozenBrush(Color.FromArgb(0x52, accentColor.R, accentColor.G, accentColor.B));
-        IdleBorderBrush = isDark
-            ? UiHelpers.FrozenBrush(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF))
-            : UiHelpers.FrozenBrush(Color.FromArgb(0x0D, 0x00, 0x00, 0x00));
+        (AccentStartBrush, AccentGlowBrush, SelectedBorderBrush) = DockCardAppearance.AccentBrushes(AccentStart, isDark);
+        IdleBorderBrush = DockCardAppearance.Outline(isDark);
         var rootPrefix = Path.GetFullPath(dataRoot) + Path.DirectorySeparatorChar;
         var isLocalDevice = string.Equals(row.ContentDeviceId, localDeviceId, StringComparison.OrdinalIgnoreCase);
         var deviceLabel = isLocalDevice ? "本机" : row.ContentDeviceName;
         Subtitle = $"{UiHelpers.FriendlyCardTime(row.UpdatedAt)} · {deviceLabel}";
         SourceTooltip = $"{row.SourceAppName} · {deviceLabel}";
 
-        DisplaySummary = row.IsSensitive && settings.RedactSecrets
+        DisplaySummary = row.IsSensitive && _settings.RedactSecrets
             ? "••••••••••••••••（敏感内容已脱敏）"
             : row.Kind == "files"
-                ? string.Join(Environment.NewLine, row.Summary.Split('\n').Take(Math.Max(1, settings.FileCardItemLimit)))
+                ? string.Join(Environment.NewLine, row.Summary.Split('\n').Take(_settings.FileCardItemLimit))
                 : row.Summary;
 
         // 文件条目解析（严禁在 UI 线程同步调 File.Exists / Directory.Exists / SHGetFileInfoW，全部后台探测后异步更新）
@@ -766,16 +671,18 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         if (row.Kind == "files")
         {
             var paths = ParseFilePaths(row.FilesJson);
-            var limit = Math.Max(1, settings.FileCardItemLimit);
+            var limit = _settings.FileCardItemLimit;
             var remoteUnready = row.RemoteFileState is not null;
             var isSingleImageCandidate = paths.Count == 1 && !remoteUnready
                 && ImageExtensions.Contains(Path.GetExtension(paths[0]));
 
-            if (isSingleImageCandidate && BitmapMemoryCache.TryGetCached(paths[0], out var cachedSingle, decodePixelWidth: 480)
-                && cachedSingle is not null)
+            if (isSingleImageCandidate)
             {
-                _isSingleImageFile = true;
-                _thumbnailImage = cachedSingle;
+                _ = LoadImageAsync(paths[0], 480, image =>
+                {
+                    _isSingleImageFile = true;
+                    ThumbnailImage = image;
+                });
             }
 
             foreach (var path in paths.Take(limit))
@@ -787,8 +694,8 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
             }
             OverflowFileCount = Math.Max(0, paths.Count - limit);
 
-            if (parsedFiles.Count > 0 || isSingleImageCandidate)
-                ResolveFileEntriesAsync(parsedFiles, paths, remoteUnready, isSingleImageCandidate);
+            if (parsedFiles.Count > 0)
+                ResolveFileEntriesAsync(parsedFiles, remoteUnready);
         }
         FileEntries = parsedFiles;
 
@@ -829,28 +736,20 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         if (!string.IsNullOrWhiteSpace(row.SourceAppIconHash))
         {
             var iconPath = Path.Combine(dataRoot, "app-icons", row.SourceAppIconHash + ".png");
-            if (BitmapMemoryCache.TryGetCached(iconPath, out var cachedIcon, decodePixelWidth: 120))
-                _sourceAppIcon = cachedIcon;
-            else
-                LoadImageAsync(iconPath, 120, img => SourceAppIcon = img);
+            _ = LoadImageAsync(iconPath, 0, img => SourceAppIcon = img, sourceIcon: true);
         }
 
         if (row.Kind == "image" && !string.IsNullOrWhiteSpace(row.ThumbnailFile))
         {
             var full = Path.GetFullPath(Path.Combine(dataRoot, row.ThumbnailFile));
             if (full.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                if (BitmapMemoryCache.TryGetCached(full, out var cachedThumb, decodePixelWidth: 480))
-                    _thumbnailImage = cachedThumb;
-                else
-                    LoadImageAsync(full, 480, img => ThumbnailImage = img);
-            }
+                _ = LoadImageAsync(full, 480, img => ThumbnailImage = img);
         }
 
-        if (row.SubKind == "color" && !(row.IsSensitive && settings.RedactSecrets))
+        if (row.SubKind == "color" && !(row.IsSensitive && _settings.RedactSecrets))
             ColorSwatchBrush = CssSwatchParser.TryParseBrush(row.Summary);
 
-        AlwaysShowActions = settings.AlwaysShowCardActions;
+        AlwaysShowActions = _settings.AlwaysShowCardActions;
         RebuildActions();
     }
 
@@ -896,7 +795,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     {
         if (_isHovered == value) return;
         _isHovered = value;
-        Changed(nameof(IsHovered));
+        if (!IsSelected) Changed(nameof(CardShadow));
         if (HasNote && _settings.ShowOriginalPreview)
         {
             Changed(nameof(NoteViewVisibility));
@@ -912,12 +811,13 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         Changed(nameof(ShortcutHintVisibility));
     }
 
-    public bool MatchesSnapshot(ClipboardCardRow row, RuntimeSettings settings, string searchQuery, bool hasOnlineLanPeer, bool isDark) =>
+    public bool MatchesSnapshot(ClipboardCardRow row, RuntimeSettings settings, string searchQuery, bool hasOnlineLanPeer, bool isDark, string localDeviceId) =>
         Row.Equals(row)
         && _hasOnlineLanPeer == hasOnlineLanPeer
         && _isDark == isDark
         && string.Equals(SearchQuery, searchQuery, StringComparison.Ordinal)
-        && ReferenceEquals(_settings, settings);
+        && _localDeviceId == localDeviceId
+        && _settings == CardSettings.From(settings);
 
     private static List<string> ParseFilePaths(string? filesJson)
     {
@@ -944,48 +844,11 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         return null;
     }
 
-    private static Color ParseAccentColor(string hex)
-    {
-        try
-        {
-            if (ColorConverter.ConvertFromString(hex) is Color c)
-                return c;
-        }
-        catch { }
-        return Color.FromRgb(0x25, 0x63, 0xEB);
-    }
-
-    private static Brush CreateCheckerboard(Color c1, Color c2)
-    {
-        var group = new DrawingGroup();
-        group.Children.Add(new GeometryDrawing(UiHelpers.FrozenBrush(c2), null, new RectangleGeometry(new Rect(0, 0, 16, 16))));
-        var darkSquares = new GeometryGroup();
-        darkSquares.Children.Add(new RectangleGeometry(new Rect(0, 0, 8, 8)));
-        darkSquares.Children.Add(new RectangleGeometry(new Rect(8, 8, 8, 8)));
-        group.Children.Add(new GeometryDrawing(UiHelpers.FrozenBrush(c1), null, darkSquares));
-        var brush = new DrawingBrush(group)
-        {
-            Viewport = new Rect(0, 0, 16, 16),
-            ViewportUnits = BrushMappingMode.Absolute,
-            TileMode = TileMode.Tile
-        };
-        brush.Freeze();
-        return brush;
-    }
-
-    private void ResolveFileEntriesAsync(
-        List<FileEntryModel> entries,
-        List<string> paths,
-        bool remoteUnready,
-        bool isSingleImageCandidate)
+    private static void ResolveFileEntriesAsync(List<FileEntryModel> entries, bool remoteUnready)
     {
         var dispatcher = Application.Current?.Dispatcher;
-        _ = Task.Run(async () =>
+        _ = Task.Run(() =>
         {
-            BitmapImage? singleImage = null;
-            if (isSingleImageCandidate && !_isSingleImageFile && File.Exists(paths[0]))
-                singleImage = await BitmapMemoryCache.LoadAsync(paths[0], 480).ConfigureAwait(false);
-
             var updates = new (FileEntryModel Entry, ImageSource? Icon, bool MissingLocal)[entries.Count];
             for (var i = 0; i < entries.Count; i++)
             {
@@ -1004,11 +867,6 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
                     if (icon is not null) entry.Icon = icon;
                     entry.IsMissingLocal = missingLocal;
                 }
-                if (singleImage is not null)
-                {
-                    _isSingleImageFile = true;
-                    ThumbnailImage = singleImage;
-                }
             }
 
             if (dispatcher is not null && !dispatcher.CheckAccess())
@@ -1018,18 +876,11 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         });
     }
 
-    private static void LoadImageAsync(string fullPath, int decodePixelWidth, Action<BitmapImage?> assign)
+    // 在 UI 线程发起。缓存命中会同步赋值，未命中则在后台解码并回到 UI 线程更新绑定。
+    private static async Task LoadImageAsync(string path, int width, Action<BitmapSource> assign, bool sourceIcon = false)
     {
-        var dispatcher = Application.Current?.Dispatcher;
-        _ = BitmapMemoryCache.LoadAsync(fullPath, decodePixelWidth).ContinueWith(t =>
-        {
-            if (t.Status != TaskStatus.RanToCompletion || t.Result is null) return;
-            var bmp = t.Result;
-            if (dispatcher is not null && !dispatcher.CheckAccess())
-                dispatcher.BeginInvoke(() => assign(bmp), DispatcherPriority.Background);
-            else
-                assign(bmp);
-        }, TaskScheduler.Default);
+        var bitmap = await BitmapMemoryCache.LoadAsync(path, width, sourceIcon: sourceIcon);
+        if (bitmap is not null) assign(bitmap);
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;

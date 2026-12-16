@@ -1,5 +1,6 @@
 package com.purepaste.app.sync
 
+import com.purepaste.app.clipboard.SourceIconFiles
 import android.content.Context
 import android.net.Uri
 import android.system.Os
@@ -811,6 +812,7 @@ class BlobTransferEngine(
         }
         target.parentFile?.mkdirs()
         Files.move(tempFile.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        if (blob.role == "source_icon") SourceIconFiles.published(target)
         return target
     }
 

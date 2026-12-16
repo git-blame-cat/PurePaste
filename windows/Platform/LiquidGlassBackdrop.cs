@@ -8,29 +8,38 @@ using System.Windows.Threading;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
 using PixelFormat = System.Drawing.Imaging.PixelFormat;
+using PurePaste.Storage;
 using PurePaste.Views;
 
 namespace PurePaste.Platform;
 
-/// <summary>
-/// Win10 / Win11 统一 macOS Liquid Glass 质感参数与弹出前高速预模糊采样器：
-/// - 供 Dock 主底栏（26px 矢量大圆角）与气泡浮窗（18px 大圆角 + 一体化 45° 箭头）共享同一套玻璃参数；
-/// - Show() 前直接完成 1/2 降采样 + 3 遍滑动窗口盒式高斯模糊并输出冻结 BitmapSource（~1.5ms），
-///   兼顾高通透细腻渐变与零首帧色卡闪烁。
-/// </summary>
+/// <summary>半分辨率的背景采样。Dock 和预览各自保留原始采样，调整柔焦时无需重新截屏。</summary>
+public sealed record CapturedBackdropBuffer(byte[] HalfResBgr32, int Width, int Height, double DpiScaleX);
+
 public static class LiquidGlassBackdrop
 {
-    public const double BlurRadius = 52.0;
+    // 定点数饱和度系数，358 / 256 ≈ 1.4。
+    private const int SaturationScale = 358;
 
-    public static Brush TintBrush(bool dark, bool allowGlass, bool isPopover = false) => UiHelpers.FrozenBrush((dark, allowGlass, isPopover) switch
+    public static Brush TintBrush(bool dark, bool allowGlass, bool isPopover = false, int tintOpacityPercent = RuntimeSettings.DefaultDockTintOpacity)
     {
-        (false, true, false) => Color.FromArgb(0x12, 0xFA, 0xFC, 0xFF),
-        (false, true, true) => Color.FromArgb(0x8C, 0xFA, 0xFC, 0xFF),
-        (true, true, false) => Color.FromArgb(0x3A, 0x1E, 0x1F, 0x24),
-        (true, true, true) => Color.FromArgb(0xA6, 0x1C, 0x1D, 0x22),
-        (false, false, _) => Color.FromArgb(0xF6, 0xF5, 0xF7, 0xFA),
-        (true, false, _) => Color.FromArgb(0xF6, 0x1F, 0x20, 0x24),
-    });
+        if (!allowGlass)
+        {
+            return UiHelpers.FrozenBrush(dark
+                ? Color.FromArgb(0xF6, 0x1F, 0x20, 0x24)
+                : Color.FromArgb(0xF6, 0xF5, 0xF7, 0xFA));
+        }
+        if (isPopover)
+        {
+            return UiHelpers.FrozenBrush(dark
+                ? Color.FromArgb(0xA6, 0x1C, 0x1D, 0x22)
+                : Color.FromArgb(0x8C, 0xFA, 0xFC, 0xFF));
+        }
+        var alpha = (byte)Math.Round(Math.Clamp(tintOpacityPercent, 0, 90) * 255.0 / 100.0);
+        return UiHelpers.FrozenBrush(dark
+            ? Color.FromArgb(alpha, 0x1E, 0x1F, 0x24)
+            : Color.FromArgb(alpha, 0xFA, 0xFC, 0xFF));
+    }
 
     public static Brush InnerHighlightBrush(bool dark) => UiHelpers.FrozenBrush(dark
         ? Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF)
@@ -83,8 +92,8 @@ public static class LiquidGlassBackdrop
         return tcs.Task;
     }
 
-    /// <summary>在窗口弹出前捕获目标屏幕区域并同步完成 3 遍高斯等效预模糊，首帧零闪烁直接呈现最终毛玻璃。</summary>
-    public static unsafe BitmapSource? CaptureScreenRegion(
+    /// <summary>在窗口显示前采集屏幕区域，生成可重复柔焦的半分辨率底图。</summary>
+    public static unsafe CapturedBackdropBuffer? CaptureRawHalfRes(
         double dipLeft,
         double dipTop,
         double dipWidth,
@@ -108,53 +117,78 @@ public static class LiquidGlassBackdrop
                 g.CopyFromScreen(px, py, 0, 0, new System.Drawing.Size(pw, ph), CopyPixelOperation.SourceCopy);
             }
 
-            // 1/2 降采样（2×2 均值滤波）+ ArrayPool 零 GC 复用后再执行 3 遍滑动窗口盒式模糊：
-            // 相比 1/4 降采样像素量提升 4 倍，消除放大插值导致的玻璃发糊与边缘阶梯感。
+            // 2×2 均值降采样，按亮度分量调整饱和度。
             var bw = Math.Max(2, pw / 2);
             var bh = Math.Max(2, ph / 2);
+            var raw = new byte[bw * bh * 4];
+            var rect = new Rectangle(0, 0, pw, ph);
+            var bmpData = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                var srcBase = (byte*)bmpData.Scan0;
+                var srcStride = bmpData.Stride;
+                fixed (byte* dstBase = raw)
+                {
+                    for (var y = 0; y < bh; y++)
+                    {
+                        var yBase = y * 2;
+                        var r0 = srcBase + Math.Min(yBase, ph - 1) * srcStride;
+                        var r1 = srcBase + Math.Min(yBase + 1, ph - 1) * srcStride;
+                        var dstRow = dstBase + y * bw * 4;
+                        for (var x = 0; x < bw; x++)
+                        {
+                            var xBase = x * 2;
+                            var x0 = Math.Min(xBase, pw - 1) * 4;
+                            var x1 = Math.Min(xBase + 1, pw - 1) * 4;
+                            var d = x * 4;
+                            var b = (r0[x0] + r0[x1] + r1[x0] + r1[x1] + 2) >> 2;
+                            var g = (r0[x0 + 1] + r0[x1 + 1] + r1[x0 + 1] + r1[x1 + 1] + 2) >> 2;
+                            var r = (r0[x0 + 2] + r0[x1 + 2] + r1[x0 + 2] + r1[x1 + 2] + 2) >> 2;
+                            var luma = (r * 54 + g * 183 + b * 19) >> 8;
+                            dstRow[d] = (byte)Math.Clamp(luma + (((b - luma) * SaturationScale) >> 8), 0, 255);
+                            dstRow[d + 1] = (byte)Math.Clamp(luma + (((g - luma) * SaturationScale) >> 8), 0, 255);
+                            dstRow[d + 2] = (byte)Math.Clamp(luma + (((r - luma) * SaturationScale) >> 8), 0, 255);
+                            dstRow[d + 3] = 0xFF;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                bmp.UnlockBits(bmpData);
+            }
+
+            return new CapturedBackdropBuffer(raw, bw, bh, sx);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>基于已捕获的半分辨率底图按指定柔焦半径（0~40）执行 3 遍高斯等效盒式模糊并输出冻结位图。</summary>
+    public static unsafe BitmapSource? RenderBlurred(CapturedBackdropBuffer raw, int blurRadius)
+    {
+        try
+        {
+            var bw = raw.Width;
+            var bh = raw.Height;
             var byteLen = bw * bh * 4;
+            var clampedBlur = Math.Clamp(blurRadius, 0, 40);
+            if (clampedBlur <= 0)
+            {
+                var sharp = BitmapSource.Create(bw, bh, 96.0, 96.0, PixelFormats.Bgr32, null, raw.HalfResBgr32, bw * 4);
+                sharp.Freeze();
+                return sharp;
+            }
+
             var bufA = ArrayPool<byte>.Shared.Rent(byteLen);
             var bufB = ArrayPool<byte>.Shared.Rent(byteLen);
             try
             {
-                var rect = new Rectangle(0, 0, pw, ph);
-                var bmpData = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-                try
-                {
-                    var srcBase = (byte*)bmpData.Scan0;
-                    var srcStride = bmpData.Stride;
-                    fixed (byte* dstBase = bufA)
-                    {
-                        for (var y = 0; y < bh; y++)
-                        {
-                            var yBase = y * 2;
-                            var r0 = srcBase + Math.Min(yBase, ph - 1) * srcStride;
-                            var r1 = srcBase + Math.Min(yBase + 1, ph - 1) * srcStride;
-                            var dstRow = dstBase + y * bw * 4;
-                            for (var x = 0; x < bw; x++)
-                            {
-                                var xBase = x * 2;
-                                var x0 = Math.Min(xBase, pw - 1) * 4;
-                                var x1 = Math.Min(xBase + 1, pw - 1) * 4;
-                                var d = x * 4;
-                                var bSum = r0[x0] + r0[x1] + r1[x0] + r1[x1];
-                                var gSum = r0[x0 + 1] + r0[x1 + 1] + r1[x0 + 1] + r1[x1 + 1];
-                                var rSum = r0[x0 + 2] + r0[x1 + 2] + r1[x0 + 2] + r1[x1 + 2];
-                                dstRow[d] = (byte)((bSum + 2) >> 2);
-                                dstRow[d + 1] = (byte)((gSum + 2) >> 2);
-                                dstRow[d + 2] = (byte)((rSum + 2) >> 2);
-                                dstRow[d + 3] = 0xFF;
-                            }
-                        }
-                    }
-                }
-                finally
-                {
-                    bmp.UnlockBits(bmpData);
-                }
-
-                // 1/2 缩放下 3 遍盒式模糊等效 ~7 DIP 高斯柔焦，保留细腻柔和轮廓与高通透液态玻璃感
-                var r = Math.Clamp((int)Math.Round(3.6 * sx), 3, Math.Max(3, Math.Min(16, Math.Min(bw, bh) - 1)));
+                Buffer.BlockCopy(raw.HalfResBgr32, 0, bufA, 0, byteLen);
+                var maxR = Math.Max(1, Math.Min(28, Math.Min(bw, bh) - 1));
+                var r = Math.Clamp((int)Math.Round(clampedBlur * 0.45 * raw.DpiScaleX), 1, maxR);
                 fixed (byte* pA = bufA)
                 fixed (byte* pB = bufB)
                 {
@@ -163,27 +197,9 @@ public static class LiquidGlassBackdrop
                         BoxBlurHorizontal(pA, pB, bw, bh, r);
                         BoxBlurVertical(pB, pA, bw, bh, r);
                     }
-
-                    // 模拟 macOS Liquid Glass 色彩提纯（约 1.4× 饱和度增强），消除均值模糊后的发灰发闷感
-                    var pixelCount = bw * bh;
-                    for (var i = 0; i < pixelCount; i++)
-                    {
-                        var d = i * 4;
-                        int b = pA[d], g = pA[d + 1], red = pA[d + 2];
-                        var luma = (red * 54 + g * 183 + b * 19) >> 8;
-                        pA[d] = (byte)Math.Clamp(luma + (((b - luma) * 358) >> 8), 0, 255);
-                        pA[d + 1] = (byte)Math.Clamp(luma + (((g - luma) * 358) >> 8), 0, 255);
-                        pA[d + 2] = (byte)Math.Clamp(luma + (((red - luma) * 358) >> 8), 0, 255);
-                    }
                 }
 
-                var result = BitmapSource.Create(
-                    bw, bh,
-                    96.0, 96.0,
-                    PixelFormats.Bgr32,
-                    null,
-                    bufA,
-                    bw * 4);
+                var result = BitmapSource.Create(bw, bh, 96.0, 96.0, PixelFormats.Bgr32, null, bufA, bw * 4);
                 result.Freeze();
                 return result;
             }
@@ -197,6 +213,20 @@ public static class LiquidGlassBackdrop
         {
             return null;
         }
+    }
+
+    /// <summary>供无需实时调节的弹窗一次完成采样和柔焦。</summary>
+    public static BitmapSource? CaptureScreenRegion(
+        double dipLeft,
+        double dipTop,
+        double dipWidth,
+        double dipHeight,
+        double dpiScaleX,
+        double dpiScaleY,
+        int blurRadius = RuntimeSettings.DefaultDockBlurRadius)
+    {
+        var raw = CaptureRawHalfRes(dipLeft, dipTop, dipWidth, dipHeight, dpiScaleX, dpiScaleY);
+        return raw is null ? null : RenderBlurred(raw, blurRadius);
     }
 
     private static unsafe void BoxBlurHorizontal(byte* src, byte* dst, int w, int h, int radius)

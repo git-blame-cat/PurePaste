@@ -1,6 +1,5 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -48,6 +47,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private string? _activePopoverKey;
     private double _capturedStripTop;
     private double _capturedStripHeight;
+    private CapturedBackdropBuffer? _capturedBackdropRaw;
     private bool _hasBackdropStrip;
     private bool _dataDirty = true;
     private bool _filtersDirty = true;
@@ -70,8 +70,6 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private int _showEpoch;
     private string? _copiedFeedbackItemId;
     private DispatcherTimer? _copiedFeedbackTimer;
-    private double _cardShellWidth = 266;
-    private double _cardShellHeight = 268;
     private GlobalShortcutService? _shortcuts;
     private IReadOnlyList<ClipboardGroupRow> _groups = [];
     private IReadOnlyList<SourceApplicationRow> _sources = [];
@@ -81,31 +79,9 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     /// <summary>提前创建 HWND 以立即挂接全局热键与剪贴板监听（用于后台静默启动）。</summary>
     public void EnsureInitialized() => _ = new WindowInteropHelper(this).EnsureHandle();
 
-    public double CardShellWidth
-    {
-        get => _cardShellWidth;
-        private set
-        {
-            if (Math.Abs(_cardShellWidth - value) < 0.5) return;
-            _cardShellWidth = value;
-            NotifyPropertyChanged();
-        }
-    }
-
-    public double CardShellHeight
-    {
-        get => _cardShellHeight;
-        private set
-        {
-            if (Math.Abs(_cardShellHeight - value) < 0.5) return;
-            _cardShellHeight = value;
-            NotifyPropertyChanged();
-        }
-    }
+    public double CardWidth { get; private set; } = 272;
 
     public event PropertyChangedEventHandler? PropertyChanged;
-    private void NotifyPropertyChanged([CallerMemberName] string? name = null) =>
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 
     public DockWindow(
         WindowsUiStore uiStore,
@@ -130,6 +106,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         ShowInTaskbar = settings.ShowTaskbarIcon;
         SourceInitialized += OnSourceInitialized;
         Closed += OnClosed;
+        SourceIconFiles.Published += OnSourceIconPublished;
         Loaded += (_, _) =>
         {
             AppHost.SyncStatusUpdated += OnSyncStatusUpdated;
@@ -149,6 +126,19 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     {
         if (Dispatcher.CheckAccess()) action();
         else _ = Dispatcher.BeginInvoke(action);
+    }
+
+    private void OnSourceIconPublished(string path) => RunOnUi(() => _ = RefreshSourceIconAsync(path));
+
+    private async Task RefreshSourceIconAsync(string path)
+    {
+        var hash = Path.GetFileNameWithoutExtension(path);
+        bool Missing(ClipboardCardModel card) => card.SourceAppIcon is null &&
+            string.Equals(card.Row.SourceAppIconHash, hash, StringComparison.OrdinalIgnoreCase);
+        if (!_items.Any(Missing)) return;
+        var bitmap = await BitmapMemoryCache.LoadAsync(path, sourceIcon: true);
+        if (bitmap is null) return;
+        foreach (var card in _items.Where(Missing)) card.SourceAppIcon = bitmap;
     }
 
     private void OnSyncStatusUpdated() => RunOnUi(UpdateSyncToolbarIcons);
@@ -231,13 +221,14 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         DockShadowLayer.Background = UiHelpers.FrozenBrush(dark
             ? Color.FromRgb(0x1F, 0x20, 0x24)
             : Color.FromRgb(0xF5, 0xF7, 0xFA));
-        DockGlassTintLayer.Background = LiquidGlassBackdrop.TintBrush(dark, allowGlass);
+        DockGlassTintLayer.Background = LiquidGlassBackdrop.TintBrush(dark, allowGlass, tintOpacityPercent: _settings.DockGlassTintOpacity);
         DockInnerHighlight.BorderBrush = LiquidGlassBackdrop.InnerHighlightBrush(dark);
         DockOuterRim.BorderBrush = LiquidGlassBackdrop.OuterRimBrush(dark);
         DockDropShadow.Opacity = LiquidGlassBackdrop.ShadowOpacity(dark);
         if (!allowGlass)
         {
             DockBackdropBlurImage.Source = null;
+            _capturedBackdropRaw = null;
             _hasBackdropStrip = false;
         }
 
@@ -270,14 +261,42 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     {
         var match = _items.FirstOrDefault(i => string.Equals(i.Row.SyncKey, syncKey, StringComparison.Ordinal));
         if (match is null) return false;
-        CardList.SelectedItem = match;
-        CardList.ScrollIntoView(match);
+        SelectCard(match, scrollIntoView: true);
         return true;
+    }
+
+    public void ApplyGlassAppearance(int blurRadius, int tintOpacity)
+    {
+        var prevBlur = _settings.DockGlassBlurRadius;
+        _settings = _settings with { DockGlassBlurRadius = blurRadius, DockGlassTintOpacity = tintOpacity };
+        var dark = WindowMaterialService.IsDarkMode();
+        var allowGlass = WindowMaterialService.IsTransparencyAllowed();
+        DockGlassTintLayer.Background = LiquidGlassBackdrop.TintBrush(dark, allowGlass, tintOpacityPercent: tintOpacity);
+        if (allowGlass && prevBlur != blurRadius && _capturedBackdropRaw is not null)
+        {
+            DockBackdropBlurImage.Source = LiquidGlassBackdrop.RenderBlurred(_capturedBackdropRaw, blurRadius);
+        }
+    }
+
+    internal void ApplyPreviewGlassAppearance(int blurRadius, int tintOpacity)
+    {
+        _settings = _settings with { PreviewGlassBlurRadius = blurRadius, PreviewGlassTintOpacity = tintOpacity };
+        _previewWindow?.ApplyGlassAppearance(blurRadius, tintOpacity);
     }
 
     public void ApplySettings(RuntimeSettings settings)
     {
         var prevBottom = EffectiveShadowPadBottom;
+        var glassChanged = _settings.DockGlassBlurRadius != settings.DockGlassBlurRadius
+            || _settings.DockGlassTintOpacity != settings.DockGlassTintOpacity;
+        var needsReload = !string.Equals(_settings.DefaultSort, settings.DefaultSort, StringComparison.Ordinal)
+            || CardSettings.From(_settings) != CardSettings.From(settings)
+            || !string.Equals(_settings.HubUrl, settings.HubUrl, StringComparison.Ordinal);
+
+        if (glassChanged) ApplyGlassAppearance(settings.DockGlassBlurRadius, settings.DockGlassTintOpacity);
+        if (_settings.PreviewGlassBlurRadius != settings.PreviewGlassBlurRadius
+            || _settings.PreviewGlassTintOpacity != settings.PreviewGlassTintOpacity)
+            _previewWindow?.ApplyGlassAppearance(settings.PreviewGlassBlurRadius, settings.PreviewGlassTintOpacity);
         _settings = settings;
         _sort = settings.DefaultSort;
         ShowInTaskbar = settings.ShowTaskbarIcon;
@@ -287,9 +306,12 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         _shortcuts?.Configure(settings);
         UpdateSyncToolbarIcons();
         UpdateActiveFilterChip();
-        _dataDirty = true;
-        _filtersDirty = true;
-        ScheduleReload();
+        if (needsReload)
+        {
+            _dataDirty = true;
+            _filtersDirty = true;
+            ScheduleReload();
+        }
     }
 
     public void ScheduleReload(bool refreshFilters = true)
@@ -368,7 +390,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             if (!_dataDirty && !selectionChanged && shouldResetScroll && _items.Count > 0)
             {
                 // 窗口仍透明时提前落位首卡与滚动条，避免显示首帧闪现旧选中态
-                SelectById(_items[0].Id, animated: false);
+                CardList.SelectedIndex = 0;
                 FindDescendant<ScrollViewer>(CardList)?.ScrollToHorizontalOffset(0);
             }
 
@@ -533,7 +555,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     {
         await ReloadAsync(refreshFilters: refreshFilters, immediate: immediate);
         if (!scrollToTop || !_isDockOpen) return;
-        if (_items.Count > 0) SelectById(_items[0].Id);
+        if (_items.Count > 0) CardList.SelectedIndex = 0;
         var scroller = FindDescendant<ScrollViewer>(CardList);
         scroller?.ScrollToHorizontalOffset(0);
     }
@@ -553,9 +575,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
                 new UiQuery(queryText, _scope, _sourceAppId, _groupId, _sort),
                 onlinePeers,
                 cancellation);
-            var selectedId = Selected?.Id;
             ReconcileItems(rows, queryText, onlinePeers.Count > 0);
-            SelectById(selectedId ?? _items.FirstOrDefault()?.Id);
             UpdateEmptyState(queryText);
             UpdateActiveFilterChip();
             _dataDirty = false;
@@ -606,9 +626,11 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     /// 增量同步 ObservableCollection：复用未变化卡片实例与 WPF 容器，消除全量 Clear 带来的闪动与重复解码。
     private void ReconcileItems(IReadOnlyList<ClipboardCardRow> rows, string queryText, bool hasOnlineLan)
     {
+        var selectedId = Selected?.Id;
         if (rows.Count == 0)
         {
             if (_items.Count > 0) _items.Clear();
+            if (_previewWindow is not null) CloseHoverPreview();
             return;
         }
         var isDark = WindowMaterialService.IsDarkMode();
@@ -638,29 +660,28 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             {
                 if (existingIdx != targetIdx) _items.Move(existingIdx, targetIdx);
                 var existing = _items[targetIdx];
-                if (existing.MatchesSnapshot(row, _settings, queryText, hasOnlineLan, isDark))
+                if (existing.MatchesSnapshot(row, _settings, queryText, hasOnlineLan, isDark, localDeviceId))
                 {
                     existing.Index = targetIdx;
                     existing.ApplyLiveTransfer(transfer, notify: true);
-                }
-                else
-                {
-                    var created = new ClipboardCardModel(row, _settings, _dataRoot, queryText, hasOnlineLan, transfer, localDeviceId, isDark, targetIdx)
-                    {
-                        IsSelected = existing.IsSelected
-                    };
-                    created.SetCopiedFeedback(string.Equals(row.Id, _copiedFeedbackItemId, StringComparison.Ordinal));
-                    created.SetCtrlLinkActive(_ctrlPressed);
-                    _items[targetIdx] = created;
+                    continue;
                 }
             }
-            else
-            {
-                var created = new ClipboardCardModel(row, _settings, _dataRoot, queryText, hasOnlineLan, transfer, localDeviceId, isDark, targetIdx);
-                created.SetCopiedFeedback(string.Equals(row.Id, _copiedFeedbackItemId, StringComparison.Ordinal));
-                created.SetCtrlLinkActive(_ctrlPressed);
-                _items.Insert(targetIdx, created);
-            }
+
+            var created = new ClipboardCardModel(row, _settings, _dataRoot, queryText, hasOnlineLan, transfer, localDeviceId, isDark, targetIdx);
+            created.SetCopiedFeedback(string.Equals(row.Id, _copiedFeedbackItemId, StringComparison.Ordinal));
+            created.SetCtrlLinkActive(_ctrlPressed);
+            if (existingIdx >= 0) _items[targetIdx] = created;
+            else _items.Insert(targetIdx, created);
+        }
+
+        // 替换实例或移除条目时，按稳定 ID 恢复选中项和预览绑定。
+        CardList.SelectedItem = _items.FirstOrDefault(card => card.Id == selectedId) ?? _items[0];
+        if (_previewWindow is { } preview)
+        {
+            var current = _items.FirstOrDefault(card => card.Id == preview.CurrentItemId);
+            if (current is null) CloseHoverPreview();
+            else preview.DataContext = current;
         }
     }
 
@@ -715,11 +736,10 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     private void CardStrip_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        // 1:1 对齐原版卡片高度（卡片条向上借用 12px 顶栏下方留白 + 内部上下 16+10px 缓冲，总扣减 26px，保持 H-66 尺寸不变）
-        var h = Math.Max(186, e.NewSize.Height - 26);
-        var w = Math.Max(184, h - 2);
-        CardShellHeight = h;
-        CardShellWidth = w;
+        var width = DockCardAppearance.WidthForStrip(e.NewSize.Height);
+        if (CardWidth == width) return;
+        CardWidth = width;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CardWidth)));
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -750,6 +770,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         CloseActivePopover();
         CloseHoverPreview();
 
+        SourceIconFiles.Published -= OnSourceIconPublished;
         AppHost.SyncStatusUpdated -= OnSyncStatusUpdated;
         AppHost.TransfersUpdated -= OnSyncStatusUpdated;
         AppHost.UpdateStateChanged -= OnUpdateStateChanged;
@@ -920,10 +941,13 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         var stripW = Math.Max(4, stripRight - stripLeft);
         var stripH = Math.Max(4, stripBottom - stripTop);
 
-        var bmp = LiquidGlassBackdrop.CaptureScreenRegion(stripLeft, stripTop, stripW, stripH, sx, sy);
+        var raw = LiquidGlassBackdrop.CaptureRawHalfRes(stripLeft, stripTop, stripW, stripH, sx, sy);
+        _capturedBackdropRaw = raw;
+        var bmp = raw is null ? null : LiquidGlassBackdrop.RenderBlurred(raw, _settings.DockGlassBlurRadius);
         DockBackdropBlurImage.Source = bmp;
         if (bmp is null)
         {
+            _capturedBackdropRaw = null;
             _hasBackdropStrip = false;
             return;
         }
@@ -1063,12 +1087,13 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         Opacity = 0;
         ParkWindowOffScreen();
         DockBackdropBlurImage.Source = null;
+        _capturedBackdropRaw = null;
         _hasBackdropStrip = false;
 
         if (_settings.ScrollToTopOnOpen && _items.Count > 0)
         {
             // 隐藏后提前瞬时复位首卡与滚动条，避免再次唤出时出现跳回第一张的视觉过程
-            SelectById(_items[0].Id, animated: false);
+            CardList.SelectedIndex = 0;
             FindDescendant<ScrollViewer>(CardList)?.ScrollToHorizontalOffset(0);
         }
 
@@ -1082,7 +1107,8 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             Win32Native.SetForegroundWindow(_returnForeground);
     }
 
-    private ClipboardCardModel? Selected => _items.FirstOrDefault(item => item.IsSelected);
+    private ClipboardCardModel? Selected => CardList.SelectedItem as ClipboardCardModel;
+    private bool _animateCardSelection;
 
     private static CubicEase CreateCardLiftEase()
     {
@@ -1103,8 +1129,14 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     private static void SyncCardLift(Border cardRoot, bool animated)
     {
-        if (cardRoot.RenderTransform is not TranslateTransform transform) return;
-        var targetY = cardRoot.DataContext is ClipboardCardModel { IsSelected: true } ? -12.0 : 0.0;
+        var targetY = cardRoot.DataContext is ClipboardCardModel { IsSelected: true } ? -DockCardAppearance.Lift : 0.0;
+        if (cardRoot.RenderTransform is not TranslateTransform transform || transform.IsFrozen)
+        {
+            // DataTemplate 中静态声明的 Transform 会被 WPF 冻结导致动画崩溃，仅在需要位移或动画时按需挂接可变实例
+            if (!animated && targetY == 0.0) return;
+            transform = new TranslateTransform();
+            cardRoot.RenderTransform = transform;
+        }
         ApplyCardLift(transform, targetY, animated);
     }
 
@@ -1135,14 +1167,27 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             SyncCardLift(cardRoot, animated);
     }
 
-    private void SelectById(string? id, bool animated = false)
+    private void SelectCard(ClipboardCardModel card, bool scrollIntoView = false)
     {
-        foreach (var item in _items)
+        _animateCardSelection = true;
+        try { CardList.SelectedItem = card; }
+        finally { _animateCardSelection = false; }
+        if (scrollIntoView) CardList.ScrollIntoView(card);
+    }
+
+    // ListBox 是唯一选中来源。模型仅将状态投射到模板，容器复用时由 SyncCardLift 复位。
+    private void CardList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (e.OriginalSource != CardList) return;
+        foreach (ClipboardCardModel item in e.RemovedItems)
         {
-            var next = item.Id == id;
-            if (item.IsSelected == next) continue;
-            item.IsSelected = next;
-            SyncCardLiftForItem(item, animated);
+            item.IsSelected = false;
+            SyncCardLiftForItem(item, _animateCardSelection);
+        }
+        foreach (ClipboardCardModel item in e.AddedItems)
+        {
+            item.IsSelected = true;
+            SyncCardLiftForItem(item, _animateCardSelection);
         }
     }
 }

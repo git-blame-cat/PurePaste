@@ -281,11 +281,12 @@ final class DiskImageCache: @unchecked Sendable {
         return c
     }()
 
-    static func cacheKey(path: String, maxPixelSize: CGFloat?) -> String {
+    static func cacheKey(path: String, maxPixelSize: CGFloat?, sourceIcon: Bool) -> String {
+        let prefix = sourceIcon ? "icon|" : ""
         if let maxPx = maxPixelSize {
-            return "\(path)|\(Int(maxPx.rounded()))"
+            return "\(prefix)\(path)|\(Int(maxPx.rounded()))"
         }
-        return "\(path)|full"
+        return "\(prefix)\(path)|full"
     }
 
     func image(forKey key: String) -> NSImage? {
@@ -301,19 +302,16 @@ final class DiskImageCache: @unchecked Sendable {
 @MainActor
 private final class DiskImageLoader: ObservableObject {
     @Published var image: NSImage?
-    private var loadedKey: String?
+    private(set) var loadedKey: String?
     private var task: Task<Void, Never>?
 
-    func load(path: String, maxPixelSize: CGFloat?) {
-        let key = DiskImageCache.cacheKey(path: path, maxPixelSize: maxPixelSize)
+    func load(path: String, maxPixelSize: CGFloat?, sourceIcon: Bool) {
+        let key = DiskImageCache.cacheKey(path: path, maxPixelSize: maxPixelSize, sourceIcon: sourceIcon)
         if loadedKey == key, image != nil { return }
-        loadedKey = key
-        if let cached = DiskImageCache.shared.image(forKey: key) {
-            image = cached
-            return
-        }
-        image = nil
         task?.cancel()
+        loadedKey = key
+        image = DiskImageCache.shared.image(forKey: key)
+        if image != nil { return }
         task = Task {
             let decoded: NSImage? = await Task.detached(priority: .userInitiated) {
                 let url = URL(fileURLWithPath: path)
@@ -325,12 +323,15 @@ private final class DiskImageLoader: ObservableObject {
                         kCGImageSourceShouldCacheImmediately: true,
                         kCGImageSourceThumbnailMaxPixelSize: Int(maxPx.rounded())
                     ]
-                    if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                    if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                        let cgImage = sourceIcon ? SourceIconRenderer.fit(thumbnail) : thumbnail
                         let img = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
                         DiskImageCache.shared.store(img, pixelWidth: cgImage.width, pixelHeight: cgImage.height, forKey: key)
                         return img
                     }
                 }
+                // 来源图标必须走限尺寸和归一化路径，避免回退到全尺寸原图。
+                guard !sourceIcon else { return nil }
                 guard let img = NSImage(contentsOfFile: path) else { return nil }
                 let rep = img.representations.first
                 let pxW = max(1, rep?.pixelsWide ?? Int(img.size.width))
@@ -351,27 +352,39 @@ private final class DiskImageLoader: ObservableObject {
 struct AsyncDiskImage: View {
     let url: URL
     var maxPixelSize: CGFloat? = 480
+    var sourceIcon = false
     var fallbackSystemName: String = "photo"
     var fallbackTint: Color = .secondary
     var fallbackFontSize: CGFloat = 24
     @StateObject private var loader = DiskImageLoader()
 
     var body: some View {
-        let key = DiskImageCache.cacheKey(path: url.path, maxPixelSize: maxPixelSize)
-        let current = loader.image ?? DiskImageCache.shared.image(forKey: key)
+        let key = DiskImageCache.cacheKey(path: url.path, maxPixelSize: maxPixelSize, sourceIcon: sourceIcon)
+        let current = loader.loadedKey == key ? loader.image : DiskImageCache.shared.image(forKey: key)
         Group {
             if let image = current {
-                Image(nsImage: image)
+                let content = Image(nsImage: image)
+                (sourceIcon ? content.interpolation(.high) : content)
                     .resizable()
                     .scaledToFit()
+            } else if sourceIcon {
+                placeholder.onReceive(NotificationCenter.default.publisher(for: SourceIconFiles.published)) { event in
+                    guard (event.object as? String) == url.path else { return }
+                    loader.load(path: url.path, maxPixelSize: maxPixelSize, sourceIcon: true)
+                }
             } else {
-                Image(systemName: fallbackSystemName)
-                    .font(.system(size: fallbackFontSize))
-                    .foregroundStyle(fallbackTint)
+                placeholder
             }
         }
-        .onAppear { loader.load(path: url.path, maxPixelSize: maxPixelSize) }
-        .onChange(of: url.path) { _, newPath in loader.load(path: newPath, maxPixelSize: maxPixelSize) }
+        .onChange(of: key, initial: true) { _, _ in
+            loader.load(path: url.path, maxPixelSize: maxPixelSize, sourceIcon: sourceIcon)
+        }
+    }
+
+    private var placeholder: some View {
+        Image(systemName: fallbackSystemName)
+            .font(.system(size: fallbackFontSize))
+            .foregroundStyle(fallbackTint)
     }
 }
 
@@ -535,7 +548,8 @@ struct PreviewSheet: View {
             if let iconHash = item.sourceAppIconHash {
                 AsyncDiskImage(
                     url: db.dataDir.appendingPathComponent("app-icons/\(iconHash).png"),
-                    maxPixelSize: 80,
+                    maxPixelSize: CGFloat(SourceIconFiles.maxPixels),
+                    sourceIcon: true,
                     fallbackSystemName: item.fallbackHeaderSymbol,
                     fallbackTint: .secondary,
                     fallbackFontSize: 15

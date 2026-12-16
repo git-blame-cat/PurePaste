@@ -271,6 +271,12 @@ public partial class SettingsWindow : Window
             SelectByTagOrContent(SelectRangeOnOpen, value.SelectRangeOnOpen);
             SelectByTagOrContent(SelectCategoryOnOpen, value.SelectCategoryOnOpen);
 
+            DockGlassBlurSlider.Value = Math.Clamp(value.DockGlassBlurRadius, 0, 40);
+            DockGlassTintSlider.Value = Math.Clamp(value.DockGlassTintOpacity, 0, 90);
+            PreviewGlassBlurSlider.Value = Math.Clamp(value.PreviewGlassBlurRadius, 0, 40);
+            PreviewGlassTintSlider.Value = Math.Clamp(value.PreviewGlassTintOpacity, 0, 90);
+            UpdateGlassValueTexts();
+
             RetentionValue.Text = value.RetentionValue.ToString();
             SelectByContent(RetentionUnit, value.RetentionUnit);
             MaxCount.Text = value.MaxCount.ToString();
@@ -445,6 +451,10 @@ public partial class SettingsWindow : Window
             SelectRangeOnOpen = SelectedTagOrContent(SelectRangeOnOpen),
             SelectCategoryOnOpen = SelectedTagOrContent(SelectCategoryOnOpen),
             SelectGroupOnOpen = string.IsNullOrWhiteSpace(selectedGroup) ? current.SelectGroupOnOpen : selectedGroup,
+            DockGlassBlurRadius = (int)Math.Round(DockGlassBlurSlider.Value),
+            DockGlassTintOpacity = (int)Math.Round(DockGlassTintSlider.Value),
+            PreviewGlassBlurRadius = (int)Math.Round(PreviewGlassBlurSlider.Value),
+            PreviewGlassTintOpacity = (int)Math.Round(PreviewGlassTintSlider.Value),
             RetentionValue = retentionValue,
             RetentionUnit = unit,
             MaxCount = maxCount,
@@ -496,6 +506,42 @@ public partial class SettingsWindow : Window
     private async void InstantCombo_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (_loading || !IsLoaded) return;
+        await CommitImmediateSettingsAsync();
+    }
+
+    private void UpdateGlassValueTexts()
+    {
+        DockGlassBlurValueText.Text = ((int)Math.Round(DockGlassBlurSlider.Value)).ToString();
+        DockGlassTintValueText.Text = $"{(int)Math.Round(DockGlassTintSlider.Value)}%";
+        PreviewGlassBlurValueText.Text = ((int)Math.Round(PreviewGlassBlurSlider.Value)).ToString();
+        PreviewGlassTintValueText.Text = $"{(int)Math.Round(PreviewGlassTintSlider.Value)}%";
+    }
+
+    private void GlassSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!IsLoaded || _loading) return;
+        UpdateGlassValueTexts();
+        if (sender == PreviewGlassBlurSlider || sender == PreviewGlassTintSlider)
+            _app.PreviewDetailGlass((int)Math.Round(PreviewGlassBlurSlider.Value), (int)Math.Round(PreviewGlassTintSlider.Value));
+        else
+            _app.PreviewDockGlass((int)Math.Round(DockGlassBlurSlider.Value), (int)Math.Round(DockGlassTintSlider.Value));
+        _debounceTimer.Stop();
+        _debounceTimer.Start();
+    }
+
+    private void GlassSlider_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (sender is not Slider slider) return;
+        e.Handled = true;
+        var step = e.Delta > 0 ? 2 : -2;
+        slider.Value = Math.Clamp(Math.Round(slider.Value) + step, slider.Minimum, slider.Maximum);
+    }
+
+    private async void ResetGlass_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { CommandParameter: Slider slider, Tag: int defaultValue }) return;
+        slider.Value = defaultValue;
+        _debounceTimer.Stop();
         await CommitImmediateSettingsAsync();
     }
 

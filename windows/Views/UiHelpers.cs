@@ -45,6 +45,32 @@ internal static class UiHelpers
         return brush;
     }
 
+    // 用同一条连续圆角曲线裁剪卡片、预览玻璃和图片，避免多个轮廓叠加产生毛边。
+    public static Geometry ContinuousRect(System.Windows.Size size, double radius, double inset = 0)
+    {
+        var w = size.Width - inset * 2;
+        var h = size.Height - inset * 2;
+        if (w <= 0 || h <= 0) return Geometry.Empty;
+        var span = Math.Min(radius * 1.5, Math.Min(w, h) / 2);
+        var control = span * (4.6 / 24);
+        var clip = new StreamGeometry();
+        using (var path = clip.Open())
+        {
+            path.BeginFigure(new(span, 0), isFilled: true, isClosed: true);
+            path.LineTo(new(w - span, 0), true, false);
+            path.BezierTo(new(w - control, 0), new(w, control), new(w, span), true, false);
+            path.LineTo(new(w, h - span), true, false);
+            path.BezierTo(new(w, h - control), new(w - control, h), new(w - span, h), true, false);
+            path.LineTo(new(span, h), true, false);
+            path.BezierTo(new(control, h), new(0, h - control), new(0, h - span), true, false);
+            path.LineTo(new(0, span), true, false);
+            path.BezierTo(new(0, control), new(control, 0), new(span, 0), true, false);
+        }
+        if (inset > 0) clip.Transform = new TranslateTransform(inset, inset);
+        clip.Freeze();
+        return clip;
+    }
+
     public static string PlatformToGlyph(string platform) => platform.ToLowerInvariant() switch
     {
         "android" => "Smartphone",

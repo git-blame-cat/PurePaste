@@ -70,7 +70,7 @@ public partial class DockWindow
                     break;
 
                 case "预览":
-                    await OpenInteractivePreviewAsync(model);
+                    await OpenInteractivePreviewAsync(model, detail);
                     break;
 
                 case "打开链接":
@@ -286,24 +286,31 @@ public partial class DockWindow
     private void ShowHoverPreview(ClipboardCardModel model, FrameworkElement anchor)
     {
         if (_previewWindow is { IsVisible: true, IsInteractive: true }) return;
-        CloseHoverPreview();
+        _hoverCloseTimer?.Stop();
         _ = Dispatcher.InvokeAsync(async () =>
         {
             var detail = await _uiStore.GetDetailAsync(model.Id);
-            if (detail is null || _hoverCard != model || !_isDockOpen || _activePopover is not null) return;
+            if (detail is null || _hoverCard != model || anchor.DataContext != model || !_isDockOpen || _activePopover is not null) return;
             if (_previewWindow is { IsVisible: true, IsInteractive: true }) return;
-            var preview = new DockPreviewWindow(AppHost, this, model.Row, detail, d => WriteClipboardAsync(d, false, false), nonActivating: true);
+            SelectCard(model);
+            if (_previewWindow is { IsVisible: true } current)
+            {
+                current.UpdateDetail(model, detail, anchor);
+                return;
+            }
+            var preview = new DockPreviewWindow(AppHost, this, _settings, model, detail, d => WriteClipboardAsync(d, false, false), nonActivating: true);
             _previewWindow = preview;
             preview.Closed += (_, _) =>
             {
                 if (ReferenceEquals(_previewWindow, preview)) _previewWindow = null;
             };
-            preview.PositionAboveCard(anchor, GetTargetMonitorBounds(), gap: 10);
+            preview.MouseLeave += (_, _) => ScheduleCloseNonInteractivePreview();
+            preview.PositionAboveCard(anchor);
             preview.Show();
         });
     }
 
-    internal async Task OpenInteractivePreviewAsync(ClipboardCardModel model)
+    private async Task OpenInteractivePreviewAsync(ClipboardCardModel model, ClipboardDetailRow? detail = null)
     {
         // 对齐 macOS：同一张卡再次按 Space 切换关闭预览
         if (_previewWindow is { IsVisible: true, IsInteractive: true } existing
@@ -313,19 +320,22 @@ public partial class DockWindow
             return;
         }
 
-        var detail = await _uiStore.GetDetailAsync(model.Id);
+        detail ??= await _uiStore.GetDetailAsync(model.Id);
         if (detail is null || !_isDockOpen) return;
 
+        var current = _items.FirstOrDefault(card => card.Id == model.Id);
+        if (current is null) return;
+        model = current;
         CloseActivePopover();
         var anchor = FindCardAnchorElement(model);
         if (_previewWindow is { IsVisible: true, IsInteractive: true } active)
         {
-            active.UpdateDetail(model.Row, detail, anchor, GetTargetMonitorBounds());
+            active.UpdateDetail(model, detail, anchor);
             return;
         }
 
         CloseHoverPreview();
-        var preview = new DockPreviewWindow(AppHost, this, model.Row, detail, d => WriteClipboardAsync(d, false, false), nonActivating: false);
+        var preview = new DockPreviewWindow(AppHost, this, _settings, model, detail, d => WriteClipboardAsync(d, false, false), nonActivating: false);
         _previewWindow = preview;
         preview.Closed += (_, _) =>
         {
@@ -335,20 +345,20 @@ public partial class DockWindow
                 if (_isDockOpen) FocusSearchBox();
             }
         };
-        preview.PositionAboveCard(anchor, GetTargetMonitorBounds(), gap: 10);
+        preview.PositionAboveCard(anchor);
         preview.Show();
     }
 
     internal void StepPreviewSelection(int delta)
     {
         MoveSelection(delta);
-        if (_previewWindow is not { IsVisible: true, IsInteractive: true } || Selected is not { } selected) return;
+        if (_previewWindow is not { IsVisible: true } preview || Selected is not { } selected) return;
         _ = Dispatcher.InvokeAsync(async () =>
         {
             var detail = await _uiStore.GetDetailAsync(selected.Id);
-            if (detail is null || _previewWindow is not { IsVisible: true, IsInteractive: true }) return;
-            _previewWindow.UpdateDetail(selected.Row, detail, FindCardAnchorElement(selected), GetTargetMonitorBounds());
-        });
+            if (detail is null || _previewWindow != preview || Selected is not { } current || current.Id != selected.Id) return;
+            preview.UpdateDetail(current, detail, FindCardAnchorElement(current));
+        }, DispatcherPriority.Loaded);
     }
 
     private FrameworkElement? FindCardAnchorElement(ClipboardCardModel model)
@@ -372,16 +382,15 @@ public partial class DockWindow
 
     private void ScheduleCloseNonInteractivePreview()
     {
-        if (_previewWindow is not { IsVisible: true, IsInteractive: false }) return;
+        if (_previewWindow is not { IsVisible: true, IsInteractive: false } preview) return;
         _hoverCloseTimer?.Stop();
-        _hoverCloseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
+        _hoverCloseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
         _hoverCloseTimer.Tick += (_, _) =>
         {
             _hoverCloseTimer?.Stop();
-            if (_previewWindow is not { IsVisible: true, IsInteractive: false }) return;
-            if (Win32Native.GetCursorPos(out var pt) && _previewWindow.ContainsScreenPoint(pt.X, pt.Y))
-                return;
-            CloseHoverPreview();
+            if (_previewWindow != preview || preview.IsMouseOver || _hoverCard?.Id == preview.CurrentItemId) return;
+            // 只关掉离开的预览，保留下一张卡正在等待的悬停计时器。
+            preview.Close();
         };
         _hoverCloseTimer.Start();
     }
@@ -921,7 +930,7 @@ public partial class DockWindow
     private void Card_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (sender is not Border { DataContext: ClipboardCardModel model }) return;
-        SelectById(model.Id, animated: true);
+        SelectCard(model);
         // 按住 Ctrl 点击 URL/Email 卡片直接外部打开，不触发粘贴/复制
         if ((_ctrlPressed || Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) && model.IsActionableLink)
         {
@@ -1115,8 +1124,9 @@ public partial class DockWindow
 
         if (e.Key == Key.Space && _settings.SpacePreview && Selected is { } selected)
         {
-            await OpenInteractivePreviewAsync(selected);
             e.Handled = true;
+            if (_previewWindow is { IsVisible: true }) CloseHoverPreview();
+            else if (!e.IsRepeat) await OpenInteractivePreviewAsync(selected);
         }
         else if (e.Key == Key.Space)
         {
@@ -1161,10 +1171,8 @@ public partial class DockWindow
     private void MoveSelection(int delta)
     {
         if (_items.Count == 0) return;
-        var index = Selected is null ? 0 : _items.IndexOf(Selected);
-        index = Math.Clamp(index + delta, 0, _items.Count - 1);
-        SelectById(_items[index].Id, animated: true);
-        CardList.ScrollIntoView(_items[index]);
+        var index = Math.Clamp(CardList.SelectedIndex + delta, 0, _items.Count - 1);
+        SelectCard(_items[index], scrollIntoView: true);
     }
 
     private static T? FindAncestor<T>(DependencyObject start) where T : DependencyObject

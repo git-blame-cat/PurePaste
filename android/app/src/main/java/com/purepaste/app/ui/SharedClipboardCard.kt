@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.purepaste.app.R
+import com.purepaste.app.clipboard.SourceIconFiles
 import com.purepaste.app.platform.PurePastePreferences
 import com.purepaste.app.platform.SafFileHelper
 import com.purepaste.app.storage.ClipboardListItem
@@ -79,21 +80,29 @@ import kotlin.math.sin
 private val cardImageCache = object : LruCache<String, ImageBitmap>(64) {}
 
 @Composable
-fun rememberCachedBitmap(filePath: String?, refreshKey: Any = 0): ImageBitmap? {
+fun rememberCachedBitmap(filePath: String?, refreshKey: Any = 0, sourceIcon: Boolean = false): ImageBitmap? {
     if (filePath.isNullOrBlank()) return null
-    val cacheKey = "$filePath|$refreshKey"
+    val cacheKey = if (sourceIcon) "icon|$filePath|$refreshKey" else "$filePath|$refreshKey"
     val initial = remember(cacheKey) { cardImageCache.get(cacheKey) }
     val state by produceState(initialValue = initial, key1 = cacheKey) {
-        if (value != null) return@produceState
+        value = initial
+        if (initial != null) return@produceState
         value = withContext(Dispatchers.IO) {
             val file = File(filePath)
-            if (!file.isFile) return@withContext null
+            if (sourceIcon) {
+                SourceIconFiles.awaitFile(file)
+            } else if (!file.isFile) {
+                return@withContext null
+            }
             runCatching {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(file.absolutePath, bounds)
                 var sample = 1
-                while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > 640) sample *= 2
-                BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+                val limit = if (sourceIcon) SourceIconFiles.MAX_PIXELS else 640
+                while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > limit) sample *= 2
+                val bitmap = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+                    ?: return@runCatching null
+                (if (sourceIcon) bitmap.fitSourceIcon() else bitmap).asImageBitmap()
             }.getOrNull()?.also { cardImageCache.put(cacheKey, it) }
         }
     }
@@ -178,17 +187,17 @@ fun SharedClipboardCard(
     val dark = isSystemInDarkTheme()
     var revealed by remember(item.id, redactSecrets) { mutableStateOf(false) }
 
-    val (fallbackStart, fallbackEnd) = typeGradientColors(item.kind, item.subKind)
+    val (fallbackStart, fallbackEnd) = ClipboardCardAppearance.fallbackGradient(item.kind, item.subKind)
     val accentStart = parseHexColor(item.accentStart) ?: fallbackStart
     val accentEnd = parseHexColor(item.accentEnd) ?: fallbackEnd
-    val cardBg = if (dark) Color(0xFF262626) else Color.White
+    val cardBg = ClipboardCardAppearance.surface(dark)
     val swatchBorder = if (dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
 
     // 来源应用图标（通过 v3 source_icon 可选 Blob 随卡同步至 app-icons/{hash}.png，全程 IO 线程解码）
     val iconPath = remember(item.iconHash) {
         item.iconHash?.takeIf(String::isNotBlank)?.let { File(context.filesDir, "app-icons/$it.png").absolutePath }
     }
-    val appIconBitmap = rememberCachedBitmap(iconPath)
+    val appIconBitmap = rememberCachedBitmap(iconPath, sourceIcon = true)
 
     val thumbPath = remember(item.thumbnailFile, item.id) {
         item.thumbnailFile?.takeIf(String::isNotBlank)?.let { File(context.cacheDir, "thumbnails/$it").absolutePath }
@@ -265,7 +274,7 @@ fun SharedClipboardCard(
     )
 
     // 固定合理卡片高度（手机单列与原 16:9 约 206dp 视觉一致，平板多列避免宽屏按比例撑爆整屏）
-    val sizeModifier = Modifier.fillMaxWidth().height(if (compact) 118.dp else 208.dp)
+    val sizeModifier = Modifier.fillMaxWidth().height(ClipboardCardAppearance.height(compact))
 
     Surface(
         modifier = modifier
@@ -274,23 +283,23 @@ fun SharedClipboardCard(
                 scaleX = pressScale
                 scaleY = pressScale
             }
-            .clip(RoundedCornerShape(16.dp))
+            .clip(ClipboardCardAppearance.shape)
             .combinedClickable(
                 interactionSource = interactionSource,
                 indication = ripple(bounded = true),
                 onClick = { callbacks.onTap(item) },
                 onLongClick = { callbacks.onLongPress(item) },
             ),
-        shape = RoundedCornerShape(16.dp),
+        shape = ClipboardCardAppearance.shape,
         color = cardBg,
-        shadowElevation = if (dark) 1.dp else 2.dp,
+        shadowElevation = ClipboardCardAppearance.elevation(dark),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             // 1. 顶部彩色渐变横幅（36dp / 悬浮窗 32dp，对齐 EcoPaste ClipboardCard.tsx）
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (compact) 32.dp else 36.dp)
+                    .height(ClipboardCardAppearance.headerHeight(compact))
                     .background(Brush.linearGradient(listOf(accentStart, accentEnd)))
                     .padding(start = if (compact) 12.dp else 14.dp, end = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -332,19 +341,21 @@ fun SharedClipboardCard(
                     )
                 }
 
-                val iconDim = if (compact) 22.dp else 28.dp
+                val iconDim = ClipboardCardAppearance.iconSize(compact)
                 if (appIconBitmap != null) {
                     Image(
                         bitmap = appIconBitmap,
                         contentDescription = item.sourceAppName ?: "来源应用",
                         modifier = Modifier.size(iconDim),
                         contentScale = ContentScale.Fit,
+                        filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
                     )
                 } else {
                     Box(
                         modifier = Modifier
                             .size(iconDim)
-                            .background(Color.White.copy(alpha = 0.22f), RoundedCornerShape(7.dp)),
+                            .padding(iconDim * (3f / 32f))
+                            .background(Color.White.copy(alpha = 0.22f), RoundedCornerShape(6.dp)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -615,7 +626,7 @@ fun SharedClipboardCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(if (compact) 26.dp else 28.dp)
+                            .height(ClipboardCardAppearance.footerHeight(compact))
                             .then(
                                 if (isVisualImageCard) Modifier.background(cardBg.copy(alpha = 0.78f)) else Modifier,
                             )
@@ -984,15 +995,6 @@ private fun CssBrushFillCanvas(spec: CssBrush?, modifier: Modifier = Modifier) {
             null -> drawRect(color = Color(0xFF007AFF))
         }
     }
-}
-
-private fun typeGradientColors(kind: String, subKind: String?): Pair<Color, Color> = when {
-    subKind == "url" -> Color(0xFF2B8FF7) to Color(0xFF1472F0)
-    subKind == "color" -> Color(0xFFA855F7) to Color(0xFF7E22CE)
-    subKind == "html" || subKind == "rtf" -> Color(0xFFF59E0B) to Color(0xFFD97706)
-    kind == "image" -> Color(0xFF10B981) to Color(0xFF059669)
-    kind == "files" -> Color(0xFFF97316) to Color(0xFFEA580C)
-    else -> Color(0xFF3B82F6) to Color(0xFF2563EB)
 }
 
 @Composable

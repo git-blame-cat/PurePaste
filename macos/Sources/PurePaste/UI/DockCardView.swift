@@ -112,30 +112,11 @@ struct ClipboardCardView: View, Equatable {
             && lhs.env == rhs.env
     }
 
-    private var cardAccentColor: Color {
-        Color(hex: item.sourceAppAccentStart)
-    }
-
-    private var cardBorderColor: Color {
-        let isDark = colorScheme == .dark
-        if isSelected {
-            return isDark ? Color.white.opacity(0.28) : cardAccentColor.opacity(0.32)
-        }
-        return isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
-    }
-
-    private var cardBaseShadowColor: Color {
-        let isDark = colorScheme == .dark
-        if isSelected {
-            return isDark ? Color.black.opacity(0.56) : Color(hex: "#0F172A").opacity(0.20)
-        }
-        if hover.isHovered {
-            return Color.black.opacity(isDark ? 0.30 : 0.10)
-        }
-        return Color.black.opacity(isDark ? 0.18 : 0.05)
-    }
-
     var body: some View {
+        let appearance = DockCardAppearance(
+            accent: Color(hex: item.sourceAppAccentStart), isDark: colorScheme == .dark,
+            isSelected: isSelected, isHovered: hover.isHovered
+        )
         let lanPres = item.lanPresentation(
             onlinePeerCount: env.onlinePeerCount,
             lanEnabled: env.lanEnabled,
@@ -182,23 +163,24 @@ struct ClipboardCardView: View, Equatable {
                     if let iconHash = item.sourceAppIconHash {
                         AsyncDiskImage(
                             url: vm.db.dataDir.appendingPathComponent("app-icons/\(iconHash).png"),
-                            maxPixelSize: 120,
+                            maxPixelSize: CGFloat(SourceIconFiles.maxPixels),
+                            sourceIcon: true,
                             fallbackSystemName: item.fallbackHeaderSymbol,
                             fallbackTint: Color(hex: item.sourceAppAccentStart),
                             fallbackFontSize: 18
                         )
-                        .frame(width: 38, height: 38)
+                        .frame(width: DockCardAppearance.iconSize, height: DockCardAppearance.iconSize)
                     } else {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(Color.white.opacity(0.94))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 31, height: 31)
                             .overlay(
                                 Image(systemName: item.fallbackHeaderSymbol)
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundStyle(Color(hex: item.sourceAppAccentStart))
                             )
                             .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
-                            .frame(width: 38, height: 38)
+                            .frame(width: DockCardAppearance.iconSize, height: DockCardAppearance.iconSize)
                     }
                 }
                 .buttonStyle(.plain)
@@ -206,7 +188,7 @@ struct ClipboardCardView: View, Equatable {
             }
             .padding(.leading, 14)
             .padding(.trailing, 10)
-            .frame(height: 46)
+            .frame(height: DockCardAppearance.headerHeight)
             .background(
                 LinearGradient(
                     colors: [Color(hex: item.sourceAppAccentStart), Color(hex: item.sourceAppAccentEnd)],
@@ -330,45 +312,27 @@ struct ClipboardCardView: View, Equatable {
             .background(
                 Group {
                     if isImageSurface { CheckerboardBackground() }
-                    else { colorScheme == .dark ? Color(hex: "#262626") : Color.white }
+                    else { appearance.surface }
                 }
             )
         }
         .frame(width: cardWidth, height: cardHeight)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(DockCardAppearance.shape)
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(cardBorderColor, lineWidth: isSelected ? 1.5 : 0.5)
+            DockCardAppearance.shape
+                .strokeBorder(appearance.borderColor, lineWidth: appearance.borderWidth)
                 .allowsHitTesting(false)
         )
-        .padding(2)
+        .padding(DockCardAppearance.shell)
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named("dockPanel"))
         } action: { rect in
             vm.updatePreviewAnchorIfNeeded(itemId: item.id, rect: rect)
         }
         .overlay(MiddleClickMonitor { vm.performMiddleClick(item) }.allowsHitTesting(false))
-        .shadow(
-            color: cardBaseShadowColor,
-            radius: isSelected ? 18 : (hover.isHovered ? 6 : 3),
-            y: isSelected ? 13 : (hover.isHovered ? 2 : 1)
-        )
-        .background(
-            Group {
-                if isSelected {
-                    // 独立底部内缩同色漫反射光晕（置于 .shadow 之后，互不二次投影，彻底消除方框感）
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(cardAccentColor.opacity(colorScheme == .dark ? 0.50 : 0.34))
-                        .padding(.horizontal, 6)
-                        .padding(.top, 14)
-                        .padding(.bottom, 1)
-                        .blur(radius: 18)
-                        .offset(y: 11)
-                }
-            }
-            .allowsHitTesting(false)
-        )
-        .offset(y: isSelected ? -12 : 0)
+        .shadow(color: appearance.shadowColor, radius: appearance.shadowRadius, y: appearance.shadowOffset)
+        .background(appearance.glow)
+        .offset(y: isSelected ? -DockCardAppearance.lift : 0)
         .zIndex(isSelected ? 1 : 0)
         .onHover { hovering in
             hover.isHovered = hovering
