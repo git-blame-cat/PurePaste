@@ -832,22 +832,6 @@ final class AppViewModel: ObservableObject {
             reloadItems(refreshFilters: false); return true
         }
 
-        if isEditingSearch {
-            if keyCode == 125 {
-                NSApp.keyWindow?.makeFirstResponder(nil)
-                if selectedItemId == nil { selectedItemId = items.first?.id }
-                return true
-            }
-            if keyCode == 36 || keyCode == 76 {
-                if let item = activeItem() {
-                    presentPreview(nil)
-                    pasteItem(item, asPlainText: isCmd)
-                    return true
-                }
-            }
-            return false
-        }
-
         if (keyCode == 123 || keyCode == 124) && mods.isEmpty {
             guard !items.isEmpty else { return true }
             let curIdx = items.firstIndex(where: { $0.id == selectedItemId }) ?? 0
@@ -857,6 +841,28 @@ final class AppViewModel: ObservableObject {
             return true
         }
 
+        if keyCode == 36 || keyCode == 76 {
+            if let item = activeItem() {
+                presentPreview(nil)
+                pasteItem(item, asPlainText: isCmd)
+                return true
+            }
+        }
+
+        if isEditingSearch {
+            if mods == .option && (keyCode == 123 || keyCode == 124),
+               let tv = firstResponder as? NSTextView {
+                if keyCode == 123 { tv.moveLeft(nil) } else { tv.moveRight(nil) }
+                return true
+            }
+            if keyCode == 125 && mods.isEmpty {
+                NSApp.keyWindow?.makeFirstResponder(nil)
+                if selectedItemId == nil { selectedItemId = items.first?.id }
+                return true
+            }
+            return false
+        }
+
         if keyCode == 126 && mods.isEmpty {
             openSearch(initialText: nil)
             return true
@@ -864,14 +870,6 @@ final class AppViewModel: ObservableObject {
         if keyCode == 125 && mods.isEmpty {
             if selectedItemId == nil { selectedItemId = items.first?.id }
             return true
-        }
-
-        if keyCode == 36 || keyCode == 76 {
-            if let item = activeItem() {
-                presentPreview(nil)
-                pasteItem(item, asPlainText: isCmd)
-                return true
-            }
         }
 
         if keyCode == 49 && mods.isEmpty && settings.spacePreview {

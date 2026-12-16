@@ -469,6 +469,28 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         }, DispatcherPriority.Input);
     }
 
+    /// <summary>搜索态 Alt + ←/→ 逐字符移动光标（兼容选区折叠与 UTF-16 代理对，匹配 macOS Option + ←/→）。</summary>
+    private void MoveSearchCaretByChar(int delta)
+    {
+        var text = SearchBox.Text ?? string.Empty;
+        int next;
+        if (SearchBox.SelectionLength > 0)
+        {
+            next = delta < 0 ? SearchBox.SelectionStart : SearchBox.SelectionStart + SearchBox.SelectionLength;
+        }
+        else
+        {
+            var caret = Math.Clamp(SearchBox.CaretIndex, 0, text.Length);
+            next = Math.Clamp(caret + delta, 0, text.Length);
+            if (delta < 0 && next > 0 && char.IsLowSurrogate(text[next]) && char.IsHighSurrogate(text[next - 1]))
+                next--;
+            else if (delta > 0 && next < text.Length && char.IsLowSurrogate(text[next]) && char.IsHighSurrogate(text[next - 1]))
+                next++;
+        }
+        SearchBox.SelectionLength = 0;
+        SearchBox.CaretIndex = Math.Clamp(next, 0, text.Length);
+    }
+
     private bool ApplyOpenSelectionDefaults()
     {
         var prevScope = _scope;
@@ -763,7 +785,14 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             _capture.NotifyClipboardChanged(Win32Native.GetClipboardSequenceNumber());
         if (message == Win32Native.WM_SETTINGCHANGE)
             Dispatcher.BeginInvoke(RefreshBackdropAndTheme);
-        if (message is Win32Native.WM_SYSKEYDOWN or Win32Native.WM_SYSKEYUP)
+        if (message == Win32Native.WM_SYSKEYDOWN)
+        {
+            var vk = (int)(wParam.ToInt64() & 0xFFFF);
+            if (_searchOpen && !_isImeComposing && Keyboard.Modifiers == ModifierKeys.Alt && vk is 0x25 or 0x27)
+                MoveSearchCaretByChar(vk == 0x25 ? -1 : 1);
+            handled = true;
+        }
+        if (message == Win32Native.WM_SYSKEYUP)
             handled = true;
         if (message == Win32Native.WM_MOUSEWHEEL)
         {

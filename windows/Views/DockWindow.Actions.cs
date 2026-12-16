@@ -1076,12 +1076,17 @@ public partial class DockWindow
             }
         }
 
-        // 搜索栏已展开时：仅拦截 Enter 粘贴，其余编辑键（左右/空格/退格/删除/Ctrl+C/V/A）交还给 SearchBox
+        // 搜索栏已展开时：拦截 Enter 粘贴与无修饰键 ←/→ 直接切卡片（保持搜索框聚焦），其余编辑键（修饰键移光标/空格/退格/删除/Ctrl+C/V/A）交还给 SearchBox
         if (_searchOpen)
         {
             if (e.Key == Key.Enter)
             {
                 await ExecuteActionAsync(control ? "纯文本粘贴" : "粘贴");
+                e.Handled = true;
+            }
+            else if (Keyboard.Modifiers == ModifierKeys.None && e.Key is Key.Left or Key.Right)
+            {
+                StepPreviewSelection(e.Key == Key.Right ? 1 : -1);
                 e.Handled = true;
             }
             return;
