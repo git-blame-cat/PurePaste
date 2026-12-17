@@ -93,8 +93,6 @@ final class AppViewModel: ObservableObject {
         engine.settingsProvider = { [weak self] in self?.settings ?? settingsBox }
         syncEngine.settingsProvider = { [weak self] in self?.settings ?? settingsBox }
 
-        engine.refreshExistingAppAccents()
-
         engine.onItemCaptured = { [weak self] item in
             guard let self else { return }
             self.reloadItems(onComplete: { [weak self] in
@@ -289,6 +287,12 @@ final class AppViewModel: ObservableObject {
         self.groups = db.listGroups()
         self.sourceApps = db.listApps()
         self.reloadItems()
+        Task { [weak self] in
+            let changed = await Task.detached(priority: .utility) {
+                SourceIconFiles.refreshAccents(db: db, hashes: db.appIconHashes())
+            }.value
+            if changed { self?.reloadItems() }
+        }
         engine.startMonitoring()
         syncEngine.start()
         panel.setupTray(

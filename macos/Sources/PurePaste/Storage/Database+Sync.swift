@@ -337,6 +337,7 @@ extension Database {
         inlineBlobPayloads: [String: Data] = [:],
         autoDownloadMaxBytes: Int64 = 100 * 1_024 * 1_024
     ) throws -> InboundSyncApplyOutcome {
+        var inlineIcons = Set<String>()
         let outcome = try writeQueue.sync { () throws -> InboundSyncApplyOutcome in
             var committedItems: [ClipboardItem] = []
             var acks: [LANAckEntry] = []
@@ -452,7 +453,7 @@ extension Database {
                     let (liveItem, confirmed, changed, repush) = try applyInboundItemUnlocked(
                         remote: remote, wire: wire, envData: envData, sourceTargetId: sourceTargetId,
                         isHub: isHub, keys: keys, inlineBlobPayloads: inlineBlobPayloads,
-                        autoDownloadMaxBytes: autoDownloadMaxBytes, now: now
+                        inlineIcons: &inlineIcons, autoDownloadMaxBytes: autoDownloadMaxBytes, now: now
                     )
                     if changed { changedAny = true }
                     if repush { needRepushAny = true }
@@ -487,6 +488,13 @@ extension Database {
                 decryptionFailedAny: decryptionFailedAny, updatedSpaceName: updatedSpaceName,
                 peersChanged: peersChanged
             )
+        }
+        // 局域网随卡片带来的图标不经过下载队列，提交后按哈希去重取色。
+        if !inlineIcons.isEmpty {
+            SourceIconFiles.refreshAccents(db: self, hashes: Array(inlineIcons))
+            for hash in inlineIcons {
+                SourceIconFiles.notifyPublished(dataDir.appendingPathComponent("app-icons/\(hash).png"))
+            }
         }
         if outcome.peersChanged {
             _ = try? ensureLocalMemberAttestations(keys: keys)
@@ -638,6 +646,7 @@ extension Database {
         isHub: Bool,
         keys: DerivedKeys,
         inlineBlobPayloads: [String: Data],
+        inlineIcons: inout Set<String>,
         autoDownloadMaxBytes: Int64,
         now: String
     ) throws -> (ClipboardItem?, String, Bool, Bool) {
@@ -678,7 +687,13 @@ extension Database {
                 VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET name=excluded.name,
                     icon_hash=COALESCE(excluded.icon_hash,clipboard_apps.icon_hash),
-                    accent_start=excluded.accent_start, accent_end=excluded.accent_end,
+                    -- 同一图标保留本机重算的颜色，避免旧快照覆盖。
+                    accent_start=CASE WHEN clipboard_apps.icon_hash IS NOT NULL AND
+                        (excluded.icon_hash IS NULL OR excluded.icon_hash=clipboard_apps.icon_hash)
+                        THEN COALESCE(NULLIF(clipboard_apps.accent_start,''),excluded.accent_start) ELSE excluded.accent_start END,
+                    accent_end=CASE WHEN clipboard_apps.icon_hash IS NOT NULL AND
+                        (excluded.icon_hash IS NULL OR excluded.icon_hash=clipboard_apps.icon_hash)
+                        THEN COALESCE(NULLIF(clipboard_apps.accent_end,''),excluded.accent_end) ELSE excluded.accent_end END,
                     platform=excluded.platform, updated_at=excluded.updated_at;
                 """, [
                     .text(app.id), .text(app.name), .opt(app.iconHash),
@@ -716,8 +731,11 @@ extension Database {
                         }
                     ).0, SyncCrypto.sha256Hex(plain) == desc.plaintextSHA256 {
                         if desc.role == "source_icon" {
-                            try? plain.write(to: dataDir.appendingPathComponent("app-icons/\(desc.plaintextSHA256).png"), options: .atomic)
-                            localReady = true
+                            let url = dataDir.appendingPathComponent("app-icons/\(desc.plaintextSHA256).png")
+                            if (try? plain.write(to: url, options: .atomic)) != nil {
+                                inlineIcons.insert(desc.plaintextSHA256)
+                                localReady = true
+                            }
                         } else if desc.role == "image" {
                             let rel = "images/\(desc.plaintextSHA256).png"
                             try? plain.write(to: dataDir.appendingPathComponent(rel), options: .atomic)

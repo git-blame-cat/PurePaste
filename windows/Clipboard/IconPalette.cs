@@ -2,7 +2,7 @@ using System.Drawing;
 
 namespace PurePaste.Clipboard;
 
-/// <summary>从原图的非预乘像素取色，按色相分组并加权生成顶栏渐变。</summary>
+/// <summary>从原图的非预乘像素取色，按色相分组并加权生成原始主色和顶栏底色。</summary>
 internal static class IconPalette
 {
     internal const int SampleSize = 32;
@@ -62,16 +62,9 @@ internal static class IconPalette
             return DefaultGradient;
 
         var best = buckets[bestIdx];
-        return HarmonizeAppleGradient(best.R / best.Weight, best.G / best.Weight, best.B / best.Weight);
-    }
-
-    private static (string Start, string End) HarmonizeAppleGradient(double r, double g, double b)
-    {
-        var (h, s, _) = RgbToHsl(r, g, b);
-        s = Math.Clamp(s, 78.0, 95.0);
-        if (h is >= 38.0 and <= 65.0)
-            h = 36.0;
-        return (HslToHex(h, s, 58.0), HslToHex(h, s, 51.0));
+        var (hue, saturation, lightness) = RgbToHsl(best.R / best.Weight, best.G / best.Weight, best.B / best.Weight);
+        // 保留原始主色，顶栏底色只降低明度。
+        return (HslToHex(hue, saturation, lightness), HslToHex(hue, saturation, lightness * 0.85));
     }
 
     private static (double H, double S, double L) RgbToHsl(double r, double g, double b)

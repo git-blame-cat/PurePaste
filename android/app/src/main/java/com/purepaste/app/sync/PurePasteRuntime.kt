@@ -13,6 +13,7 @@ import com.purepaste.app.clipboard.ClipboardLoopGuard
 import com.purepaste.app.clipboard.ClipboardPolicy
 import com.purepaste.app.clipboard.ClipboardPolicyStore
 import com.purepaste.app.clipboard.ContentQuotaLeaseStore
+import com.purepaste.app.clipboard.SourceIconFiles
 import com.purepaste.app.crypto.KeystoreSecretStore
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.ProtocolTime
@@ -225,7 +226,6 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     val clipboard = ClipboardCaptureController(
         context, scope, deviceId, ::resolvedDeviceName, policyStore::load, loopGuard, quotaLeases,
         hasOnlineLanPeer = { peerDirectory.onlinePeerIds.value.isNotEmpty() },
-        findSourceApp = database.clipboardDao()::app,
         onShareDraftStarted = syncRepository::insertPendingShareDraft,
         onShareDraftAborted = syncRepository::removePendingShareDraft,
     ) { captured ->
@@ -498,6 +498,9 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         AndroidModeManager.setModeChangedListener { mode -> clipboard.applyMode(mode) }
         refreshActiveSnapshot()
         clipboard.start()
+        scope.launch(Dispatchers.IO) {
+            SourceIconFiles.refreshAccents(database, context.filesDir, database.clipboardDao().appIconHashes())
+        }
         cleanupCoordinator.configureRetentionSweep()
         syncEnabled = uiPreferences.getBoolean("sync_enabled", true)
         if (syncEnabled) {

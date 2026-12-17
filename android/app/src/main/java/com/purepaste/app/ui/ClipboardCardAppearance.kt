@@ -14,12 +14,12 @@ internal object ClipboardCardAppearance {
     fun iconSize(compact: Boolean) = if (compact) 22.dp else 28.dp
     fun footerHeight(compact: Boolean) = if (compact) 26.dp else 28.dp
 
-    fun fallbackGradient(kind: String, subKind: String?): Pair<Color, Color> = when {
-        subKind == "url" -> Color(0xFF2B8FF7) to Color(0xFF1472F0)
-        subKind == "color" -> Color(0xFFA855F7) to Color(0xFF7E22CE)
-        subKind == "html" || subKind == "rtf" -> Color(0xFFF59E0B) to Color(0xFFD97706)
-        kind == "image" -> Color(0xFF10B981) to Color(0xFF059669)
-        kind == "files" -> Color(0xFFF97316) to Color(0xFFEA580C)
-        else -> Color(0xFF3B82F6) to Color(0xFF2563EB)
+    fun fallbackHeaderColor(kind: String, subKind: String?): Color = when {
+        subKind == "url" -> Color(0xFF1472F0)
+        subKind == "color" -> Color(0xFF7E22CE)
+        subKind == "html" || subKind == "rtf" -> Color(0xFFD97706)
+        kind == "image" -> Color(0xFF059669)
+        kind == "files" -> Color(0xFFEA580C)
+        else -> Color(0xFF2563EB)
     }
 }

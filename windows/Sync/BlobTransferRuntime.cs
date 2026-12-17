@@ -515,10 +515,17 @@ public sealed class BlobTransferRuntime
         await Task.WhenAll(tasks);
     }
 
-    private Task MarkBlobLocalAvailableAsync(SyncItemBlobRecord blob, string publishedPath, CancellationToken ct) =>
-        blob.Optional
-            ? _store.SetOptionalBlobLocalAvailableAsync(blob.BlobId, publishedPath, ct)
-            : _store.SetBlobLocalAvailableAsync(blob.SyncKey, blob.BlobId, publishedPath, ct);
+    private async Task MarkBlobLocalAvailableAsync(SyncItemBlobRecord blob, string publishedPath, CancellationToken ct)
+    {
+        if (blob.Optional)
+            await _store.SetOptionalBlobLocalAvailableAsync(blob.BlobId, publishedPath, ct);
+        else
+            await _store.SetBlobLocalAvailableAsync(blob.SyncKey, blob.BlobId, publishedPath, ct);
+
+        if (blob.Role == "source_icon" &&
+            await _store.RefreshAppAccentsAsync([Path.GetFileNameWithoutExtension(publishedPath)], ct) > 0)
+            _onTransferStateChanged?.Invoke();
+    }
 
     private static bool IsTransientChunkError(Exception ex, CancellationToken ct)
     {

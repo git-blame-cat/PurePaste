@@ -62,7 +62,9 @@ enum IconPalette {
         let avgR = best.r / best.weight
         let avgG = best.g / best.weight
         let avgB = best.b / best.weight
-        return harmonizeAppleGradient(r: avgR, g: avgG, b: avgB)
+        let (h, s, l) = rgbToHsl(r: avgR, g: avgG, b: avgB)
+        // 保留原始主色，顶栏底色只降低明度。
+        return (hslToHex(h: h, s: s, l: l), hslToHex(h: h, s: s, l: l * 0.85))
     }
 
     private static func rgbToHsl(r: Double, g: Double, b: Double) -> (h: Double, s: Double, l: Double) {
@@ -108,14 +110,5 @@ enum IconPalette {
         let gi = max(0, min(255, Int(round((g1 + m) * 255.0))))
         let bi = max(0, min(255, Int(round((b1 + m) * 255.0))))
         return String(format: "#%02X%02X%02X", ri, gi, bi)
-    }
-
-    private static func harmonizeAppleGradient(r: Double, g: Double, b: Double) -> (String, String) {
-        var (h, s, _) = rgbToHsl(r: r, g: g, b: b)
-        s = max(78.0, min(95.0, s))
-        if h >= 38.0 && h <= 65.0 {
-            h = 36.0
-        }
-        return (hslToHex(h: h, s: s, l: 58.0), hslToHex(h: h, s: s, l: 51.0))
     }
 }

@@ -36,11 +36,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -187,9 +189,8 @@ fun SharedClipboardCard(
     val dark = isSystemInDarkTheme()
     var revealed by remember(item.id, redactSecrets) { mutableStateOf(false) }
 
-    val (fallbackStart, fallbackEnd) = ClipboardCardAppearance.fallbackGradient(item.kind, item.subKind)
-    val accentStart = parseHexColor(item.accentStart) ?: fallbackStart
-    val accentEnd = parseHexColor(item.accentEnd) ?: fallbackEnd
+    val headerColor = parseHexColor(item.accentEnd)
+        ?: ClipboardCardAppearance.fallbackHeaderColor(item.kind, item.subKind)
     val cardBg = ClipboardCardAppearance.surface(dark)
     val swatchBorder = if (dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
 
@@ -295,19 +296,25 @@ fun SharedClipboardCard(
         shadowElevation = ClipboardCardAppearance.elevation(dark),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // 1. 顶部彩色渐变横幅（36dp / 悬浮窗 32dp，对齐 EcoPaste ClipboardCard.tsx）
+            // 1. 顶部纯色横幅（36dp / 悬浮窗 32dp）
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(ClipboardCardAppearance.headerHeight(compact))
-                    .background(Brush.linearGradient(listOf(accentStart, accentEnd)))
+                    .background(headerColor)
                     .padding(start = if (compact) 12.dp else 14.dp, end = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                val headerTextStyle = LocalTextStyle.current.copy(
+                    shadow = with(LocalDensity.current) {
+                        Shadow(Color.Black.copy(alpha = 0.30f), Offset(0f, 0.5.dp.toPx()), 1.dp.toPx())
+                    },
+                )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = itemTypeLabel(item.kind, item.subKind),
+                            style = headerTextStyle,
                             color = Color.White,
                             fontSize = if (compact) 11.5.sp else 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -332,6 +339,7 @@ fun SharedClipboardCard(
                     }
                     Text(
                         text = "${formatCardTime(item.updatedAt)} · $originLabel",
+                        style = headerTextStyle,
                         color = Color.White.copy(alpha = 0.85f),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Medium,

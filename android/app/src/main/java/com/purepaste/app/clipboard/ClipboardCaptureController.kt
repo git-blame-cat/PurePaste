@@ -76,7 +76,6 @@ class ClipboardCaptureController(
     private val loopGuard: ClipboardLoopGuard,
     private val quotaLeases: ContentQuotaLeaseStore,
     private val hasOnlineLanPeer: () -> Boolean = { false },
-    private val findSourceApp: suspend (String) -> ClipboardAppEntity?,
     private val onShareDraftStarted: suspend (ClipboardItemEntity, ClipboardAppEntity?) -> Unit = { _, _ -> },
     private val onShareDraftAborted: suspend (String) -> Unit = {},
     private val onCaptured: suspend (CapturedClipboardItem) -> Unit,
@@ -815,16 +814,7 @@ class ClipboardCaptureController(
         }
     }
 
-    private fun decodeDownsampled(file: File, maxDim: Int): Bitmap? {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, opts)
-        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
-        var sample = 1
-        while (max(opts.outWidth / sample, opts.outHeight / sample) > maxDim) sample *= 2
-        return BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
-    }
-
-    private suspend fun sourceApp(packageName: String?): Pair<ClipboardAppEntity, File>? {
+    private fun sourceApp(packageName: String?): Pair<ClipboardAppEntity, File>? {
         val id = packageName?.takeIf(String::isNotBlank) ?: return null
         sourceAppCache[id]?.takeIf { it.second.isFile }?.let { return it }
         return runCatching {
@@ -851,15 +841,7 @@ class ClipboardCaptureController(
                 out.toByteArray()
             }
             val hash = ProtocolCrypto.sha256Hex(bytes)
-            // 同一个应用的历史卡片共享配色，图标更新时才重新采样。
-            val saved = findSourceApp(id)
-            val (accentStart, accentEnd) = if (saved?.iconHash == hash &&
-                !saved.accentStart.isNullOrBlank() && !saved.accentEnd.isNullOrBlank()
-            ) {
-                saved.accentStart to saved.accentEnd
-            } else {
-                extractAccentGradient(bitmap)
-            }
+            val (accentStart, accentEnd) = SourceIconFiles.gradient(bitmap)
             if (bitmap !== source) bitmap.recycle()
             val directory = File(appContext.filesDir, "app-icons").apply { mkdirs() }
             val target = File(directory, "$hash.png")
@@ -875,13 +857,13 @@ class ClipboardCaptureController(
             pair
         }.onFailure { if (it is CancellationException) throw it }.getOrNull()
     }
+}
 
-    private fun extractAccentGradient(bitmap: Bitmap): Pair<String, String> {
-        val size = IconPalette.SAMPLE_SIZE
-        val sample = Bitmap.createScaledBitmap(bitmap, size, size, true)
-        val pixels = IntArray(size * size)
-        sample.getPixels(pixels, 0, size, 0, 0, size, size)
-        if (sample !== bitmap) sample.recycle()
-        return IconPalette.gradient(pixels)
-    }
+internal fun decodeDownsampled(file: File, maxDim: Int): Bitmap? {
+    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, opts)
+    if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+    var sample = 1
+    while (max(opts.outWidth / sample, opts.outHeight / sample) > maxDim) sample *= 2
+    return BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
 }

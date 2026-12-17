@@ -12,10 +12,23 @@ enum SourceIconFiles {
         }
     }
 
-    static func gradient(fromPngData pngData: Data) -> (String, String) {
+    // 历史图标与后补图标共用采样流程，文件暂缺或无法解码时保留原配色。
+    @discardableResult
+    static func refreshAccents(db: Database, hashes: [String]) -> Bool {
+        var colors: [(String, String, String)] = []
+        for hash in hashes {
+            let url = db.dataDir.appendingPathComponent("app-icons/\(hash).png")
+            guard let png = try? Data(contentsOf: url),
+                  let (start, end) = gradient(fromPngData: png) else { continue }
+            colors.append((hash, start, end))
+        }
+        return db.updateAppAccents(colors)
+    }
+
+    static func gradient(fromPngData pngData: Data) -> (String, String)? {
         guard let src = CGImageSourceCreateWithData(pngData as CFData, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-            return IconPalette.defaultGradient
+            return nil
         }
 
         let size = IconPalette.sampleSize
@@ -37,6 +50,6 @@ enum SourceIconFiles {
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
             return true
         }
-        return drawn ? IconPalette.gradient(premultipliedRGBA: pixels) : IconPalette.defaultGradient
+        return drawn ? IconPalette.gradient(premultipliedRGBA: pixels) : nil
     }
 }

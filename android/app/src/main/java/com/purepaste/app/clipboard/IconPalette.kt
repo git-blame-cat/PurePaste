@@ -4,7 +4,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** 从原图的非预乘像素取色，按色相分组并加权生成顶栏渐变。 */
+/** 从原图的非预乘像素取色，按色相分组并加权生成原始主色和顶栏底色。 */
 internal object IconPalette {
     const val SAMPLE_SIZE = 32
     private val fallback = "#2B8FF7" to "#1B80F4"
@@ -45,10 +45,9 @@ internal object IconPalette {
         val best = buckets.maxBy { it.weight }
         val w = best.weight
         if (w == 0.0) return fallback
-        val (hue, saturation) = hsl(best.red / w, best.green / w, best.blue / w)
-        val h = if (hue in 38.0..65.0) 36.0 else hue
-        val s = saturation.coerceIn(78.0, 95.0)
-        return hex(h, s, 58.0) to hex(h, s, 51.0)
+        val (h, s, l) = hsl(best.red / w, best.green / w, best.blue / w)
+        // 保留原始主色，顶栏底色只降低明度。
+        return hex(h, s, l) to hex(h, s, l * 0.85)
     }
 
     private fun hsl(red: Double, green: Double, blue: Double): Triple<Double, Double, Double> {

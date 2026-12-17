@@ -782,7 +782,7 @@ class BlobTransferEngine(
         published
     }
 
-    private fun publishVerifiedBlob(blob: SyncItemBlobDetail, tempFile: File, actualSha: String): File {
+    private suspend fun publishVerifiedBlob(blob: SyncItemBlobDetail, tempFile: File, actualSha: String): File {
         val target = when (blob.role) {
             "source_icon" -> {
                 val dir = File(filesRoot, "app-icons").apply { mkdirs() }
@@ -812,7 +812,10 @@ class BlobTransferEngine(
         }
         target.parentFile?.mkdirs()
         Files.move(tempFile.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        if (blob.role == "source_icon") SourceIconFiles.published(target)
+        if (blob.role == "source_icon") {
+            SourceIconFiles.published(target)
+            SourceIconFiles.refreshAccents(db, filesRoot, listOf(actualSha))
+        }
         return target
     }
 

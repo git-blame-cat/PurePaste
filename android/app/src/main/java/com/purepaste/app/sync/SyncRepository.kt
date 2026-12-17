@@ -1081,7 +1081,16 @@ class SyncRepository(
 
             if (merged.isPresent && mergedBody != null) {
                 mergedBody.sourceApp?.let { app ->
-                    clipboardDao.upsertApp(ClipboardAppEntity(app.id, app.name, app.iconHash, app.accentStart, app.accentEnd, app.platform, now, now))
+                    // 同一图标保留本机重算的颜色，避免旧快照覆盖。
+                    val saved = clipboardDao.app(app.id)
+                    val hash = app.iconHash ?: saved?.iconHash
+                    val local = saved?.takeIf { hash != null && it.iconHash == hash }
+                    clipboardDao.upsertApp(ClipboardAppEntity(
+                        app.id, app.name, hash,
+                        local?.accentStart?.ifBlank { null } ?: app.accentStart,
+                        local?.accentEnd?.ifBlank { null } ?: app.accentEnd,
+                        app.platform, saved?.createdAt ?: now, now,
+                    ))
                 }
                 hasPendingRemoteBlob = primaryBlobDesc != null && !localBlobReady
                 val eligibleAutoPull = primaryBlobDesc != null && (

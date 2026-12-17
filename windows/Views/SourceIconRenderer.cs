@@ -1,4 +1,3 @@
-using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using PurePaste.Storage;
@@ -27,17 +26,10 @@ internal static class SourceIconRenderer
         var pixels = new byte[w * h * 4];
         bgra.CopyPixels(pixels, w * 4, 0);
         int left = w, top = h, right = 0, bottom = 0;
-        int visible = 0, dark = 0;
         for (var y = 0; y < h; y++)
         for (var x = 0; x < w; x++)
         {
-            var i = (y * w + x) * 4;
-            int b = pixels[i], g = pixels[i + 1], r = pixels[i + 2], a = pixels[i + 3];
-            if (a < 128) continue;
-            visible++;
-            // Pbgra32 已乘 alpha，按不透明度折算亮度和色差阈值。
-            if (r + 2 * g + b < 2 * a && (Math.Max(r, Math.Max(g, b)) - Math.Min(r, Math.Min(g, b))) * 5 < a)
-                dark++;
+            if (pixels[(y * w + x) * 4 + 3] < 128) continue;
             left = Math.Min(left, x);
             top = Math.Min(top, y);
             right = Math.Max(right, x + 1);
@@ -47,23 +39,6 @@ internal static class SourceIconRenderer
         if (edge <= 0) return source;
         var side = (edge * 16 + 6) / 13;
         int dx = (side - left - right) / 2, dy = (side - top - bottom) / 2;
-        // 只衬托镂空深色标志。裁掉外圈留白后再算覆盖率，避免给实心圆形和圆角图标重复加底。
-        if (visible * 10 <= (right - left) * (bottom - top) * 7 && dark * 5 >= visible * 3)
-        {
-            var visual = new DrawingVisual();
-            using (var dc = visual.RenderOpen())
-            {
-                var x = left + dx - (edge - (right - left)) / 2;
-                var y = top + dy - (edge - (bottom - top)) / 2;
-                var radius = edge * 0.22;
-                dc.DrawRoundedRectangle(System.Windows.Media.Brushes.WhiteSmoke, null, new Rect(x, y, edge, edge), radius, radius);
-                dc.DrawImage(source, new Rect(dx, dy, w, h));
-            }
-            var backed = new RenderTargetBitmap(side, side, 96, 96, PixelFormats.Pbgra32);
-            backed.Render(visual);
-            backed.Freeze();
-            return backed;
-        }
         if (side == w && side == h && dx == 0 && dy == 0) return source;
 
         var canvas = new byte[side * side * 4];

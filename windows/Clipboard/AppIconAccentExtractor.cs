@@ -8,7 +8,7 @@ using PurePaste.Storage;
 
 namespace PurePaste.Clipboard;
 
-/// <summary>提取原始应用图标，使用未加显示衬底的像素计算卡片配色。</summary>
+/// <summary>提取应用图标，使用原图计算卡片配色。</summary>
 public static class AppIconAccentExtractor
 {
     private static readonly ConcurrentDictionary<string, (string? IconPath, string? IconHash, string? AccentStart, string? AccentEnd)> Cache =

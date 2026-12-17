@@ -22,23 +22,32 @@ extension Database {
         }
     }
 
-    private static let missingAccent = "TRIM(COALESCE(accent_start,'')) = '' OR TRIM(COALESCE(accent_end,'')) = ''"
-
-    func iconsMissingAccents() -> [(id: String, hash: String)] {
+    func appIconHashes() -> [String] {
         readQueue.sync {
-            query("SELECT id,icon_hash FROM clipboard_apps WHERE icon_hash <> '' AND (\(Self.missingAccent))", on: readDB) { r in
-                (r.text(0), r.text(1))
-            }
+            query("SELECT DISTINCT icon_hash FROM clipboard_apps WHERE icon_hash <> ''", on: readDB) { $0.text(0) }
         }
     }
 
-    // 采样期间同一应用可能已更新图标或同步了配色，提交时再次检查。
-    func fillMissingAccent(id: String, hash: String, start: String, end: String) {
-        writeQueue.sync {
-            try? exec("""
-            UPDATE clipboard_apps SET accent_start=?, accent_end=?, updated_at=?
-            WHERE id=? AND icon_hash=? AND (\(Self.missingAccent))
-            """, [.text(start), .text(end), .text(Self.timestamp(Date())), .text(id), .text(hash)])
+    // 只更新仍在使用该图标的应用，不改动卡片内容、排序或同步版本。
+    func updateAppAccents(_ colors: [(hash: String, start: String, end: String)]) -> Bool {
+        guard !colors.isEmpty else { return false }
+        return writeQueue.sync {
+            let now = Self.timestamp(Date())
+            var changed = false
+            do {
+                try transaction {
+                    for color in colors {
+                        let count = execChanges("""
+                        UPDATE clipboard_apps SET accent_start=?1, accent_end=?2, updated_at=?3
+                        WHERE icon_hash=?4 AND (accent_start IS NOT ?1 OR accent_end IS NOT ?2)
+                        """, [.text(color.start), .text(color.end), .text(now), .text(color.hash)])
+                        if count > 0 { changed = true }
+                    }
+                }
+                return changed
+            } catch {
+                return false
+            }
         }
     }
 

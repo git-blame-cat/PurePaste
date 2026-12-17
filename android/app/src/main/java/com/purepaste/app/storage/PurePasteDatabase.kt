@@ -94,6 +94,15 @@ interface ClipboardDao {
     @Upsert
     suspend fun upsertApp(app: ClipboardAppEntity)
 
+    @Query("SELECT DISTINCT icon_hash FROM clipboard_apps WHERE icon_hash IS NOT NULL AND icon_hash <> ''")
+    suspend fun appIconHashes(): List<String>
+
+    @Query("""
+        UPDATE clipboard_apps SET accent_start=:start, accent_end=:end, updated_at=:now
+        WHERE icon_hash=:hash AND (accent_start IS NOT :start OR accent_end IS NOT :end)
+    """)
+    suspend fun updateAppAccent(hash: String, start: String, end: String, now: String)
+
     @Query("SELECT * FROM clipboard_groups WHERE id = :id LIMIT 1")
     suspend fun group(id: String): ClipboardGroupEntity?
 

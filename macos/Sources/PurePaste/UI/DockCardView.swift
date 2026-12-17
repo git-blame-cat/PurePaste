@@ -138,6 +138,7 @@ struct ClipboardCardView: View, Equatable {
                             .font(.system(size: 12, weight: .bold))
                             .tracking(-0.2)
                             .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.30), radius: 1, y: 0.5)
                             .lineLimit(1)
                         if item.isPinned {
                             LucideIcon(.pin, size: 12, strokeWidth: 2)
@@ -152,6 +153,7 @@ struct ClipboardCardView: View, Equatable {
                     Text("\(item.displayUpdatedAt) · \(deviceLabel)")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.white.opacity(0.85))
+                        .shadow(color: .black.opacity(0.30), radius: 1, y: 0.5)
                         .lineLimit(1)
                 }
 
@@ -189,13 +191,7 @@ struct ClipboardCardView: View, Equatable {
             .padding(.leading, 14)
             .padding(.trailing, 10)
             .frame(height: DockCardAppearance.headerHeight)
-            .background(
-                LinearGradient(
-                    colors: [Color(hex: item.sourceAppAccentStart), Color(hex: item.sourceAppAccentEnd)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
+            .background(Color(hex: item.sourceAppAccentEnd))
 
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 6) {

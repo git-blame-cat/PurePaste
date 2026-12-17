@@ -744,20 +744,6 @@ final class ClipboardEngine: ObservableObject {
         )
     }
 
-    /// 启动时只补齐缺失的配色，保留已经从其他设备同步的颜色。
-    func refreshExistingAppAccents() {
-        let database = db
-        let directory = db.dataDir
-        Task.detached(priority: .utility) {
-            for (id, hash) in database.iconsMissingAccents() {
-                let iconURL = directory.appendingPathComponent("app-icons/\(hash).png")
-                guard let png = try? Data(contentsOf: iconURL) else { continue }
-                let (start, end) = SourceIconFiles.gradient(fromPngData: png)
-                database.fillMissingAccent(id: id, hash: hash, start: start, end: end)
-            }
-        }
-    }
-
     private var capturedAppCache: [String: ClipboardAppRecord] = [:]
     private var pendingAppIcons: Set<String> = []
 
@@ -790,7 +776,7 @@ final class ClipboardEngine: ObservableObject {
                     Self.logger.error("来源应用图标原子落盘失败：\(error.localizedDescription, privacy: .public)")
                     return nil
                 }
-                let (start, end) = SourceIconFiles.gradient(fromPngData: png)
+                let (start, end) = SourceIconFiles.gradient(fromPngData: png) ?? IconPalette.defaultGradient
                 let record = ClipboardAppRecord(
                     id: bundleId, name: name, iconHash: hash,
                     accentStart: start, accentEnd: end, platform: "macos"

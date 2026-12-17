@@ -807,39 +807,37 @@ public sealed partial class SyncStore
             ("$id", g.Id), ("$name", g.Name), ("$icon", g.Icon), ("$hidden", g.IsHidden ? 1 : 0),
             ("$sort", g.SortOrder), ("$created", g.CreatedAt), ("$updated", g.UpdatedAt));
 
-    /// <summary>启动时为历史已落盘图标但缺少主色的应用补算渐变色，消除旧记录清一色蓝头。</summary>
+    /// <summary>后台重算历史图标。同一哈希只采样一次，解码期间不占用写事务。</summary>
     public async Task<int> RefreshExistingAppAccentsAsync(CancellationToken ct = default)
     {
-        var apps = await _database.ReadAsync(c => PurePasteDatabase.QueryListAsync(c, null,
-            "SELECT id, name, icon_hash, accent_start, accent_end, platform FROM clipboard_apps WHERE icon_hash IS NOT NULL AND icon_hash <> ''",
-            r => (
-                Id: r.GetString(0),
-                Name: r.GetString(1),
-                IconHash: r.GetString(2),
-                AccentStart: PurePasteDatabase.NullableStr(r, 3),
-                AccentEnd: PurePasteDatabase.NullableStr(r, 4),
-                Platform: r.GetString(5)), ct), ct);
+        var hashes = await _database.ReadAsync(c => PurePasteDatabase.QueryListAsync(c, null,
+            "SELECT DISTINCT icon_hash FROM clipboard_apps WHERE icon_hash <> ''",
+            r => r.GetString(0), ct), ct);
+        return await RefreshAppAccentsAsync(hashes, ct);
+    }
 
-        var updates = new List<(string Id, string Name, string IconHash, string Start, string End, string Platform)>();
-        foreach (var app in apps)
+    internal async Task<int> RefreshAppAccentsAsync(IEnumerable<string> hashes, CancellationToken ct)
+    {
+        var updates = new List<(string Hash, string Start, string End)>();
+        foreach (var hash in hashes)
         {
             ct.ThrowIfCancellationRequested();
-            if (!string.IsNullOrWhiteSpace(app.AccentStart) && !string.IsNullOrWhiteSpace(app.AccentEnd))
-                continue;
-            var iconPath = Path.Combine(_dataRoot, "app-icons", app.IconHash + ".png");
-            var grad = PurePaste.Clipboard.AppIconAccentExtractor.ExtractDominantGradientFromFile(iconPath);
-            if (grad is { } g && (g.Start != app.AccentStart || g.End != app.AccentEnd))
-                updates.Add((app.Id, app.Name, app.IconHash, g.Start, g.End, app.Platform));
+            var path = Path.Combine(_dataRoot, "app-icons", hash + ".png");
+            if (AppIconAccentExtractor.ExtractDominantGradientFromFile(path) is { } gradient)
+                updates.Add((hash, gradient.Start, gradient.End));
         }
-
         if (updates.Count == 0) return 0;
         var now = Rfc3339Milliseconds.Now();
-        await _database.WriteAsync(async (c, tx) =>
+        return await _database.WriteAsync(async (c, tx) =>
         {
+            var changed = 0;
             foreach (var u in updates)
-                await UpsertAppTxAsync(c, tx, u.Id, u.Name, u.IconHash, u.Start, u.End, u.Platform, now, ct);
+                changed += await PurePasteDatabase.ExecAsync(c, tx, """
+                    UPDATE clipboard_apps SET accent_start=$s, accent_end=$e, updated_at=$now
+                    WHERE icon_hash=$hash AND (accent_start IS NOT $s OR accent_end IS NOT $e)
+                    """, ct, ("$s", u.Start), ("$e", u.End), ("$now", now), ("$hash", u.Hash));
+            return changed;
         }, ct);
-        return updates.Count;
     }
 
     private static Task UpsertAppTxAsync(
@@ -850,8 +848,13 @@ public sealed partial class SyncStore
             ON CONFLICT(id) DO UPDATE SET
               name = excluded.name,
               icon_hash = COALESCE(excluded.icon_hash, clipboard_apps.icon_hash),
-              accent_start = COALESCE(excluded.accent_start, clipboard_apps.accent_start),
-              accent_end = COALESCE(excluded.accent_end, clipboard_apps.accent_end),
+              -- 同一图标保留本机重算的颜色，避免旧快照覆盖。
+              accent_start = CASE WHEN clipboard_apps.icon_hash IS NOT NULL AND
+                (excluded.icon_hash IS NULL OR excluded.icon_hash = clipboard_apps.icon_hash)
+                THEN COALESCE(NULLIF(clipboard_apps.accent_start, ''), excluded.accent_start) ELSE excluded.accent_start END,
+              accent_end = CASE WHEN clipboard_apps.icon_hash IS NOT NULL AND
+                (excluded.icon_hash IS NULL OR excluded.icon_hash = clipboard_apps.icon_hash)
+                THEN COALESCE(NULLIF(clipboard_apps.accent_end, ''), excluded.accent_end) ELSE excluded.accent_end END,
               updated_at = excluded.updated_at
             """, ct,
             ("$id", id), ("$name", string.IsNullOrWhiteSpace(name) ? id : name), ("$hash", iconHash),
