@@ -67,6 +67,14 @@ public sealed class PeerDirectory
 
     public void MarkOffline(string deviceId) => _routes.TryRemove(deviceId, out _);
 
+    internal void RemoveRoutesMatching(Func<string, bool> leftNetwork)
+    {
+        foreach (var entry in _routes)
+            if (leftNetwork(entry.Value.Host)) _routes.TryRemove(entry);
+        foreach (var entry in _discovered)
+            if (leftNetwork(entry.Value.Host)) _discovered.TryRemove(entry);
+    }
+
     public void Clear()
     {
         _routes.Clear();

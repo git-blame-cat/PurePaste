@@ -430,7 +430,7 @@ internal class LanSyncRunner(
                                 onLocalDeviceRevoked()
                                 return
                             }
-                            peerDirectory.markOffline(peer.deviceId)
+                            peerDirectory.markOffline(peer.deviceId, host to port)
                             return
                         }
                         if (resp.code == 409) {
@@ -438,7 +438,6 @@ internal class LanSyncRunner(
                             return
                         }
                         if (!resp.isSuccessful) {
-                            peerDirectory.markOffline(peer.deviceId)
                             throw ProtocolFailure("lan_sync_${resp.code}")
                         }
                         peerDirectory.setMemberEntityCapable(
@@ -460,7 +459,7 @@ internal class LanSyncRunner(
                         }
                     }
                 } catch (err: Throwable) {
-                    peerDirectory.markOffline(peer.deviceId)
+                    peerDirectory.markOffline(peer.deviceId, host to port)
                     throw err
                 }
 

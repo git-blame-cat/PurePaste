@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import com.purepaste.app.sync.LanInterfaceClassifier.LocalIpv4Subnet
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
@@ -29,16 +30,18 @@ class LanDiscovery(
     private val serviceDeviceIds = ConcurrentHashMap<String, String>()
     private val lifecycleLock = Any()
     private var registration: NsdManager.RegistrationListener? = null
-    private var discovery: NsdManager.DiscoveryListener? = null
+    @Volatile private var discovery: NsdManager.DiscoveryListener? = null
     private var multicast: WifiManager.MulticastLock? = null
     @Volatile private var registeredServiceName: String? = null
     @Volatile private var activePort: Int = 0
+    private var subnets = emptyList<LocalIpv4Subnet>()
     @Volatile private var lastInterfaceFingerprint: String = ""
 
     fun start(port: Int) = synchronized(lifecycleLock) {
         if (registration != null) return
         activePort = port
-        lastInterfaceFingerprint = LanInterfaceClassifier.networkFingerprint(appContext)
+        subnets = LanInterfaceClassifier.activePhysicalIpv4Subnets()
+        lastInterfaceFingerprint = LanInterfaceClassifier.networkFingerprint(appContext, subnets)
         acquireMulticastLease()
         val desiredName = "PurePaste-${deviceId.take(8)}"
         registeredServiceName = desiredName
@@ -67,12 +70,14 @@ class LanDiscovery(
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
             override fun onDiscoveryStopped(serviceType: String) = Unit
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                if (discovery !== this) return
                 unregisterInfo(serviceInfo.serviceName)
                 serviceDeviceIds.remove(serviceInfo.serviceName)?.let(onPeerLost)
                 // 对端重启 LAN 时先发 goodbye 再立刻重广播，续期 15s 组播锁避免错过瞬时重发现
                 acquireMulticastLease()
             }
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (discovery !== this) return
                 val selfName = registeredServiceName ?: desiredName
                 if (serviceInfo.serviceName == selfName || callbacks.containsKey(serviceInfo.serviceName)) return
                 registerInfo(serviceInfo)
@@ -81,17 +86,22 @@ class LanDiscovery(
     }
 
     /** 仅当物理 Wi-Fi / 热点网卡集合真正变化时重启 NsdManager，使 Android 15+ MdnsAdvertiser 立即覆盖新开启的热点或新 Wi-Fi。 */
-    fun refreshForNetworkChange() = synchronized(lifecycleLock) {
+    internal fun refreshForNetworkChange(
+        onChanged: (List<LocalIpv4Subnet>, List<LocalIpv4Subnet>) -> Unit,
+    ): Boolean = synchronized(lifecycleLock) {
         acquireMulticastLease()
         val port = activePort
-        if (port !in 1..65535) return
-        val nextFp = LanInterfaceClassifier.networkFingerprint(appContext)
-        if (nextFp == lastInterfaceFingerprint && registration != null) return
-        lastInterfaceFingerprint = nextFp
+        if (port !in 1..65535) return false
+        val current = LanInterfaceClassifier.activePhysicalIpv4Subnets()
+        val nextFp = LanInterfaceClassifier.networkFingerprint(appContext, current)
+        val changed = nextFp != lastInterfaceFingerprint
+        if (!changed && (registration != null || current.isEmpty())) return false
         stopLocked()
-        if (nextFp != "|") {
-            start(port)
-        }
+        if (changed) onChanged(subnets, current)
+        lastInterfaceFingerprint = nextFp
+        subnets = current
+        if (current.isNotEmpty()) start(port)
+        changed
     }
 
     fun refreshLease() {
@@ -119,10 +129,11 @@ class LanDiscovery(
     private fun registerInfo(service: NsdServiceInfo) {
         val callback = object : NsdManager.ServiceInfoCallback {
             override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
-                callbacks.remove(service.serviceName)
+                if (!callbacks.remove(service.serviceName, this)) return
                 serviceDeviceIds.remove(service.serviceName)?.let(onPeerLost)
             }
             override fun onServiceUpdated(info: NsdServiceInfo) {
+                if (callbacks[service.serviceName] !== this) return
                 val attributes = info.attributes.mapValues { it.value?.decodeToString().orEmpty() }
                 if (attributes["v"] != "3") return
                 val did = attributes["did"] ?: return
@@ -134,7 +145,7 @@ class LanDiscovery(
                 onPeer(DiscoveredPeer(did, attributes["name"].orEmpty(), attributes["plat"].orEmpty(), host, port, attributes["sid"].orEmpty()))
             }
             override fun onServiceLost() {
-                callbacks.remove(service.serviceName)
+                if (!callbacks.remove(service.serviceName, this)) return
                 serviceDeviceIds.remove(service.serviceName)?.let(onPeerLost)
                 acquireMulticastLease()
             }

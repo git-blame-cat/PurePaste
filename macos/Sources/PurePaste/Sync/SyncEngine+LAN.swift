@@ -42,47 +42,58 @@ extension SyncEngine {
         } catch {
             lanStatusText = "TLS 监听失败：\(error.localizedDescription)"
         }
-        lastLanNetworkFingerprint = Self.lanNetworkFingerprint()
+        lanSubnets = Self.activeIPv4Subnets()
         startBrowser()
-        Task { [weak self] in
-            guard let self else { return }
-            await self.probeOfflinePairedPeers(generation: gen)
-        }
+        probeOfflinePairedPeers()
         peerSweepTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled, let self, self.lanGeneration == gen else { break }
                 await self.renewOrPruneInboundRoutes(generation: gen)
-                await self.probeOfflinePairedPeers(generation: gen)
+                guard !Task.isCancelled, self.lanGeneration == gen else { break }
+                self.probeOfflinePairedPeers()
             }
         }
     }
 
-    /// 本地有效 IPv4 或默认网关变化（例如切换 Wi-Fi / 连接手机热点）时刷新 mDNS 浏览并立即探测离线已配对设备。
-    func handleLANNetworkChanged() {
+    func handleLANNetworkChanged(_ current: [LocalIPv4Subnet]) {
         let s = settingsProvider()
-        guard s.syncEnabled, s.lanEnabled else { return }
+        guard s.syncEnabled, s.lanEnabled, browser != nil, current != lanSubnets else { return }
+        let previous = lanSubnets
+        lanSubnets = current
+        cancelPeerProbes()
+
+        // 仅移除已经离开的直连网段，保留其他网卡及经认证的跨网段连接。
+        for route in peerDirectory.allRoutes {
+            guard let endpoint = PeerDirectory.hostString(from: route.endpoint),
+                  let host = endpoint.split(separator: "%").first.map(String.init),
+                  Self.isIPv4InSubnets(host, subnets: previous),
+                  !Self.isIPv4InSubnets(host, subnets: current) else { continue }
+            lanClient.cancelOutstandingRequests(for: route.deviceId)
+            peerDirectory.markPeerOffline(route.deviceId)
+        }
+        publishPeerDirectoryState()
         startBrowser()
-        let gen = lanGeneration
-        Task { [weak self] in
-            guard let self else { return }
-            await self.probeOfflinePairedPeers(generation: gen)
+        probeOfflinePairedPeers()
+    }
+
+    private func cancelPeerProbes() {
+        for task in peerProbes.values { task.cancel() }
+        peerProbes.removeAll()
+    }
+
+    func probeOfflinePairedPeers(targetPeerId: String? = nil) {
+        let s = settingsProvider()
+        guard s.syncEnabled, s.lanEnabled, !lanSubnets.isEmpty, peerProbes[targetPeerId] == nil else { return }
+        peerProbes[targetPeerId] = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            await self.runPeerProbe(targetPeerId: targetPeerId)
+            // 被取消的旧任务不能清除新网络刚启动的任务。
+            if !Task.isCancelled { self.peerProbes[targetPeerId] = nil }
         }
     }
 
-    /// 针对当前离线的已配对设备，做确定性单播直连探测（默认 IPv4 网关 + 同子网历史 IP，2s 超时 + mTLS SPKI Pin + device_id 双重核验）。
-    /// 命中后立刻提升实测路由并唤醒同步泵，使热点主机也在 1 秒内通过入站 X-Lan-Port 双向在线。
-    func probeOfflinePairedPeers(generation: UInt64, targetPeerId: String? = nil) async {
-        let s = settingsProvider()
-        guard s.syncEnabled, s.lanEnabled, lanGeneration == generation else { return }
-        if targetPeerId == nil {
-            guard !isProbingOfflinePeers else { return }
-            isProbingOfflinePeers = true
-        }
-        defer {
-            if targetPeerId == nil { isProbingOfflinePeers = false }
-        }
-
+    private func runPeerProbe(targetPeerId: String?) async {
         let onlineIds = peerDirectory.onlinePeerIds
         let lowerTarget = targetPeerId?.lowercased()
         let offlinePeers = db.listSyncPeers(includeRevoked: false).filter { peer in
@@ -90,10 +101,9 @@ extension SyncEngine {
         }
         guard !offlinePeers.isEmpty else { return }
 
-        let subnets = Self.activeIPv4Subnets()
-        let gateways = Self.defaultIPv4Gateways()
+        let subnets = lanSubnets
+        let gateways = subnets.compactMap(\.gateway)
         let localIPs = Set(subnets.map(\.ip))
-        guard !gateways.isEmpty || !subnets.isEmpty else { return }
 
         let client = lanClient
         struct ProbeHit: Sendable {
@@ -164,7 +174,7 @@ extension SyncEngine {
             return found
         }
 
-        guard lanGeneration == generation, !hits.isEmpty else { return }
+        guard !Task.isCancelled, !hits.isEmpty else { return }
         var anyPromoted = false
         for hit in hits {
             guard !peerDirectory.onlinePeerIds.contains(hit.peer.deviceId) else { continue }
@@ -210,6 +220,7 @@ extension SyncEngine {
                         timeoutSeconds: 2
                     )
                     guard lanGeneration == generation else { return }
+                    guard peerDirectory.route(for: dev.deviceId)?.endpoint == dev.endpoint else { continue }
                     if resp.status == .ok {
                         peerDirectory.renewInboundRoute(dev.deviceId)
                     } else {
@@ -220,6 +231,7 @@ extension SyncEngine {
                     continue
                 } catch {
                     guard lanGeneration == generation else { return }
+                    guard peerDirectory.route(for: dev.deviceId)?.endpoint == dev.endpoint else { continue }
                     peerDirectory.markPeerOffline(dev.deviceId)
                     changed = true
                 }
@@ -235,6 +247,8 @@ extension SyncEngine {
 
     func stopLAN() {
         lanGeneration &+= 1
+        cancelPeerProbes()
+        lanSubnets = []
         resolvingPeerIds.removeAll()
         peerSweepTask?.cancel(); peerSweepTask = nil
         browser?.cancel(); browser = nil
@@ -248,14 +262,15 @@ extension SyncEngine {
 
     func startBrowser() {
         browser?.cancel()
+        lastBrowseResults = []
+        resolvingPeerIds.removeAll()
         let params = NWParameters()
         params.includePeerToPeer = false
         let b = NWBrowser(for: .bonjourWithTXTRecord(type: "_purepaste._tcp", domain: "local."), using: params)
         lanScanning = true
-        let gen = lanGeneration
-        b.browseResultsChangedHandler = { [weak self] results, _ in
+        b.browseResultsChangedHandler = { [weak self, weak b] results, _ in
             Task { @MainActor in
-                guard let self, self.lanGeneration == gen else { return }
+                guard let self, let b, self.browser === b else { return }
                 self.handleBrowseResults(results)
             }
         }
@@ -292,17 +307,16 @@ extension SyncEngine {
         }
 
         // 后台将仍为 `.service(...)` 的同空间已配对设备直解为 IPv4 `.hostPort`，持久化实测路由并唤醒同步泵
-        let gen = lanGeneration
+        guard let browser else { return }
         for dev in peerDirectory.unresolvedMDNSPeers() {
             guard !resolvingPeerIds.contains(dev.deviceId) else { continue }
             resolvingPeerIds.insert(dev.deviceId)
-            Task { [weak self] in
+            Task { [weak self, weak browser] in
                 let resolved = try? await LANServiceResolver.resolve(dev.endpoint, timeoutSeconds: 2.5)
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, let browser, self.browser === browser else { return }
                     self.resolvingPeerIds.remove(dev.deviceId)
-                    guard self.lanGeneration == gen,
-                          let resolved,
+                    guard let resolved,
                           case .hostPort(let host, let nwPort) = resolved else { return }
                     let effectivePort = dev.port > 0 ? dev.port : Int(nwPort.rawValue)
                     let peersById = Dictionary(uniqueKeysWithValues: self.db.listSyncPeers(includeRevoked: false).map { ($0.deviceId, $0) })
@@ -787,6 +801,7 @@ extension SyncEngine {
                 await leaveAfterRemoval(expectedSpaceId: expectedSpaceId)
                 return
             case .markOffline:
+                guard peerDirectory.route(for: lowerId)?.endpoint == route.endpoint else { return }
                 peerDirectory.markPeerOffline(lowerId)
                 publishPeerDirectoryState()
                 onSyncStatusChanged?()

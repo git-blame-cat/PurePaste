@@ -58,15 +58,27 @@ class PeerDirectory {
         }
     }
 
+    fun removeRoutesMatching(leftNetwork: (String) -> Boolean) {
+        synchronized(lock) {
+            discoveredMutable.value = discoveredMutable.value.filterNot { leftNetwork(it.host) }
+            routes.entries.removeIf { leftNetwork(it.value.host) }
+            publishOnlineLocked()
+        }
+    }
+
     fun clearDiscovered() {
         synchronized(lock) {
             discoveredMutable.value = emptyList()
         }
     }
 
-    fun markOnline(deviceId: String, host: String, port: Int, fromMdns: Boolean = false): Long {
+    fun markOnline(deviceId: String, host: String, port: Int, fromMdns: Boolean = false): Long? {
         val lower = deviceId.lowercase()
         synchronized(lock) {
+            // 查询数据库期间可能已换网，旧的发现回调不能恢复已删除的地址。
+            if (fromMdns && discoveredMutable.value.none {
+                    it.deviceId.equals(deviceId, ignoreCase = true) && it.host == host && it.port == port
+                }) return null
             val prev = routes[lower]
             val nextGen = (prev?.generation ?: 0L) + 1L
             val keepMdns = fromMdns || (prev?.fromMdns == true && prev.host == host && prev.port == port)
@@ -76,9 +88,10 @@ class PeerDirectory {
         }
     }
 
-    fun markOffline(deviceId: String) {
+    fun markOffline(deviceId: String, expected: Pair<String, Int>? = null) {
         val lower = deviceId.lowercase()
         synchronized(lock) {
+            if (expected != null && endpointFor(lower) != expected) return
             if (routes.remove(lower) != null) {
                 publishOnlineLocked()
             }

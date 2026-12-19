@@ -71,7 +71,7 @@ internal object LanInterfaceClassifier {
     fun preferredLanIpv4(): String? = activePhysicalIpv4Subnets().firstOrNull()?.ip
 
     /** 返回当前 Wi-Fi / 有线客户端网络的默认 IPv4 网关列表（供手机连别人热点时 1-RTT 直连探测）。 */
-    fun defaultLanIpv4Gateways(context: Context): List<String> {
+    fun defaultLanIpv4Gateways(context: Context, subnets: List<LocalIpv4Subnet>): List<String> {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
         val result = linkedSetOf<String>()
         @Suppress("DEPRECATION")
@@ -83,11 +83,15 @@ internal object LanInterfaceClassifier {
                 continue
             }
             val lp = cm.getLinkProperties(net) ?: continue
+            val active = subnets.filter { subnet ->
+                subnet.interfaceName == lp.interfaceName && lp.linkAddresses.any { it.address.hostAddress == subnet.ip }
+            }
             for (route in lp.routes) {
                 if (!route.isDefaultRoute) continue
                 val gw = route.gateway as? Inet4Address ?: continue
                 if (gw.isLoopbackAddress || gw.isLinkLocalAddress || gw.isAnyLocalAddress) continue
-                gw.hostAddress?.let(result::add)
+                val host = gw.hostAddress ?: continue
+                if (active.any { it.contains(host) }) result.add(host)
             }
         }
         return result.toList()
@@ -103,9 +107,9 @@ internal object LanInterfaceClassifier {
     }
 
     /** 物理局域网/热点接口快照指纹，用于按真实网卡变动精准重启 NsdManager，避免无意义的重复注销/注册。 */
-    fun networkFingerprint(context: Context): String {
-        val ifaces = activePhysicalIpv4Subnets().map { "${it.interfaceName}:${it.ip}" }.sorted().joinToString(",")
-        val gws = defaultLanIpv4Gateways(context).sorted().joinToString(",")
+    fun networkFingerprint(context: Context, subnets: List<LocalIpv4Subnet>): String {
+        val ifaces = subnets.map { "${it.interfaceName}:${it.ip}/${it.prefixLength}" }.sorted().joinToString(",")
+        val gws = defaultLanIpv4Gateways(context, subnets).sorted().joinToString(",")
         return "$ifaces|$gws"
     }
 }

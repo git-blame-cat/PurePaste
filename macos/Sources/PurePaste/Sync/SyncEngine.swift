@@ -169,8 +169,8 @@ final class SyncEngine: ObservableObject {
     var lastObservedRemovedAtMs: Int64 = 0
     var lastPeerRoutePersistAt: [String: Date] = [:]
     var lastPublishedOnlinePeerIds: Set<String> = []
-    var lastLanNetworkFingerprint: String?
-    var isProbingOfflinePeers = false
+    var lanSubnets: [LocalIPv4Subnet] = []
+    var peerProbes: [String?: Task<Void, Never>] = [:]
     var lastRunningTransferKeys: Set<String> = []
     var optionalIconAttemptCounts: [String: Int] = [:]
     var manualDownloadSyncKeys: Set<String> = []
@@ -252,18 +252,11 @@ final class SyncEngine: ObservableObject {
             }
             let st = path.status == .satisfied ? "网络可用" : "网络不可用"
             let detail = ([st] + interfaces).joined(separator: " · ")
-            let fingerprint = Self.lanNetworkFingerprint()
-            let satisfied = path.status == .satisfied
+            let subnets = Self.activeIPv4Subnets()
             Task { @MainActor in
                 guard let self else { return }
                 self.lanNetworkDetails = detail
-                if fingerprint != self.lastLanNetworkFingerprint {
-                    let hadPrevious = self.lastLanNetworkFingerprint != nil
-                    self.lastLanNetworkFingerprint = fingerprint
-                    if hadPrevious && satisfied {
-                        self.handleLANNetworkChanged()
-                    }
-                }
+                self.handleLANNetworkChanged(subnets)
             }
         }
         pathMonitor.start(queue: .global(qos: .utility))
@@ -482,13 +475,10 @@ final class SyncEngine: ObservableObject {
     func reconnectPeer(_ peerId: String) {
         let lower = peerId.lowercased()
         lanClient.cancelOutstandingRequests(for: lower)
-        let gen = lanGeneration
-        Task {
-            if peerDirectory.route(for: lower) != nil {
-                await syncWithLANPeer(peerId: lower)
-            } else {
-                await probeOfflinePairedPeers(generation: gen, targetPeerId: lower)
-            }
+        if peerDirectory.route(for: lower) != nil {
+            Task { await syncWithLANPeer(peerId: lower) }
+        } else {
+            probeOfflinePairedPeers(targetPeerId: lower)
         }
     }
 
@@ -497,11 +487,7 @@ final class SyncEngine: ObservableObject {
             stopLAN(); lanStatusText = "局域网直连已关闭"; return
         }
         startBrowser()
-        let gen = lanGeneration
-        Task { [weak self] in
-            guard let self else { return }
-            await self.probeOfflinePairedPeers(generation: gen)
-        }
+        probeOfflinePairedPeers()
     }
 
     private func handleWake() {
@@ -895,7 +881,9 @@ final class SyncEngine: ObservableObject {
         return nil
     }
 
-    struct LocalIPv4Subnet: Sendable {
+    struct LocalIPv4Subnet: Sendable, Equatable {
+        let interface: String
+        let gateway: String?
         let ip: String
         let addr: UInt32
         let mask: UInt32
@@ -905,18 +893,19 @@ final class SyncEngine: ObservableObject {
         var addrList: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&addrList) == 0, let first = addrList else { return [] }
         defer { freeifaddrs(addrList) }
+        let routers = routersByLocalAddress()
         var result: [LocalIPv4Subnet] = []
         var cur: UnsafeMutablePointer<ifaddrs>? = first
         while let iface = cur?.pointee {
             defer { cur = iface.ifa_next }
             guard let sa = iface.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
             let flags = Int32(iface.ifa_flags)
-            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
             let name = String(cString: iface.ifa_name).lowercased()
             if ["utun", "awdl", "llw", "lo", "bridge", "gif", "stf", "anpi", "vmenet"].contains(where: name.hasPrefix) { continue }
             var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
-            let ip = String(cString: hostname)
+            let ip = String(decoding: hostname.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
             guard !ip.hasPrefix("169.254.") else { continue }
             let addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
             let mask: UInt32
@@ -925,34 +914,31 @@ final class SyncEngine: ObservableObject {
             } else {
                 mask = 0xFFFF_FF00
             }
-            result.append(LocalIPv4Subnet(ip: ip, addr: addr, mask: mask))
+            let router = routers[name]?[ip].flatMap { host -> String? in
+                guard let gw = ipv4AddressUInt32(host), gw != addr, mask != 0,
+                      (gw & mask) == (addr & mask) else { return nil }
+                return host
+            }
+            result.append(LocalIPv4Subnet(interface: name, gateway: router, ip: ip, addr: addr, mask: mask))
         }
-        return result
+        return result.sorted { ($0.interface, $0.addr) < ($1.interface, $1.addr) }
     }
 
-    /// 读取 macOS 当前活跃物理网络的默认 IPv4 网关（用于手机热点/USB 共享 1-RTT 直连探测，零子进程）。
-    nonisolated static func defaultIPv4Gateways() -> [String] {
-        guard let store = SCDynamicStoreCreate(nil, "com.purepaste.lan" as CFString, nil, nil) else { return [] }
-        var gateways: [String] = []
-        var seen = Set<String>()
-        func addRouter(_ raw: Any?) {
-            guard let router = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !router.isEmpty, !router.hasPrefix("127."), !router.hasPrefix("169.254."),
-                  router != "0.0.0.0", ipv4AddressUInt32(router) != nil,
-                  seen.insert(router).inserted else { return }
-            gateways.append(router)
-        }
-        if let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any] {
-            addRouter(global["Router"])
-        }
-        if let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/[^/]+/IPv4" as CFString) as? [String] {
-            for key in keys {
-                if let dict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] {
-                    addRouter(dict["Router"])
-                }
+    // 切网时旧服务可能尚未移除，网关必须与现用网卡及本机地址同时匹配。
+    private nonisolated static func routersByLocalAddress() -> [String: [String: String]] {
+        guard let store = SCDynamicStoreCreate(nil, "com.purepaste.lan" as CFString, nil, nil),
+              let services = SCDynamicStoreCopyMultiple(store, nil, ["State:/Network/Service/[^/]+/IPv4"] as CFArray)
+                as? [String: [String: Any]] else { return [:] }
+        var routers: [String: [String: String]] = [:]
+        for service in services.values {
+            guard let name = service["InterfaceName"] as? String,
+                  let addresses = service["Addresses"] as? [String],
+                  let router = service["Router"] as? String, router != "0.0.0.0" else { continue }
+            for address in addresses {
+                routers[name.lowercased(), default: [:]][address] = router
             }
         }
-        return gateways
+        return routers
     }
 
     nonisolated static func ipv4AddressUInt32(_ host: String) -> UInt32? {
@@ -964,12 +950,6 @@ final class SyncEngine: ObservableObject {
     nonisolated static func isIPv4InSubnets(_ host: String, subnets: [LocalIPv4Subnet]) -> Bool {
         guard let addr = ipv4AddressUInt32(host) else { return false }
         return subnets.contains { $0.mask != 0 && (addr & $0.mask) == ($0.addr & $0.mask) }
-    }
-
-    nonisolated static func lanNetworkFingerprint() -> String {
-        let ips = activeIPv4Subnets().map(\.ip).sorted().joined(separator: ",")
-        let gws = defaultIPv4Gateways().sorted().joined(separator: ",")
-        return "\(ips)|\(gws)"
     }
 
     static func primaryLocalIPv4() -> String? {

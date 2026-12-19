@@ -75,6 +75,16 @@ class PinnedLanClient(private val identity: TlsIdentityStore) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OkHttpClient>?): Boolean = size > 16
     }
 
+    // 共用连接池，只取消目标已不在本网段的请求。
+    fun cancelRequestsTo(leftNetwork: (String) -> Boolean) {
+        for (call in baseClient.dispatcher.runningCalls()) {
+            if (leftNetwork(call.request().url.host)) call.cancel()
+        }
+        synchronized(cacheLock) {
+            clients.keys.removeAll { leftNetwork(it.substringBefore('|')) }
+        }
+    }
+
     fun client(host: String, spkiBase64Url: String): OkHttpClient {
         val key = "$host|$spkiBase64Url"
         synchronized(cacheLock) {

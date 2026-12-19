@@ -30,11 +30,18 @@ import com.purepaste.app.storage.SyncItemBlobDetail
 import com.purepaste.app.storage.SyncStateEntity
 import com.purepaste.app.storage.ThumbnailStore
 import com.purepaste.app.storage.inImmediateTransaction
+import java.io.File
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,11 +55,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.time.Instant
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicReference
 
 enum class ClipboardPasteMode { NORMAL, PLAIN_TEXT, PATH }
 data class KeyRotationResult(val keyEpoch: Long, val hubToken: String?)
@@ -454,10 +456,17 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         )
         networkMonitor = LanNetworkMonitor(context) {
             scope.launch(Dispatchers.IO) {
-                runCatching { discovery.refreshForNetworkChange() }
+                val changed = runCatching {
+                    discovery.refreshForNetworkChange { previous, current ->
+                        fun leftNetwork(host: String) = previous.any { it.contains(host) } && current.none { it.contains(host) }
+                        spaceCoordinator.cancelOfflineProbes()
+                        pinnedLan.cancelRequestsTo(::leftNetwork)
+                        peerDirectory.removeRoutesMatching(::leftNetwork)
+                    }
+                }.getOrDefault(false)
                 wakeLan()
                 wakeBlobs()
-                runCatching { spaceCoordinator.probeOfflinePairedPeers() }
+                if (changed) runCatching { spaceCoordinator.probeOfflinePairedPeers() }
                 if (pairingOrchestrator.resumePending()) refreshAfterStateChange()
             }
         }
@@ -896,7 +905,9 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                                 if (!interactive) { peerDirectory.markOffline(peerId); continue }
                                 val peer = runCatching { database.syncDao().activePeer(peerId) }.getOrNull()
                                 if (peer == null) { peerDirectory.markOffline(peerId); continue }
-                                if (pinnedLan.probeHealth(route.host, route.port, peer.tlsSpkiSha256, timeoutMs = 2_000L)) {
+                                val healthy = pinnedLan.probeHealth(route.host, route.port, peer.tlsSpkiSha256, timeoutMs = 2_000L)
+                                if (peerDirectory.endpointFor(peerId) != (route.host to route.port)) continue
+                                if (healthy) {
                                     peerDirectory.renewInboundRoute(peerId)
                                 } else {
                                     peerDirectory.markOffline(peerId)
@@ -911,6 +922,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
                     peerSweepJob?.cancel(); peerSweepJob = null
                     peerDirectory.clearAllOnline()
                     networkMonitor.stop(); discovery.stop(); lanServer.stop()
+                    spaceCoordinator.cancelOfflineProbes()
                 }
             }
         }
@@ -1143,6 +1155,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     }
 
     private suspend fun refreshPeerRoute(peerId: String, host: String, advertisedPort: Int?, fromMdns: Boolean = false) {
+        currentCoroutineContext().ensureActive()
         val cleanHost = LanInterfaceClassifier.normalizeIpv4Host(host) ?: return
         val prevEndpoint = peerDirectory.endpointFor(peerId)
         val nowMs = System.currentTimeMillis()
@@ -1153,9 +1166,10 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
             return
         }
         val stored = database.syncDao().activePeer(peerId) ?: return
+        currentCoroutineContext().ensureActive()
         val effectivePort = advertisedPort ?: stored.lanPort ?: return
         val routeChanged = prevEndpoint == null || prevEndpoint.first != cleanHost || prevEndpoint.second != effectivePort
-        peerDirectory.markOnline(peerId, cleanHost, effectivePort, fromMdns = fromMdns)
+        peerDirectory.markOnline(peerId, cleanHost, effectivePort, fromMdns = fromMdns) ?: return
         lastPeerRoutePersistMs[peerId] = nowMs
         database.syncDao().refreshPeerRoute(peerId, cleanHost, effectivePort, ProtocolTime.now())
         if (routeChanged) {

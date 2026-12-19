@@ -57,13 +57,22 @@ public static class LanInterfaces
         ValidIpv4Subnets().Select(s => s.Address).Distinct().ToArray();
 
     /// <summary>获取当前活跃物理网卡的默认 IPv4 网关列表（用于手机热点/USB 共享 1-RTT 直连探测）。</summary>
-    public static IReadOnlyList<IPAddress> DefaultIpv4Gateways() =>
-        ActivePhysicalNics()
-            .SelectMany(nic => nic.GetIPProperties().GatewayAddresses)
-            .Select(gw => gw.Address)
-            .Where(IsUsableLanIpv4)
-            .Distinct()
-            .ToArray();
+    public static IReadOnlyList<IPAddress> DefaultIpv4Gateways()
+    {
+        var result = new HashSet<IPAddress>();
+        foreach (var nic in ActivePhysicalNics())
+        {
+            var properties = nic.GetIPProperties();
+            var subnets = properties.UnicastAddresses.Where(u => IsUsableLanIpv4(u.Address))
+                .Select(u => (u.Address, u.IPv4Mask)).ToArray();
+            foreach (var gateway in properties.GatewayAddresses)
+            {
+                if (IsUsableLanIpv4(gateway.Address) && IsSameSubnet(gateway.Address.ToString(), subnets))
+                    result.Add(gateway.Address);
+            }
+        }
+        return result.ToArray();
+    }
 
     public static bool IsSameSubnet(string? candidateHost, IReadOnlyList<(IPAddress Address, IPAddress Mask)> subnets)
     {
@@ -92,7 +101,7 @@ public static class LanInterfaces
 
     public static string NetworkFingerprint()
     {
-        var ips = ValidIpv4().Select(a => a.ToString()).OrderBy(x => x, StringComparer.Ordinal);
+        var ips = ValidIpv4Subnets().Select(s => $"{s.Address}/{s.Mask}").OrderBy(x => x, StringComparer.Ordinal);
         var gws = DefaultIpv4Gateways().Select(a => a.ToString()).OrderBy(x => x, StringComparer.Ordinal);
         return string.Join(",", ips) + "|" + string.Join(",", gws);
     }
@@ -114,9 +123,13 @@ public sealed class LanDiscoveryService : IAsyncDisposable
     private readonly List<Binding> _bindings = [];
     private Task[] _workers = [];
 
+    internal CancellationToken Lifetime { get; }
+    internal IReadOnlyList<(IPAddress Address, IPAddress Mask)> Subnets { get; } = LanInterfaces.ValidIpv4Subnets();
+
     public LanDiscoveryService(
         string deviceId, string spaceId, string name, int port, Action<DiscoveredPeer> onPeer)
     {
+        Lifetime = _shutdown.Token;
         _deviceId = deviceId;
         _spaceId = spaceId;
         _name = name;
@@ -126,7 +139,7 @@ public sealed class LanDiscoveryService : IAsyncDisposable
 
     public void Start()
     {
-        foreach (var address in LanInterfaces.ValidIpv4())
+        foreach (var (address, _) in Subnets)
         {
             try
             {

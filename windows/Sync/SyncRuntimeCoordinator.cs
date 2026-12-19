@@ -749,18 +749,24 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
                 {
                     if (Generation != expectedGen || !_settings.EffectiveLanEnabled || _lanServer is null)
                         return;
-                    _lastLanNetworkFingerprint = nextFp;
                     var state = await _database.GetSyncStateAsync(token);
-                    if (_discovery is not null)
-                    {
-                        await _discovery.DisposeAsync();
-                        _discovery = null;
-                    }
-                    _discovery = new LanDiscoveryService(
+                    var next = new LanDiscoveryService(
                         _identity.DeviceId, state.SpaceId, _identity.DeviceName, _lanServer.Port,
                         peer => OnDiscovered(peer, state.SpaceId, expectedGen));
-                    _discovery.Start();
-                    DisposePeerClients();
+                    if (_discovery is { } previous)
+                    {
+                        await previous.DisposeAsync();
+                        // 只清理已经离开的网段，保留其他网卡上的同步和连接池。
+                        bool LeftNetwork(string host) => LanInterfaces.IsSameSubnet(host, previous.Subnets)
+                            && !LanInterfaces.IsSameSubnet(host, next.Subnets);
+                        _peerDirectory.RemoveRoutesMatching(LeftNetwork);
+                        foreach (var entry in _peerClients)
+                            if (LeftNetwork(entry.Value.Host) && _peerClients.TryRemove(entry)) entry.Value.Dispose();
+                    }
+                    _discovery = next;
+                    next.Start();
+                    _lastLanNetworkFingerprint = nextFp;
+                    _onDataChanged?.Invoke();
                     SignalLan();
                 }
                 finally

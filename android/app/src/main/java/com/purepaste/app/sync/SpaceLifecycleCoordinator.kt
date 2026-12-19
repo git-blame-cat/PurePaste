@@ -12,16 +12,21 @@ import com.purepaste.app.crypto.UuidV7
 import com.purepaste.app.storage.PurePasteDatabase
 import com.purepaste.app.storage.SyncStateEntity
 import com.purepaste.app.storage.SyncTargetCursorEntity
+import java.io.File
+import java.security.SecureRandom
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.security.SecureRandom
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** 同步空间生命周期、配对二维码/Bootstrap、Hub-First 密钥轮换与离线对端单播探测协调器。 */
 internal class SpaceLifecycleCoordinator(
@@ -56,7 +61,7 @@ internal class SpaceLifecycleCoordinator(
 ) {
     private val rotationMutex = Mutex()
     private val leaveMutex = Mutex()
-    private val probeOfflineRunning = AtomicBoolean(false)
+    private val probes = mutableMapOf<String?, Job>()
 
     fun configuredHubUrl(): String = preferences.getString("hub_url", "").orEmpty()
     fun configuredHubSpkiPin(): String = preferences.getString("hub_tls_spki_pin", "").orEmpty()
@@ -390,57 +395,72 @@ internal class SpaceLifecycleCoordinator(
         keyRotation.finishIfDelivered()
     }
 
-    /** 对当前离线的已配对设备做确定性单播直连探测（默认 IPv4 网关 + 同子网历史 IP，2s 超时 + mTLS SPKI Pin + device_id 双重核验）。 */
+    fun cancelOfflineProbes() {
+        val pending = synchronized(probes) { probes.values.toList().also { probes.clear() } }
+        pending.forEach { it.cancel() }
+    }
+
     suspend fun probeOfflinePairedPeers(targetPeerId: String? = null) {
         if (!syncEnabledProvider() || !lanEnabledProvider()) return
-        if (targetPeerId == null && !probeOfflineRunning.compareAndSet(false, true)) return
-        try {
-            val offlinePeers = database.syncDao().activePeers().filter { peer ->
-                !peerDirectory.isOnline(peer.deviceId) &&
-                    (targetPeerId == null || peer.deviceId.equals(targetPeerId, ignoreCase = true))
-            }
-            if (offlinePeers.isEmpty()) return
-
-            val subnets = LanInterfaceClassifier.activePhysicalIpv4Subnets()
-            val gateways = LanInterfaceClassifier.defaultLanIpv4Gateways(context)
-            val localIps = subnets.mapTo(mutableSetOf()) { it.ip }
-            if (gateways.isEmpty() && subnets.isEmpty()) return
-
-            for (peer in offlinePeers) {
-                val candidates = LinkedHashSet<Pair<String, Int>>()
-                val stablePort = ProtocolCrypto.stableLanPort(peer.deviceId)
-                val primaryPort = peer.lanPort?.takeIf { it in 1..65535 } ?: stablePort
-
-                for (gw in gateways) {
-                    if (gw !in localIps) {
-                        candidates += gw to primaryPort
-                        if (stablePort != primaryPort) candidates += gw to stablePort
-                    }
+        // 独立子任务可被换网取消，不影响调用它的周期巡检和配对流程。
+        coroutineScope {
+            launch {
+                val job = coroutineContext.job
+                synchronized(probes) {
+                    if (targetPeerId in probes) return@launch
+                    probes[targetPeerId] = job
                 }
-                val savedHost = peer.lanHost?.trim().orEmpty()
-                if (savedHost.isNotEmpty() && savedHost !in localIps && subnets.any { it.contains(savedHost) }) {
-                    candidates += savedHost to primaryPort
-                }
-
-                for ((host, port) in candidates) {
-                    val (matched, respName) = pinnedLan.probeHealthIdentity(
-                        host = host,
-                        port = port,
-                        spkiBase64Url = peer.tlsSpkiSha256,
-                        expectedDeviceId = peer.deviceId,
-                        timeoutMs = 2_000L,
-                    )
-                    if (matched) {
-                        if (!respName.isNullOrBlank()) {
-                            runCatching { database.syncDao().updatePeerDeviceName(peer.deviceId, respName) }
-                        }
-                        refreshPeerRoute(peer.deviceId, host, port, false)
-                        break
-                    }
+                try {
+                    probePeers(targetPeerId)
+                } finally {
+                    synchronized(probes) { probes.remove(targetPeerId, job) }
                 }
             }
-        } finally {
-            if (targetPeerId == null) probeOfflineRunning.set(false)
+        }
+    }
+
+    private suspend fun probePeers(targetPeerId: String?) {
+        val offlinePeers = database.syncDao().activePeers().filter { peer ->
+            !peerDirectory.isOnline(peer.deviceId) &&
+                (targetPeerId == null || peer.deviceId.equals(targetPeerId, ignoreCase = true))
+        }
+        if (offlinePeers.isEmpty()) return
+        val subnets = LanInterfaceClassifier.activePhysicalIpv4Subnets()
+        val gateways = LanInterfaceClassifier.defaultLanIpv4Gateways(context, subnets)
+        val localIps = subnets.mapTo(mutableSetOf()) { it.ip }
+        if (gateways.isEmpty() && subnets.isEmpty()) return
+        for (peer in offlinePeers) {
+            val candidates = LinkedHashSet<Pair<String, Int>>()
+            val stablePort = ProtocolCrypto.stableLanPort(peer.deviceId)
+            val primaryPort = peer.lanPort?.takeIf { it in 1..65535 } ?: stablePort
+            for (gw in gateways) {
+                if (gw !in localIps) {
+                    candidates += gw to primaryPort
+                    if (stablePort != primaryPort) candidates += gw to stablePort
+                }
+            }
+            val savedHost = peer.lanHost?.trim().orEmpty()
+            if (savedHost.isNotEmpty() && savedHost !in localIps && subnets.any { it.contains(savedHost) }) {
+                candidates += savedHost to primaryPort
+            }
+            for ((host, port) in candidates) {
+                currentCoroutineContext().ensureActive()
+                val (matched, respName) = pinnedLan.probeHealthIdentity(
+                    host = host,
+                    port = port,
+                    spkiBase64Url = peer.tlsSpkiSha256,
+                    expectedDeviceId = peer.deviceId,
+                    timeoutMs = 2_000L,
+                )
+                currentCoroutineContext().ensureActive()
+                if (matched) {
+                    if (!respName.isNullOrBlank()) {
+                        runCatching { database.syncDao().updatePeerDeviceName(peer.deviceId, respName) }
+                    }
+                    refreshPeerRoute(peer.deviceId, host, port, false)
+                    break
+                }
+            }
         }
     }
 }

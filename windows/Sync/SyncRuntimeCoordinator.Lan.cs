@@ -17,9 +17,11 @@ public sealed partial class SyncRuntimeCoordinator
         {
             try
             {
-                if (_lanServer is not null)
+                if (_lanServer is not null && _discovery is { } discovery)
                 {
-                    if (await PruneAndProbeExpiredRoutesAsync(ct))
+                    // 探测与当前发现服务共用生命周期，已建立的同步仍由 LAN 服务管理。
+                    using var probes = CancellationTokenSource.CreateLinkedTokenSource(ct, discovery.Lifetime);
+                    if (await PruneAndProbeExpiredRoutesAsync(probes.Token))
                         _onDataChanged?.Invoke();
                     await _store.SealPendingItemsAsync(64, ct);
                     // 对轮换期间离线的 LAN 对端自动补发密钥轮换包
@@ -28,7 +30,7 @@ public sealed partial class SyncRuntimeCoordinator
                     var syncState = await _database.GetSyncStateAsync(ct);
                     var spaceId = syncState.SpaceId;
                     var peers = await _store.GetPeerRoutesAsync(ct);
-                    var subnets = LanInterfaces.ValidIpv4Subnets();
+                    var subnets = discovery.Subnets;
                     var gateways = LanInterfaces.DefaultIpv4Gateways();
                     var localIps = subnets.Select(s => s.Address.ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
@@ -36,7 +38,7 @@ public sealed partial class SyncRuntimeCoordinator
                     using var peerSem = new SemaphoreSlim(4, 4);
                     var peerTasks = peers.Select(async peer =>
                     {
-                        if (ct.IsCancellationRequested || Generation != generation) return;
+                        if (probes.IsCancellationRequested || Generation != generation) return;
                         await peerSem.WaitAsync(ct);
                         try
                         {
@@ -47,8 +49,8 @@ public sealed partial class SyncRuntimeCoordinator
                             }
                             else
                             {
-                                var probed = await ProbeOfflinePeerRouteAsync(peer, spaceId, gateways, subnets, localIps, ct);
-                                if (probed is null) return;
+                                var probed = await ProbeOfflinePeerRouteAsync(peer, spaceId, gateways, subnets, localIps, probes.Token);
+                                if (probed is null || probes.IsCancellationRequested) return;
                                 effectiveRoute = probed;
                                 _peerDirectory.RecordOutboundSuccess(effectiveRoute.DeviceId, effectiveRoute.Host, effectiveRoute.Port);
                                 await _store.RefreshInboundRouteAsync(effectiveRoute.DeviceId, effectiveRoute.Host, effectiveRoute.Port, ct);
@@ -56,9 +58,10 @@ public sealed partial class SyncRuntimeCoordinator
                             }
 
                             await SyncPeerOnceAsync(effectiveRoute, ct);
+                            if (probes.IsCancellationRequested) return;
                             _peerDirectory.RecordOutboundSuccess(effectiveRoute.DeviceId, effectiveRoute.Host, effectiveRoute.Port);
                         }
-                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                        catch (Exception) when (probes.IsCancellationRequested) { }
                         catch (Exception ex)
                         {
                             var wasOnline = _peerDirectory.TryGetVerifiedRoute(peer.DeviceId, out var failedRoute);
@@ -166,7 +169,7 @@ public sealed partial class SyncRuntimeCoordinator
                 }
                 return candidateRoute;
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return null; }
+            catch (Exception) when (ct.IsCancellationRequested) { return null; }
             catch
             {
                 if (_peerClients.TryRemove(peer.DeviceId, out var failed)) failed.Dispose();
@@ -442,6 +445,7 @@ public sealed partial class SyncRuntimeCoordinator
                 using var req = new HttpRequestMessage(HttpMethod.Get, "/lan/v3/health");
                 req.Headers.Add("X-PurePaste-Protocol", "3");
                 using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, probeCts.Token);
+                if (ct.IsCancellationRequested) return;
                 if (resp.IsSuccessStatusCode)
                 {
                     _peerDirectory.RenewRoute(route.DeviceId);
@@ -453,7 +457,7 @@ public sealed partial class SyncRuntimeCoordinator
                     Interlocked.Exchange(ref probeChanged, 1);
                 }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (Exception) when (ct.IsCancellationRequested) { }
             catch
             {
                 _peerDirectory.MarkOffline(route.DeviceId);
