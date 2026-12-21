@@ -19,14 +19,21 @@ extension SyncEngine {
                 baseURL: url, deviceId: deviceId, spaceId: activeSpaceId,
                 keyEpoch: activeKeyEpoch, token: token, tlsSpkiPin: s.resolvedHubTlsSpkiPin
             )
-            hub = client
             Task {
                 do {
                     let health = try await client.fetchHealth()
-                    if self.hubGeneration == gen {
-                        self.hubServerVersion = health.serverVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard self.hubGeneration == gen else {
+                        await client.disconnect()
+                        return
                     }
+                    self.hubServerVersion = health.serverVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
                     try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: UpdateClient.currentAppVersion, spkiPin: identityPin)
+                    guard self.hubGeneration == gen else {
+                        await client.disconnect()
+                        return
+                    }
+                    // 仅在网络、TLS 与鉴权校验均通过后对外暴露有效 hub，避免后台同步泵拿着未就绪客户端空撞
+                    self.hub = client
                     try await client.connectWebSocket { [weak self] msg in
                         await MainActor.run {
                             guard let self, self.hubGeneration == gen else { return }
@@ -34,22 +41,25 @@ extension SyncEngine {
                         }
                     }
                 } catch HubClientError.http(403, "device_revoked") {
+                    await client.disconnect()
                     if self.hubGeneration == gen {
                         await self.leaveAfterRemoval(expectedSpaceId: expectedSpaceId)
                     }
                 } catch HubClientError.http(409, "key_epoch_mismatch") {
+                    await client.disconnect()
                     if self.hubGeneration == gen {
                         self.enterHubEpochStaleState()
                     }
                 } catch HubClientError.http(401, let code) {
+                    await client.disconnect()
                     if self.hubGeneration == gen {
                         Self.logger.warning("Hub 凭证校验未通过（\(code, privacy: .public)），不自动退群，等待用户修正配置")
-                        self.setHubConnectionState(.disconnected)
+                        self.disconnectHub(scheduleReconnect: false)
                     }
                 } catch {
+                    await client.disconnect()
                     if self.hubGeneration == gen {
-                        self.setHubConnectionState(.disconnected)
-                        self.scheduleHubReconnect()
+                        self.disconnectHub(scheduleReconnect: true)
                     }
                 }
             }
@@ -257,6 +267,7 @@ extension SyncEngine {
         )
 
         for _ in 0..<20 {
+            guard self.hub === ctx.hub, !hubEpochStale else { return }
             let result = await Self.executeHubSyncRoundOffMain(ctx: ctx)
             switch result {
             case .stop:

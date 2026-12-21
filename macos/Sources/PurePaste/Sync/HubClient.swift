@@ -82,6 +82,12 @@ private final class HubTransferSession: NSObject, URLSessionDataDelegate, @unche
         self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }
 
+    func cancelAll() {
+        session.getAllTasks { tasks in
+            for task in tasks { task.cancel() }
+        }
+    }
+
     func invalidate() {
         let pending = lock.withLock { () -> [Entry] in
             let list = Array(entries.values)
@@ -432,6 +438,7 @@ actor HubClient {
     private var webSocket: URLSessionWebSocketTask?
     private var pingTask: Task<Void, Never>?
     private var generation: UInt64 = 0
+    private var disconnected: Bool = false
     private(set) var supportsMemberEntity: Bool = false
 
     init(baseURL: URL, deviceId: String, spaceId: String, keyEpoch: Int, token: String, tlsSpkiPin: String? = nil) throws {
@@ -463,7 +470,16 @@ actor HubClient {
     }
 
     func disconnect() {
+        disconnected = true
         cancelWebSocket()
+        // 仅取消在途任务，将 invalidateAndCancel() 延迟到 deinit，避免并发调用方对已失效 URLSession 创建任务触发 OC NSGenericException
+        session.getAllTasks { tasks in
+            for task in tasks { task.cancel() }
+        }
+        transferSession.cancelAll()
+    }
+
+    deinit {
         session.invalidateAndCancel()
         transferSession.invalidate()
     }
@@ -494,6 +510,7 @@ actor HubClient {
     }
 
     private func sendRaw(_ req: URLRequest, acceptNotFound: Bool = false) async throws -> Data {
+        guard !disconnected else { throw HubClientError.disconnected }
         let (data, resp) = try await session.data(for: req)
         let http = resp as? HTTPURLResponse
         let status = http?.statusCode ?? 0
@@ -504,6 +521,7 @@ actor HubClient {
     }
 
     private func sendJSON<T: Decodable>(_ req: URLRequest) async throws -> T {
+        guard !disconnected else { throw HubClientError.disconnected }
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw HubClientError.invalidResponse }
         guard http.value(forHTTPHeaderField: "X-PurePaste-Protocol") == "\(ProtocolV3.protocolVersion)" else {
@@ -614,6 +632,7 @@ actor HubClient {
     }
 
     func headBlob(_ blobId: String) async throws -> HubBlobHeadResult {
+        guard !disconnected else { throw HubClientError.disconnected }
         let req = try makeRequest(path: "/v3/blobs/\(blobId)", method: "HEAD")
         let (_, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw HubClientError.invalidResponse }
@@ -639,6 +658,7 @@ actor HubClient {
         sha256Hex: String,
         onBytesSent: (@Sendable (Int64) -> Void)? = nil
     ) async throws {
+        guard !disconnected else { throw HubClientError.disconnected }
         var req = try makeRequest(path: "/v3/blobs/\(blobId)/chunks/\(index)", method: "PUT")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue("\(chunkCount)", forHTTPHeaderField: "X-Chunk-Count")
@@ -656,6 +676,7 @@ actor HubClient {
         index: Int,
         onBytesReceived: (@Sendable (Int64) -> Void)? = nil
     ) async throws -> (Data, String) {
+        guard !disconnected else { throw HubClientError.disconnected }
         let req = try makeRequest(path: "/v3/blobs/\(blobId)/chunks/\(index)", method: "GET")
         let (data, http) = try await transferSession.run(
             req,
@@ -694,6 +715,7 @@ actor HubClient {
     // MARK: - WebSocket 实时通道（/v3/ws）
 
     func connectWebSocket(onMessage: @escaping @Sendable (HubWSMessage) async -> Void) throws {
+        guard !disconnected else { throw HubClientError.disconnected }
         cancelWebSocket()
         generation &+= 1
         let gen = generation

@@ -756,17 +756,19 @@ final class SyncEngine: ObservableObject {
         let s = settingsProvider()
         guard s.syncEnabled else { return }
         // 1. Hub Blob 上传（循环排空、校验自动上传阈值并按 blob_id 防单轮重复重试）
-        if s.cloudEnabled, let hub, !hubEpochStale {
+        if s.cloudEnabled, hub != nil, !hubEpochStale {
             let maxAutoUploadBytes = Int64(max(0, s.autoUploadMaxMB)) * 1_024 * 1_024
             var attemptedUploadBlobIds = Set<String>()
             for _ in 0..<32 {
+                guard hub != nil, !hubEpochStale else { break }
                 let batch = db.pendingHubBlobUploads(maxAutoUploadBytes: maxAutoUploadBytes, limit: 16).filter {
                     attemptedUploadBlobIds.insert($0.blob.blobId).inserted
                 }
                 if batch.isEmpty { break }
                 for work in batch {
+                    guard let currentHub = self.hub, !hubEpochStale else { break }
                     do {
-                        let bumpedSeq = try await blobService.uploadBlobToHub(work: work, hub: hub, keys: keys)
+                        let bumpedSeq = try await blobService.uploadBlobToHub(work: work, hub: currentHub, keys: keys)
                         if bumpedSeq > 0 {
                             // 若当前窗口闭合且紧邻本次冻结 bump，顺手推进游标避免下次 WS 触发多余拉取；
                             // 同时同步内存 hubAppliedSeq，避免传输中心卡在 N-1 / N；若期间有他端并发写入则立即补拉缺口。
@@ -790,7 +792,8 @@ final class SyncEngine: ObservableObject {
                         enterHubEpochStaleState()
                         return
                     } catch {
-                        // 单条上传失败不阻塞其它条目
+                        // Hub 连接已断开或已换新实例时立即结束旧上传循环，避免继续拿着旧客户端空转
+                        if self.hub !== currentHub { break }
                     }
                     onSyncStatusChanged?()
                 }
