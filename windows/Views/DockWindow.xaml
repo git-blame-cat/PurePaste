@@ -177,30 +177,39 @@
             </Setter>
         </Style>
 
-        <!-- 居中极简分类胶囊按钮 -->
+        <!-- 居中极简分类按钮（复用 BorderBrush 绘制激活态 22×2 居中极细底线，避免叠加胶囊灰底） -->
         <Style x:Key="DockCapsuleButtonStyle" TargetType="Button">
             <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderBrush" Value="Transparent" />
             <Setter Property="BorderThickness" Value="0" />
-            <Setter Property="Padding" Value="12,4" />
-            <Setter Property="MinHeight" Value="28" />
+            <Setter Property="Padding" Value="9,4" />
+            <Setter Property="MinHeight" Value="26" />
             <Setter Property="FontSize" Value="13" />
-            <Setter Property="FontWeight" Value="Medium" />
+            <Setter Property="FontWeight" Value="Normal" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="PillBg" Background="{TemplateBinding Background}"
-                                CornerRadius="14" Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Border>
+                        <Grid>
+                            <Border x:Name="PillBg" Background="{TemplateBinding Background}"
+                                    CornerRadius="13" Padding="{TemplateBinding Padding}">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <Border x:Name="ActiveIndicator" Width="22" Height="2" CornerRadius="1"
+                                    HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                                    Margin="0,0,0,-1"
+                                    Background="{TemplateBinding BorderBrush}"
+                                    IsHitTestVisible="False" />
+                        </Grid>
                         <ControlTemplate.Triggers>
                             <MultiTrigger>
                                 <MultiTrigger.Conditions>
                                     <Condition Property="IsMouseOver" Value="True" />
                                     <Condition Property="Background" Value="Transparent" />
+                                    <Condition Property="BorderBrush" Value="Transparent" />
                                 </MultiTrigger.Conditions>
-                                <Setter TargetName="PillBg" Property="Background" Value="#0E808080" />
+                                <Setter TargetName="PillBg" Property="Background" Value="#0A808080" />
                             </MultiTrigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -357,9 +366,9 @@
                 <StackPanel x:Name="HeaderTabsPanel" Orientation="Horizontal"
                             HorizontalAlignment="Center" VerticalAlignment="Center">
                     <Button x:Name="SearchToggleBtn" Style="{StaticResource CircleIconButtonStyle}"
-                            Width="26" Height="26" Margin="0,0,6,0"
+                            Width="24" Height="24" Margin="0,0,6,0"
                             ToolTip="搜索（Ctrl+F 或直接输入文字）" Click="SearchToggle_Click">
-                        <local:LucideIcon x:Name="SearchToggleIcon" Glyph="Search" Size="15.5" StrokeThickness="1.8" />
+                        <local:LucideIcon x:Name="SearchToggleIcon" Glyph="Search" Size="14.5" StrokeThickness="1.7" />
                     </Button>
 
                     <Button x:Name="ScopeAllBtn" Tag="全部" Style="{StaticResource DockCapsuleButtonStyle}"
@@ -370,7 +379,7 @@
                             </ContextMenu>
                         </Button.ContextMenu>
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <local:LucideIcon x:Name="ScopeAllIcon" Glyph="History" Size="14" StrokeThickness="1.8" Margin="0,0,6,0" />
+                            <local:LucideIcon x:Name="ScopeAllIcon" Glyph="History" Size="14" StrokeThickness="1.7" Margin="0,0,5.5,0" />
                             <TextBlock Text="剪贴板" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
@@ -383,7 +392,7 @@
                             </ContextMenu>
                         </Button.ContextMenu>
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <local:LucideIcon x:Name="ScopeFavIcon" Glyph="Star" Size="14" StrokeThickness="1.8" Margin="0,0,6,0" />
+                            <local:LucideIcon x:Name="ScopeFavIcon" Glyph="Star" Size="14" StrokeThickness="1.7" Margin="0,0,5.5,0" />
                             <TextBlock Text="收藏" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
@@ -398,7 +407,7 @@
                             <DataTemplate>
                                 <Button Tag="{Binding Id}"
                                         Style="{StaticResource DockCapsuleButtonStyle}"
-                                        Background="{Binding TabBackground}"
+                                        BorderBrush="{Binding TabIndicatorBrush}"
                                         Foreground="{Binding TabForeground}"
                                         FontWeight="{Binding TabFontWeight}"
                                         Click="GroupButton_Click" Margin="2,0">
@@ -409,8 +418,9 @@
                                         </ContextMenu>
                                     </Button.ContextMenu>
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <Ellipse Width="10" Height="10" Fill="{Binding ColorDotBrush}"
-                                                 Margin="0,0,6,0" VerticalAlignment="Center"
+                                        <Ellipse Width="9" Height="9" Fill="{Binding ColorDotBrush}"
+                                                 Opacity="{Binding ColorDotOpacity}"
+                                                 Margin="0,0,5.5,0" VerticalAlignment="Center"
                                                  Visibility="{Binding ColorDotVisibility}" />
                                         <TextBlock Text="{Binding TextIcon}" FontSize="12" Margin="0,0,5,0"
                                                    VerticalAlignment="Center"
@@ -423,9 +433,9 @@
                     </ItemsControl>
 
                     <Button x:Name="CreateGroupBtn" Style="{StaticResource CircleIconButtonStyle}"
-                            Width="26" Height="26" Margin="6,0,0,0"
+                            Width="24" Height="24" Margin="6,0,0,0"
                             ToolTip="新建分组（Ctrl+N）" Click="CreateGroupPopover_Click">
-                        <local:LucideIcon x:Name="CreateGroupIcon" Glyph="Plus" Size="15.5" StrokeThickness="1.8" />
+                        <local:LucideIcon x:Name="CreateGroupIcon" Glyph="Plus" Size="14.5" StrokeThickness="1.7" />
                     </Button>
                 </StackPanel>
 

@@ -203,6 +203,12 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
                 self.onModifierFlagsChanged?(event.modifierFlags)
                 return event
             }
+            // 仅在主面板本身处于最前且无子 NSPopover/Sheet 覆盖时拦截快捷键；子层弹出时完整放行给子层。
+            if (event.window != nil && event.window !== panel)
+                || self.hostedPopover?.isShown == true
+                || !panel.sheets.isEmpty {
+                return event
+            }
             if self.onPanelKeyDown?(event) == true {
                 return nil
             }
@@ -275,6 +281,8 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
         hostedPopoverId = id
         hostedPopoverOnDismiss = onDismiss
 
+        // 弹出子 Popover 前释放主面板隐藏搜索框焦点，防止无输入框 Popover 打开期间误触发底层搜索。
+        panel?.makeFirstResponder(nil)
         popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: preferredEdge)
         popover.contentViewController?.view.window?.animationBehavior = .none
     }
@@ -298,6 +306,16 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
         if notifyDismiss {
             dismissCallback?()
         }
+        restoreSearchFocusIfNeeded()
+    }
+
+    private func restoreSearchFocusIfNeeded() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let panel = self.panel, panel.isVisible,
+                  self.hostedPopover == nil, panel.sheets.isEmpty else { return }
+            panel.makeKey()
+            self.focusSearchField(selectEnd: false)
+        }
     }
 
     func popoverWillClose(_ notification: Notification) {
@@ -310,11 +328,14 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
         hostedPopoverOnDismiss = nil
         dismissCallback?()
 
-        guard !isDismissingPopovers, let panel, panel.isVisible,
-              !isPinned, autoHideSuspendCount == 0, !hasActiveModal else { return }
+        guard !isDismissingPopovers, let panel, panel.isVisible else { return }
         // 若 NSPopover 先行捕获主面板外的鼠标点击并触发关闭（非 Esc 键），0ms 联动收起主面板。
-        if NSApp.currentEvent?.type != .keyDown && !panel.frame.contains(NSEvent.mouseLocation) {
+        if !isPinned && autoHideSuspendCount == 0 && !hasActiveModal
+            && NSApp.currentEvent?.type != .keyDown
+            && !panel.frame.contains(NSEvent.mouseLocation) {
             hidePanelIfUnpinned()
+        } else {
+            restoreSearchFocusIfNeeded()
         }
     }
 

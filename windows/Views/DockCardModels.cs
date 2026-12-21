@@ -92,18 +92,17 @@ public sealed record GroupTabModel(string Id, string Name, string Icon, bool IsA
     }
 
     public Visibility ColorDotVisibility => HasHexColor ? Visibility.Visible : Visibility.Collapsed;
+    public double ColorDotOpacity => IsActive ? 1.0 : 0.55;
     public string TextIcon => HasHexColor ? string.Empty : Icon;
     public Visibility TextIconVisibility => !HasHexColor && !string.IsNullOrWhiteSpace(Icon) ? Visibility.Visible : Visibility.Collapsed;
 
-    public Brush TabBackground => IsActive
-        ? UiHelpers.FrozenBrush(IsDark ? Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF) : Color.FromRgb(0xE5, 0xE7, 0xEB))
-        : Brushes.Transparent;
+    public Brush TabIndicatorBrush => IsActive ? ColorDotBrush : Brushes.Transparent;
 
     public Brush TabForeground => IsActive
         ? UiHelpers.FrozenBrush(IsDark ? Color.FromRgb(0xFF, 0xFF, 0xFF) : Color.FromRgb(0x11, 0x18, 0x27))
-        : UiHelpers.FrozenBrush(IsDark ? Color.FromArgb(0xD1, 0xFF, 0xFF, 0xFF) : Color.FromRgb(0x40, 0x40, 0x40));
+        : UiHelpers.FrozenBrush(IsDark ? Color.FromArgb(0x7A, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x73, 0x0F, 0x17, 0x2A));
 
-    public FontWeight TabFontWeight => FontWeights.Medium;
+    public FontWeight TabFontWeight => IsActive ? FontWeights.SemiBold : FontWeights.Normal;
 }
 
 /// <summary>按扩展名/目录缓存系统原生文件图标（SHGetFileInfoW），线程安全且支持零 IO 缓存查询。</summary>

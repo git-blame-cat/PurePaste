@@ -775,8 +775,6 @@ final class AppViewModel: ObservableObject {
     }
 
     func handlePanelKeyDown(_ event: NSEvent) -> Bool {
-        if editingNoteItem != nil { return false }
-
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let isCmd = mods.contains(.command)
         let keyCode = event.keyCode

@@ -18,29 +18,34 @@ final class DockUIState: ObservableObject {
 private struct DockCapsuleTabButton<Icon: View>: View {
     let title: String
     let isActive: Bool
+    let indicatorColor: Color
     let colorScheme: ColorScheme
     let action: () -> Void
     @ViewBuilder let icon: () -> Icon
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5.5) {
                 icon()
-                Text(title).font(.system(size: 13, weight: .medium))
+                Text(title).font(.system(size: 13, weight: isActive ? .semibold : .regular))
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 9)
             .padding(.vertical, 4)
-            .background(
-                isActive
-                    ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color.black.opacity(0.08))
-                    : Color.clear,
-                in: Capsule()
-            )
+            .contentShape(Capsule())
             .hoverHighlight(enabled: !isActive, shape: Capsule(), opacity: 0.04)
+            .overlay(alignment: .bottom) {
+                Capsule()
+                    .fill(indicatorColor)
+                    .frame(width: 22, height: 2)
+                    .offset(y: 2)
+                    .opacity(isActive ? 1 : 0)
+                    .scaleEffect(x: isActive ? 1 : 0.35, y: 1, anchor: .center)
+                    .animation(.easeOut(duration: 0.16), value: isActive)
+            }
             .foregroundStyle(
                 isActive
                     ? (colorScheme == .dark ? Color.white : Color(hex: "#111827"))
-                    : (colorScheme == .dark ? Color.white.opacity(0.82) : Color(hex: "#404040"))
+                    : (colorScheme == .dark ? Color.white.opacity(0.48) : Color(hex: "#0F172A").opacity(0.45))
             )
         }
         .buttonStyle(.plain)
@@ -283,29 +288,38 @@ struct DockView: View {
             }
 
             if !vm.searchOpen {
-                // 居中极简分组胶囊栏（1:1 复刻 EcoPaste HeaderDesktopBar 图标/字号/字重与间距）
+                let mutedTabColor = colorScheme == .dark
+                    ? Color.white.opacity(0.48)
+                    : Color(hex: "#0F172A").opacity(0.45)
+                // 居中极简分组导航栏（居中极细底线指示 + 柔和辅助图标）
                 HStack(spacing: 8) {
                     Button { vm.openSearch(initialText: nil) } label: {
-                        LucideIcon(.search, size: 16, strokeWidth: 1.75)
-                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.80) : Color(hex: "#262626"))
+                        LucideIcon(.search, size: 14.5, strokeWidth: 1.7)
+                            .foregroundStyle(mutedTabColor)
                             .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
+                            .contentShape(Circle())
+                            .hoverHighlight(shape: Circle(), opacity: 0.06)
                     }
                     .buttonStyle(.plain)
-                    .padding(.trailing, 4)
+                    .padding(.trailing, 2)
                     .hoverTooltip("搜索 (⌘F 或直接输入文字)", alignment: .bottom)
 
                     let isAllActive = vm.selectedTab != .favorite && vm.selectedGroupId == nil
-                    DockCapsuleTabButton(title: "剪贴板", isActive: isAllActive, colorScheme: colorScheme) {
+                    DockCapsuleTabButton(
+                        title: "剪贴板",
+                        isActive: isAllActive,
+                        indicatorColor: colorScheme == .dark ? .white : Color(hex: "#18181B"),
+                        colorScheme: colorScheme
+                    ) {
                         vm.selectedTab = .all
                         vm.selectedGroupId = nil
                         vm.reloadItems(refreshFilters: false)
                     } icon: {
-                        LucideIcon(.history, size: 14, strokeWidth: 1.75)
+                        LucideIcon(.history, size: 14, strokeWidth: isAllActive ? 2.0 : 1.7)
                             .foregroundStyle(
                                 isAllActive
-                                    ? (colorScheme == .dark ? Color.white.opacity(0.80) : Color(hex: "#4B5563"))
-                                    : (colorScheme == .dark ? Color.white.opacity(0.60) : Color(hex: "#A3A3A3"))
+                                    ? (colorScheme == .dark ? Color.white : Color(hex: "#111827"))
+                                    : mutedTabColor
                             )
                     }
                     .contextMenu {
@@ -313,17 +327,18 @@ struct DockView: View {
                     }
 
                     let isFavActive = vm.selectedTab == .favorite && vm.selectedGroupId == nil
-                    DockCapsuleTabButton(title: "收藏", isActive: isFavActive, colorScheme: colorScheme) {
+                    DockCapsuleTabButton(
+                        title: "收藏",
+                        isActive: isFavActive,
+                        indicatorColor: Color(hex: "#F59E0B"),
+                        colorScheme: colorScheme
+                    ) {
                         vm.selectedTab = .favorite
                         vm.selectedGroupId = nil
                         vm.reloadItems(refreshFilters: false)
                     } icon: {
-                        LucideIcon(.star, size: 14, strokeWidth: 1.75, filled: isFavActive)
-                            .foregroundStyle(
-                                isFavActive
-                                    ? Color(hex: "#F59E0B")
-                                    : (colorScheme == .dark ? Color.white.opacity(0.60) : Color(hex: "#A3A3A3"))
-                            )
+                        LucideIcon(.star, size: 14, strokeWidth: isFavActive ? 2.0 : 1.7, filled: isFavActive)
+                            .foregroundStyle(isFavActive ? Color(hex: "#F59E0B") : mutedTabColor)
                     }
                     .contextMenu {
                         Button("清空历史记录...", role: .destructive) { vm.clearCurrentHistory() }
@@ -331,14 +346,20 @@ struct DockView: View {
 
                     ForEach(vm.groups.filter { !$0.isHidden }) { grp in
                         let isCur = vm.selectedGroupId == grp.id
-                        DockCapsuleTabButton(title: grp.name, isActive: isCur, colorScheme: colorScheme) {
+                        let grpColor = Color(hex: grp.icon.hasPrefix("#") ? grp.icon : "#007AFF")
+                        DockCapsuleTabButton(
+                            title: grp.name,
+                            isActive: isCur,
+                            indicatorColor: grpColor,
+                            colorScheme: colorScheme
+                        ) {
                             vm.selectedTab = .all
                             vm.selectedGroupId = grp.id
                             vm.reloadItems(refreshFilters: false)
                         } icon: {
                             Circle()
-                                .fill(Color(hex: grp.icon.hasPrefix("#") ? grp.icon : "#007AFF"))
-                                .frame(width: 10, height: 10)
+                                .fill(grpColor.opacity(isCur ? 1.0 : 0.55))
+                                .frame(width: 9, height: 9)
                         }
                         .contextMenu {
                             Button("管理分组...") { ui.showGroupManager = true }
@@ -347,13 +368,14 @@ struct DockView: View {
                     }
 
                     Button { ui.showCreateGroupPopover.toggle() } label: {
-                        LucideIcon(.plus, size: 16, strokeWidth: 1.75)
-                            .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.80) : Color(hex: "#262626"))
+                        LucideIcon(.plus, size: 14.5, strokeWidth: 1.7)
+                            .foregroundStyle(mutedTabColor)
                             .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
+                            .contentShape(Circle())
+                            .hoverHighlight(shape: Circle(), opacity: 0.06)
                     }
                     .buttonStyle(.plain)
-                    .padding(.leading, 4)
+                    .padding(.leading, 2)
                     .hoverTooltip("新建分组 (⌘N)", alignment: .bottom)
                     .nativePopover(isPresented: $ui.showCreateGroupPopover, id: "createGroup", panelController: vm.panelController) {
                         DockCreateGroupPopoverView(vm: vm, ui: ui)

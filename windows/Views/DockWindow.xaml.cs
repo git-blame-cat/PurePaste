@@ -232,9 +232,10 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             _hasBackdropStrip = false;
         }
 
+        // 辅助图标（搜索/新建分组）与未选中标签保持统一柔和灰，避免与当前高亮标签抢焦点。
         var iconTint = UiHelpers.FrozenBrush(dark
-            ? Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF)
-            : Color.FromRgb(0x26, 0x26, 0x26));
+            ? Color.FromArgb(0x7A, 0xFF, 0xFF, 0xFF)
+            : Color.FromArgb(0x73, 0x0F, 0x17, 0x2A));
         SearchToggleIcon.IconBrush = iconTint;
         CreateGroupIcon.IconBrush = iconTint;
 
@@ -700,30 +701,33 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private void UpdateScopePills()
     {
         var dark = WindowMaterialService.IsDarkMode();
-        var activeBg = UiHelpers.FrozenBrush(dark
-            ? Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF)
-            : Color.FromRgb(0xE5, 0xE7, 0xEB));
         var activeFg = UiHelpers.FrozenBrush(dark
             ? Color.FromRgb(0xFF, 0xFF, 0xFF)
             : Color.FromRgb(0x11, 0x18, 0x27));
-        var normalFg = UiHelpers.FrozenBrush(dark
-            ? Color.FromArgb(0xD1, 0xFF, 0xFF, 0xFF)
-            : Color.FromRgb(0x40, 0x40, 0x40));
+        var mutedFg = UiHelpers.FrozenBrush(dark
+            ? Color.FromArgb(0x7A, 0xFF, 0xFF, 0xFF)
+            : Color.FromArgb(0x73, 0x0F, 0x17, 0x2A));
+        var allIndicator = UiHelpers.FrozenBrush(dark
+            ? Color.FromRgb(0xFF, 0xFF, 0xFF)
+            : Color.FromRgb(0x18, 0x18, 0x1B));
+        var favAmber = UiHelpers.FrozenBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
 
         var isAllActive = _groupId is null && _scope != "收藏";
-        ScopeAllBtn.Background = isAllActive ? activeBg : Brushes.Transparent;
-        ScopeAllBtn.Foreground = isAllActive ? activeFg : normalFg;
-        ScopeAllIcon.IconBrush = UiHelpers.FrozenBrush(isAllActive
-            ? (dark ? Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF) : Color.FromRgb(0x4B, 0x55, 0x63))
-            : (dark ? Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF) : Color.FromRgb(0xA3, 0xA3, 0xA3)));
+        ScopeAllBtn.Background = Brushes.Transparent;
+        ScopeAllBtn.BorderBrush = isAllActive ? allIndicator : Brushes.Transparent;
+        ScopeAllBtn.Foreground = isAllActive ? activeFg : mutedFg;
+        ScopeAllBtn.FontWeight = isAllActive ? FontWeights.SemiBold : FontWeights.Normal;
+        ScopeAllIcon.IconBrush = isAllActive ? activeFg : mutedFg;
+        ScopeAllIcon.StrokeThickness = isAllActive ? 2.0 : 1.7;
 
         var isFavActive = _groupId is null && _scope == "收藏";
-        ScopeFavBtn.Background = isFavActive ? activeBg : Brushes.Transparent;
-        ScopeFavBtn.Foreground = isFavActive ? activeFg : normalFg;
+        ScopeFavBtn.Background = Brushes.Transparent;
+        ScopeFavBtn.BorderBrush = isFavActive ? favAmber : Brushes.Transparent;
+        ScopeFavBtn.Foreground = isFavActive ? activeFg : mutedFg;
+        ScopeFavBtn.FontWeight = isFavActive ? FontWeights.SemiBold : FontWeights.Normal;
         ScopeFavIcon.Filled = isFavActive;
-        ScopeFavIcon.IconBrush = UiHelpers.FrozenBrush(isFavActive
-            ? Color.FromRgb(0xF5, 0x9E, 0x0B)
-            : (dark ? Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF) : Color.FromRgb(0xA3, 0xA3, 0xA3)));
+        ScopeFavIcon.IconBrush = isFavActive ? favAmber : mutedFg;
+        ScopeFavIcon.StrokeThickness = isFavActive ? 2.0 : 1.7;
 
         if (_groups.Count > 0)
         {
