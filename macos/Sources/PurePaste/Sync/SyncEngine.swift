@@ -174,6 +174,7 @@ final class SyncEngine: ObservableObject {
     var lastRunningTransferKeys: Set<String> = []
     var optionalIconAttemptCounts: [String: Int] = [:]
     var manualDownloadSyncKeys: Set<String> = []
+    var hubConnectTask: Task<Void, Never>?
     var hubReconnectTask: Task<Void, Never>?
     var peerSweepTask: Task<Void, Never>?
     private lazy var prepPump = CoalescingPump { [weak self] in await self?.runPrepPass() }

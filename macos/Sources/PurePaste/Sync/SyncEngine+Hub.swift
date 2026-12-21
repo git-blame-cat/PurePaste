@@ -19,15 +19,15 @@ extension SyncEngine {
                 baseURL: url, deviceId: deviceId, spaceId: activeSpaceId,
                 keyEpoch: activeKeyEpoch, token: token, tlsSpkiPin: s.resolvedHubTlsSpkiPin
             )
-            Task {
+            hubConnectTask = Task { [weak self] in
                 do {
                     let health = try await client.fetchHealth()
-                    guard self.hubGeneration == gen else {
+                    guard let self, self.hubGeneration == gen else {
                         await client.disconnect()
                         return
                     }
                     self.hubServerVersion = health.serverVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    try await client.updateCurrentDevice(name: deviceName, platform: "macos", appVersion: UpdateClient.currentAppVersion, spkiPin: identityPin)
+                    try await client.updateCurrentDevice(name: self.deviceName, platform: "macos", appVersion: UpdateClient.currentAppVersion, spkiPin: self.identityPin)
                     guard self.hubGeneration == gen else {
                         await client.disconnect()
                         return
@@ -42,23 +42,23 @@ extension SyncEngine {
                     }
                 } catch HubClientError.http(403, "device_revoked") {
                     await client.disconnect()
-                    if self.hubGeneration == gen {
+                    if let self, self.hubGeneration == gen {
                         await self.leaveAfterRemoval(expectedSpaceId: expectedSpaceId)
                     }
                 } catch HubClientError.http(409, "key_epoch_mismatch") {
                     await client.disconnect()
-                    if self.hubGeneration == gen {
+                    if let self, self.hubGeneration == gen {
                         self.enterHubEpochStaleState()
                     }
                 } catch HubClientError.http(401, let code) {
                     await client.disconnect()
-                    if self.hubGeneration == gen {
+                    if let self, self.hubGeneration == gen {
                         Self.logger.warning("Hub 凭证校验未通过（\(code, privacy: .public)），不自动退群，等待用户修正配置")
                         self.disconnectHub(scheduleReconnect: false)
                     }
                 } catch {
                     await client.disconnect()
-                    if self.hubGeneration == gen {
+                    if let self, self.hubGeneration == gen {
                         self.disconnectHub(scheduleReconnect: true)
                     }
                 }
@@ -80,6 +80,7 @@ extension SyncEngine {
 
     func disconnectHub(scheduleReconnect: Bool) {
         hubGeneration &+= 1
+        hubConnectTask?.cancel(); hubConnectTask = nil
         hubReconnectTask?.cancel(); hubReconnectTask = nil
         let old = hub; hub = nil
         setHubConnectionState(.disconnected)

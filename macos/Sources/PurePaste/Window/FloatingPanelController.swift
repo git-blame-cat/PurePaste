@@ -311,9 +311,8 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
 
     private func restoreSearchFocusIfNeeded() {
         DispatchQueue.main.async { [weak self] in
-            guard let self, let panel = self.panel, panel.isVisible,
+            guard let self, let panel = self.panel, panel.isVisible, panel.isKeyWindow,
                   self.hostedPopover == nil, panel.sheets.isEmpty else { return }
-            panel.makeKey()
             self.focusSearchField(selectEnd: false)
         }
     }
@@ -329,14 +328,14 @@ final class FloatingPanelController: NSObject, NSWindowDelegate, NSPopoverDelega
         dismissCallback?()
 
         guard !isDismissingPopovers, let panel, panel.isVisible else { return }
-        // 若 NSPopover 先行捕获主面板外的鼠标点击并触发关闭（非 Esc 键），0ms 联动收起主面板。
-        if !isPinned && autoHideSuspendCount == 0 && !hasActiveModal
-            && NSApp.currentEvent?.type != .keyDown
-            && !panel.frame.contains(NSEvent.mouseLocation) {
-            hidePanelIfUnpinned()
-        } else {
-            restoreSearchFocusIfNeeded()
+        // 若 NSPopover 先行捕获主面板外的鼠标点击并触发关闭（非 Esc 键），未固定时 0ms 联动收起主面板，已固定时直接返回、绝不把焦点抢回搜索框。
+        if NSApp.currentEvent?.type != .keyDown && !panel.frame.contains(NSEvent.mouseLocation) {
+            if !isPinned && autoHideSuspendCount == 0 && !hasActiveModal {
+                hidePanelIfUnpinned()
+            }
+            return
         }
+        restoreSearchFocusIfNeeded()
     }
 
     isolated deinit {
