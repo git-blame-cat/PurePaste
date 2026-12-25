@@ -39,7 +39,7 @@ public final class RootClipboardMonitorDaemon {
             ClipboardManager activeManager = manager;
             listener = () -> emitClipboard(activeManager, context);
             manager.addPrimaryClipChangedListener(listener);
-            startStdinWatcher(looper, activeManager, context);
+            startStdinWatcher(looper);
 
             System.out.println("READY pid=" + Process.myPid());
             System.out.flush();
@@ -69,18 +69,12 @@ public final class RootClipboardMonitorDaemon {
         return (Context) getSystemContext.invoke(activityThread);
     }
 
-    private static void startStdinWatcher(
-        Looper looper,
-        ClipboardManager manager,
-        Context context
-    ) {
+    /** 监听父进程 stdin EOF，确保应用退出或停止守护进程时自动退出 Looper，避免残留僵尸进程。 */
+    private static void startStdinWatcher(Looper looper) {
         Thread watcher = new Thread(() -> {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    if ("CAPTURE".equals(line)) {
-                        emitClipboard(manager, context);
-                    }
+                while (reader.readLine() != null) {
+                    // 仅监听管道关闭信号
                 }
             } catch (IOException ignored) {
                 // 管道关闭即正常退出信号
@@ -101,31 +95,42 @@ public final class RootClipboardMonitorDaemon {
             if (clip == null || clip.getItemCount() <= 0) {
                 return;
             }
-            ClipData.Item item = clip.getItemAt(0);
-            CharSequence value = item.getText();
-            if (value == null) {
-                // 图片/文件 URI 剪贴板不可调用 coerceToText，避免把 content:// URI 误采为纯文本同步
-                if (item.getUri() != null) {
+            // 包含图片/文件 URI 的剪贴板统一交由前台通道读取（避免误把 URI 或附带说明文本当纯文本抢采）
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                if (clip.getItemAt(i).getUri() != null) {
                     return;
                 }
+            }
+            ClipData.Item item = clip.getItemAt(0);
+            String html = item.getHtmlText();
+            CharSequence value = item.getText();
+            if (value == null) {
                 value = item.coerceToText(context);
             }
-            if (value == null || value.length() == 0) {
+            String text = value != null ? value.toString() : "";
+            String htmlText = html != null ? html : "";
+            if (text.isEmpty() && htmlText.isEmpty()) {
                 return;
             }
             long timestamp = description.getTimestamp();
             int sensitive = isSystemSensitive(description) ? 1 : 0;
+            int isRtf = description.hasMimeType("text/rtf") ? 1 : 0;
             String sourcePackage = primaryClipSource(manager);
             String encodedSource = Base64.encodeToString(
                 sourcePackage.getBytes(StandardCharsets.UTF_8),
                 Base64.NO_WRAP
             );
+            String encodedHtml = Base64.encodeToString(
+                htmlText.getBytes(StandardCharsets.UTF_8),
+                Base64.NO_WRAP
+            );
             String encodedText = Base64.encodeToString(
-                value.toString().getBytes(StandardCharsets.UTF_8),
+                text.getBytes(StandardCharsets.UTF_8),
                 Base64.NO_WRAP
             );
             System.out.println(
-                "CLIPBOARD " + timestamp + " " + sensitive + " " + encodedSource + " " + encodedText
+                "CLIPBOARD " + timestamp + " " + sensitive + " " + isRtf + " "
+                    + encodedSource + " " + encodedHtml + " " + encodedText
             );
             System.out.flush();
         } catch (Throwable error) {

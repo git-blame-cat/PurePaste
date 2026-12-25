@@ -5,11 +5,20 @@ import android.util.Base64
 import android.util.Log
 import java.nio.charset.StandardCharsets
 
+data class RootClipboardEvent(
+    val text: String,
+    val html: String?,
+    val isRtf: Boolean,
+    val timestamp: Long,
+    val sensitive: Boolean,
+    val sourcePackage: String?,
+)
+
 /** 管理 Root 后台剪贴板监听守护进程；仅在进程意外退出时按 2/5/15/30/60/300s 退避重试。 */
 class RootClipboardMonitor(
     context: Context,
     private val onReadyChanged: (Boolean) -> Unit = {},
-    private val onClipboard: (text: String, timestamp: Long, sensitive: Boolean, sourcePackage: String?) -> Unit,
+    private val onClipboard: (RootClipboardEvent) -> Unit,
 ) {
     companion object {
         private const val TAG = "PurePasteRootClipboard"
@@ -38,8 +47,6 @@ class RootClipboardMonitor(
         daemon.start()
     }
 
-    fun requestCapture() = daemon.sendLine("CAPTURE")
-
     fun stop() {
         setReady(false)
         daemon.stop()
@@ -65,14 +72,21 @@ class RootClipboardMonitor(
     }
 
     private fun dispatchClipboard(line: String) {
-        val parts = line.split(' ', limit = 5)
-        if (parts.size != 5) return
+        val parts = line.split(' ', limit = 7)
+        if (parts.size != 7) return
         val timestamp = parts[1].toLongOrNull() ?: 0L
         val sensitive = parts[2] == "1"
+        val isRtf = parts[3] == "1"
         runCatching {
-            val sourcePackage = String(Base64.decode(parts[3], Base64.DEFAULT), StandardCharsets.UTF_8).ifBlank { null }
-            val text = String(Base64.decode(parts[4], Base64.DEFAULT), StandardCharsets.UTF_8)
-            if (text.isNotEmpty()) onClipboard(text, timestamp, sensitive, sourcePackage)
+            val sourcePackage = decodeBase64(parts[4]).ifBlank { null }
+            val html = decodeBase64(parts[5]).takeIf(String::isNotBlank)
+            val text = decodeBase64(parts[6])
+            if (text.isNotEmpty() || html != null) {
+                onClipboard(RootClipboardEvent(text, html, isRtf, timestamp, sensitive, sourcePackage))
+            }
         }
     }
+
+    private fun decodeBase64(raw: String): String =
+        if (raw.isEmpty()) "" else String(Base64.decode(raw, Base64.DEFAULT), StandardCharsets.UTF_8)
 }

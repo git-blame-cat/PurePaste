@@ -22,6 +22,7 @@ import com.purepaste.app.crypto.UuidV7
 import com.purepaste.app.platform.AndroidModeManager
 import com.purepaste.app.platform.AndroidRunMode
 import com.purepaste.app.platform.PurePastePreferences
+import com.purepaste.app.root.RootClipboardEvent
 import com.purepaste.app.root.RootClipboardMonitor
 import com.purepaste.app.storage.ClipboardAppEntity
 import com.purepaste.app.storage.ClipboardItemEntity
@@ -85,19 +86,25 @@ class ClipboardCaptureController(
         const val ORIGIN_EXTRA = "com.purepaste.origin"
         private const val RELAY_MIN_FREE_DISK_BYTES = 500L * 1024 * 1024
         private const val DISK_CHECK_STEP_BYTES = 4L * 1024 * 1024
+        private const val RUNTIME_PREFS_NAME = "purepaste_runtime"
+        private const val KEY_LAST_CONSUMED_CLIP_TS = "last_consumed_clip_ts"
     }
 
     private val appContext = context.applicationContext
     private val clipboard = appContext.getSystemService(ClipboardManager::class.java)
     private val prefs = PurePastePreferences.get(appContext)
+    private val runtimePrefs = appContext.getSharedPreferences(RUNTIME_PREFS_NAME, Context.MODE_PRIVATE)
     private val contentRoot = File(appContext.filesDir, "clipboard-content").apply { mkdirs() }
     private val shareRelayRoot = File(appContext.filesDir, "share-relay").apply { mkdirs() }
     private val sourceAppCache = ConcurrentHashMap<String, Pair<ClipboardAppEntity, File>>()
+    private val consumedClipLock = Any()
 
     @Volatile private var running = false
     @Volatile private var activeMode: AndroidRunMode = AndroidRunMode.BASIC
     @Volatile private var rootMonitor: RootClipboardMonitor? = null
-    @Volatile private var lastRootKey: String? = null
+    // 唯一权威已消费剪贴板代次（对齐 macOS changeCount / Windows SequenceNumber），持久化防冷启或回前台重采
+    @Volatile private var lastConsumedClipTs: Long = runtimePrefs.getLong(KEY_LAST_CONSUMED_CLIP_TS, 0L)
+    @Volatile private var lastConsumedFallbackSig: String? = null
 
     fun start() {
         if (running) return
@@ -130,14 +137,10 @@ class ClipboardCaptureController(
 
     fun requestSnapshotOnResume() {
         if (!running) return
-        if (activeMode == AndroidRunMode.FULL) {
-            if (rootMonitor?.isReady() == true) {
-                rootMonitor?.requestCapture()
-            } else {
-                startRootMonitor()
-            }
+        if (activeMode == AndroidRunMode.FULL && rootMonitor?.isReady() != true) {
+            startRootMonitor()
         }
-        // 前台时同时尝试读取一次（兼容图片/URI 等剪贴板类型）
+        // 受统一剪贴板代次守门：Full 模式就绪时仅补采图片/文件 URI，Basic 或降级时兜底全类型
         capture()
     }
 
@@ -148,9 +151,7 @@ class ClipboardCaptureController(
             onReadyChanged = { ready ->
                 AndroidModeManager.updateRuntimeFlags(appContext, rootClipboard = ready)
             },
-            onClipboard = { text, timestamp, systemSensitive, sourcePackage ->
-                handleRootTextEvent(text, timestamp, systemSensitive, sourcePackage)
-            },
+            onClipboard = ::handleRootClipboardEvent,
         )
         rootMonitor = monitor
         monitor.start()
@@ -162,21 +163,65 @@ class ClipboardCaptureController(
         AndroidModeManager.updateRuntimeFlags(appContext, rootClipboard = false)
     }
 
-    private fun handleRootTextEvent(text: String, timestamp: Long, systemSensitive: Boolean, sourcePackage: String?) {
-        if (!running || text.isEmpty()) return
-        if (sourcePackage == appContext.packageName) return
-        val dedupKey = "$timestamp:${text.hashCode()}:${text.length}"
-        if (dedupKey == lastRootKey) return
-        lastRootKey = dedupKey
-        if (!prefs.boolean(PurePastePreferences.CAPTURE_TEXT, true)) return
+    private fun isClipConsumed(timestamp: Long): Boolean =
+        timestamp > 0L && lastConsumedClipTs == timestamp
+
+    /** 原子声明消费当前系统剪贴板代次；精确匹配 timestamp，避免系统时钟回调导致卡死。 */
+    private fun tryClaimClip(timestamp: Long, fallbackSig: String? = null): Boolean = synchronized(consumedClipLock) {
+        if (timestamp > 0L) {
+            if (lastConsumedClipTs == timestamp) return false
+            lastConsumedClipTs = timestamp
+            lastConsumedFallbackSig = null
+            runtimePrefs.edit().putLong(KEY_LAST_CONSUMED_CLIP_TS, timestamp).apply()
+            true
+        } else {
+            if (fallbackSig != null && lastConsumedFallbackSig == fallbackSig) return false
+            lastConsumedFallbackSig = fallbackSig
+            true
+        }
+    }
+
+    private fun captureOrder(): List<String> {
+        val orderNames = mapOf("文件" to "files", "图片" to "image", "纯文本" to "text")
+        val parsed = prefs.string(PurePastePreferences.CAPTURE_ORDER, "files,image,html,rtf,text")
+            .split(Regex("[,>\\s]+"))
+            .mapNotNull { value ->
+                (orderNames[value] ?: value.lowercase()).takeIf { it in setOf("files", "image", "html", "rtf", "text") }
+            }
+        return parsed + listOf("files", "image", "html", "rtf", "text").filterNot(parsed::contains)
+    }
+
+    private fun handleRootClipboardEvent(event: RootClipboardEvent) {
+        if (!running) return
+        if (event.sourcePackage == appContext.packageName) return
+        if (isClipConsumed(event.timestamp)) return
+        val fallbackSig = "root:${event.isRtf}:${event.html?.hashCode() ?: 0}:${event.text.hashCode()}:${event.text.length}"
+        if (!tryClaimClip(event.timestamp, fallbackSig)) return
+
         val ignored = prefs.string(PurePastePreferences.IGNORED_APPS, "").split(',').map(String::trim).filter(String::isNotEmpty).toSet()
-        if (sourcePackage != null && sourcePackage in ignored) return
-        val sensitive = systemSensitive || SensitiveContentClassifier.isPasswordManager(sourcePackage) || SensitiveContentClassifier.contentLooksSensitive(text)
+        if (event.sourcePackage != null && event.sourcePackage in ignored) return
+        val selected = captureOrder().firstOrNull { kind ->
+            when (kind) {
+                "html" -> event.html != null && prefs.boolean(PurePastePreferences.CAPTURE_HTML, true)
+                "rtf" -> event.text.isNotBlank() && event.isRtf && prefs.boolean(PurePastePreferences.CAPTURE_RTF, true)
+                "text" -> event.text.isNotBlank() && prefs.boolean(PurePastePreferences.CAPTURE_TEXT, true)
+                else -> false
+            }
+        } ?: return
+
+        val sensitive = event.sensitive ||
+            SensitiveContentClassifier.isPasswordManager(event.sourcePackage) ||
+            SensitiveContentClassifier.contentLooksSensitive(event.text)
         if (policy().ignorePasswordManagersAndSystemSensitive && sensitive) return
-        if (loopGuard.shouldSuppressText(text)) return
+
         scope.launch(Dispatchers.IO) {
-            runCatching { saveText(text, sensitive, sourcePackage) }
-                .onFailure { Log.w(TAG, "root text capture skipped: ${it.message}") }
+            runCatching {
+                when (selected) {
+                    "html" -> saveRichText(event.text, requireNotNull(event.html), "html", sensitive, event.sourcePackage)
+                    "rtf" -> saveRichText(event.text, event.text, "rtf", sensitive, event.sourcePackage)
+                    "text" -> if (!loopGuard.shouldSuppressText(event.text)) saveText(event.text, sensitive, event.sourcePackage)
+                }
+            }.onFailure { Log.w(TAG, "root clipboard capture skipped: ${it.message}") }
         }
     }
 
@@ -191,25 +236,31 @@ class ClipboardCaptureController(
     }
 
     private suspend fun captureOnIo() {
+        // 先读轻量 ClipDescription 做自写回与代次短路，未变更时跳过跨进程拉取完整 ClipData
+        val peekDesc = runCatching { clipboard.primaryClipDescription }.getOrNull() ?: return
+        if (peekDesc.extras?.getString(ORIGIN_EXTRA) != null || isClipConsumed(peekDesc.timestamp)) return
+
         val clip = runCatching { clipboard.primaryClip }.getOrNull() ?: return
         val description = clip.description
         if (description.extras?.getString(ORIGIN_EXTRA) != null || clip.itemCount == 0) return
-        val systemSensitive = SensitiveContentClassifier.isSystemSensitive(description)
-        if (policy().ignorePasswordManagersAndSystemSensitive && systemSensitive) return
+        val timestamp = description.timestamp
+        if (isClipConsumed(timestamp)) return
 
         val item = clip.getItemAt(0)
         val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }.distinct()
+        // Full 模式且 Root 守护进程就绪时，无 URI 的文本/HTML/RTF 唯一归属 Root 通道，前台绝不抢采或推进代次
+        if (activeMode == AndroidRunMode.FULL && rootMonitor?.isReady() == true && uris.isEmpty()) return
+
         val uri = uris.firstOrNull()
         val html = item.htmlText?.takeIf(String::isNotBlank)
         val text = item.text?.toString() ?: runCatching { item.coerceToText(appContext)?.toString() }.getOrNull()
+        val fallbackSig = "fg:${uris.joinToString(",")}:${html?.hashCode() ?: 0}:${text?.hashCode() ?: 0}:${text?.length ?: 0}"
+        if (!tryClaimClip(timestamp, fallbackSig)) return
 
-        val orderNames = mapOf("文件" to "files", "图片" to "image", "纯文本" to "text")
-        val order = prefs.string(PurePastePreferences.CAPTURE_ORDER, "files,image,html,rtf,text")
-            .split(Regex("[,>\\s]+"))
-            .mapNotNull { value -> (orderNames[value] ?: value.lowercase()).takeIf { it in setOf("files", "image", "html", "rtf", "text") } }
-            .let { parsed -> parsed + listOf("files", "image", "html", "rtf", "text").filterNot(parsed::contains) }
+        val systemSensitive = SensitiveContentClassifier.isSystemSensitive(description)
+        if (policy().ignorePasswordManagersAndSystemSensitive && systemSensitive) return
 
-        val selected = order.firstOrNull { kind ->
+        val selected = captureOrder().firstOrNull { kind ->
             when (kind) {
                 "files" -> uris.isNotEmpty() && (uris.size > 1 || !description.hasMimeType("image/*")) && prefs.boolean(PurePastePreferences.CAPTURE_FILES, true)
                 "image" -> uris.size == 1 && description.hasMimeType("image/*") && prefs.boolean(PurePastePreferences.CAPTURE_IMAGE, true)
