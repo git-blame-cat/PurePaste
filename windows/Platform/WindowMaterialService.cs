@@ -14,6 +14,25 @@ namespace PurePaste.Platform;
 /// </summary>
 public static class WindowMaterialService
 {
+    // 缓存深色模式与系统透明开关（-1 未初始化 / 0 否 / 1 是），避免每次唤出重复同步读注册表
+    private static int _cachedDarkMode = -1;
+    private static int _cachedTransparency = -1;
+
+    static WindowMaterialService()
+    {
+        SystemEvents.UserPreferenceChanged += (_, e) =>
+        {
+            if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle)
+                InvalidateThemeCache();
+        };
+    }
+
+    public static void InvalidateThemeCache()
+    {
+        Volatile.Write(ref _cachedDarkMode, -1);
+        Volatile.Write(ref _cachedTransparency, -1);
+    }
+
     public static bool Apply(IntPtr hwnd) => ApplyBackdrop(hwnd, Win32Native.DWMSBT_TRANSIENTWINDOW);
 
     public static bool ApplyMica(IntPtr hwnd) => ApplyBackdrop(hwnd, Win32Native.DWMSBT_MAINWINDOW);
@@ -66,8 +85,12 @@ public static class WindowMaterialService
 
     public static bool IsDarkMode()
     {
+        var cached = Volatile.Read(ref _cachedDarkMode);
+        if (cached >= 0) return cached == 1;
         using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-        return Convert.ToInt32(key?.GetValue("AppsUseLightTheme", 1)) == 0;
+        var dark = Convert.ToInt32(key?.GetValue("AppsUseLightTheme", 1)) == 0;
+        Volatile.Write(ref _cachedDarkMode, dark ? 1 : 0);
+        return dark;
     }
 
     private static bool ApplyBackdrop(IntPtr hwnd, int targetBackdrop)
@@ -99,7 +122,11 @@ public static class WindowMaterialService
 
     private static bool IsTransparencyEnabled()
     {
+        var cached = Volatile.Read(ref _cachedTransparency);
+        if (cached >= 0) return cached == 1;
         using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-        return Convert.ToInt32(key?.GetValue("EnableTransparency", 1)) != 0;
+        var enabled = Convert.ToInt32(key?.GetValue("EnableTransparency", 1)) != 0;
+        Volatile.Write(ref _cachedTransparency, enabled ? 1 : 0);
+        return enabled;
     }
 }

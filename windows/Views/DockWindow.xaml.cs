@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Brush = System.Windows.Media.Brush;
@@ -28,6 +29,16 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private const double MaxVisualHeight = 680;
     private double EffectiveShadowPadBottom => _settings.WindowPosition == "屏幕居中" ? 14 : 0;
 
+    private sealed record BackdropCaptureResult(
+        CapturedBackdropBuffer Raw,
+        BitmapSource Blurred,
+        double StripLeft,
+        double StripTop,
+        double StripWidth,
+        double StripHeight,
+        double VisualLeft,
+        double VisualTop);
+
     private static readonly string[] Scopes = ["全部", "文本", "图片", "文件", "收藏"];
     private static readonly Duration CardLiftDuration = new(TimeSpan.FromMilliseconds(180));
     private static readonly CubicEase CardLiftEase = CreateCardLiftEase();
@@ -38,6 +49,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private readonly string _dataRoot;
     private RuntimeSettings _settings;
     private CancellationTokenSource? _reloadCancellation;
+    private DispatcherTimer? _hiddenReloadTimer;
     private DispatcherTimer? _hoverTimer;
     private ClipboardCardModel? _hoverCard;
     private FrameworkElement? _hoverCardElement;
@@ -50,7 +62,9 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private CapturedBackdropBuffer? _capturedBackdropRaw;
     private bool _hasBackdropStrip;
     private bool _dataDirty = true;
+    private int _dataDirtyVersion;
     private bool _filtersDirty = true;
+    private int _blurRenderEpoch;
     private double _lastDpiScaleX = 1.0;
     private double _lastDpiScaleY = 1.0;
     private IntPtr _returnForeground;
@@ -66,6 +80,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private bool _ctrlPressed;
     private bool _isDockOpen;
     private bool _hasEverShown;
+    private bool _isWarmingUp;
     private bool _isRevealing;
     private int _showEpoch;
     private string? _copiedFeedbackItemId;
@@ -78,6 +93,42 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     /// <summary>提前创建 HWND 以立即挂接全局热键与剪贴板监听（用于后台静默启动）。</summary>
     public void EnsureInitialized() => _ = new WindowInteropHelper(this).EnsureHandle();
+
+    /// <summary>后台静默进入屏外常驻热态：预热 WPF 视觉树、Fluent 主题、D3D 着色器、首屏数据与模糊 JIT，全程不抢焦点。</summary>
+    public async Task WarmupOffScreenAsync()
+    {
+        if (_isDockOpen || _hasEverShown || _isWarmingUp) return;
+        _isWarmingUp = true;
+        try
+        {
+            var (sx, sy) = GetEffectiveDpiScale();
+            var screenBounds = GetTargetMonitorBounds(sx, sy);
+            var (_, _, targetWidth) = ComputeTargetPlacement(screenBounds);
+            Width = targetWidth;
+            EnsureDockGlassClip();
+
+            ShowActivated = false;
+            Opacity = 0;
+            ParkWindowOffScreen();
+            Show();
+            _hasEverShown = true;
+
+            _ = Task.Run(LiquidGlassBackdrop.WarmupJit);
+
+            await Dispatcher.Yield(DispatcherPriority.Background);
+            if (_isDockOpen) return;
+
+            await ReloadAsync(refreshFilters: true, immediate: true, isHiddenPreload: true);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("DockWarmup", "offscreen warmup failed", ex);
+        }
+        finally
+        {
+            _isWarmingUp = false;
+        }
+    }
 
     public double CardWidth { get; private set; } = 272;
 
@@ -273,10 +324,18 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         var dark = WindowMaterialService.IsDarkMode();
         var allowGlass = WindowMaterialService.IsTransparencyAllowed();
         DockGlassTintLayer.Background = LiquidGlassBackdrop.TintBrush(dark, allowGlass, tintOpacityPercent: tintOpacity);
-        if (allowGlass && prevBlur != blurRadius && _capturedBackdropRaw is not null)
+        if (allowGlass && prevBlur != blurRadius && _capturedBackdropRaw is { } raw)
         {
-            DockBackdropBlurImage.Source = LiquidGlassBackdrop.RenderBlurred(_capturedBackdropRaw, blurRadius);
+            var blurEpoch = ++_blurRenderEpoch;
+            _ = RenderBlurredSliderPreviewAsync(raw, blurRadius, blurEpoch);
         }
+    }
+
+    private async Task RenderBlurredSliderPreviewAsync(CapturedBackdropBuffer raw, int blurRadius, int blurEpoch)
+    {
+        var bmp = await Task.Run(() => LiquidGlassBackdrop.RenderBlurred(raw, blurRadius));
+        if (blurEpoch != _blurRenderEpoch || !ReferenceEquals(_capturedBackdropRaw, raw)) return;
+        DockBackdropBlurImage.Source = bmp;
     }
 
     internal void ApplyPreviewGlassAppearance(int blurRadius, int tintOpacity)
@@ -318,9 +377,33 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     public void ScheduleReload(bool refreshFilters = true)
     {
         _dataDirty = true;
+        _dataDirtyVersion++;
         if (refreshFilters) _filtersDirty = true;
-        if (!_isDockOpen) return;
-        _ = ReloadAsync(refreshFilters);
+        if (_isDockOpen)
+        {
+            _ = ReloadAsync(refreshFilters);
+            return;
+        }
+        // 隐藏态经 90ms 防抖在后台静默预刷新，确保下次热键唤出即最新卡片，消除“先露旧卡再闪跳”
+        if (!_hasEverShown) return;
+        _hiddenReloadTimer ??= CreateHiddenReloadTimer();
+        _hiddenReloadTimer.Stop();
+        _hiddenReloadTimer.Start();
+    }
+
+    private DispatcherTimer CreateHiddenReloadTimer()
+    {
+        var timer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(90)
+        };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            if (_isDockOpen || !_dataDirty) return;
+            _ = ReloadAsync(refreshFilters: _filtersDirty, immediate: true, isHiddenPreload: true);
+        };
+        return timer;
     }
 
     /// <summary>高频进度回调原地刷新命中卡片的进度条与速率，零 SQLite 重查且不重建 WPF 视觉树。</summary>
@@ -338,44 +421,96 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     public void ToggleVisibility()
     {
         if (_isDockOpen) { HideDock(); return; }
-        ShowDock();
-        if (_settings.FocusSearchOnOpen) OpenSearchAndFocus();
+        ShowDock(applyFocusSearchSetting: true);
     }
 
-    public void ShowDock()
+    public void ShowDock(bool applyFocusSearchSetting = false)
     {
         if (!_isDockOpen)
         {
+            _hiddenReloadTimer?.Stop();
             var epoch = ++_showEpoch;
             _isDockOpen = true;
             var selectionChanged = ApplyOpenSelectionDefaults();
             var shouldResetScroll = _settings.ScrollToTopOnOpen;
+            var openSearch = applyFocusSearchSetting && _settings.FocusSearchOnOpen;
             CaptureReturnForeground();
-            _ = ShowSnapshotBackdropAsync(epoch, shouldResetScroll, selectionChanged);
+            _ = ShowSnapshotBackdropAsync(epoch, shouldResetScroll, selectionChanged, openSearch);
         }
         else
         {
-            ActivateAndFocusSearch();
+            if (applyFocusSearchSetting && _settings.FocusSearchOnOpen) OpenSearchAndFocus();
+            else ActivateAndFocusSearch();
         }
     }
 
     /// <summary>
-    /// 极速零闪烁唤出：仅采样当前可见高度（1/4 降采样 <1ms 模糊）→ 保持 Opacity=0 移回屏幕内让 DWM 正常分配帧 →
-    /// 等 1 个合成帧提交完即瞬时切至 Opacity=1 并常规激活；数据未脏时直接零 SQLite 秒出已有缓存卡片。
+    /// 零闪烁、离主线程并行唤出：窗口仍在屏外且 Opacity=0 时，后台线程同步并行执行背景截屏+行优先模糊与（如脏）SQLite 查库，
+    /// 均就绪后一次性落位并等 1 个合成帧提交完即切至 Opacity=1，单次常规激活直通中文 IME。
     /// </summary>
-    private async Task ShowSnapshotBackdropAsync(int epoch, bool shouldResetScroll, bool selectionChanged)
+    private async Task ShowSnapshotBackdropAsync(int epoch, bool shouldResetScroll, bool selectionChanged, bool openSearch)
     {
         _isRevealing = true;
         try
         {
-            var (targetLeft, targetTop, targetWidth) = ComputeTargetPlacement();
-            Width = targetWidth;
-            EnsureDockGlassClip();
-            CaptureDockBackdropAt(targetLeft, targetTop, targetWidth, Height);
+            var (sx, sy) = GetEffectiveDpiScale();
+            var screenBounds = GetTargetMonitorBounds(sx, sy);
+            var (targetLeft, targetTop, targetWidth) = ComputeTargetPlacement(screenBounds);
+            var targetHeight = Height;
+            var allowGlass = WindowMaterialService.IsTransparencyAllowed();
+            var blurRadius = _settings.DockGlassBlurRadius;
+
+            var backdropTask = allowGlass
+                ? CaptureDockBackdropAsync(targetLeft, targetTop, targetWidth, targetHeight, sx, sy, screenBounds, blurRadius)
+                : Task.FromResult<BackdropCaptureResult?>(null);
+
+            var needReload = _dataDirty || selectionChanged;
+            var refreshFilters = _filtersDirty || selectionChanged;
+            var capturedDirtyVersion = _dataDirtyVersion;
+            var queryText = EffectiveSearchText();
+            var onlinePeers = AppHost.OnlinePeerIds;
+            Task<IReadOnlyList<ClipboardCardRow>>? queryTask = null;
+            CancellationToken reloadToken = default;
+            if (needReload)
+            {
+                _reloadCancellation?.Cancel();
+                _reloadCancellation?.Dispose();
+                _reloadCancellation = new CancellationTokenSource();
+                reloadToken = _reloadCancellation.Token;
+                queryTask = _uiStore.QueryCardsAsync(
+                    new UiQuery(queryText, _scope, _sourceAppId, _groupId, _sort),
+                    onlinePeers,
+                    reloadToken);
+            }
+
+            var backdrop = await backdropTask;
+            IReadOnlyList<ClipboardCardRow>? rows = null;
+            if (queryTask is not null)
+            {
+                try { rows = await queryTask; }
+                catch (OperationCanceledException) when (reloadToken.IsCancellationRequested) { }
+            }
+            if (_showEpoch != epoch || !_isDockOpen) return;
+
+            if (Math.Abs(Width - targetWidth) > 0.5)
+            {
+                Width = targetWidth;
+                EnsureDockGlassClip();
+            }
+            ApplyCapturedBackdrop(backdrop, allowGlass);
+
+            if (rows is not null)
+            {
+                ReconcileItems(rows, queryText, onlinePeers.Count > 0);
+                UpdateEmptyState(queryText);
+                UpdateActiveFilterChip();
+                if (_dataDirtyVersion == capturedDirtyVersion) _dataDirty = false;
+            }
 
             Opacity = 0;
             if (!_hasEverShown)
             {
+                ShowActivated = false;
                 Left = targetLeft;
                 Top = targetTop;
                 Show();
@@ -388,36 +523,46 @@ public partial class DockWindow : Window, INotifyPropertyChanged
                 Top = targetTop;
             }
 
-            if (!_dataDirty && !selectionChanged && shouldResetScroll && _items.Count > 0)
+            if (shouldResetScroll && _items.Count > 0)
             {
                 // 窗口仍透明时提前落位首卡与滚动条，避免显示首帧闪现旧选中态
                 CardList.SelectedIndex = 0;
                 FindDescendant<ScrollViewer>(CardList)?.ScrollToHorizontalOffset(0);
             }
 
-            UpdateLayout();
+            if (openSearch)
+            {
+                CloseActivePopover();
+                SetSearchOpen(true);
+            }
+
             await LiquidGlassBackdrop.WaitForRenderedFramesAsync(Dispatcher, frames: 1, timeoutMs: 30);
             if (_showEpoch != epoch || !_isDockOpen) return;
 
             SetParkedWindowStyles(parked: false);
             Opacity = 1;
             ActivateAndFocusSearch();
+
+            if (refreshFilters)
+                _ = ReloadFiltersSafelyAsync(epoch);
         }
         finally
         {
             if (_showEpoch == epoch) _isRevealing = false;
         }
 
-        if (_showEpoch != epoch || !_isDockOpen) return;
-
-        if (_dataDirty || selectionChanged || _items.Count == 0)
-        {
-            var refreshFilters = _filtersDirty || selectionChanged;
-            await ReloadAndOptionallyScrollTopAsync(shouldResetScroll, refreshFilters, immediate: true);
-        }
-
         if (_showEpoch == epoch && _isDockOpen)
             _ = ReconcileMissingExternalFilesAsync(epoch);
+    }
+
+    private async Task ReloadFiltersSafelyAsync(int epoch)
+    {
+        try
+        {
+            await ReloadFiltersAsync();
+            if (_showEpoch == epoch) _filtersDirty = false;
+        }
+        catch { }
     }
 
     /// <summary>唤出底栏后后台轻量核验已下载外置文件是否存在，用户在资源管理器删掉文件后自动恢复可重新下载态。</summary>
@@ -552,21 +697,13 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         return changed;
     }
 
-    private async Task ReloadAndOptionallyScrollTopAsync(bool scrollToTop, bool refreshFilters = true, bool immediate = false)
-    {
-        await ReloadAsync(refreshFilters: refreshFilters, immediate: immediate);
-        if (!scrollToTop || !_isDockOpen) return;
-        if (_items.Count > 0) CardList.SelectedIndex = 0;
-        var scroller = FindDescendant<ScrollViewer>(CardList);
-        scroller?.ScrollToHorizontalOffset(0);
-    }
-
-    public async Task ReloadAsync(bool refreshFilters = true, bool immediate = false)
+    public async Task ReloadAsync(bool refreshFilters = true, bool immediate = false, bool isHiddenPreload = false)
     {
         _reloadCancellation?.Cancel();
         _reloadCancellation?.Dispose();
         _reloadCancellation = new CancellationTokenSource();
         var cancellation = _reloadCancellation.Token;
+        var capturedDirtyVersion = _dataDirtyVersion;
         try
         {
             if (!immediate) await Task.Delay(50, cancellation);
@@ -576,14 +713,24 @@ public partial class DockWindow : Window, INotifyPropertyChanged
                 new UiQuery(queryText, _scope, _sourceAppId, _groupId, _sort),
                 onlinePeers,
                 cancellation);
+            if (isHiddenPreload)
+            {
+                await Dispatcher.Yield(DispatcherPriority.Background);
+                if (cancellation.IsCancellationRequested || _isDockOpen) return;
+            }
             ReconcileItems(rows, queryText, onlinePeers.Count > 0);
             UpdateEmptyState(queryText);
             UpdateActiveFilterChip();
-            _dataDirty = false;
+            if (isHiddenPreload && _settings.ScrollToTopOnOpen && _items.Count > 0)
+            {
+                CardList.SelectedIndex = 0;
+                FindDescendant<ScrollViewer>(CardList)?.ScrollToHorizontalOffset(0);
+            }
+            if (_dataDirtyVersion == capturedDirtyVersion) _dataDirty = false;
             if (refreshFilters)
             {
                 await ReloadFiltersAsync();
-                _filtersDirty = false;
+                if (!cancellation.IsCancellationRequested) _filtersDirty = false;
             }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
@@ -644,17 +791,28 @@ public partial class DockWindow : Window, INotifyPropertyChanged
             if (!targetIds.Contains(_items[i].Id)) _items.RemoveAt(i);
         }
 
+        // 记录当前尚存于 _items 中的 ID，区分新增项（O(1) 跳过扫描）与少量换位项
+        var remainingIds = new HashSet<string>(_items.Count, StringComparer.Ordinal);
+        foreach (var item in _items) remainingIds.Add(item.Id);
+
         for (var targetIdx = 0; targetIdx < rows.Count; targetIdx++)
         {
             var row = rows[targetIdx];
             var transfer = AppHost.ActiveTransferFor(row.SyncKey);
             var existingIdx = -1;
-            for (var j = targetIdx; j < _items.Count; j++)
+            if (targetIdx < _items.Count && string.Equals(_items[targetIdx].Id, row.Id, StringComparison.Ordinal))
             {
-                if (string.Equals(_items[j].Id, row.Id, StringComparison.Ordinal))
+                existingIdx = targetIdx;
+            }
+            else if (remainingIds.Contains(row.Id))
+            {
+                for (var j = targetIdx + 1; j < _items.Count; j++)
                 {
-                    existingIdx = j;
-                    break;
+                    if (string.Equals(_items[j].Id, row.Id, StringComparison.Ordinal))
+                    {
+                        existingIdx = j;
+                        break;
+                    }
                 }
             }
             if (existingIdx >= 0)
@@ -778,6 +936,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         AppHost.SyncStatusUpdated -= OnSyncStatusUpdated;
         AppHost.TransfersUpdated -= OnSyncStatusUpdated;
         AppHost.UpdateStateChanged -= OnUpdateStateChanged;
+        _hiddenReloadTimer?.Stop();
         _copiedFeedbackTimer?.Stop();
         TextCompositionManager.RemovePreviewTextInputStartHandler(SearchBox, SearchBox_PreviewTextInputUpdate);
         TextCompositionManager.RemovePreviewTextInputUpdateHandler(SearchBox, SearchBox_PreviewTextInputUpdate);
@@ -793,7 +952,10 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
     {
         if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle)
+        {
+            WindowMaterialService.InvalidateThemeCache();
             Dispatcher.BeginInvoke(RefreshBackdropAndTheme);
+        }
     }
 
     private void RefreshBackdropAndTheme()
@@ -809,7 +971,10 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         if (message == Win32Native.WM_CLIPBOARDUPDATE)
             _capture.NotifyClipboardChanged(Win32Native.GetClipboardSequenceNumber());
         if (message == Win32Native.WM_SETTINGCHANGE)
+        {
+            WindowMaterialService.InvalidateThemeCache();
             Dispatcher.BeginInvoke(RefreshBackdropAndTheme);
+        }
         if (message == Win32Native.WM_SYSKEYDOWN)
         {
             var vk = (int)(wParam.ToInt64() & 0xFFFF);
@@ -921,17 +1086,17 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         }
     }
 
-    /// <summary>在目标位置仅预采当前实际可见高度（+28 DIP 羽化余量），相比 680 DIP 全高截屏像素减半、显著降低 BitBlt 读回耗时。</summary>
-    private void CaptureDockBackdropAt(double targetLeft, double targetTop, double targetWidth, double targetHeight)
+    /// <summary>后台线程采样目标可见高度（+28 DIP 羽化余量）并完成行优先 3 遍盒式模糊，不阻塞 UI 线程。</summary>
+    private Task<BackdropCaptureResult?> CaptureDockBackdropAsync(
+        double targetLeft,
+        double targetTop,
+        double targetWidth,
+        double targetHeight,
+        double sx,
+        double sy,
+        Rect screenBounds,
+        int blurRadius)
     {
-        if (!WindowMaterialService.IsTransparencyAllowed())
-        {
-            DockBackdropBlurImage.Source = null;
-            _hasBackdropStrip = false;
-            return;
-        }
-        var (sx, sy) = GetEffectiveDpiScale();
-        var screenBounds = GetTargetMonitorBounds();
         var visualLeft = targetLeft + ShadowPadX;
         var visualTop = targetTop + ShadowPadTop;
         var visualW = Math.Max(100, targetWidth - ShadowPadX * 2);
@@ -945,28 +1110,40 @@ public partial class DockWindow : Window, INotifyPropertyChanged
         var stripW = Math.Max(4, stripRight - stripLeft);
         var stripH = Math.Max(4, stripBottom - stripTop);
 
-        var raw = LiquidGlassBackdrop.CaptureRawHalfRes(stripLeft, stripTop, stripW, stripH, sx, sy);
-        _capturedBackdropRaw = raw;
-        var bmp = raw is null ? null : LiquidGlassBackdrop.RenderBlurred(raw, _settings.DockGlassBlurRadius);
-        DockBackdropBlurImage.Source = bmp;
-        if (bmp is null)
+        return Task.Run(() =>
         {
+            var raw = LiquidGlassBackdrop.CaptureRawHalfRes(
+                stripLeft, stripTop, stripW, stripH, sx, sy, transparencyAllowed: true);
+            if (raw is null) return null;
+            var bmp = LiquidGlassBackdrop.RenderBlurred(raw, blurRadius);
+            return bmp is null
+                ? null
+                : new BackdropCaptureResult(raw, bmp, stripLeft, stripTop, stripW, stripH, visualLeft, visualTop);
+        });
+    }
+
+    private void ApplyCapturedBackdrop(BackdropCaptureResult? backdrop, bool allowGlass)
+    {
+        if (!allowGlass || backdrop is null)
+        {
+            DockBackdropBlurImage.Source = null;
             _capturedBackdropRaw = null;
             _hasBackdropStrip = false;
             return;
         }
-        _capturedStripTop = stripTop;
-        _capturedStripHeight = stripH;
+        _capturedBackdropRaw = backdrop.Raw;
+        DockBackdropBlurImage.Source = backdrop.Blurred;
+        _capturedStripTop = backdrop.StripTop;
+        _capturedStripHeight = backdrop.StripHeight;
         _hasBackdropStrip = true;
-        DockBackdropBlurImage.Width = stripW;
-        DockBackdropBlurImage.Height = stripH;
-        Canvas.SetLeft(DockBackdropBlurImage, stripLeft - visualLeft);
-        Canvas.SetTop(DockBackdropBlurImage, stripTop - visualTop);
+        DockBackdropBlurImage.Width = backdrop.StripWidth;
+        DockBackdropBlurImage.Height = backdrop.StripHeight;
+        Canvas.SetLeft(DockBackdropBlurImage, backdrop.StripLeft - backdrop.VisualLeft);
+        Canvas.SetTop(DockBackdropBlurImage, backdrop.StripTop - backdrop.VisualTop);
     }
 
-    private (double left, double top, double width) ComputeTargetPlacement()
+    private (double left, double top, double width) ComputeTargetPlacement(Rect screenBounds)
     {
-        var screenBounds = GetTargetMonitorBounds();
         var visualWidth = Math.Max(680, screenBounds.Width - ShadowPadX * 2);
         if (_settings.WindowPosition == "屏幕居中")
         {
@@ -987,7 +1164,11 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     internal Rect GetTargetMonitorBounds()
     {
         var (sx, sy) = GetEffectiveDpiScale();
+        return GetTargetMonitorBounds(sx, sy);
+    }
 
+    private Rect GetTargetMonitorBounds(double sx, double sy)
+    {
         System.Windows.Forms.Screen? screen = null;
         if (_settings.WindowPosition == "跟随鼠标" && Win32Native.GetCursorPos(out var pt))
             screen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(pt.X, pt.Y));
@@ -1123,12 +1304,20 @@ public partial class DockWindow : Window, INotifyPropertyChanged
 
     private void CardRoot_Loaded(object sender, RoutedEventArgs e)
     {
-        if (sender is Border border) SyncCardLift(border, animated: false);
+        if (sender is Border border)
+        {
+            SyncCardLift(border, animated: false);
+            (border.DataContext as ClipboardCardModel)?.EnsureMediaLoaded();
+        }
     }
 
     private void CardRoot_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
-        if (sender is Border border) SyncCardLift(border, animated: false);
+        if (sender is Border border)
+        {
+            SyncCardLift(border, animated: false);
+            (border.DataContext as ClipboardCardModel)?.EnsureMediaLoaded();
+        }
     }
 
     private static void SyncCardLift(Border cardRoot, bool animated)

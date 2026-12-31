@@ -26,19 +26,37 @@ public sealed class HighlightedTextBlock : TextBlock
     public string Highlight { get => (string)GetValue(HighlightProperty); set => SetValue(HighlightProperty, value); }
     public bool IsLinkActive { get => (bool)GetValue(IsLinkActiveProperty); set => SetValue(IsLinkActiveProperty, value); }
 
+    private bool _usingInlines;
+
     private static void Changed(DependencyObject dependency, DependencyPropertyChangedEventArgs args) =>
         ((HighlightedTextBlock)dependency).Rebuild();
 
     private void Rebuild()
     {
-        Inlines.Clear();
         var value = Value ?? string.Empty;
+        var linkActive = IsLinkActive;
+        var hasHighlight = !string.IsNullOrWhiteSpace(Highlight);
+
+        // 常规无搜索且非链接态直走 WPF TextBlock 快速文本路径，避免构造 Inlines 与 Run
+        if (!hasHighlight && !linkActive)
+        {
+            if (_usingInlines)
+            {
+                Inlines.Clear();
+                _usingInlines = false;
+            }
+            if (!string.Equals(Text, value, StringComparison.Ordinal))
+                Text = value;
+            return;
+        }
+
+        _usingInlines = true;
+        Inlines.Clear();
         if (value.Length == 0) return;
 
-        var linkActive = IsLinkActive;
-        var tokens = string.IsNullOrWhiteSpace(Highlight)
-            ? []
-            : Highlight.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var tokens = hasHighlight
+            ? Highlight.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : [];
 
         if (tokens.Length == 0)
         {

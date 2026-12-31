@@ -326,7 +326,10 @@ public partial class App : Application
             StartupRegistrationService.Apply(_settings.RunAtStartup);
 
             if (!_settings.OnboardingCompleted) await ShowOnboardingAsync();
-            if (!e.Args.Contains("--background", StringComparer.OrdinalIgnoreCase)) _dockWindow.ShowDock();
+            if (!e.Args.Contains("--background", StringComparer.OrdinalIgnoreCase))
+                _dockWindow.ShowDock();
+            else
+                _ = Dispatcher.InvokeAsync(() => _dockWindow.WarmupOffScreenAsync(), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
 
             ConfigureAutomaticUpdateChecks();
 

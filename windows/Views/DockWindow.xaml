@@ -6,6 +6,7 @@
         WindowStyle="None" AllowsTransparency="True" ResizeMode="NoResize"
         Background="Transparent"
         Topmost="True" ShowInTaskbar="False"
+        ShowActivated="False"
         FontFamily="{StaticResource PurePasteFontFamily}"
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
@@ -322,12 +323,17 @@
 
     <!-- 1:1 对齐 macOS FloatingPanelController / DockView：左右各留 16px、底部 0px 直贴屏底、四角统一 26px 大圆角 -->
     <Grid x:Name="DockShadowHost" Margin="16,14,16,0" Background="Transparent">
-        <Border x:Name="DockShadowLayer" CornerRadius="26" Background="#FFF5F7FA" IsHitTestVisible="False">
-            <Border.Effect>
-                <DropShadowEffect x:Name="DockDropShadow" Color="Black" BlurRadius="16" ShadowDepth="2"
-                                  Direction="270" Opacity="0.16" RenderingBias="Quality" />
-            </Border.Effect>
-        </Border>
+        <Grid IsHitTestVisible="False">
+            <Grid.CacheMode>
+                <BitmapCache />
+            </Grid.CacheMode>
+            <Border x:Name="DockShadowLayer" CornerRadius="26" Background="#FFF5F7FA" IsHitTestVisible="False">
+                <Border.Effect>
+                    <DropShadowEffect x:Name="DockDropShadow" Color="Black" BlurRadius="16" ShadowDepth="2"
+                                      Direction="270" Opacity="0.16" RenderingBias="Quality" />
+                </Border.Effect>
+            </Border>
+        </Grid>
         <Grid x:Name="DockGlassFrame" SizeChanged="DockGlassFrame_SizeChanged">
             <!-- 1. 矢量 26px 大圆角裁剪宿主（弹出前 1/2 降采样预模糊冻结位图 + 柔雾层 + 顶栏与卡片） -->
             <Grid x:Name="DockGlassClipHost">
@@ -569,16 +575,20 @@
                                     MouseLeave="Card_MouseLeave"
                                     ContextMenuOpening="Card_ContextMenuOpening">
                                 <Grid>
-                                    <!-- 从后向前绘制。光晕和投影分别合成，外轮廓和卡身共用同一条连续曲线。 -->
-                                    <Border x:Name="CardGlow" Visibility="Collapsed" IsHitTestVisible="False"
-                                            Margin="{x:Static local:DockCardAppearance.GlowMargin}"
-                                            CornerRadius="{x:Static local:DockCardAppearance.GlowCornerRadius}"
-                                            Background="{Binding AccentGlowBrush}"
-                                            Effect="{x:Static local:DockCardAppearance.GlowBlur}" />
-                                    <Path Data="{Binding Clip, ElementName=CardShape}" Stretch="Fill"
-                                          Fill="{Binding CardSurfaceBrush}" IsHitTestVisible="False"
-                                          Margin="{Binding CardShadow.Margin}" Effect="{Binding CardShadow.Effect}" />
-                                    <local:CardClipGrid x:Name="CardShape" IsHitTestVisible="False" />
+                                    <!-- 从后向前绘制。光晕和投影通过独立 BitmapCache 缓存为 GPU 纹理，严格隔离于卡身 ClearType 正文之外，消除上浮动画逐帧重算 48px 着色器。 -->
+                                    <Grid IsHitTestVisible="False">
+                                        <Grid.CacheMode>
+                                            <BitmapCache />
+                                        </Grid.CacheMode>
+                                        <Border x:Name="CardGlow" Visibility="Collapsed" IsHitTestVisible="False"
+                                                Margin="{x:Static local:DockCardAppearance.GlowMargin}"
+                                                CornerRadius="{x:Static local:DockCardAppearance.GlowCornerRadius}"
+                                                Background="{Binding AccentGlowBrush}"
+                                                Effect="{x:Static local:DockCardAppearance.GlowBlur}" />
+                                        <Path Data="{Binding Clip, ElementName=CardBody}" Stretch="Fill"
+                                              Fill="{Binding CardSurfaceBrush}" IsHitTestVisible="False"
+                                              Margin="{Binding CardShadow.Margin}" Effect="{Binding CardShadow.Effect}" />
+                                    </Grid>
                                     <local:CardClipGrid x:Name="CardBody" RenderOptions.ClearTypeHint="Enabled">
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="{x:Static local:DockCardAppearance.HeaderHeight}" />
@@ -877,8 +887,9 @@
                                                 </Grid>
                                             </Grid>
                                         </Border>
-                                        <Canvas x:Name="IdleOutline" Grid.RowSpan="2" IsHitTestVisible="False" SnapsToDevicePixels="False">
-                                            <Path Data="{Binding Clip, ElementName=CardBody}" Stretch="None"
+                                        <!-- 未选中态 0.5px 极淡内轮廓（居中 1px 描边经 CardBody 裁掉外半边）；选中态隐藏边框，仅靠上浮、底影与光晕区分 -->
+                                        <Canvas Grid.RowSpan="2" IsHitTestVisible="False" SnapsToDevicePixels="False">
+                                            <Path x:Name="CardOutlinePath" Data="{Binding Clip, ElementName=CardBody}" Stretch="None"
                                                   StrokeThickness="1" Stroke="{Binding IdleBorderBrush}" />
                                         </Canvas>
                                     </local:CardClipGrid>
@@ -887,9 +898,7 @@
                             <DataTemplate.Triggers>
                                 <DataTrigger Binding="{Binding IsSelected}" Value="True">
                                     <Setter TargetName="CardGlow" Property="Visibility" Value="Visible" />
-                                    <Setter TargetName="CardShape" Property="Background" Value="{Binding SelectedBorderBrush}" />
-                                    <Setter TargetName="CardBody" Property="Inset" Value="{x:Static local:DockCardAppearance.SelectionInset}" />
-                                    <Setter TargetName="IdleOutline" Property="Visibility" Value="Collapsed" />
+                                    <Setter TargetName="CardOutlinePath" Property="Visibility" Value="Collapsed" />
                                 </DataTrigger>
                             </DataTemplate.Triggers>
                         </DataTemplate>

@@ -176,9 +176,6 @@ public sealed class WindowsUiStore
                        COALESCE(si.cloud_blob_policy, 'auto'),
                        COALESCE(si.sync_eligible, 1),
                        COALESCE(si.local_seq, 0),
-                       EXISTS(SELECT 1 FROM sync_item_blobs b WHERE b.sync_key = i.sync_key AND b.optional = 0),
-                       COALESCE((SELECT MIN(b.local_available) FROM sync_item_blobs b WHERE b.sync_key = i.sync_key AND b.optional = 0), 1),
-                       COALESCE((SELECT MIN(sb.cloud_available) FROM sync_item_blobs b JOIN sync_blobs sb ON sb.blob_id = b.blob_id WHERE b.sync_key = i.sync_key AND b.optional = 0), 0),
                        COALESCE(ht.confirmed_content, 'none'),
                        CASE WHEN ht.pushed_local_seq IS NOT NULL AND ht.pushed_local_seq >= COALESCE(si.local_seq, 0) THEN 1 ELSE 0 END,
                        ht.last_error,
@@ -205,15 +202,15 @@ public sealed class WindowsUiStore
                     r.GetBoolean(17), PurePasteDatabase.NullableStr(r, 18), PurePasteDatabase.NullableStr(r, 19), r.GetString(20),
                     PurePasteDatabase.NullableStr(r, 21), PurePasteDatabase.NullableStr(r, 22),
                     r.GetString(23), r.GetString(24), PurePasteDatabase.NullableStr(r, 25), r.GetString(26),
-                    r.GetString(27), r.GetBoolean(28), r.GetBoolean(30), r.GetBoolean(31), r.GetBoolean(32),
+                    r.GetString(27), r.GetBoolean(28), false, true, false,
                     "none", false, null,
-                    r.GetString(33), r.GetBoolean(34), PurePasteDatabase.NullableStr(r, 35),
-                    r.GetInt32(36), r.GetString(37), PurePasteDatabase.NullableStr(r, 38), PurePasteDatabase.NullableStr(r, 39)),
+                    r.GetString(30), r.GetBoolean(31), PurePasteDatabase.NullableStr(r, 32),
+                    r.GetInt32(33), r.GetString(34), PurePasteDatabase.NullableStr(r, 35), PurePasteDatabase.NullableStr(r, 36)),
                 LocalSeq: r.GetInt64(29)), ct, parameters.ToArray());
 
             if (rawRows.Count == 0) return [];
 
-            // 单次批量读取未撤销 peer:* 目标并在内存中严格按 onlinePeerIds 投影 LAN 状态
+            // 单次批量读取当前结果集的必选 Blob 聚合状态与未撤销 peer:* 目标，避免 3×N 按行相关子查询
             var placeholders = new string[rawRows.Count];
             var targetParams = new (string Name, object? Value)[rawRows.Count];
             for (var i = 0; i < rawRows.Count; i++)
@@ -221,12 +218,28 @@ public sealed class WindowsUiStore
                 placeholders[i] = $"$sk{i}";
                 targetParams[i] = (placeholders[i], rawRows[i].BaseRow.SyncKey);
             }
+            var inClause = string.Join(',', placeholders);
+            var blobRows = await PurePasteDatabase.QueryListAsync(connection, null, $"""
+                SELECT b.sync_key, MIN(b.local_available), MIN(sb.cloud_available)
+                FROM sync_item_blobs b
+                JOIN sync_blobs sb ON sb.blob_id = b.blob_id
+                WHERE b.optional = 0
+                  AND b.sync_key IN ({inClause})
+                GROUP BY b.sync_key
+                """,
+                br => (SyncKey: br.GetString(0), LocalAvailable: br.GetInt32(1) != 0, CloudAvailable: br.GetInt32(2) != 0),
+                ct, targetParams);
+
+            var blobStateByKey = new Dictionary<string, (bool LocalAvailable, bool CloudAvailable)>(blobRows.Count, StringComparer.Ordinal);
+            foreach (var br in blobRows)
+                blobStateByKey[br.SyncKey] = (br.LocalAvailable, br.CloudAvailable);
+
             var targetRows = await PurePasteDatabase.QueryListAsync(connection, null, $"""
                 SELECT t.sync_key, substr(t.target_id, 6) AS peer_id, t.confirmed_content, t.pushed_local_seq, t.last_error, t.updated_at
                 FROM sync_item_targets t
                 LEFT JOIN sync_removed_peers r ON r.device_id = substr(t.target_id, 6)
                 WHERE t.target_id LIKE 'peer:%'
-                  AND t.sync_key IN ({string.Join(',', placeholders)})
+                  AND t.sync_key IN ({inClause})
                   AND (r.device_id IS NULL OR (r.restored_at_ms IS NOT NULL AND r.restored_at_ms >= r.removed_at_ms))
                 """,
                 tr => (SyncKey: tr.GetString(0), PeerId: tr.GetString(1), Confirmed: tr.GetString(2),
@@ -245,6 +258,10 @@ public sealed class WindowsUiStore
             var result = new List<ClipboardCardRow>(rawRows.Count);
             foreach (var (baseRow, localSeq) in rawRows)
             {
+                var hasRequiredBlob = blobStateByKey.TryGetValue(baseRow.SyncKey, out var blobState);
+                var blobLocalAvailable = !hasRequiredBlob || blobState.LocalAvailable;
+                var blobCloudAvailable = hasRequiredBlob && blobState.CloudAvailable;
+
                 peerTargetsByKey.TryGetValue(baseRow.SyncKey, out var allTargets);
                 allTargets ??= [];
 
@@ -254,7 +271,7 @@ public sealed class WindowsUiStore
                 string? latestErrAt = null;
 
                 // 远端未下载大文件仅检查当前在线对端是否持源，确保可点击下载态真实有效
-                if (baseRow.SyncOrigin == "remote" && baseRow.HasRequiredBlob && !baseRow.BlobLocalAvailable)
+                if (baseRow.SyncOrigin == "remote" && hasRequiredBlob && !blobLocalAvailable)
                 {
                     var maxRank = 0;
                     foreach (var t in allTargets)
@@ -305,6 +322,9 @@ public sealed class WindowsUiStore
 
                 result.Add(baseRow with
                 {
+                    HasRequiredBlob = hasRequiredBlob,
+                    BlobLocalAvailable = blobLocalAvailable,
+                    BlobCloudAvailable = blobCloudAvailable,
                     LanConfirmedContent = lanConfirmed,
                     LanPushedUpToDate = lanPushed,
                     LanLastError = lanError,

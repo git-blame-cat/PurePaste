@@ -64,6 +64,8 @@ public sealed class PurePasteDatabase : IAsyncDisposable
             try
             {
                 await using var connection = await OpenAsync(ct).ConfigureAwait(false);
+                // journal_mode = WAL 为数据库文件级持久属性，仅在库初始化时执行一次
+                await ExecAsync(connection, null, "PRAGMA journal_mode = WAL;", ct).ConfigureAwait(false);
                 await using var resource = Assembly.GetExecutingAssembly()
                     .GetManifestResourceStream("PurePaste.Storage.schema.sql")
                     ?? throw new InvalidOperationException("缺少嵌入的权威 schema.sql");
@@ -506,7 +508,7 @@ public sealed class PurePasteDatabase : IAsyncDisposable
     {
         var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(ct);
-        await ExecAsync(connection, null, "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;", ct);
+        await ExecAsync(connection, null, "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;", ct);
         return connection;
     }
 

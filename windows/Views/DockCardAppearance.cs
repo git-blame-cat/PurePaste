@@ -3,7 +3,6 @@ using System.Windows.Media;
 using System.Windows.Media.Effects;
 using Brush = System.Windows.Media.Brush;
 using Color = System.Windows.Media.Color;
-using Point = System.Windows.Point;
 
 namespace PurePaste.Views;
 
@@ -11,7 +10,6 @@ namespace PurePaste.Views;
 public static class DockCardAppearance
 {
     public const double CornerRadius = 16;
-    public const double SelectionInset = 1.5;
     public const double Lift = 12;
     public const double IconSize = 38;
     public static GridLength IconColumn => new(IconSize);
@@ -27,7 +25,8 @@ public static class DockCardAppearance
     public static double WidthForStrip(double height) =>
         Math.Max(180, height - ItemMargin.Top - BottomMargin.Bottom - Shell);
 
-    public static Thickness GlowMargin => new(4, -4, 4, -12);
+    // 1:1 对齐 macOS（padding horizontal 6 / top 14 / bottom 1 + offset y 11）：光晕仅从卡片下方托起，顶部严禁外溢到顶栏上方。
+    public static Thickness GlowMargin => new(6, 36, 6, -10);
     public static CornerRadius GlowCornerRadius => new(18);
     public static BlurEffect GlowBlur { get; } = CreateGlowBlur();
 
@@ -63,7 +62,11 @@ public static class DockCardAppearance
             RenderingBias = selected ? RenderingBias.Quality : RenderingBias.Performance
         };
         effect.Freeze();
-        return new Shadow(new Thickness(selected ? 3 : 1), effect);
+        // 选中/悬停态投影源顶部内缩，配合向下 ShadowDepth 消除卡片顶栏上方的上溢暗影，同时保留下方与两侧的浮起阴影。
+        var margin = selected
+            ? new Thickness(3, 18, 3, 3)
+            : (blur > 10 ? new Thickness(1, 6, 1, 1) : new Thickness(1));
+        return new Shadow(margin, effect);
     }
 
     private static readonly Brush LightCardBg = UiHelpers.FrozenBrush(Color.FromRgb(0xFF, 0xFF, 0xFF));
@@ -77,9 +80,9 @@ public static class DockCardAppearance
     public static Brush Checkerboard(bool dark) => dark ? DarkCheckerboard : LightCheckerboard;
     public static Brush Outline(bool dark) => dark ? DarkOutline : LightOutline;
     // 同一应用在历史记录中会出现多次。只共享冻结的画刷，限制外部配色占用的缓存空间。
-    private static readonly Dictionary<(string Hex, bool Dark), (Brush Start, Brush Glow, Brush Border)> Accents = new();
+    private static readonly Dictionary<(string Hex, bool Dark), (Brush Start, Brush Glow)> Accents = new();
 
-    internal static (Brush Start, Brush Glow, Brush Border) AccentBrushes(string hex, bool dark)
+    internal static (Brush Start, Brush Glow) AccentBrushes(string hex, bool dark)
     {
         lock (Accents)
         {
@@ -87,7 +90,7 @@ public static class DockCardAppearance
             var accent = ParseAccentColor(hex);
             var glow = Color.FromArgb(dark ? (byte)0x80 : (byte)0x47, accent.R, accent.G, accent.B);
             if (Accents.Count >= 256) Accents.Clear();
-            return Accents[(hex, dark)] = (UiHelpers.FrozenBrush(accent), UiHelpers.FrozenBrush(glow), SelectedOutline(accent, dark));
+            return Accents[(hex, dark)] = (UiHelpers.FrozenBrush(accent), UiHelpers.FrozenBrush(glow));
         }
     }
 
@@ -100,29 +103,6 @@ public static class DockCardAppearance
         }
         catch { }
         return Color.FromRgb(0x25, 0x63, 0xEB);
-    }
-
-    private static Brush SelectedOutline(Color accent, bool isDark)
-    {
-        // 顶角只露出同色光晕，沿顶栏两侧逐渐过渡到卡身描边。用绝对坐标避免受卡片高度影响。
-        // 浅色模式直接在玻璃上叠加 25% 原色，避免混白后在深背景上出现亮边。
-        var body = isDark
-            ? Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF)
-            : Color.FromArgb(0x40, accent.R, accent.G, accent.B);
-        var brush = new LinearGradientBrush
-        {
-            MappingMode = BrushMappingMode.Absolute,
-            StartPoint = new Point(0, 12),
-            EndPoint = new Point(0, HeaderHeight.Value),
-            GradientStops =
-            {
-                new GradientStop(Color.FromArgb(0, accent.R, accent.G, accent.B), 0),
-                new GradientStop(Color.FromArgb(0x16, accent.R, accent.G, accent.B), 0.5),
-                new GradientStop(body, 1)
-            }
-        };
-        brush.Freeze();
-        return brush;
     }
 
     private static Brush CreateCheckerboard(Color c1, Color c2)

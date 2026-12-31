@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
@@ -9,6 +10,8 @@ namespace PurePaste.Views;
 /// <summary>Windows 视图层共享的字体、画刷、字节、时间与平台图标格式化工具。</summary>
 internal static class UiHelpers
 {
+    private static readonly ConcurrentDictionary<uint, SolidColorBrush> BrushCache = new();
+    private static readonly Dictionary<(long W, long H, long R), Geometry> ContinuousRectCache = new();
     private static readonly FontFamily FallbackUiFontFamily = new("Microsoft YaHei UI, Segoe UI Variable Text, Segoe UI");
     private static readonly FontFamily FallbackMonoFontFamily = new("Consolas, Microsoft YaHei UI");
 
@@ -40,17 +43,30 @@ internal static class UiHelpers
 
     public static Brush FrozenBrush(Color color)
     {
+        var key = ((uint)color.A << 24) | ((uint)color.R << 16) | ((uint)color.G << 8) | color.B;
+        if (BrushCache.TryGetValue(key, out var cached)) return cached;
         var brush = new SolidColorBrush(color);
         brush.Freeze();
+        if (BrushCache.Count < 512) BrushCache.TryAdd(key, brush);
         return brush;
     }
 
-    // 用同一条连续圆角曲线裁剪卡片、预览玻璃和图片，避免多个轮廓叠加产生毛边。
-    public static Geometry ContinuousRect(System.Windows.Size size, double radius, double inset = 0)
+    // 用同一条连续圆角曲线裁剪卡片、预览玻璃和图片，按量化尺寸共享冻结几何避免重复构图。
+    public static Geometry ContinuousRect(System.Windows.Size size, double radius)
     {
-        var w = size.Width - inset * 2;
-        var h = size.Height - inset * 2;
-        if (w <= 0 || h <= 0) return Geometry.Empty;
+        var w = size.Width;
+        var h = size.Height;
+        if (!(w > 0 && h > 0)) return Geometry.Empty;
+
+        var key = (
+            (long)Math.Round(w * 100),
+            (long)Math.Round(h * 100),
+            (long)Math.Round(radius * 100));
+        lock (ContinuousRectCache)
+        {
+            if (ContinuousRectCache.TryGetValue(key, out var cached)) return cached;
+        }
+
         var span = Math.Min(radius * 1.5, Math.Min(w, h) / 2);
         var control = span * (4.6 / 24);
         var clip = new StreamGeometry();
@@ -66,8 +82,13 @@ internal static class UiHelpers
             path.LineTo(new(0, span), true, false);
             path.BezierTo(new(0, control), new(control, 0), new(span, 0), true, false);
         }
-        if (inset > 0) clip.Transform = new TranslateTransform(inset, inset);
         clip.Freeze();
+
+        lock (ContinuousRectCache)
+        {
+            if (ContinuousRectCache.Count >= 64) ContinuousRectCache.Clear();
+            ContinuousRectCache[key] = clip;
+        }
         return clip;
     }
 

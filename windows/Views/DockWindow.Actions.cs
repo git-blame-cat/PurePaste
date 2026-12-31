@@ -286,6 +286,7 @@ public partial class DockWindow
     private void ShowHoverPreview(ClipboardCardModel model, FrameworkElement anchor)
     {
         if (_previewWindow is { IsVisible: true, IsInteractive: true }) return;
+        model.EnsureMediaLoaded();
         _hoverCloseTimer?.Stop();
         _ = Dispatcher.InvokeAsync(async () =>
         {
@@ -326,6 +327,7 @@ public partial class DockWindow
         var current = _items.FirstOrDefault(card => card.Id == model.Id);
         if (current is null) return;
         model = current;
+        model.EnsureMediaLoaded();
         CloseActivePopover();
         var anchor = FindCardAnchorElement(model);
         if (_previewWindow is { IsVisible: true, IsInteractive: true } active)

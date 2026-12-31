@@ -424,6 +424,11 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     private readonly bool _hasOnlineLanPeer;
     private readonly string _localDeviceId;
     private readonly bool _isDark;
+    private readonly string? _sourceIconPath;
+    private readonly string? _thumbnailPath;
+    private readonly string? _singleImageFilePath;
+    private readonly bool _remoteFilesUnready;
+    private bool _mediaLoadTriggered;
     private bool _isSingleImageFile;
 
     public ClipboardCardRow Row { get; }
@@ -485,7 +490,6 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     };
     public Brush AccentStartBrush { get; }
     public Brush AccentGlowBrush { get; }
-    public Brush SelectedBorderBrush { get; }
     public Brush IdleBorderBrush { get; }
     public DockCardAppearance.Shadow CardShadow => DockCardAppearance.ShadowFor(_isDark, IsSelected, _isHovered);
     public Brush CardSurfaceBrush => DockCardAppearance.Surface(_isDark);
@@ -651,7 +655,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         SearchQuery = searchQuery;
         ApplyLiveTransfer(liveTransfer, notify: false);
 
-        (AccentStartBrush, AccentGlowBrush, SelectedBorderBrush) = DockCardAppearance.AccentBrushes(AccentStart, isDark);
+        (AccentStartBrush, AccentGlowBrush) = DockCardAppearance.AccentBrushes(AccentStart, isDark);
         IdleBorderBrush = DockCardAppearance.Outline(isDark);
         var rootPrefix = Path.GetFullPath(dataRoot) + Path.DirectorySeparatorChar;
         var isLocalDevice = string.Equals(row.ContentDeviceId, localDeviceId, StringComparison.OrdinalIgnoreCase);
@@ -665,23 +669,24 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
                 ? string.Join(Environment.NewLine, row.Summary.Split('\n').Take(_settings.FileCardItemLimit))
                 : row.Summary;
 
-        // 文件条目解析（严禁在 UI 线程同步调 File.Exists / Directory.Exists / SHGetFileInfoW，全部后台探测后异步更新）
+        // 文件条目解析（构造期仅做纯内存解析与同步缓存命中，全部磁盘/Shell I/O 延迟至视口 EnsureMediaLoaded）
         var parsedFiles = new List<FileEntryModel>();
         if (row.Kind == "files")
         {
             var paths = ParseFilePaths(row.FilesJson);
             var limit = _settings.FileCardItemLimit;
-            var remoteUnready = row.RemoteFileState is not null;
-            var isSingleImageCandidate = paths.Count == 1 && !remoteUnready
+            _remoteFilesUnready = row.RemoteFileState is not null;
+            var isSingleImageCandidate = paths.Count == 1 && !_remoteFilesUnready
                 && ImageExtensions.Contains(Path.GetExtension(paths[0]));
 
             if (isSingleImageCandidate)
             {
-                _ = LoadImageAsync(paths[0], 480, image =>
+                _singleImageFilePath = paths[0];
+                if (BitmapMemoryCache.TryGetCached(_singleImageFilePath, 480, out var cachedSingleImg) && cachedSingleImg is not null)
                 {
                     _isSingleImageFile = true;
-                    ThumbnailImage = image;
-                });
+                    _thumbnailImage = cachedSingleImg;
+                }
             }
 
             foreach (var path in paths.Take(limit))
@@ -692,9 +697,6 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
                 parsedFiles.Add(new FileEntryModel(name, path, cachedIcon, isMissingLocal: false, searchQuery));
             }
             OverflowFileCount = Math.Max(0, paths.Count - limit);
-
-            if (parsedFiles.Count > 0)
-                ResolveFileEntriesAsync(parsedFiles, remoteUnready);
         }
         FileEntries = parsedFiles;
 
@@ -734,22 +736,52 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
 
         if (!string.IsNullOrWhiteSpace(row.SourceAppIconHash))
         {
-            var iconPath = Path.Combine(dataRoot, "app-icons", row.SourceAppIconHash + ".png");
-            _ = LoadImageAsync(iconPath, 0, img => SourceAppIcon = img, sourceIcon: true);
+            _sourceIconPath = Path.Combine(dataRoot, "app-icons", row.SourceAppIconHash + ".png");
+            if (BitmapMemoryCache.TryGetCached(_sourceIconPath, 0, out var cachedIcon, sourceIcon: true) && cachedIcon is not null)
+                _sourceAppIcon = cachedIcon;
         }
 
         if (row.Kind == "image" && !string.IsNullOrWhiteSpace(row.ThumbnailFile))
         {
             var full = Path.GetFullPath(Path.Combine(dataRoot, row.ThumbnailFile));
             if (full.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
-                _ = LoadImageAsync(full, 480, img => ThumbnailImage = img);
+            {
+                _thumbnailPath = full;
+                if (BitmapMemoryCache.TryGetCached(_thumbnailPath, 480, out var cachedThumb) && cachedThumb is not null)
+                    _thumbnailImage = cachedThumb;
+            }
         }
 
         if (row.SubKind == "color" && !(row.IsSensitive && _settings.RedactSecrets))
             ColorSwatchBrush = CssSwatchParser.TryParseBrush(row.Summary);
 
         AlwaysShowActions = _settings.AlwaysShowCardActions;
-        RebuildActions();
+        if (AlwaysShowActions) RebuildActions();
+    }
+
+    /// <summary>仅当卡片真正进入视口或即将打开预览时按需触发异步媒体解码与 Shell 图标探测，幂等不重复派发。</summary>
+    public void EnsureMediaLoaded()
+    {
+        if (_mediaLoadTriggered) return;
+        _mediaLoadTriggered = true;
+
+        if (_sourceAppIcon is null && _sourceIconPath is not null)
+            _ = LoadImageAsync(_sourceIconPath, 0, img => SourceAppIcon = img, sourceIcon: true);
+
+        if (_thumbnailImage is null && _thumbnailPath is not null)
+            _ = LoadImageAsync(_thumbnailPath, 480, img => ThumbnailImage = img);
+
+        if (_thumbnailImage is null && _singleImageFilePath is not null)
+        {
+            _ = LoadImageAsync(_singleImageFilePath, 480, img =>
+            {
+                _isSingleImageFile = true;
+                ThumbnailImage = img;
+            });
+        }
+
+        if (Row.Kind == "files" && FileEntries.Count > 0)
+            ResolveFileEntriesAsync(FileEntries, _remoteFilesUnready);
     }
 
     private void RebuildActions()
@@ -776,8 +808,11 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     {
         if (_isCopiedFeedback == value) return;
         _isCopiedFeedback = value;
-        RebuildActions();
-        Changed(nameof(Actions));
+        if (AlwaysShowActions || _isFooterHovered || Actions.Count > 0)
+        {
+            RebuildActions();
+            Changed(nameof(Actions));
+        }
     }
 
     public void SetCtrlLinkActive(bool ctrlDown)
@@ -806,6 +841,11 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
     {
         if (_isFooterHovered == value) return;
         _isFooterHovered = value;
+        if (value && !AlwaysShowActions && Actions.Count == 0)
+        {
+            RebuildActions();
+            Changed(nameof(Actions));
+        }
         Changed(nameof(ActionsVisibility));
         Changed(nameof(ShortcutHintVisibility));
     }
@@ -843,7 +883,7 @@ public sealed class ClipboardCardModel : INotifyPropertyChanged
         return null;
     }
 
-    private static void ResolveFileEntriesAsync(List<FileEntryModel> entries, bool remoteUnready)
+    private static void ResolveFileEntriesAsync(IReadOnlyList<FileEntryModel> entries, bool remoteUnready)
     {
         var dispatcher = Application.Current?.Dispatcher;
         _ = Task.Run(() =>

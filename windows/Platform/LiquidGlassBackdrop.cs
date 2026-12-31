@@ -92,16 +92,25 @@ public static class LiquidGlassBackdrop
         return tcs.Task;
     }
 
-    /// <summary>在窗口显示前采集屏幕区域，生成可重复柔焦的半分辨率底图。</summary>
+    /// <summary>后台静默预热盒式模糊路径的 JIT 编译，消除首次热键呼出时的首次编译开销。</summary>
+    public static void WarmupJit()
+    {
+        var dummy = new CapturedBackdropBuffer(new byte[16 * 16 * 4], 16, 16, 1.0);
+        _ = RenderBlurred(dummy, RuntimeSettings.DefaultDockBlurRadius);
+    }
+
+    /// <summary>在窗口显示前采集屏幕区域，生成可重复柔焦的半分辨率底图（线程安全，可在后台线程执行）。</summary>
     public static unsafe CapturedBackdropBuffer? CaptureRawHalfRes(
         double dipLeft,
         double dipTop,
         double dipWidth,
         double dipHeight,
         double dpiScaleX,
-        double dpiScaleY)
+        double dpiScaleY,
+        bool? transparencyAllowed = null)
     {
-        if (!WindowMaterialService.IsTransparencyAllowed()) return null;
+        if (transparencyAllowed == false || (transparencyAllowed is null && !WindowMaterialService.IsTransparencyAllowed()))
+            return null;
         try
         {
             var sx = dpiScaleX > 0 ? dpiScaleX : 1.0;
@@ -117,7 +126,7 @@ public static class LiquidGlassBackdrop
                 g.CopyFromScreen(px, py, 0, 0, new System.Drawing.Size(pw, ph), CopyPixelOperation.SourceCopy);
             }
 
-            // 2×2 均值降采样，按亮度分量调整饱和度。
+            // 2×2 均值降采样，按亮度分量调整饱和度。内层直接步进 8 字节避开每像素越界检查。
             var bw = Math.Max(2, pw / 2);
             var bh = Math.Max(2, ph / 2);
             var raw = new byte[bw * bh * 4];
@@ -127,23 +136,40 @@ public static class LiquidGlassBackdrop
             {
                 var srcBase = (byte*)bmpData.Scan0;
                 var srcStride = bmpData.Stride;
+                var lastRow = ph - 1;
+                var lastColBytes = (pw - 1) * 4;
+                var safeBw = pw / 2;
                 fixed (byte* dstBase = raw)
                 {
                     for (var y = 0; y < bh; y++)
                     {
-                        var yBase = y * 2;
-                        var r0 = srcBase + Math.Min(yBase, ph - 1) * srcStride;
-                        var r1 = srcBase + Math.Min(yBase + 1, ph - 1) * srcStride;
+                        var y0 = y * 2;
+                        var r0 = srcBase + (y0 <= lastRow ? y0 : lastRow) * srcStride;
+                        var r1 = srcBase + (y0 + 1 <= lastRow ? y0 + 1 : lastRow) * srcStride;
                         var dstRow = dstBase + y * bw * 4;
-                        for (var x = 0; x < bw; x++)
+                        var x = 0;
+                        for (; x < safeBw; x++)
                         {
-                            var xBase = x * 2;
-                            var x0 = Math.Min(xBase, pw - 1) * 4;
-                            var x1 = Math.Min(xBase + 1, pw - 1) * 4;
+                            var s0 = x * 8;
+                            var s1 = s0 + 4;
                             var d = x * 4;
-                            var b = (r0[x0] + r0[x1] + r1[x0] + r1[x1] + 2) >> 2;
-                            var g = (r0[x0 + 1] + r0[x1 + 1] + r1[x0 + 1] + r1[x1 + 1] + 2) >> 2;
-                            var r = (r0[x0 + 2] + r0[x1 + 2] + r1[x0 + 2] + r1[x1 + 2] + 2) >> 2;
+                            var b = (r0[s0] + r0[s1] + r1[s0] + r1[s1] + 2) >> 2;
+                            var g = (r0[s0 + 1] + r0[s1 + 1] + r1[s0 + 1] + r1[s1 + 1] + 2) >> 2;
+                            var r = (r0[s0 + 2] + r0[s1 + 2] + r1[s0 + 2] + r1[s1 + 2] + 2) >> 2;
+                            var luma = (r * 54 + g * 183 + b * 19) >> 8;
+                            dstRow[d] = (byte)Math.Clamp(luma + (((b - luma) * SaturationScale) >> 8), 0, 255);
+                            dstRow[d + 1] = (byte)Math.Clamp(luma + (((g - luma) * SaturationScale) >> 8), 0, 255);
+                            dstRow[d + 2] = (byte)Math.Clamp(luma + (((r - luma) * SaturationScale) >> 8), 0, 255);
+                            dstRow[d + 3] = 0xFF;
+                        }
+                        for (; x < bw; x++)
+                        {
+                            var s0 = Math.Min(x * 8, lastColBytes);
+                            var s1 = Math.Min(s0 + 4, lastColBytes);
+                            var d = x * 4;
+                            var b = (r0[s0] + r0[s1] + r1[s0] + r1[s1] + 2) >> 2;
+                            var g = (r0[s0 + 1] + r0[s1 + 1] + r1[s0 + 1] + r1[s1 + 1] + 2) >> 2;
+                            var r = (r0[s0 + 2] + r0[s1 + 2] + r1[s0 + 2] + r1[s1 + 2] + 2) >> 2;
                             var luma = (r * 54 + g * 183 + b * 19) >> 8;
                             dstRow[d] = (byte)Math.Clamp(luma + (((b - luma) * SaturationScale) >> 8), 0, 255);
                             dstRow[d + 1] = (byte)Math.Clamp(luma + (((g - luma) * SaturationScale) >> 8), 0, 255);
@@ -184,6 +210,7 @@ public static class LiquidGlassBackdrop
 
             var bufA = ArrayPool<byte>.Shared.Rent(byteLen);
             var bufB = ArrayPool<byte>.Shared.Rent(byteLen);
+            var colAcc = ArrayPool<int>.Shared.Rent(bw * 3);
             try
             {
                 Buffer.BlockCopy(raw.HalfResBgr32, 0, bufA, 0, byteLen);
@@ -191,11 +218,12 @@ public static class LiquidGlassBackdrop
                 var r = Math.Clamp((int)Math.Round(clampedBlur * 0.45 * raw.DpiScaleX), 1, maxR);
                 fixed (byte* pA = bufA)
                 fixed (byte* pB = bufB)
+                fixed (int* pAcc = colAcc)
                 {
                     for (var pass = 0; pass < 3; pass++)
                     {
                         BoxBlurHorizontal(pA, pB, bw, bh, r);
-                        BoxBlurVertical(pB, pA, bw, bh, r);
+                        BoxBlurVerticalRowMajor(pB, pA, pAcc, bw, bh, r);
                     }
                 }
 
@@ -205,6 +233,7 @@ public static class LiquidGlassBackdrop
             }
             finally
             {
+                ArrayPool<int>.Shared.Return(colAcc);
                 ArrayPool<byte>.Shared.Return(bufA);
                 ArrayPool<byte>.Shared.Return(bufB);
             }
@@ -232,81 +261,121 @@ public static class LiquidGlassBackdrop
     private static unsafe void BoxBlurHorizontal(byte* src, byte* dst, int w, int h, int radius)
     {
         var div = radius * 2 + 1;
+        // 定点倒数（2^20 向上取整），在 div∈[3..57]、sum∈[0..255*div] 下与 sum/div 按位完全一致，零除法指令
+        var inv = ((1 << 20) + div - 1) / div;
         var wMinus1 = w - 1;
-        for (var y = 0; y < h; y++)
+        var stride = w * 4;
+
+        void ProcessRows(nint srcPtr, nint dstPtr, int yStart, int yEnd)
         {
-            var row = y * w * 4;
-            int sumB = 0, sumG = 0, sumR = 0;
-
-            var firstB = src[row];
-            var firstG = src[row + 1];
-            var firstR = src[row + 2];
-            sumB = firstB * (radius + 1);
-            sumG = firstG * (radius + 1);
-            sumR = firstR * (radius + 1);
-
-            for (var i = 1; i <= radius; i++)
+            var s = (byte*)srcPtr;
+            var o = (byte*)dstPtr;
+            for (var y = yStart; y < yEnd; y++)
             {
-                var idx = row + Math.Min(i, wMinus1) * 4;
-                sumB += src[idx];
-                sumG += src[idx + 1];
-                sumR += src[idx + 2];
-            }
+                var row = y * stride;
+                int sumB = s[row] * (radius + 1);
+                int sumG = s[row + 1] * (radius + 1);
+                int sumR = s[row + 2] * (radius + 1);
 
-            for (var x = 0; x < w; x++)
+                for (var i = 1; i <= radius; i++)
+                {
+                    var idx = row + (i <= wMinus1 ? i : wMinus1) * 4;
+                    sumB += s[idx];
+                    sumG += s[idx + 1];
+                    sumR += s[idx + 2];
+                }
+
+                for (var x = 0; x < w; x++)
+                {
+                    var d = row + x * 4;
+                    o[d] = (byte)((sumB * inv) >> 20);
+                    o[d + 1] = (byte)((sumG * inv) >> 20);
+                    o[d + 2] = (byte)((sumR * inv) >> 20);
+                    o[d + 3] = 0xFF;
+
+                    var removeX = x - radius;
+                    var addX = x + radius + 1;
+                    var rIdx = row + (removeX > 0 ? removeX : 0) * 4;
+                    var aIdx = row + (addX < wMinus1 ? addX : wMinus1) * 4;
+                    sumB += s[aIdx] - s[rIdx];
+                    sumG += s[aIdx + 1] - s[rIdx + 1];
+                    sumR += s[aIdx + 2] - s[rIdx + 2];
+                }
+            }
+        }
+
+        var srcInt = (nint)src;
+        var dstInt = (nint)dst;
+        if (w * h >= 180_000 && h >= 64)
+        {
+            const int strips = 4;
+            var step = (h + strips - 1) / strips;
+            Parallel.For(0, strips, strip =>
             {
-                var d = row + x * 4;
-                dst[d] = (byte)(sumB / div);
-                dst[d + 1] = (byte)(sumG / div);
-                dst[d + 2] = (byte)(sumR / div);
-                dst[d + 3] = 0xFF;
-
-                var removeX = x - radius;
-                var addX = x + radius + 1;
-                var rIdx = row + (removeX < 0 ? 0 : removeX) * 4;
-                var aIdx = row + (addX > wMinus1 ? wMinus1 : addX) * 4;
-                sumB += src[aIdx] - src[rIdx];
-                sumG += src[aIdx + 1] - src[rIdx + 1];
-                sumR += src[aIdx + 2] - src[rIdx + 2];
-            }
+                var y0 = strip * step;
+                if (y0 >= h) return;
+                var y1 = Math.Min(h, y0 + step);
+                ProcessRows(srcInt, dstInt, y0, y1);
+            });
+        }
+        else
+        {
+            ProcessRows(srcInt, dstInt, 0, h);
         }
     }
 
-    private static unsafe void BoxBlurVertical(byte* src, byte* dst, int w, int h, int radius)
+    /// <summary>行优先滑窗垂直模糊：用单行 L1 常驻累加器替代按列跨大步长跳读，彻底消除 Cache Miss 与整数除法。</summary>
+    private static unsafe void BoxBlurVerticalRowMajor(byte* src, byte* dst, int* acc, int w, int h, int radius)
     {
         var div = radius * 2 + 1;
+        var inv = ((1 << 20) + div - 1) / div;
         var stride = w * 4;
         var hMinus1 = h - 1;
+        var initWeight = radius + 1;
+
+        // 初始化第 0 行窗口累加和
         for (var x = 0; x < w; x++)
         {
-            var col = x * 4;
-            int sumB = src[col] * (radius + 1);
-            int sumG = src[col + 1] * (radius + 1);
-            int sumR = src[col + 2] * (radius + 1);
-
-            for (var i = 1; i <= radius; i++)
+            var p = x * 4;
+            var a = x * 3;
+            acc[a] = src[p] * initWeight;
+            acc[a + 1] = src[p + 1] * initWeight;
+            acc[a + 2] = src[p + 2] * initWeight;
+        }
+        for (var i = 1; i <= radius; i++)
+        {
+            var row = src + (i <= hMinus1 ? i : hMinus1) * stride;
+            for (var x = 0; x < w; x++)
             {
-                var idx = Math.Min(i, hMinus1) * stride + col;
-                sumB += src[idx];
-                sumG += src[idx + 1];
-                sumR += src[idx + 2];
+                var p = x * 4;
+                var a = x * 3;
+                acc[a] += row[p];
+                acc[a + 1] += row[p + 1];
+                acc[a + 2] += row[p + 2];
             }
+        }
 
-            for (var y = 0; y < h; y++)
+        // 逐行顺序流式读写
+        for (var y = 0; y < h; y++)
+        {
+            var dstRow = dst + y * stride;
+            var removeY = y - radius;
+            var addY = y + radius + 1;
+            var remRow = src + (removeY > 0 ? removeY : 0) * stride;
+            var addRow = src + (addY < hMinus1 ? addY : hMinus1) * stride;
+
+            for (var x = 0; x < w; x++)
             {
-                var d = y * stride + col;
-                dst[d] = (byte)(sumB / div);
-                dst[d + 1] = (byte)(sumG / div);
-                dst[d + 2] = (byte)(sumR / div);
-                dst[d + 3] = 0xFF;
+                var p = x * 4;
+                var a = x * 3;
+                dstRow[p] = (byte)((acc[a] * inv) >> 20);
+                dstRow[p + 1] = (byte)((acc[a + 1] * inv) >> 20);
+                dstRow[p + 2] = (byte)((acc[a + 2] * inv) >> 20);
+                dstRow[p + 3] = 0xFF;
 
-                var removeY = y - radius;
-                var addY = y + radius + 1;
-                var rIdx = (removeY < 0 ? 0 : removeY) * stride + col;
-                var aIdx = (addY > hMinus1 ? hMinus1 : addY) * stride + col;
-                sumB += src[aIdx] - src[rIdx];
-                sumG += src[aIdx + 1] - src[rIdx + 1];
-                sumR += src[aIdx + 2] - src[rIdx + 2];
+                acc[a] += addRow[p] - remRow[p];
+                acc[a + 1] += addRow[p + 1] - remRow[p + 1];
+                acc[a + 2] += addRow[p + 2] - remRow[p + 2];
             }
         }
     }

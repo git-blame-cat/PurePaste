@@ -314,11 +314,13 @@ struct ClipboardCardView: View, Equatable {
         }
         .frame(width: cardWidth, height: cardHeight)
         .clipShape(DockCardAppearance.shape)
-        .overlay(
-            DockCardAppearance.shape
-                .strokeBorder(appearance.borderColor, lineWidth: appearance.borderWidth)
-                .allowsHitTesting(false)
-        )
+        .overlay {
+            if !isSelected {
+                DockCardAppearance.shape
+                    .strokeBorder(appearance.idleBorderColor, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
         .padding(DockCardAppearance.shell)
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named("dockPanel"))

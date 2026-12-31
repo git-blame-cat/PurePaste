@@ -25,13 +25,8 @@ struct DockCardAppearance {
     let isHovered: Bool
 
     var surface: Color { isDark ? Color(hex: "#262626") : Color.white }
-    var borderWidth: CGFloat { isSelected ? 1.5 : 0.5 }
-    var borderColor: Color {
-        if isSelected {
-            return isDark ? Color.white.opacity(0.28) : accent.opacity(0.32)
-        }
-        return isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
-    }
+    /// 仅未选中卡片绘制极淡外轮廓；选中态不画边框，靠上浮、底影和底部光晕区分。
+    var idleBorderColor: Color { isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05) }
 
     var shadowColor: Color {
         if isSelected {
