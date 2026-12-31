@@ -37,6 +37,41 @@ def run(*args: str, capture: bool = False, check: bool = True) -> subprocess.Com
     )
 
 
+def format_command_error(result: subprocess.CompletedProcess[str]) -> str:
+    detail = (result.stderr or result.stdout or "").strip()
+    return detail or f"exit={result.returncode}"
+
+
+def is_http_404(result: subprocess.CompletedProcess[str]) -> bool:
+    text = f"{result.stdout or ''}\n{result.stderr or ''}"
+    return "HTTP 404" in text or '"status":"404"' in text or '"status": "404"' in text
+
+
+def run_gh_with_retry(
+    *args: str,
+    description: str,
+    attempts: int = 5,
+    capture: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """对 GitHub Releases API 偶发 5xx/并发瞬态错误执行短退避重试。"""
+    last_error = ""
+    for attempt in range(1, max(1, attempts) + 1):
+        result = run(*args, capture=True, check=False)
+        if result.returncode == 0:
+            if not capture and result.stdout:
+                print(result.stdout, end="")
+            return result
+        last_error = format_command_error(result)
+        if attempt < attempts:
+            delay = min(2.0 * attempt, 10.0)
+            print(
+                f"{description} 第 {attempt}/{attempts} 次失败（{last_error}），{delay:.1f}s 后重试...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+    raise subprocess.CalledProcessError(1, args, output=last_error)
+
+
 def write_github_outputs(**values: object) -> None:
     output_file = os.environ.get("GITHUB_OUTPUT")
     if not output_file:
@@ -67,22 +102,50 @@ def expected_asset_names(platform: str, version: str) -> list[str]:
     return [f"PurePaste-{version}-arm64-v8a.apk"]
 
 
+def manifest_filename(platform: str) -> str:
+    return f"{platform}-update.json"
+
+
 def ensure_release(tag: str, title: str, *, prerelease: bool = False) -> None:
-    viewed = run("gh", "release", "view", tag, check=False, capture=True)
-    if viewed.returncode == 0:
-        return
-    command = [
-        "gh", "release", "create", tag,
-        "--target", os.environ["GITHUB_SHA"],
-        "--title", title,
-        "--notes", "PurePaste 自动发布资产。",
-    ]
-    if prerelease:
-        command.append("--prerelease")
-    created = run(*command, check=False, capture=True)
-    if created.returncode != 0:
-        # 三端任务可能同时创建同一 Release；只接受竞态后确实已经存在。
-        run("gh", "release", "view", tag)
+    for attempt in range(1, 6):
+        viewed = run("gh", "release", "view", tag, check=False, capture=True)
+        if viewed.returncode == 0:
+            return
+        if not is_http_404(viewed):
+            if attempt < 5:
+                delay = min(2.0 * attempt, 10.0)
+                print(
+                    f"查询 Release {tag} 第 {attempt}/5 次失败（{format_command_error(viewed)}），{delay:.1f}s 后重试...",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+                continue
+            raise SystemExit(f"查询 Release {tag} 失败：{format_command_error(viewed)}")
+
+        command = [
+            "gh", "release", "create", tag,
+            "--target", os.environ["GITHUB_SHA"],
+            "--title", title,
+            "--notes", "PurePaste 自动发布资产。",
+        ]
+        if prerelease:
+            command.append("--prerelease")
+        created = run(*command, check=False, capture=True)
+        if created.returncode == 0:
+            return
+        # 三端任务可能同时创建同一 Release；竞态后复查已存在即视为成功，否则按瞬态错误退避重试。
+        rechecked = run("gh", "release", "view", tag, check=False, capture=True)
+        if rechecked.returncode == 0:
+            return
+        if attempt < 5:
+            delay = min(2.0 * attempt, 10.0)
+            print(
+                f"创建 Release {tag} 第 {attempt}/5 次失败（{format_command_error(created)}），{delay:.1f}s 后重试...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+            continue
+        raise SystemExit(f"创建 Release {tag} 失败：{format_command_error(created)}")
 
 
 def sha256(path: Path) -> str:
@@ -130,21 +193,38 @@ def compare_semver(left: str, right: str) -> int:
     return compare_identifiers(left_pre, right_pre)
 
 
-def release_assets(tag: str, *, allow_missing: bool = False) -> dict[str, dict[str, object]]:
-    response = run(
-        "gh", "api",
-        f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}",
-        capture=True,
-        check=not allow_missing,
-    )
-    if response.returncode != 0:
-        return {}
-    payload = json.loads(response.stdout)
-    return {asset["name"]: asset for asset in payload.get("assets", [])}
+def release_assets(tag: str, *, allow_missing: bool = False, attempts: int = 5) -> dict[str, dict[str, object]]:
+    last_error = ""
+    for attempt in range(1, max(1, attempts) + 1):
+        response = run(
+            "gh", "api",
+            f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}",
+            capture=True,
+            check=False,
+        )
+        if response.returncode == 0:
+            payload = json.loads(response.stdout)
+            return {asset["name"]: asset for asset in payload.get("assets", [])}
+        # 仅在明确 404 不存在且允许缺省时直接返回空，避免 GitHub 5xx 误判为未发布导致重复构建。
+        if allow_missing and is_http_404(response):
+            return {}
+        last_error = format_command_error(response)
+        if attempt < attempts:
+            delay = min(2.0 * attempt, 10.0)
+            print(
+                f"查询 {tag} 资产列表第 {attempt}/{attempts} 次失败（{last_error}），{delay:.1f}s 后重试...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+    raise SystemExit(f"查询 {tag} 资产列表失败：{last_error}")
 
 
 def download_release_asset(tag: str, name: str, directory: Path) -> Path:
-    run("gh", "release", "download", tag, "--pattern", name, "--dir", str(directory), "--clobber")
+    run_gh_with_retry(
+        "gh", "release", "download", tag, "--pattern", name, "--dir", str(directory), "--clobber",
+        description=f"下载 {tag}/{name}",
+        attempts=5,
+    )
     path = directory / name
     if not path.is_file():
         raise SystemExit(f"远端 Release 未下载到预期资产：{name}")
@@ -184,15 +264,30 @@ def verify_release_asset(
 
 def ensure_immutable_release_asset(tag: str, path: Path, directory: Path) -> str:
     local_digest = sha256(path)
-    if path.name in release_assets(tag):
-        verify_release_asset(tag, path, local_digest, directory)
-        print(f"复用摘要一致的既有版本资产：{tag}/{path.name}")
-        return local_digest
+    last_error = ""
+    for attempt in range(1, 6):
+        if path.name in release_assets(tag):
+            # 版本化资产严格不可变：若远端已存在但摘要不一致（或竞速落败），立刻报错绝不覆写。
+            verify_release_asset(tag, path, local_digest, directory)
+            print(f"复用摘要一致的既有版本资产：{tag}/{path.name}")
+            return local_digest
 
-    # 版本化资产严格不可变：并发冲突直接报错，绝不覆写已发布安装包。
-    run("gh", "release", "upload", tag, str(path))
-    verify_release_asset(tag, path, local_digest, directory)
-    return local_digest
+        uploaded = run("gh", "release", "upload", tag, str(path), capture=True, check=False)
+        if uploaded.returncode == 0:
+            verify_release_asset(tag, path, local_digest, directory)
+            return local_digest
+
+        last_error = format_command_error(uploaded)
+        # 若服务端超时前资产实际已落盘，下轮循环开头的存在性检查会直接核验其不可变摘要。
+        if attempt < 5:
+            delay = min(2.0 * attempt, 10.0)
+            print(
+                f"上传版本资产 {tag}/{path.name} 第 {attempt}/5 次失败（{last_error}），{delay:.1f}s 后重试...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+
+    raise SystemExit(f"上传版本资产失败：{tag}/{path.name}（{last_error}）")
 
 
 def replace_release_asset_safely(
@@ -200,17 +295,23 @@ def replace_release_asset_safely(
 ) -> None:
     expected_digest = sha256(path)
     try:
-        command = ["gh", "release", "upload", tag, str(path)]
-        if backup is not None:
-            command.append("--clobber")
-        run(*command)
+        # 可变更新清单统一带 --clobber + 瞬态重试，容忍 GitHub API 偶发 5xx 或三端并发更新 updates 标签。
+        run_gh_with_retry(
+            "gh", "release", "upload", tag, str(path), "--clobber",
+            description=f"上传更新清单 {tag}/{path.name}",
+            attempts=5,
+        )
         verify_release_asset(tag, path, expected_digest, verification_directory)
     except (subprocess.CalledProcessError, SystemExit) as upload_error:
         if backup is None:
             raise
         backup_digest = sha256(backup)
         try:
-            run("gh", "release", "upload", tag, str(backup), "--clobber")
+            run_gh_with_retry(
+                "gh", "release", "upload", tag, str(backup), "--clobber",
+                description=f"恢复旧更新清单 {tag}/{backup.name}",
+                attempts=5,
+            )
             verify_release_asset(tag, backup, backup_digest, verification_directory)
         except (subprocess.CalledProcessError, SystemExit) as restore_error:
             raise SystemExit(
@@ -255,18 +356,155 @@ def build_release_notes(platform: str, version: str) -> str:
     return f"PurePaste {version} {PLATFORM_LABEL[platform]} 更新"
 
 
+def is_publishable_ci_run() -> bool:
+    if not all(os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_SERVER_URL")):
+        return False
+    event = os.environ.get("GITHUB_EVENT_NAME", "")
+    ref = os.environ.get("GITHUB_REF", "")
+    return event == "workflow_dispatch" or (event == "push" and ref == "refs/heads/master")
+
+
+def heal_manifest_from_published_assets(platform: str, version: str, version_code: int) -> None:
+    """不可变安装包已落盘但 updates 清单因瞬态错误滞后时，基于远端既有资产原地补齐清单，绝不重编覆盖安装包。"""
+    if not is_publishable_ci_run():
+        return
+    manifest_name = manifest_filename(platform)
+    updates_assets = release_assets("updates", allow_missing=True)
+    with tempfile.TemporaryDirectory(prefix="purepaste-heal-manifest-") as temporary:
+        temp = Path(temporary)
+        if manifest_name in updates_assets:
+            current_path = download_release_asset("updates", manifest_name, temp)
+            current_manifest = json.loads(current_path.read_text(encoding="utf-8"))
+            cur_version, cur_code, _ = manifest_values(platform, current_manifest)
+            if platform == "android":
+                if cur_code is not None and cur_code >= version_code:
+                    return
+            elif compare_semver(cur_version, version) >= 0:
+                return
+
+        version_tag = f"v{version}"
+        asset_names = expected_asset_names(platform, version)
+        print(f"检测到 {version_tag} 不可变资产已就绪但 updates/{manifest_name} 滞后，正在基于既有资产自动补齐清单...")
+        asset_path = download_release_asset(version_tag, asset_names[0], temp)
+        portable_path = download_release_asset(version_tag, asset_names[1], temp) if len(asset_names) > 1 else None
+        manifest_path = temp / "generated" / manifest_name
+        write_release_manifest_file(platform, version, version_code, asset_path, manifest_path, portable_path)
+        publish_args = argparse.Namespace(
+            platform=platform,
+            version=version,
+            version_code=version_code,
+            asset=asset_path,
+            portable_asset=portable_path,
+            manifest=manifest_path,
+        )
+        command_publish(publish_args)
+
+
 def command_check_skip(platform: str) -> None:
     version, version_code = read_unified_version()
     asset_names = expected_asset_names(platform, version)
     assets = release_assets(f"v{version}", allow_missing=True) if os.environ.get("GITHUB_REPOSITORY") else {}
     skip = all(name in assets for name in asset_names)
     if skip:
+        heal_manifest_from_published_assets(platform, version, version_code)
         print(f"v{version} 的 {', '.join(asset_names)} 已全部发布，跳过重复构建。")
     write_github_outputs(
         skip="true" if skip else "false",
         version=version,
         version_code=version_code,
     )
+
+
+def write_release_manifest_file(
+    platform: str,
+    version: str,
+    version_code: int,
+    asset_path: Path,
+    manifest_path: Path,
+    portable_asset_path: Path | None = None,
+) -> str:
+    digest = sha256(asset_path)
+    size = asset_path.stat().st_size
+    server_url = os.environ["GITHUB_SERVER_URL"].rstrip("/")
+    repo = os.environ["GITHUB_REPOSITORY"]
+    download_url = f"{server_url}/{repo}/releases/download/v{version}/{asset_path.name}"
+    notes = build_release_notes(platform, version)
+    pub_date = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    if platform == "macos":
+        manifest: dict[str, object] = {
+            "protocol_version": 3,
+            "version": version,
+            "url": download_url,
+            "sha256": digest,
+            "size": size,
+            "arch": "arm64",
+            "channel": "beta" if "-" in version.split("+", 1)[0] else "stable",
+            "notes": notes,
+            "pub_date": pub_date,
+        }
+    elif platform == "windows":
+        assert portable_asset_path is not None
+        portable_digest = sha256(portable_asset_path)
+        portable_size = portable_asset_path.stat().st_size
+        portable_url = f"{server_url}/{repo}/releases/download/v{version}/{portable_asset_path.name}"
+        manifest = {
+            "protocol_version": 3,
+            "version": version,
+            "url": download_url,
+            "sha256": digest,
+            "size": size,
+            "notes": notes,
+            "pub_date": pub_date,
+            "windows": {
+                "version": version,
+                "download_url": download_url,
+                "sha256": digest,
+                "size": size,
+                "package_type": "installer",
+                "notes_zh_cn": notes,
+                "prerelease": False,
+                "variants": {
+                    "installer": {
+                        "download_url": download_url,
+                        "sha256": digest,
+                        "size": size,
+                        "package_type": "installer",
+                    },
+                    "portable": {
+                        "download_url": portable_url,
+                        "sha256": portable_digest,
+                        "size": portable_size,
+                        "package_type": "self_contained",
+                    },
+                },
+            },
+        }
+    else:
+        manifest = {
+            "protocol_version": 3,
+            "version": version,
+            "version_code": version_code,
+            "url": download_url,
+            "sha256": digest,
+            "size": size,
+            "notes": notes,
+            "pub_date": pub_date,
+            "android": {
+                "version_name": version,
+                "version_code": version_code,
+                "apk_url": download_url,
+                "sha256": digest,
+                "size": size,
+                "release_notes_zh": notes,
+                "prerelease": False,
+            },
+        }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return digest
 
 
 def command_prepare_manifest(
@@ -284,92 +522,14 @@ def command_prepare_manifest(
     version, version_code = read_unified_version()
     parse_semver(version)
 
-    digest = sha256(asset_path)
-    size = asset_path.stat().st_size
-
     if variant == "release":
         if manifest_path is None:
             raise SystemExit("正式版必须指定 --manifest 输出路径")
-        server_url = os.environ["GITHUB_SERVER_URL"].rstrip("/")
-        repo = os.environ["GITHUB_REPOSITORY"]
-        download_url = f"{server_url}/{repo}/releases/download/v{version}/{asset_path.name}"
-        notes = build_release_notes(platform, version)
-        pub_date = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
-        if platform == "macos":
-            manifest: dict[str, object] = {
-                "protocol_version": 3,
-                "version": version,
-                "url": download_url,
-                "sha256": digest,
-                "size": size,
-                "arch": "arm64",
-                "channel": "beta" if "-" in version.split("+", 1)[0] else "stable",
-                "notes": notes,
-                "pub_date": pub_date,
-            }
-        elif platform == "windows":
-            assert portable_asset_path is not None
-            portable_digest = sha256(portable_asset_path)
-            portable_size = portable_asset_path.stat().st_size
-            portable_url = f"{server_url}/{repo}/releases/download/v{version}/{portable_asset_path.name}"
-            manifest = {
-                "protocol_version": 3,
-                "version": version,
-                "url": download_url,
-                "sha256": digest,
-                "size": size,
-                "notes": notes,
-                "pub_date": pub_date,
-                "windows": {
-                    "version": version,
-                    "download_url": download_url,
-                    "sha256": digest,
-                    "size": size,
-                    "package_type": "installer",
-                    "notes_zh_cn": notes,
-                    "prerelease": False,
-                    "variants": {
-                        "installer": {
-                            "download_url": download_url,
-                            "sha256": digest,
-                            "size": size,
-                            "package_type": "installer",
-                        },
-                        "portable": {
-                            "download_url": portable_url,
-                            "sha256": portable_digest,
-                            "size": portable_size,
-                            "package_type": "self_contained",
-                        },
-                    },
-                },
-            }
-        else:
-            manifest = {
-                "protocol_version": 3,
-                "version": version,
-                "version_code": version_code,
-                "url": download_url,
-                "sha256": digest,
-                "size": size,
-                "notes": notes,
-                "pub_date": pub_date,
-                "android": {
-                    "version_name": version,
-                    "version_code": version_code,
-                    "apk_url": download_url,
-                    "sha256": digest,
-                    "size": size,
-                    "release_notes_zh": notes,
-                    "prerelease": False,
-                },
-            }
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        digest = write_release_manifest_file(
+            platform, version, version_code, asset_path, manifest_path, portable_asset_path
         )
     else:
+        digest = sha256(asset_path)
         print("::notice::Debug 产物只作为 workflow artifact，不生成或发布正式升级清单")
 
     write_github_outputs(
