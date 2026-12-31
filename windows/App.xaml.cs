@@ -168,7 +168,7 @@ public partial class App : Application
             async Task AutoWriteImageAsync(string path, bool isSensitive)
             {
                 var rawBytes = await File.ReadAllBytesAsync(path, _shutdown.Token);
-                await capture!.WriteImageAsync(rawBytes, _shutdown.Token, isSensitive, registerInbound: true);
+                await capture!.WriteImageAsync(rawBytes, _shutdown.Token, isSensitive);
             }
 
             async Task OnAutoWriteItemAsync(ClipboardItemRow item)
@@ -184,11 +184,10 @@ public partial class App : Application
                 switch (item.Kind)
                 {
                     case "text":
-                        capture!.RegisterInboundCandidate(item.Content, null);
                         if (item.SubKind is "html" or "rtf" && !string.IsNullOrWhiteSpace(item.RichContent))
-                            await capture.WriteRichTextAsync(item.Content, item.RichContent, item.SubKind, _shutdown.Token, item.IsSensitive);
+                            await capture!.WriteRichTextAsync(item.Content, item.RichContent, item.SubKind, _shutdown.Token, item.IsSensitive);
                         else
-                            await capture.WriteTextAsync(item.Content, item.SyncKey, _shutdown.Token, item.IsSensitive);
+                            await capture!.WriteTextAsync(item.Content, item.SyncKey, _shutdown.Token, item.IsSensitive);
                         break;
                     case "image" when item.RemoteFileState is null:
                         var path = ResolveDataPath(item.Content);

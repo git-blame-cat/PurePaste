@@ -10,6 +10,13 @@ namespace PurePaste.Clipboard;
 
 public sealed record ImageFingerprint(string HashHex, byte[] GraySamples);
 
+public sealed record PreparedAttribution(
+    string? TextHash,
+    string? NormalizedTextHash,
+    ImageFingerprint? Image,
+    string? FilesHash,
+    string? FilesSignature);
+
 public sealed class ClipboardLoopGuard
 {
     private sealed record Candidate(
@@ -31,34 +38,45 @@ public sealed class ClipboardLoopGuard
         return $"pp2:{generation}:{DateTimeOffset.UtcNow.AddSeconds(5).ToUnixTimeMilliseconds()}";
     }
 
-    /// <summary>写前采样系统剪贴板序列号，分配闭区间槽位令牌，覆盖多格式 SetDataObject 跳号。</summary>
+    /// <summary>写前采样系统剪贴板序列号，分配开放上界槽位令牌，在写入与多格式跳号期间即刻屏蔽自家回环监听。</summary>
     public long BeginWrite(uint preSequence)
     {
         var token = Interlocked.Increment(ref _writeGeneration);
         var start = preSequence == uint.MaxValue ? 1u : preSequence + 1u;
-        _ownSequences[token] = new SequenceSlot(start, start, DateTimeOffset.UtcNow.AddSeconds(5));
+        _ownSequences[token] = new SequenceSlot(start, uint.MaxValue, DateTimeOffset.UtcNow.AddSeconds(5));
         PruneSequences();
         return token;
     }
 
-    public void CommitWrite(long token, uint postSequence, string? text, BitmapSource? image, string? filesHash = null, string? filesSignature = null)
+    public void CommitWrite(long token, uint postSequence, PreparedAttribution? attribution = null)
     {
+        var expiresAt = DateTimeOffset.UtcNow.AddSeconds(5);
         if (postSequence != 0 && _ownSequences.TryGetValue(token, out var existing))
         {
             var start = existing.StartSequence;
             var end = postSequence >= start ? postSequence : start;
-            _ownSequences[token] = new SequenceSlot(start, end, DateTimeOffset.UtcNow.AddSeconds(5));
+            _ownSequences[token] = new SequenceSlot(start, end, expiresAt);
         }
         else if (postSequence != 0)
         {
-            _ownSequences[token] = new SequenceSlot(postSequence, postSequence, DateTimeOffset.UtcNow.AddSeconds(5));
+            _ownSequences[token] = new SequenceSlot(postSequence, postSequence, expiresAt);
         }
         else
         {
             _ownSequences.TryRemove(token, out _);
         }
         PruneSequences();
-        RegisterAttributed(text, image, filesHash, filesSignature);
+        if (attribution is not null)
+        {
+            _recent.Enqueue(new Candidate(
+                expiresAt,
+                attribution.TextHash,
+                attribution.NormalizedTextHash,
+                attribution.Image,
+                attribution.FilesHash,
+                attribution.FilesSignature));
+            Prune();
+        }
     }
 
     public void RollbackWrite(long token) => _ownSequences.TryRemove(token, out _);
@@ -91,23 +109,30 @@ public sealed class ClipboardLoopGuard
 
     public static bool IsValidMarker(object? marker)
     {
-        var parts = Convert.ToString(marker)?.Split(':');
+        // 原生 Win32 SetClipboardData 写入的自定义格式经 WPF GetData 读回为 MemoryStream/byte[]，统一按 UTF-8 解码
+        var text = marker switch
+        {
+            string s => s,
+            MemoryStream ms => Encoding.UTF8.GetString(ms.ToArray()).TrimEnd('\0'),
+            byte[] bytes => Encoding.UTF8.GetString(bytes).TrimEnd('\0'),
+            _ => Convert.ToString(marker)
+        };
+        var parts = text?.Split(':');
         return parts is ["pp2", _, _]
             && long.TryParse(parts[2], out var expires)
             && expires >= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     }
 
-    public void RegisterAttributed(string? text, BitmapSource? image, string? filesHash = null, string? filesSignature = null)
-    {
-        _recent.Enqueue(new Candidate(
-            DateTimeOffset.UtcNow.AddSeconds(5),
-            text is null ? null : TextHash(text),
-            text is null ? null : TextHash(NormalizeNewlines(text)),
-            image is null ? null : Fingerprint(image),
+    public static PreparedAttribution PrepareTextAttribution(string text) =>
+        new(TextHash(text), TextHash(NormalizeNewlines(text)), null, null, null);
+
+    public static PreparedAttribution PrepareImageAttribution(ImageFingerprint fingerprint) =>
+        new(null, null, fingerprint, null, null);
+
+    public static PreparedAttribution PrepareFilesAttribution(string? filesHash, string? filesSignature) =>
+        new(null, null, null,
             string.IsNullOrWhiteSpace(filesHash) ? null : filesHash.ToLowerInvariant(),
-            string.IsNullOrWhiteSpace(filesSignature) ? null : filesSignature));
-        Prune();
-    }
+            string.IsNullOrWhiteSpace(filesSignature) ? null : filesSignature);
 
     public bool IsAttributedDuplicate(string? text, BitmapSource? image, DateTimeOffset? capturedAt = null)
     {
@@ -166,9 +191,6 @@ public sealed class ClipboardLoopGuard
 
     public static ImageFingerprint Fingerprint(BitmapSource image)
     {
-        // Resample safely to exact 17x16 pixels and pre-composite alpha onto white (255) to match macOS/Android.
-        const int targetW = 17;
-        const int targetH = 16;
         var bgra = image.Format == PixelFormats.Bgra32
             ? image
             : new FormatConvertedBitmap(image, PixelFormats.Bgra32, null, 0);
@@ -179,6 +201,17 @@ public sealed class ClipboardLoopGuard
         var stride = srcW * 4;
         var pixels = new byte[stride * srcH];
         bgra.CopyPixels(pixels, stride, 0);
+        return FingerprintFromBgra32(pixels, srcW, srcH);
+    }
+
+    public static ImageFingerprint FingerprintFromBgra32(ReadOnlySpan<byte> pixels, int width, int height)
+    {
+        // Resample safely to exact 17x16 pixels and pre-composite alpha onto white (255) to match macOS/Android.
+        const int targetW = 17;
+        const int targetH = 16;
+        var srcW = Math.Max(1, width);
+        var srcH = Math.Max(1, height);
+        var stride = srcW * 4;
 
         var gray = new byte[targetW * targetH];
         for (var y = 0; y < targetH; y++)

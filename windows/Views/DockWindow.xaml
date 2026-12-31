@@ -275,6 +275,7 @@
         </Style>
 
         <Style x:Key="CardListBoxItemStyle" TargetType="ListBoxItem">
+            <Setter Property="Focusable" Value="False" />
             <Setter Property="Padding" Value="0" />
             <Setter Property="Margin" Value="{x:Static local:DockCardAppearance.ItemMargin}" />
             <Setter Property="Background" Value="Transparent" />
@@ -535,6 +536,7 @@
             <!-- 让滚动视口覆盖整个玻璃面板，选中上浮时投影可以自然延伸到工具栏下方。 -->
             <Grid Grid.Row="0" Grid.RowSpan="2" SizeChanged="CardStrip_SizeChanged">
                 <ListBox x:Name="CardList"
+                         Focusable="False"
                          SelectionChanged="CardList_SelectionChanged" IsSynchronizedWithCurrentItem="False"
                          Padding="0"
                          Background="{x:Null}" BorderThickness="0"

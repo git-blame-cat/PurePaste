@@ -82,6 +82,7 @@ public partial class DockWindow : Window, INotifyPropertyChanged
     private bool _hasEverShown;
     private bool _isWarmingUp;
     private bool _isRevealing;
+    private bool _isPasting;
     private int _showEpoch;
     private string? _copiedFeedbackItemId;
     private DispatcherTimer? _copiedFeedbackTimer;

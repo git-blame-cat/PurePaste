@@ -11,6 +11,7 @@ using System.Windows.Threading;
 using Microsoft.Win32;
 using ContextMenu = System.Windows.Controls.ContextMenu;
 using SaveFileDialog = Microsoft.Win32.SaveFileDialog;
+using PurePaste.Clipboard;
 using PurePaste.Crypto;
 using PurePaste.Platform;
 using PurePaste.Storage;
@@ -22,6 +23,10 @@ public partial class DockWindow
 {
     private async Task ExecuteActionAsync(string action, ClipboardCardModel? model = null)
     {
+        var isPasteAction = action is "粘贴" or "纯文本粘贴" or "粘贴路径";
+        if (isPasteAction && _isPasting) return;
+        if (isPasteAction) _isPasting = true;
+        var pasteEpoch = _showEpoch;
         ClipboardDetailRow? detail = null;
         try
         {
@@ -52,17 +57,17 @@ public partial class DockWindow
 
                 case "粘贴":
                     if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
-                    await PasteAsync(detail, _settings.PastePlain, detail.Kind == "files" && _settings.PasteFilesAsPath);
+                    await PasteAsync(detail, _settings.PastePlain, detail.Kind == "files" && _settings.PasteFilesAsPath, pasteEpoch);
                     break;
 
                 case "纯文本粘贴":
                     if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
-                    await PasteAsync(detail, true, false);
+                    await PasteAsync(detail, true, false, pasteEpoch);
                     break;
 
                 case "粘贴路径":
                     if (await EnsureLocalOrPromptDownloadAsync(model, detail)) break;
-                    await PasteAsync(detail, true, true);
+                    await PasteAsync(detail, true, true, pasteEpoch);
                     break;
 
                 case "另存图片":
@@ -104,9 +109,19 @@ public partial class DockWindow
                     break;
             }
         }
+        catch (ClipboardBusyException ex)
+        {
+            AppLog.Warn("DockAction", $"action={action} kind={detail?.Kind ?? "unknown"} clipboard busy blocker={ex.BlockingProcess ?? "unknown"}", ex);
+            if (_isDockOpen)
+                MessageBox.Show(this, ex.Message, "剪贴板被占用", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
         catch (Exception ex)
         {
             AppLog.Warn("DockAction", $"action={action} kind={detail?.Kind ?? "unknown"} failed", ex);
+        }
+        finally
+        {
+            if (isPasteAction) _isPasting = false;
         }
     }
 
@@ -165,8 +180,9 @@ public partial class DockWindow
         await _capture.WriteImageAsync(rawBytes, default, detail.IsSensitive);
     }
 
-    private async Task PasteAsync(ClipboardDetailRow detail, bool plain, bool paths)
+    private async Task PasteAsync(ClipboardDetailRow detail, bool plain, bool paths, int pasteEpoch)
     {
+        if (!_isDockOpen || _showEpoch != pasteEpoch) return;
         if (_returnForeground == IntPtr.Zero)
         {
             MessageBox.Show(this, "未找到可恢复的目标窗口，请重新唤出 PurePaste 后再粘贴。", "无法粘贴", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -184,10 +200,9 @@ public partial class DockWindow
         }
 
         await WriteClipboardAsync(detail, plain, paths);
-        await _mutations.RecordReuseAsync(detail.Id, _settings.UpdateOnReuse);
+        // 写入/解码期间若用户已主动关闭或重开浮窗，则放弃抢占焦点与注入按键
+        if (!_isDockOpen || _showEpoch != pasteEpoch) return;
         HideDock(restoreForeground: false);
-        // 隐藏后标脏不阻塞按键注入，确保下次唤出立即呈现移至首位后的顺序
-        if (_settings.UpdateOnReuse) ScheduleReload(refreshFilters: false);
 
         if (!await RestoreForegroundAsync(_returnForeground))
         {
@@ -196,15 +211,36 @@ public partial class DockWindow
             return;
         }
         Win32Native.SendPasteShortcut();
+
+        // 复用计数与置顶更新后置到后台，避免 SQLite 全局写锁挡在隐藏窗口和粘贴注入之前
+        _ = RecordReuseAfterPasteAsync(detail.Id, _settings.UpdateOnReuse);
+    }
+
+    private async Task RecordReuseAfterPasteAsync(string itemId, bool updateOnReuse)
+    {
+        try
+        {
+            await _mutations.RecordReuseAsync(itemId, updateOnReuse);
+            RunOnUi(() => ScheduleReload(refreshFilters: false));
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("DockAction", "record reuse after paste failed", ex);
+        }
     }
 
     private static async Task<bool> RestoreForegroundAsync(IntPtr target)
     {
-        for (var attempt = 0; attempt < 6; attempt++)
+        for (var attempt = 0; attempt < 10; attempt++)
         {
             Win32Native.SetForegroundWindow(target);
-            await Task.Delay(20);
-            if (Win32Native.GetForegroundWindow() == target) return true;
+            if (Win32Native.GetForegroundWindow() == target)
+            {
+                // 留出极短窗口让目标窗口完成激活消息处理后再注入 Ctrl+V
+                await Task.Delay(10);
+                return true;
+            }
+            await Task.Delay(15);
         }
         return false;
     }
@@ -932,11 +968,12 @@ public partial class DockWindow
     private void Card_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (sender is not Border { DataContext: ClipboardCardModel model }) return;
+        // 消费点击阻止冒泡至 ListBoxItem 抢占 SearchBox 焦点或触发 BringIntoView 导致边缘卡片双击移位
+        e.Handled = true;
         SelectCard(model);
         // 按住 Ctrl 点击 URL/Email 卡片直接外部打开，不触发粘贴/复制
         if ((_ctrlPressed || Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) && model.IsActionableLink)
         {
-            e.Handled = true;
             _ = ExecuteActionAsync(model.Row.SubKind == "email" ? "发邮件" : "打开链接", model);
             return;
         }

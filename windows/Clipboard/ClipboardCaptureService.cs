@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -6,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows;
+using System.Windows.Interop;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using PurePaste.Crypto;
@@ -14,9 +16,30 @@ using PurePaste.Storage;
 
 namespace PurePaste.Clipboard;
 
+public sealed class ClipboardBusyException(string? blockingProcess)
+    : InvalidOperationException(string.IsNullOrWhiteSpace(blockingProcess)
+        ? "系统剪贴板正被其他程序占用，无法写入。"
+        : $"系统剪贴板正被「{blockingProcess}」占用，无法写入。")
+{
+    public string? BlockingProcess { get; } = blockingProcess;
+}
+
 public sealed partial class ClipboardCaptureService : IAsyncDisposable
 {
     public const string OriginFormat = "PurePasteOrigin";
+
+    private readonly record struct ClipboardFormatBlob(uint Format, byte[] Data);
+
+    private static readonly uint CfHtml = Win32Native.RegisterClipboardFormat("HTML Format");
+    private static readonly uint CfRtf = Win32Native.RegisterClipboardFormat("Rich Text Format");
+    private static readonly uint CfPng = Win32Native.RegisterClipboardFormat("PNG");
+    private static readonly uint CfDropEffect = Win32Native.RegisterClipboardFormat("Preferred DropEffect");
+    private static readonly uint CfOrigin = Win32Native.RegisterClipboardFormat(OriginFormat);
+    private static readonly uint CfExcludeMonitor = Win32Native.RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
+    private static readonly uint CfCanIncludeHistory = Win32Native.RegisterClipboardFormat("CanIncludeInClipboardHistory");
+    private static readonly byte[] DwordOne = [1, 0, 0, 0];
+    private static readonly byte[] DwordZero = [0, 0, 0, 0];
+    private static readonly int[] OpenRetryDelaysMs = [0, 5, 10, 15, 25, 40, 60, 80, 100];
 
     private sealed record ExtractedClipboard(
         string Kind,
@@ -41,6 +64,9 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
     private readonly DiskQuotaLeaseManager? _quota;
     private readonly Thread _thread;
     private readonly ManualResetEventSlim _dispatcherReady = new();
+    private readonly Dispatcher _ownerDispatcher;
+    private readonly HwndSource _writeOwnerWindow;
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
     private Dispatcher? _dispatcher;
     private volatile ClipboardPolicy _policy;
     private int _disposed;
@@ -69,6 +95,16 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
         _iconRoot = Path.Combine(dataRoot, "app-icons");
         Directory.CreateDirectory(_contentRoot);
         Directory.CreateDirectory(_iconRoot);
+
+        // 写剪贴板走原生 Win32 单事务，在所属 UI 线程持有一个零可见开销的 HWND_MESSAGE 窗口作为剪贴板所有者，彻底脱离采集 STA 队列
+        _ownerDispatcher = Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
+        _writeOwnerWindow = _ownerDispatcher.Invoke(() => new HwndSource(new HwndSourceParameters("PurePasteClipboardOwner")
+        {
+            ParentWindow = Win32Native.HWND_MESSAGE,
+            WindowStyle = 0,
+            Width = 0,
+            Height = 0
+        }));
 
         _thread = new Thread(Run) { IsBackground = true, Name = "PurePaste Clipboard STA" };
         _thread.SetApartmentState(ApartmentState.STA);
@@ -99,100 +135,206 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
         });
     }
 
-    public Task WriteTextAsync(string text, string attributionId, CancellationToken cancellationToken = default, bool isSensitive = false) =>
-        WriteDataObjectAsync(data => { data.SetText(text); return (text, null, null, null); }, isSensitive, cancellationToken);
+    public Task WriteTextAsync(string text, string attributionId, CancellationToken cancellationToken = default, bool isSensitive = false)
+    {
+        var entries = new List<ClipboardFormatBlob>(4)
+        {
+            new(Win32Native.CF_UNICODETEXT, EncodeUtf16NullTerminated(text))
+        };
+        return WriteNativeAsync(entries, ClipboardLoopGuard.PrepareTextAttribution(text), isSensitive, cancellationToken);
+    }
 
-    public Task WriteImageAsync(
+    public async Task WriteImageAsync(
         byte[] rawBytes,
         CancellationToken cancellationToken = default,
-        bool isSensitive = false,
-        bool registerInbound = false) =>
-        WriteDataObjectAsync(data =>
+        bool isSensitive = false)
+    {
+        // 图片解码、白底合成、感知指纹与 PNG/CF_DIB 打包前置到线程池一次性完成，UI 线程与持剪贴板锁阶段零计算
+        var (fingerprint, pngBytes, dibBytes) = await Task.Run(() => PrepareImageClipboardPayload(rawBytes), cancellationToken).ConfigureAwait(false);
+        var entries = new List<ClipboardFormatBlob>(5)
         {
-            using var ms = new MemoryStream(rawBytes, writable: false);
-            var decoded = BitmapFrame.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-            // 在剪贴板 STA 线程内直接完成解码并脱离原解码器转为纯像素 Bgr32，彻底避免跨线程访问 JpegBitmapDecoder 崩溃
-            var opaque = FlattenToOpaqueBgr32(decoded);
-            if (registerInbound) _guard.RegisterAttributed(null, opaque);
-            var encodedPng = IsPngHeader(rawBytes) ? rawBytes : EncodePng(opaque);
-            // 1. 写入标准无损 PNG 流（Antigravity / Electron / Chromium / Office / 微信优先直读，彻底解决 Invalid Media）
-            data.SetData("PNG", new MemoryStream(encodedPng, writable: false), autoConvert: false);
-            // 2. 同时写入白底合成的规范 Bgr32 位图/DIB，兼容画图等传统 Win32 软件并消除 32bpp Alpha 异常
-            data.SetImage(opaque);
-            return (null, opaque, null, null);
-        }, isSensitive, cancellationToken);
+            // 1. 无损 PNG 流（Electron / Chromium / Antigravity / Office / 微信优先直读）
+            new(CfPng, pngBytes),
+            // 2. 白底合成规范底向上 32bpp CF_DIB（兼容画图等传统 Win32 软件，系统自动合成 CF_BITMAP/CF_DIBV5）
+            new(Win32Native.CF_DIB, dibBytes)
+        };
+        await WriteNativeAsync(entries, ClipboardLoopGuard.PrepareImageAttribution(fingerprint), isSensitive, cancellationToken).ConfigureAwait(false);
+    }
 
-    public Task WriteFilesAsync(string[] files, CancellationToken cancellationToken = default, string? contentHash = null) =>
-        WriteDataObjectAsync(data =>
+    public Task WriteFilesAsync(string[] files, CancellationToken cancellationToken = default, string? contentHash = null)
+    {
+        var entries = new List<ClipboardFormatBlob>(4)
         {
-            data.SetData(DataFormats.FileDrop, files);
+            new(Win32Native.CF_HDROP, EncodeFileDrop(files)),
             // 显式附带 Preferred DropEffect = DROPEFFECT_COPY (1)，兼容严格校验拖放效果的 Electron / 办公软件
-            data.SetData("Preferred DropEffect", new MemoryStream([1, 0, 0, 0], writable: false), autoConvert: false);
-            return (null, null, contentHash, BuildFilesSignature(files));
-        }, false, cancellationToken);
+            new(CfDropEffect, DwordOne)
+        };
+        return WriteNativeAsync(entries, ClipboardLoopGuard.PrepareFilesAttribution(contentHash, BuildFilesSignature(files)), false, cancellationToken);
+    }
 
     public Task WriteRichTextAsync(
-        string plainText, string richContent, string subKind, CancellationToken cancellationToken = default, bool isSensitive = false) =>
-        WriteDataObjectAsync(data =>
-        {
-            data.SetText(plainText);
-            if (subKind == "html")
-            {
-                var cfHtmlBytes = Encoding.UTF8.GetBytes(WrapCfHtml(richContent));
-                data.SetData(DataFormats.Html, new MemoryStream(cfHtmlBytes, writable: false), autoConvert: false);
-            }
-            else
-            {
-                data.SetData(DataFormats.Rtf, richContent);
-            }
-            return (plainText, null, null, null);
-        }, isSensitive, cancellationToken);
-
-    private Task WriteDataObjectAsync(
-        Func<DataObject, (string? Text, BitmapSource? Image, string? FilesHash, string? FilesSignature)> populate,
-        bool isSensitive,
-        CancellationToken cancellationToken) =>
-        WriteDataAsync(() =>
-        {
-            var data = new DataObject();
-            var result = populate(data);
-            data.SetData(OriginFormat, _guard.NewMarker());
-            if (isSensitive) AttachSensitiveMarkers(data);
-            System.Windows.Clipboard.SetDataObject(data, true);
-            return result;
-        }, cancellationToken);
-
-    private static void AttachSensitiveMarkers(DataObject data)
+        string plainText, string richContent, string subKind, CancellationToken cancellationToken = default, bool isSensitive = false)
     {
-        data.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream([1, 0, 0, 0]));
-        data.SetData("CanIncludeInClipboardHistory", new MemoryStream([0, 0, 0, 0]));
+        var entries = new List<ClipboardFormatBlob>(5)
+        {
+            new(Win32Native.CF_UNICODETEXT, EncodeUtf16NullTerminated(plainText))
+        };
+        if (subKind == "html")
+            entries.Add(new(CfHtml, EncodeUtf8NullTerminated(WrapCfHtml(richContent))));
+        else
+            entries.Add(new(CfRtf, EncodeUtf8NullTerminated(richContent)));
+        return WriteNativeAsync(entries, ClipboardLoopGuard.PrepareTextAttribution(plainText), isSensitive, cancellationToken);
     }
 
     private static string BuildFilesSignature(IEnumerable<string> paths) =>
         string.Join("\n", paths.Select(p => Path.GetFullPath(p)).OrderBy(p => p, StringComparer.OrdinalIgnoreCase));
 
-    private Task WriteDataAsync(Func<(string? Text, BitmapSource? Image, string? FilesHash, string? FilesSignature)> write, CancellationToken cancellationToken) => InvokeOnStaAsync(async () =>
+    /// <summary>单事务原生 Win32 写剪贴板：一次 OpenClipboard 原子落盘所有格式，彻底消除 OLE Set+Flush 两阶段自撞锁。</summary>
+    private async Task WriteNativeAsync(
+        List<ClipboardFormatBlob> entries,
+        PreparedAttribution attribution,
+        bool isSensitive,
+        CancellationToken cancellationToken)
     {
-        var delays = new[] { 0, 15, 35, 75 };
-        for (var attempt = 0; attempt < delays.Length; attempt++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (delays[attempt] > 0) await Task.Delay(delays[attempt], cancellationToken);
-            var token = _guard.BeginWrite(Win32Native.GetClipboardSequenceNumber());
-            try
-            {
-                var (text, image, filesHash, filesSignature) = write();
-                _guard.CommitWrite(token, Win32Native.GetClipboardSequenceNumber(), text, image, filesHash, filesSignature);
-                return;
-            }
-            catch (COMException) when (attempt + 1 < delays.Length) { _guard.RollbackWrite(token); }
-            catch (ExternalException) when (attempt + 1 < delays.Length) { _guard.RollbackWrite(token); }
-            catch { _guard.RollbackWrite(token); throw; }
-        }
-    });
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new ObjectDisposedException(nameof(ClipboardCaptureService));
 
-    public void RegisterInboundCandidate(string? text, BitmapSource? image) =>
-        _guard.RegisterAttributed(text, image);
+        entries.Add(new(CfOrigin, Encoding.UTF8.GetBytes(_guard.NewMarker())));
+        if (isSensitive)
+        {
+            entries.Add(new(CfExcludeMonitor, DwordOne));
+            entries.Add(new(CfCanIncludeHistory, DwordZero));
+        }
+
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            for (var attempt = 0; attempt < OpenRetryDelaysMs.Length; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref _disposed) != 0)
+                    throw new ObjectDisposedException(nameof(ClipboardCaptureService));
+                if (OpenRetryDelaysMs[attempt] > 0)
+                    await Task.Delay(OpenRetryDelaysMs[attempt], cancellationToken).ConfigureAwait(false);
+
+                var written = _ownerDispatcher.CheckAccess()
+                    ? TryWriteClipboardOnOwnerThread(entries, attribution)
+                    : await _ownerDispatcher.InvokeAsync(
+                        () => TryWriteClipboardOnOwnerThread(entries, attribution),
+                        DispatcherPriority.Send,
+                        cancellationToken).Task.ConfigureAwait(false);
+                if (written) return;
+            }
+            throw new ClipboardBusyException(Win32Native.TryGetOpenClipboardProcessName());
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    private bool TryWriteClipboardOnOwnerThread(IReadOnlyList<ClipboardFormatBlob> entries, PreparedAttribution attribution)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new ObjectDisposedException(nameof(ClipboardCaptureService));
+
+        var ownerHwnd = _writeOwnerWindow.Handle;
+        if (!Win32Native.OpenClipboard(ownerHwnd))
+            return false;
+
+        // 仅在真正拿到系统剪贴板独占锁后登记写令牌，确保重试等待期间绝不误屏蔽其他应用的复制
+        var token = _guard.BeginWrite(Win32Native.GetClipboardSequenceNumber());
+        try
+        {
+            if (!Win32Native.EmptyClipboard())
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            foreach (var entry in entries)
+                SetGlobalClipboardData(entry.Format, entry.Data);
+
+            // 在 CloseClipboard 放锁广播 WM_CLIPBOARDUPDATE 前完成 O(1) 序号收窄与归因入队，消除跨进程序号污染与回环空窗
+            _guard.CommitWrite(token, Win32Native.GetClipboardSequenceNumber(), attribution);
+        }
+        catch
+        {
+            _guard.RollbackWrite(token);
+            throw;
+        }
+        finally
+        {
+            Win32Native.CloseClipboard();
+        }
+        return true;
+    }
+
+    private static void SetGlobalClipboardData(uint format, byte[] data)
+    {
+        var size = (nuint)Math.Max(1, data.Length);
+        var hGlobal = Win32Native.GlobalAlloc(Win32Native.GMEM_MOVEABLE, size);
+        if (hGlobal == IntPtr.Zero)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+
+        var ptr = Win32Native.GlobalLock(hGlobal);
+        if (ptr == IntPtr.Zero)
+        {
+            var err = Marshal.GetLastWin32Error();
+            Win32Native.GlobalFree(hGlobal);
+            throw new Win32Exception(err);
+        }
+        try
+        {
+            if (data.Length > 0) Marshal.Copy(data, 0, ptr, data.Length);
+            else Marshal.WriteByte(ptr, 0);
+        }
+        finally
+        {
+            Win32Native.GlobalUnlock(hGlobal);
+        }
+
+        // SetClipboardData 成功后句柄所有权移交系统，仅失败时自行释放
+        if (Win32Native.SetClipboardData(format, hGlobal) == IntPtr.Zero)
+        {
+            var err = Marshal.GetLastWin32Error();
+            Win32Native.GlobalFree(hGlobal);
+            throw new Win32Exception(err);
+        }
+    }
+
+    private static byte[] EncodeUtf16NullTerminated(string text)
+    {
+        var byteCount = Encoding.Unicode.GetByteCount(text);
+        var bytes = new byte[byteCount + 2];
+        Encoding.Unicode.GetBytes(text, 0, text.Length, bytes, 0);
+        return bytes;
+    }
+
+    private static byte[] EncodeUtf8NullTerminated(string text)
+    {
+        var byteCount = Encoding.UTF8.GetByteCount(text);
+        var bytes = new byte[byteCount + 1];
+        Encoding.UTF8.GetBytes(text, 0, text.Length, bytes, 0);
+        return bytes;
+    }
+
+    private static byte[] EncodeFileDrop(string[] files)
+    {
+        // DROPFILES(20 字节, fWide=1) + 各路径以 UTF-16 '\0' 分隔 + 末尾双 '\0'
+        const int headerSize = 20;
+        var payloadBytes = 2;
+        foreach (var path in files)
+            payloadBytes += Encoding.Unicode.GetByteCount(path) + 2;
+
+        var buffer = new byte[headerSize + payloadBytes];
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(0, 4), headerSize);
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(16, 4), 1); // fWide = TRUE
+        var offset = headerSize;
+        foreach (var path in files)
+        {
+            offset += Encoding.Unicode.GetBytes(path, 0, path.Length, buffer, offset);
+            offset += 2; // 路径终止符 '\0'
+        }
+        return buffer;
+    }
 
     private void Run()
     {
@@ -726,16 +868,17 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
         && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
         && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A;
 
-    /// <summary>将任意解码图像在白底合成为独立无解码器引用的标准 Bgr32，避免跨线程访问解码器或 32bpp Alpha 异常。</summary>
-    private static BitmapSource FlattenToOpaqueBgr32(BitmapSource source)
+    /// <summary>在后台解码图像并一次性构建感知指纹、无损 PNG 流及底向上 32bpp CF_DIB 缓冲，避免额外整图位图拷贝。</summary>
+    private static (ImageFingerprint Fingerprint, byte[] PngBytes, byte[] DibBytes) PrepareImageClipboardPayload(byte[] rawBytes)
     {
+        using var ms = new MemoryStream(rawBytes, writable: false);
+        var source = BitmapFrame.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         var w = source.PixelWidth;
         var h = source.PixelHeight;
-        if (w <= 0 || h <= 0) return source;
-        if (source is not BitmapFrame && source.Format == System.Windows.Media.PixelFormats.Bgr32)
-            return source;
+        if (w <= 0 || h <= 0)
+            throw new InvalidDataException("无效图片尺寸。");
 
-        var bgra = source.Format == System.Windows.Media.PixelFormats.Bgra32
+        BitmapSource bgra = source.Format == System.Windows.Media.PixelFormats.Bgra32
             ? source
             : new FormatConvertedBitmap(source, System.Windows.Media.PixelFormats.Bgra32, null, 0);
         var stride = w * 4;
@@ -761,10 +904,46 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
                 pixels[i + 3] = 255;
             }
         }
-        var opaque = BitmapSource.Create(w, h, source.DpiX > 0 ? source.DpiX : 96, source.DpiY > 0 ? source.DpiY : 96,
-            System.Windows.Media.PixelFormats.Bgr32, null, pixels, stride);
-        opaque.Freeze();
-        return opaque;
+
+        var dpiX = source.DpiX > 0 ? source.DpiX : 96;
+        var dpiY = source.DpiY > 0 ? source.DpiY : 96;
+        var fingerprint = ClipboardLoopGuard.FingerprintFromBgra32(pixels, w, h);
+
+        byte[] pngBytes;
+        if (IsPngHeader(rawBytes))
+        {
+            pngBytes = rawBytes;
+        }
+        else
+        {
+            var opaque = BitmapSource.Create(w, h, dpiX, dpiY, System.Windows.Media.PixelFormats.Bgr32, null, pixels, stride);
+            opaque.Freeze();
+            pngBytes = EncodePng(opaque);
+        }
+        var dibBytes = BuildBottomUpDib32(pixels, w, h, dpiX, dpiY);
+        return (fingerprint, pngBytes, dibBytes);
+    }
+
+    private static byte[] BuildBottomUpDib32(byte[] topDownBgr32, int width, int height, double dpiX, double dpiY)
+    {
+        const int headerSize = 40;
+        var stride = width * 4;
+        var imageSize = stride * height;
+        var dib = new byte[headerSize + imageSize];
+        var header = dib.AsSpan(0, headerSize);
+        BinaryPrimitives.WriteInt32LittleEndian(header[0..4], headerSize);
+        BinaryPrimitives.WriteInt32LittleEndian(header[4..8], width);
+        BinaryPrimitives.WriteInt32LittleEndian(header[8..12], height); // 正高度表示底向上行序，兼容画图等传统 Win32 软件
+        BinaryPrimitives.WriteUInt16LittleEndian(header[12..14], 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(header[14..16], 32);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[16..20], 0); // BI_RGB
+        BinaryPrimitives.WriteUInt32LittleEndian(header[20..24], checked((uint)imageSize));
+        BinaryPrimitives.WriteInt32LittleEndian(header[24..28], (int)Math.Round(dpiX * 39.37007874));
+        BinaryPrimitives.WriteInt32LittleEndian(header[28..32], (int)Math.Round(dpiY * 39.37007874));
+
+        for (var y = 0; y < height; y++)
+            Buffer.BlockCopy(topDownBgr32, (height - 1 - y) * stride, dib, headerSize + y * stride, stride);
+        return dib;
     }
 
     private static byte[] EncodePng(BitmapSource image)
@@ -788,6 +967,12 @@ public sealed partial class ClipboardCaptureService : IAsyncDisposable
     public ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return ValueTask.CompletedTask;
+        try
+        {
+            if (!_ownerDispatcher.HasShutdownStarted)
+                _ownerDispatcher.BeginInvoke(() => _writeOwnerWindow.Dispose(), DispatcherPriority.Background);
+        }
+        catch { }
         _dispatcher?.BeginInvokeShutdown(DispatcherPriority.Background);
         _dispatcherReady.Dispose();
         return ValueTask.CompletedTask;

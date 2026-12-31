@@ -21,6 +21,11 @@ public static partial class Win32Native
     public const int WM_MOUSEHWHEEL = 0x020E;
     public const int WM_IME_SETCONTEXT = 0x0281;
     public const int GWL_EXSTYLE = -20;
+    public const uint CF_DIB = 8;
+    public const uint CF_UNICODETEXT = 13;
+    public const uint CF_HDROP = 15;
+    public const uint GMEM_MOVEABLE = 0x0002;
+    public static readonly IntPtr HWND_MESSAGE = new(-3);
     public const int WM_WINDOWPOSCHANGED = 0x0047;
     public const int WM_DPICHANGED = 0x02E0;
     public const int WS_POPUP = unchecked((int)0x80000000);
@@ -68,6 +73,37 @@ public static partial class Win32Native
 
     [LibraryImport("user32.dll", EntryPoint = "RegisterClipboardFormatW", StringMarshalling = StringMarshalling.Utf16)]
     public static partial uint RegisterClipboardFormat(string lpszFormat);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool OpenClipboard(IntPtr hWndNewOwner);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool CloseClipboard();
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool EmptyClipboard();
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    public static partial IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+    [LibraryImport("user32.dll")]
+    public static partial IntPtr GetOpenClipboardWindow();
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial IntPtr GlobalAlloc(uint uFlags, nuint dwBytes);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial IntPtr GlobalLock(IntPtr hMem);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GlobalUnlock(IntPtr hMem);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial IntPtr GlobalFree(IntPtr hMem);
 
     [LibraryImport("user32.dll")]
     public static partial IntPtr GetForegroundWindow();
@@ -296,9 +332,10 @@ public static partial class Win32Native
     [StructLayout(LayoutKind.Sequential)]
     public struct TOKEN_ELEVATION { public int TokenIsElevated; }
 
-    public static string? TryGetForegroundProcessPath()
+    public static string? TryGetForegroundProcessPath() => TryGetWindowProcessPath(GetForegroundWindow());
+
+    public static string? TryGetWindowProcessPath(IntPtr window)
     {
-        var window = GetForegroundWindow();
         if (window == IntPtr.Zero) return null;
         GetWindowThreadProcessId(window, out var processId);
         if (processId == 0) return null;
@@ -315,6 +352,16 @@ public static partial class Win32Native
         {
             CloseHandle(process);
         }
+    }
+
+    public static string? TryGetOpenClipboardProcessName()
+    {
+        var owner = GetOpenClipboardWindow();
+        if (owner == IntPtr.Zero) return null;
+        var path = TryGetWindowProcessPath(owner);
+        if (!string.IsNullOrWhiteSpace(path)) return Path.GetFileName(path);
+        GetWindowThreadProcessId(owner, out var pid);
+        return pid != 0 ? $"PID {pid}" : null;
     }
 
     public static void SendPasteShortcut()
