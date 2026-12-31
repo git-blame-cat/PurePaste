@@ -278,6 +278,6 @@ public static class StartupRegistrationService
             return;
         }
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("executable_path_unavailable");
-        key.SetValue(ValueName, $"\"{executable}\" --background");
+        key.SetValue(ValueName, $"\"{executable}\"");
     }
 }

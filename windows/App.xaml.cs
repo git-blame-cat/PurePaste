@@ -326,7 +326,11 @@ public partial class App : Application
             StartupRegistrationService.Apply(_settings.RunAtStartup);
 
             if (!_settings.OnboardingCompleted) await ShowOnboardingAsync();
-            if (!e.Args.Contains("--background", StringComparer.OrdinalIgnoreCase))
+            // 默认后台静默驻留托盘并离屏预热（对齐 macOS 启动行为）；仅显式传入 --foreground / --show 时自动弹起主面板
+            var showOnStartup = e.Args.Any(arg =>
+                string.Equals(arg, "--foreground", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--show", StringComparison.OrdinalIgnoreCase));
+            if (showOnStartup)
                 _dockWindow.ShowDock();
             else
                 _ = Dispatcher.InvokeAsync(() => _dockWindow.WarmupOffScreenAsync(), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
