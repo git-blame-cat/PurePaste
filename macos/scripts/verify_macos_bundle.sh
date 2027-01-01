@@ -4,7 +4,7 @@ set -euo pipefail
 # 校验 macOS PurePaste.app 的稳定签名身份与 DMG 内容一致性：
 # 严禁 Signature=adhoc 与 cdhash 退化，确保覆盖升级永久不掉辅助功能与 Keychain 权限。
 OUT_DIR="${1:?Usage: verify_macos_bundle.sh <artifacts-macos-dir>}"
-EXPECTED_AUTHORITY="${PUREPASTE_SIGNING_IDENTITY:-Mac Development: git-blame-cat Self-Signed}"
+EXPECTED_AUTHORITY="${PUREPASTE_SIGNING_IDENTITY:-macOS Release}"
 APP_PATH="${OUT_DIR}/PurePaste.app"
 
 if [[ ! -d "${APP_PATH}" ]]; then

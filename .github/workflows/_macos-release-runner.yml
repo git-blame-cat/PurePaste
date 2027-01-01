@@ -43,7 +43,7 @@ jobs:
         shell: bash
         env:
           PUREPASTE_VERSION: ${{ steps.check.outputs.version }}
-          PUREPASTE_SIGNING_IDENTITY: "Mac Development: git-blame-cat Self-Signed"
+          PUREPASTE_SIGNING_IDENTITY: "macOS Release"
         run: bash macos/scripts/package_macos.sh
 
       - name: Generate macOS update manifest

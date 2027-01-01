@@ -76,7 +76,7 @@ final class UpdateClient: ObservableObject {
         return Self.parseSemanticVersion(raw) != nil ? raw : "3.0.0"
     }
 
-    nonisolated private static let expectedSigningAuthority = "Mac Development: git-blame-cat Self-Signed"
+    nonisolated private static let expectedSigningAuthority = "macOS Release"
     nonisolated private static let expectedBundleId = "com.purepaste.app"
 
     @Published private(set) var status = "尚未检查更新"
