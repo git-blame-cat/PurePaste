@@ -42,7 +42,7 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         shell: bash
         env:
-          PUREPASTE_SIGNING_IDENTITY: "Mac Development: PurePaste Self-Signed"
+          PUREPASTE_SIGNING_IDENTITY: "Mac Development: git-blame-cat Self-Signed"
         run: bash macos/scripts/package_macos.sh
 
       - name: Generate macOS update manifest

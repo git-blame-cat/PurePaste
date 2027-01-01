@@ -14,7 +14,7 @@ if [[ "${FAST_LOCAL}" == "1" && -z "${PUREPASTE_BUILD_CONFIG:-}" ]]; then
 fi
 ZIP_PATH="${OUT_DIR}/PurePaste-${VERSION}-arm64.zip"
 DMG_PATH="${OUT_DIR}/PurePaste-${VERSION}-arm64.dmg"
-SIGNING_IDENTITY="${PUREPASTE_SIGNING_IDENTITY:-Mac Development: PurePaste Self-Signed}"
+SIGNING_IDENTITY="${PUREPASTE_SIGNING_IDENTITY:-Mac Development: git-blame-cat Self-Signed}"
 
 rm -rf "${APP_DIR}" "${OUT_DIR}"/PurePaste-*-arm64.zip "${OUT_DIR}"/PurePaste-*-arm64.dmg "${OUT_DIR}"/PurePaste-*-arm64.*.sha256
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
