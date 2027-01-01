@@ -26,10 +26,17 @@ val hasLocalSigning = !hasInjectedSigning &&
     !localSigningProps.getProperty("keyAlias").isNullOrBlank() &&
     !localSigningProps.getProperty("keyPassword").isNullOrBlank()
 
-val unifiedVersion = rootProject.file("../VERSION").readText(Charsets.UTF_8).trim()
-val unifiedVersionParts = unifiedVersion.split(".").map { it.toInt() }
-require(unifiedVersionParts.size == 3) { "根 VERSION 文件必须为 x.y.z 语义化版本：$unifiedVersion" }
-val unifiedVersionCode = unifiedVersionParts[0] * 10000 + unifiedVersionParts[1] * 100 + unifiedVersionParts[2]
+val baseVersionText = rootProject.file("../VERSION").takeIf { it.isFile }?.readText(Charsets.UTF_8)?.trim() ?: "3.0.55"
+val baseVersionParts = baseVersionText.split(".").map { it.toInt() }
+require(baseVersionParts.size == 3) { "根 VERSION 文件必须为 x.y.z 语义化版本：$baseVersionText" }
+val clientCommitCount = providers.exec {
+    workingDir = rootProject.file("..")
+    commandLine("git", "rev-list", "--count", "HEAD", "--", "macos", "windows", "android", "spec", "scripts/ci")
+    isIgnoreExitValue = true
+}.standardOutput.asText.map { it.trim().toIntOrNull() ?: 0 }.getOrElse(0)
+val unifiedPatch = maxOf(baseVersionParts[2], 55, clientCommitCount - 45)
+val unifiedVersion = "${baseVersionParts[0]}.${baseVersionParts[1]}.$unifiedPatch"
+val unifiedVersionCode = baseVersionParts[0] * 10000 + baseVersionParts[1] * 100 + unifiedPatch
 
 android {
     namespace = "com.purepaste.app"

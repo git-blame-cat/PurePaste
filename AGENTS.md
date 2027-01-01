@@ -22,7 +22,7 @@ PurePaste 是面向 **macOS + Windows + Android** 的三端纯原生、本地优
 ## 提交与发布门禁
 
 - **Commit 标题**：严格符合 `^(feat|fix|docs|style|refactor|perf|build|ci|chore|revert|spec|merge)(\([A-Za-z0-9._/-]+\))?!?: .+`，**scope 括号内严禁逗号**。
-- **发版版本号**：三端统一读取根目录 `VERSION`；CI 强制校验 Release 资产不可变，凡推送客户端改动到 `master` 前**必须递增 `VERSION`**。
+- **发版版本号**：三端统一由客户端代码提交数（`git rev-list --count HEAD -- macos windows android spec scripts/ci`）自动递增 `3.0.x`（根目录 `VERSION` 仅作为大版本号基线，无需每次手动递增）。
 - **本地打包与热更新**：修改本机可验证端代码后，走快速 Debug 通道编译并生效（macOS 用 `PUREPASTE_FAST=1`，Android 连接真机时用 `:app:assembleDebug`）；**Windows 端默认后台静默驻留托盘并离屏预热（仅显式传入 `--foreground` / `--show` 才启动即前台弹起），若未运行 `dotnet watch`，改完源码直接 `dotnet build windows\PurePaste.csproj -c Debug --no-restore` 并无参静默重启开发版即可，严禁主动传前台参数弹起主面板打断用户**（若桌面 PowerShell 正在跑 `dotnet watch run --project windows\PurePaste.csproj --no-hot-reload --no-restore` 则仅保存源码，不重复编译或杀进程）。仅在用户明确要求打 Release、测性能或前台弹起主面板时再调整。
 
 ## 目录索引（按需读取）

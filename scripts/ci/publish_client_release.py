@@ -83,11 +83,19 @@ def write_github_outputs(**values: object) -> None:
 
 
 def read_unified_version(version_file: Path = Path("VERSION")) -> tuple[str, int]:
-    version = version_file.read_text(encoding="utf-8").strip()
-    match = STABLE_SEMVER.fullmatch(version)
-    if not match:
-        raise SystemExit(f"根目录 VERSION 必须是 x.y.z 稳定语义化版本号：{version}")
-    major, minor, patch = (int(match.group(i)) for i in (1, 2, 3))
+    """按客户端代码提交数自动递增 3.0.x 版本号，本地与多端 CI 保持一致。"""
+    base_version = version_file.read_text(encoding="utf-8").strip() if version_file.is_file() else "3.0.55"
+    match = STABLE_SEMVER.fullmatch(base_version)
+    major, minor, base_patch = (int(match.group(i)) for i in (1, 2, 3)) if match else (3, 0, 55)
+    commit_count = 0
+    try:
+        res = run("git", "rev-list", "--count", "HEAD", "--", "macos", "windows", "android", "spec", "scripts/ci", capture=True, check=False)
+        if res.returncode == 0 and res.stdout.strip().isdigit():
+            commit_count = int(res.stdout.strip())
+    except Exception:
+        commit_count = 0
+    patch = max(base_patch, 55, commit_count - 45)
+    version = f"{major}.{minor}.{patch}"
     return version, major * 10000 + minor * 100 + patch
 
 
