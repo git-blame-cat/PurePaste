@@ -44,7 +44,13 @@ def format_command_error(result: subprocess.CompletedProcess[str]) -> str:
 
 def is_http_404(result: subprocess.CompletedProcess[str]) -> bool:
     text = f"{result.stdout or ''}\n{result.stderr or ''}"
-    return "HTTP 404" in text or '"status":"404"' in text or '"status": "404"' in text
+    lower = text.lower()
+    return (
+        "http 404" in lower
+        or '"status":"404"' in lower
+        or '"status": "404"' in lower
+        or "release not found" in lower
+    )
 
 
 def run_gh_with_retry(
@@ -115,8 +121,14 @@ def manifest_filename(platform: str) -> str:
 
 
 def ensure_release(tag: str, title: str, *, prerelease: bool = False) -> None:
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    view_cmd = (
+        ("gh", "api", f"repos/{repo}/releases/tags/{tag}")
+        if repo
+        else ("gh", "release", "view", tag)
+    )
     for attempt in range(1, 6):
-        viewed = run("gh", "release", "view", tag, check=False, capture=True)
+        viewed = run(*view_cmd, check=False, capture=True)
         if viewed.returncode == 0:
             return
         if not is_http_404(viewed):
@@ -142,7 +154,7 @@ def ensure_release(tag: str, title: str, *, prerelease: bool = False) -> None:
         if created.returncode == 0:
             return
         # 三端任务可能同时创建同一 Release；竞态后复查已存在即视为成功，否则按瞬态错误退避重试。
-        rechecked = run("gh", "release", "view", tag, check=False, capture=True)
+        rechecked = run(*view_cmd, check=False, capture=True)
         if rechecked.returncode == 0:
             return
         if attempt < 5:
@@ -642,10 +654,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--action",
-        choices=("publish", "check-skip", "prepare-manifest"),
+        choices=("publish", "check-skip", "prepare-manifest", "print-version"),
         default="publish",
     )
-    parser.add_argument("--platform", choices=("macos", "windows", "android"), required=True)
+    parser.add_argument("--platform", choices=("macos", "windows", "android"))
     parser.add_argument("--version")
     parser.add_argument("--version-code", type=int)
     parser.add_argument("--asset", type=Path)
@@ -653,6 +665,14 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--variant", choices=("release", "debug"), default="release")
     arguments = parser.parse_args()
+
+    if arguments.action == "print-version":
+        version, _ = read_unified_version()
+        print(version)
+        return
+
+    if not arguments.platform:
+        raise SystemExit(f"--action {arguments.action} 必须提供 --platform")
 
     if arguments.action == "check-skip":
         command_check_skip(arguments.platform)

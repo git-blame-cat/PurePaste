@@ -5,7 +5,13 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 MACOS_DIR="${ROOT_DIR}/macos"
 OUT_DIR="${ROOT_DIR}/artifacts/macos"
 APP_DIR="${OUT_DIR}/PurePaste.app"
-DEFAULT_VERSION="$(tr -d '[:space:]' < "${ROOT_DIR}/VERSION")"
+DEFAULT_VERSION=""
+if command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT_DIR}/scripts/ci/publish_client_release.py" ]]; then
+  DEFAULT_VERSION="$(cd "${ROOT_DIR}" && python3 scripts/ci/publish_client_release.py --action print-version 2>/dev/null || true)"
+fi
+if [[ -z "${DEFAULT_VERSION}" ]]; then
+  DEFAULT_VERSION="$(tr -d '[:space:]' < "${ROOT_DIR}/VERSION")"
+fi
 VERSION="${PUREPASTE_VERSION:-${DEFAULT_VERSION}}"
 BUILD_CONFIG="${PUREPASTE_BUILD_CONFIG:-release}"
 FAST_LOCAL="${PUREPASTE_FAST:-0}"

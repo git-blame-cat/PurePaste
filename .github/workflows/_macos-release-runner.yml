@@ -42,6 +42,7 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         shell: bash
         env:
+          PUREPASTE_VERSION: ${{ steps.check.outputs.version }}
           PUREPASTE_SIGNING_IDENTITY: "Mac Development: git-blame-cat Self-Signed"
         run: bash macos/scripts/package_macos.sh
 
