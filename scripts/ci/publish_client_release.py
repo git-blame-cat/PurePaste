@@ -121,12 +121,15 @@ def manifest_filename(platform: str) -> str:
     return f"{platform}-update.json"
 
 
-def ensure_release(tag: str, title: str, *, prerelease: bool = False) -> None:
+def ensure_release(tag: str, title: str, *, prerelease: bool = False, notes: str | None = None) -> None:
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     view_cmd = (
         ("gh", "api", f"repos/{repo}/releases/tags/{tag}")
         if repo
         else ("gh", "release", "view", tag)
+    )
+    release_notes = (notes or "").strip() or (
+        "PurePaste 更新清单通道（自动维护，勿手动删除）。" if tag == "updates" else build_release_notes(None, tag.lstrip("v"))
     )
     for attempt in range(1, 6):
         viewed = run(*view_cmd, check=False, capture=True)
@@ -147,7 +150,7 @@ def ensure_release(tag: str, title: str, *, prerelease: bool = False) -> None:
             "gh", "release", "create", tag,
             "--target", os.environ["GITHUB_SHA"],
             "--title", title,
-            "--notes", "PurePaste 自动发布资产。",
+            "--notes", release_notes,
         ]
         if prerelease:
             command.append("--prerelease")
@@ -375,29 +378,118 @@ def manifest_values(platform: str, manifest: dict[str, object]) -> tuple[str, in
     return str(section["version"]), None, str(section["sha256"])
 
 
-def build_release_notes(platform: str, version: str) -> str:
-    try:
-        prev_tag = subprocess.check_output(
-            ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"],
-            text=True, stderr=subprocess.DEVNULL,
-        ).strip()
-        rev_args = [f"{prev_tag}..HEAD"]
-    except Exception:
-        rev_args = ["-n", "5"]
+_SKIP_TYPES = {"ci", "build", "chore", "docs", "test", "tests", "style", "revert"}
+_SKIP_SCOPES = {"ci", "build", "chore", "docs", "doc", "test", "tests", "style", "signing", "release", "deps", "workflow"}
+_SKIP_PREFIXES = ("merge ", "revert ", "bump version", "release ", "wip")
+_COMMIT_PREFIX_RE = re.compile(r"^([a-zA-Z]+)(?:\(([^)]*)\))?!?:\s*(.+)$")
+_LEADING_VER_RE = re.compile(r"^v?\d+\.\d+(?:\.\d+)*\s*[:：\-—]?\s*")
+_TRAILING_VER_RE = re.compile(r"\s*[\(（]v?\d+\.\d+(?:\.\d+)*[\)）]\s*$")
+_TRAILING_BUMP_RE = re.compile(r"(?:[，,、；;]\s*|\s*并\s*)(?:升级?(?:版本号)?至|升至|发布)\s*v?\d+\.\d+(?:\.\d+)*\s*$")
 
-    for paths in ([platform, "spec"], ["macos", "windows", "android", "spec"]):
-        cmd = ["git", "log", *rev_args, "--no-merges", "--pretty=format:- %s", "--", *paths]
+
+def _resolve_prev_version_tag(current_version: str) -> str:
+    current_tag = f"v{current_version}"
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if repo and (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")):
+        res = run(
+            "gh", "release", "list", "--repo", repo,
+            "--exclude-drafts", "--exclude-pre-releases",
+            "--limit", "15", "--json", "tagName",
+            capture=True, check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                for item in json.loads(res.stdout):
+                    cand = str(item.get("tagName") or "").strip()
+                    if cand and cand != current_tag and STABLE_SEMVER.fullmatch(cand.lstrip("v")):
+                        if run("git", "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}", capture=True, check=False).returncode == 0:
+                            return cand
+            except Exception:
+                pass
+    tags_out = run("git", "tag", "--merged", "HEAD^", "--sort=-creatordate", capture=True, check=False).stdout
+    for line in tags_out.splitlines():
+        cand = line.strip()
+        if cand and cand != current_tag and STABLE_SEMVER.fullmatch(cand.lstrip("v")):
+            return cand
+    return ""
+
+
+def _format_commit_notes(subjects: list[str], max_items: int = 10) -> str:
+    groups: dict[str, list[str]] = {"新增": [], "修复": [], "优化": []}
+    seen: set[str] = set()
+    total, overflow = 0, 0
+    for subj in subjects:
+        s = subj.strip()
+        low = s.lower()
+        if not s or any(low.startswith(p) for p in _SKIP_PREFIXES):
+            continue
+        m = _COMMIT_PREFIX_RE.match(s)
+        if m:
+            ctype = m.group(1).lower()
+            scope = (m.group(2) or "").strip().lower()
+            text = m.group(3).strip()
+            if ctype in _SKIP_TYPES or (scope and any(p.strip() in _SKIP_SCOPES for p in re.split(r"[,/]", scope))):
+                continue
+            bucket = "新增" if ctype == "feat" else ("修复" if ctype == "fix" else ("优化" if ctype in {"perf", "refactor", "enhance", "improve", "ui"} else ""))
+            if not bucket:
+                continue
+        else:
+            if re.match(r"^(?:ci|build|chore|docs|test|style|release)\b", low):
+                continue
+            bucket = "修复" if any(k in s for k in ("修复", "解决", "修正")) else ("新增" if any(k in s for k in ("新增", "支持", "添加", "上线", "引入")) else "优化")
+            text = s
+        text = _TRAILING_BUMP_RE.sub("", _TRAILING_VER_RE.sub("", _LEADING_VER_RE.sub("", text))).strip()
+        if len(text) < 2 or text.lower() in seen:
+            continue
+        seen.add(text.lower())
+        if total < max_items:
+            groups[bucket].append(text)
+            total += 1
+        else:
+            overflow += 1
+    if total == 0:
+        return ""
+    parts = [
+        "\n".join([f"【{k}】"] + [f"• {x}" for x in groups[k]])
+        for k in ("新增", "修复", "优化")
+        if groups[k]
+    ]
+    result = "\n\n".join(parts)
+    if overflow > 0:
+        result += f"\n\n• 以及其余 {overflow} 项细节优化"
+    return result
+
+
+def build_release_notes(platform: str | None, version: str) -> str:
+    override = Path("docs") / "releases" / f"{version}.md"
+    if override.is_file():
+        content = override.read_text(encoding="utf-8").strip()
+        if content:
+            return content
+
+    prev_tag = _resolve_prev_version_tag(version)
+    rev_args = [f"{prev_tag}..HEAD"] if prev_tag else ["-n", "20"]
+    path_candidates = (
+        ([platform, "spec"], ["macos", "windows", "android", "spec"])
+        if platform
+        else (["macos", "windows", "android", "spec"], [])
+    )
+    for paths in path_candidates:
+        cmd = ["git", "log", *rev_args, "--no-merges", "--pretty=format:%s"]
+        if paths:
+            cmd.extend(["--", *paths])
         try:
-            lines = [
+            subjects = [
                 line.strip()
                 for line in subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).splitlines()
                 if line.strip()
             ]
-            if lines:
-                return "\n".join(lines[:10])
+            formatted = _format_commit_notes(subjects)
+            if formatted:
+                return formatted
         except Exception:
             pass
-    return f"PurePaste {version} {PLATFORM_LABEL[platform]} 更新"
+    return "• 常规稳定性与构建维护更新"
 
 
 def is_publishable_ci_run() -> bool:
