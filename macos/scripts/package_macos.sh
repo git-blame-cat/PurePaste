@@ -83,12 +83,14 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-if ! security find-identity -p codesigning | grep -Fq "${SIGNING_IDENTITY}"; then
-  echo "Error: 未在钥匙串找到固定代码签名证书 '${SIGNING_IDENTITY}'，拒绝回退到 ad-hoc 签名。" >&2
+if ! security find-identity -v -p codesigning | grep -Fq "\"${SIGNING_IDENTITY}\""; then
+  echo "Error: 未在钥匙串找到有效代码签名证书 '${SIGNING_IDENTITY}'，拒绝回退到 ad-hoc 签名。" >&2
   exit 1
 fi
+SIGN_TARGET="$(security find-identity -v -p codesigning | grep -F "\"${SIGNING_IDENTITY}\"" | head -n 1 | awk '{print $2}')"
+SIGN_TARGET="${SIGN_TARGET:-${SIGNING_IDENTITY}}"
 
-codesign --force --deep --sign "${SIGNING_IDENTITY}" "${APP_DIR}"
+codesign --force --deep --sign "${SIGN_TARGET}" "${APP_DIR}"
 
 if [[ "${FAST_LOCAL}" == "1" ]]; then
   codesign --verify --deep --strict --verbose=2 "${APP_DIR}"

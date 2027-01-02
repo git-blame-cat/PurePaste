@@ -29,6 +29,12 @@ public partial class App : Application
             new FrameworkPropertyMetadata(XmlLanguage.GetLanguage("zh-CN")));
     }
 
+    private const string SingleInstanceMutexName = @"Local\PurePaste.SingleInstance";
+    private const string ActivateEventName = @"Local\PurePaste.ActivateWindow";
+
+    private Mutex? _singleInstanceMutex;
+    private EventWaitHandle? _activateEvent;
+    private RegisteredWaitHandle? _activateWaitRegistration;
     private DockWindow? _dockWindow;
     private PurePasteDatabase? _database;
     private ClipboardCaptureService? _capture;
@@ -95,12 +101,24 @@ public partial class App : Application
             Identity = LocalIdentityStore.LoadOrCreate(DataRoot);
             _settings = RuntimeSettingsStore.Load(DataRoot);
 
+            // 冷启动自动提权传 --elevated-startup（无需等待旧进程退库），仅运行中权限交接传 --elevated-handoff
+            var isElevatedHandoff = e.Args.Contains("--elevated-handoff", StringComparer.OrdinalIgnoreCase);
+            var isElevatedStartup = e.Args.Contains("--elevated-startup", StringComparer.OrdinalIgnoreCase);
             if (_settings.RunAsAdmin
                 && !Win32Native.IsCurrentProcessElevated()
-                && !e.Args.Contains("--elevated-handoff", StringComparer.OrdinalIgnoreCase)
-                && UacHandoffService.RestartElevated())
+                && !isElevatedHandoff
+                && !isElevatedStartup
+                && UacHandoffService.RestartElevated("--elevated-startup"))
             {
                 Shutdown();
+                return;
+            }
+
+            // 后台托盘驻留模式下强制单实例，重复双击图标直接唤起已有实例主面板而非争抢钩子与 SQLite
+            if (!TryAcquireSingleInstance(isElevatedHandoff))
+            {
+                SignalExistingInstance();
+                Shutdown(0);
                 return;
             }
 
@@ -1081,9 +1099,61 @@ public partial class App : Application
         }
     }
 
+    private bool TryAcquireSingleInstance(bool waitForPreviousExit)
+    {
+        try
+        {
+            var mutex = new Mutex(initiallyOwned: true, name: SingleInstanceMutexName, out var createdNew);
+            if (!createdNew)
+            {
+                var acquired = false;
+                if (waitForPreviousExit)
+                {
+                    // UAC 提权接棒时等待旧进程释放数据库与单实例锁
+                    try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(5)); }
+                    catch (AbandonedMutexException) { acquired = true; }
+                }
+                if (!acquired)
+                {
+                    mutex.Dispose();
+                    return false;
+                }
+            }
+
+            _singleInstanceMutex = mutex;
+            _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
+            _activateWaitRegistration = ThreadPool.RegisterWaitForSingleObject(
+                _activateEvent,
+                (_, _) => Dispatcher.BeginInvoke(() => _dockWindow?.ShowDock()),
+                null,
+                Timeout.Infinite,
+                executeOnlyOnce: false);
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // 已存在管理员权限实例持有互斥体，直接放弃启动避免双进程冲突
+            return false;
+        }
+    }
+
+    private static void SignalExistingInstance()
+    {
+        try
+        {
+            using var ev = EventWaitHandle.OpenExisting(ActivateEventName);
+            ev.Set();
+        }
+        catch { }
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        _activateWaitRegistration?.Unregister(null);
+        _activateWaitRegistration = null;
+        _activateEvent?.Dispose();
+        _activateEvent = null;
         _shutdown.Cancel();
         _trayIcon?.Dispose();
         if (_pairing is not null) _pairing.ApprovalRequested -= OnIncomingPairApproval;
@@ -1102,6 +1172,12 @@ public partial class App : Application
 
         _certificate?.Dispose();
         _shutdown.Dispose();
+        if (_singleInstanceMutex is not null)
+        {
+            try { _singleInstanceMutex.ReleaseMutex(); } catch { }
+            _singleInstanceMutex.Dispose();
+            _singleInstanceMutex = null;
+        }
         base.OnExit(e);
     }
 }

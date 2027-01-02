@@ -102,7 +102,8 @@ def read_unified_version(version_file: Path = Path("VERSION")) -> tuple[str, int
         commit_count = 0
     patch = max(base_patch, 55, commit_count - 45)
     version = f"{major}.{minor}.{patch}"
-    return version, major * 10000 + minor * 100 + patch
+    # 扩宽位宽为 major*100000+minor*1000+patch（单 minor 容纳 999 次提交且严格高于历史 30057），避免 patch>=100 碰撞下一 minor
+    return version, major * 100000 + minor * 1000 + patch
 
 
 def expected_asset_names(platform: str, version: str) -> list[str]:
@@ -311,11 +312,17 @@ def ensure_immutable_release_asset(tag: str, path: Path, directory: Path) -> str
 
 
 def replace_release_asset_safely(
-    tag: str, path: Path, backup: Path | None, verification_directory: Path
+    tag: str,
+    path: Path,
+    backup: Path | None,
+    verification_directory: Path,
+    platform: str,
+    expected_version: str,
+    expected_code: int | None,
 ) -> None:
     expected_digest = sha256(path)
     try:
-        # 可变更新清单统一带 --clobber + 瞬态重试，容忍 GitHub API 偶发 5xx 或三端并发更新 updates 标签。
+        # 可变更新清单统一带 --clobber + 瞬态重试，容忍 GitHub API 偶发 5xx 或多端并发更新 updates 标签。
         run_gh_with_retry(
             "gh", "release", "upload", tag, str(path), "--clobber",
             description=f"上传更新清单 {tag}/{path.name}",
@@ -323,6 +330,23 @@ def replace_release_asset_safely(
         )
         verify_release_asset(tag, path, expected_digest, verification_directory)
     except (subprocess.CalledProcessError, SystemExit) as upload_error:
+        # 竞速校验：若远端清单已被对端并发 Runner 推进至 >= 本次版本，直接视作发布成功，严禁降级回滚为旧版 backup
+        try:
+            probe_dir = verification_directory / "race-probe"
+            probe_dir.mkdir(exist_ok=True)
+            remote_path = download_release_asset(tag, path.name, probe_dir)
+            remote_manifest = json.loads(remote_path.read_text(encoding="utf-8"))
+            remote_ver, remote_code, _ = manifest_values(platform, remote_manifest)
+            if platform == "android":
+                if remote_code is not None and expected_code is not None and remote_code >= expected_code:
+                    print(f"远端更新清单已由并发任务推进至 {remote_ver} ({remote_code})，跳过回滚。")
+                    return
+            elif compare_semver(remote_ver, expected_version) >= 0:
+                print(f"远端更新清单已由并发任务推进至 {remote_ver}，跳过回滚。")
+                return
+        except Exception:
+            pass
+
         if backup is None:
             raise
         backup_digest = sha256(backup)
@@ -449,7 +473,20 @@ def write_release_manifest_file(
     repo = os.environ["GITHUB_REPOSITORY"]
     download_url = f"{server_url}/{repo}/releases/download/v{version}/{asset_path.name}"
     notes = build_release_notes(platform, version)
-    pub_date = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    # 采用 HEAD 提交时间作为确定性 pub_date，确保同版本并发 Runner 生成的清单字节与 SHA-256 严格一致
+    commit_iso = run("git", "show", "-s", "--format=%cI", "HEAD", capture=True, check=False).stdout.strip()
+    if commit_iso:
+        try:
+            pub_date = (
+                datetime.datetime.fromisoformat(commit_iso)
+                .astimezone(datetime.timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+        except ValueError:
+            pub_date = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    else:
+        pub_date = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
     if platform == "macos":
         manifest: dict[str, object] = {
             "protocol_version": 3,
@@ -590,14 +627,11 @@ def command_publish(arguments: argparse.Namespace) -> None:
 
     with tempfile.TemporaryDirectory(prefix="purepaste-release-") as temporary:
         temp = Path(temporary)
-        installer_digest = ensure_immutable_release_asset(version_tag, arguments.asset, temp)
-
-        # 修改更新清单前立刻回拉安装包核验，确保远端字节完整可读。
-        verify_release_asset(version_tag, arguments.asset, installer_digest, temp)
+        # ensure_immutable_release_asset 内部已完成回拉 SHA-256 核验，避免重复下载大安装包
+        ensure_immutable_release_asset(version_tag, arguments.asset, temp)
 
         if arguments.portable_asset is not None:
-            p_digest = ensure_immutable_release_asset(version_tag, arguments.portable_asset, temp)
-            verify_release_asset(version_tag, arguments.portable_asset, p_digest, temp)
+            ensure_immutable_release_asset(version_tag, arguments.portable_asset, temp)
 
         manifest_tag = "updates"
         ensure_release(manifest_tag, "PurePaste 稳定更新清单", prerelease=True)
@@ -639,7 +673,13 @@ def command_publish(arguments: argparse.Namespace) -> None:
         verification_directory = temp / "manifest-verification"
         verification_directory.mkdir()
         replace_release_asset_safely(
-            manifest_tag, arguments.manifest, old_path, verification_directory
+            manifest_tag,
+            arguments.manifest,
+            old_path,
+            verification_directory,
+            arguments.platform,
+            arguments.version,
+            arguments.version_code,
         )
 
     print(f"已发布 {arguments.platform} {arguments.version}，远端 SHA-256={local_digest}")

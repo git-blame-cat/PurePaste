@@ -10,7 +10,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>PurePaste</AssemblyName>
     <RootNamespace>PurePaste</RootNamespace>
-    <Version>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../VERSION').Trim())</Version>
+    <!-- 记录外部（如 CI -p:Version=...）是否显式传入版本号；未传时本地构建自动对齐 publish_client_release.py -->
+    <_PurePasteExplicitVersion Condition="'$(Version)' != ''">true</_PurePasteExplicitVersion>
+    <Version Condition="'$(Version)' == ''">$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../VERSION').Trim())</Version>
     <ApplicationIcon>Resources\PurePaste.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <PublishSingleFile>true</PublishSingleFile>
@@ -33,4 +35,30 @@
     <EmbeddedResource Include="../spec/schema.sql" LogicalName="PurePaste.Storage.schema.sql" />
     <EmbeddedResource Include="Resources/Tray.ico" LogicalName="PurePaste.Resources.Tray.ico" />
   </ItemGroup>
+
+  <!-- 本地未显式传 -p:Version 时，复用 publish_client_release.py 单一真相源计算版本号，与 macOS/Android/CI 保持完全一致 -->
+  <Target Name="ResolvePurePasteUnifiedVersion"
+          BeforeTargets="GetAssemblyVersion;GenerateAssemblyInfo"
+          Condition="'$(_PurePasteExplicitVersion)' != 'true'">
+    <PropertyGroup>
+      <_PurePastePythonCmd Condition="'$(OS)' == 'Windows_NT'">python</_PurePastePythonCmd>
+      <_PurePastePythonCmd Condition="'$(OS)' != 'Windows_NT'">python3</_PurePastePythonCmd>
+    </PropertyGroup>
+    <Exec Command="$(_PurePastePythonCmd) scripts/ci/publish_client_release.py --action print-version"
+          WorkingDirectory="$(MSBuildThisFileDirectory).."
+          ConsoleToMSBuild="true"
+          StandardOutputImportance="Low"
+          StandardErrorImportance="Low"
+          IgnoreExitCode="true">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_PurePasteGitVersion" />
+      <Output TaskParameter="ExitCode" PropertyName="_PurePasteGitVersionExitCode" />
+    </Exec>
+    <PropertyGroup Condition="'$(_PurePasteGitVersionExitCode)' == '0' and $([System.Text.RegularExpressions.Regex]::IsMatch('$(_PurePasteGitVersion.Trim())', '^\d+\.\d+\.\d+$'))">
+      <Version>$(_PurePasteGitVersion.Trim())</Version>
+      <VersionPrefix>$(_PurePasteGitVersion.Trim())</VersionPrefix>
+      <AssemblyVersion>$(_PurePasteGitVersion.Trim()).0</AssemblyVersion>
+      <FileVersion>$(_PurePasteGitVersion.Trim()).0</FileVersion>
+      <InformationalVersion>$(_PurePasteGitVersion.Trim())</InformationalVersion>
+    </PropertyGroup>
+  </Target>
 </Project>

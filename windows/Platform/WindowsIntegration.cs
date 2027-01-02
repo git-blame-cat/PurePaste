@@ -244,7 +244,7 @@ public static class UacHandoffService
     public static bool TargetNeedsElevation(IntPtr target) =>
         !Win32Native.IsCurrentProcessElevated() && Win32Native.IsWindowProcessElevated(target);
 
-    public static bool RestartElevated()
+    public static bool RestartElevated(string arg = "--elevated-handoff")
     {
         var executable = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(executable)) return false;
@@ -254,7 +254,7 @@ public static class UacHandoffService
             {
                 UseShellExecute = true,
                 Verb = "runas",
-                Arguments = "--elevated-handoff"
+                Arguments = arg
             });
             return true;
         }

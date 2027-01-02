@@ -38,7 +38,8 @@ val unifiedVersion = if (Regex("""^\d+\.\d+\.\d+$""").matches(scriptUnifiedVersi
 }
 val unifiedVersionParts = unifiedVersion.split(".").map { it.toInt() }
 require(unifiedVersionParts.size == 3) { "版本号必须为 x.y.z 语义化版本：$unifiedVersion" }
-val unifiedVersionCode = unifiedVersionParts[0] * 10000 + unifiedVersionParts[1] * 100 + unifiedVersionParts[2]
+// 与 scripts/ci/publish_client_release.py 统一采用 major*100000+minor*1000+patch 位宽，防止 patch>=100 碰撞下一 minor
+val unifiedVersionCode = unifiedVersionParts[0] * 100000 + unifiedVersionParts[1] * 1000 + unifiedVersionParts[2]
 
 android {
     namespace = "com.purepaste.app"

@@ -624,9 +624,10 @@ final class UpdateClient: ObservableObject {
             return .failure(UpdateError.signatureMismatch)
         }
         let info = runProcess("/usr/bin/codesign", ["-dvv", sourceAppURL.path])
-        let details = info.stderr + "\n" + info.stdout
-        guard details.contains("Identifier=\(expectedBundleId)"),
-              details.contains("Authority=\(expectedSigningAuthority)") else {
+        let detailLines = Set((info.stderr + "\n" + info.stdout).components(separatedBy: .newlines))
+        guard !detailLines.contains("Signature=adhoc"),
+              detailLines.contains("Identifier=\(expectedBundleId)"),
+              detailLines.contains("Authority=\(expectedSigningAuthority)") else {
             cleanupMount()
             return .failure(UpdateError.signatureMismatch)
         }
