@@ -120,7 +120,7 @@ public sealed partial class SyncRuntimeCoordinator : IAsyncDisposable
 
     public IReadOnlyList<LiveTransferState> SnapshotTransfers() => _blobs.SnapshotTransfers();
     public LiveTransferState? ActiveTransferFor(string syncKey) => _blobs.ActiveTransferFor(syncKey);
-    public int ClearCompletedTransfers() => _blobs.ClearCompleted();
+    public int ClearFinishedTransfers() => _blobs.ClearFinished();
 
     public void Signal()
     {

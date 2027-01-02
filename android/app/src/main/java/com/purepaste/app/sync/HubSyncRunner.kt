@@ -402,6 +402,7 @@ internal class HubSyncRunner(
         if (rawPending.isEmpty()) return
 
         val candidateBlobs = mutableListOf<SyncItemBlobDetail>()
+        val missingBlobs = mutableListOf<SyncItemBlobDetail>()
         val touchedSyncKeys = linkedSetOf<String>()
         for (b in rawPending) {
             val si = database.syncDao().syncItem(b.syncKey) ?: continue
@@ -410,10 +411,15 @@ internal class HubSyncRunner(
                 (b.role == "image" && b.plaintextBytes <= INLINE_BLOB_LIMIT_BYTES) ||
                 (si.cloudBlobPolicy == "auto" && autoLimitBytes > 0L && b.plaintextBytes <= autoLimitBytes)
             if (shouldUpload) {
-                candidateBlobs += b
-                touchedSyncKeys += b.syncKey
+                if (blobEngine.isLocalBlobReadable(b)) {
+                    candidateBlobs += b
+                    touchedSyncKeys += b.syncKey
+                } else {
+                    missingBlobs += b
+                }
             }
         }
+        if (missingBlobs.isNotEmpty()) blobEngine.markBlobsLocalUnavailable(missingBlobs)
         if (candidateBlobs.isEmpty()) return
 
         val (present, missing) = runCatching { hub.checkBlobs(candidateBlobs.map { it.blobId }.distinct()) }
@@ -434,6 +440,7 @@ internal class HubSyncRunner(
                             onHubEpochStale()
                             return
                         }
+                        "blob_source_missing" -> blobEngine.markBlobsLocalUnavailable(listOf(b))
                         else -> Log.w("PurePasteBlob", "Hub upload failed ${b.blobId}: ${err.message}")
                     }
                     continue

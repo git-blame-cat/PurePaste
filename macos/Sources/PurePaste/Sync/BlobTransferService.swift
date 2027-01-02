@@ -422,13 +422,23 @@ actor BlobTransferService {
     // MARK: - 零副本按块加密读取（nonisolated 支持 4 路真并发供块，不阻塞 Actor / MainActor）
 
     nonisolated func readEncryptedChunk(blob: StoredSyncBlob, index: Int, keys: DerivedKeys) throws -> (ciphertext: Data, sha256Hex: String) {
-        guard let path = blob.localPath, FileManager.default.fileExists(atPath: path) else {
+        guard Database.isLocalBlobReadable(blob), let path = blob.localPath else {
+            db.markBlobsLocalUnavailable([(blob.syncKey, blob.blobId)])
             throw ProtocolV3Error.invalidRecord("local_blob_missing")
         }
         guard index >= 0 && index < blob.chunkCount else {
             throw ProtocolV3Error.invalidRecord("chunk_index_oob")
         }
-        let fh = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        let fh: FileHandle
+        do {
+            fh = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        } catch {
+            if !Database.isLocalBlobReadable(blob) {
+                db.markBlobsLocalUnavailable([(blob.syncKey, blob.blobId)])
+                throw ProtocolV3Error.invalidRecord("local_blob_missing")
+            }
+            throw error
+        }
         defer { try? fh.close() }
         let offset = UInt64(index) * UInt64(blob.chunkSize)
         try fh.seek(toOffset: offset)
@@ -514,6 +524,10 @@ actor BlobTransferService {
     @discardableResult
     func uploadBlobToHub(work: PendingBlobWork, hub: HubClient, keys: DerivedKeys) async throws -> Int64 {
         let blob = work.blob
+        guard Database.isLocalBlobReadable(blob) else {
+            db.markBlobsLocalUnavailable([(blob.syncKey, blob.blobId)])
+            return 0
+        }
         let title = blob.fileName ?? (blob.role == "image" ? "图片" : "文件")
         await publish(.init(syncKey: blob.syncKey, channel: "hub", direction: "upload", title: title, completedBytes: 0, totalBytes: blob.plaintextBytes, state: "running", lastError: nil))
 

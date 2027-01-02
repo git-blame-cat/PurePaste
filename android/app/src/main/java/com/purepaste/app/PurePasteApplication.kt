@@ -65,8 +65,10 @@ class PurePasteApplication : Application() {
         val payload = runCatching {
             intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf(String::isNotBlank) to buildList {
                 intent.clipData?.let { clip -> repeat(clip.itemCount) { i -> clip.getItemAt(i).uri?.let(::add) } }
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let(::add)
-                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let(::addAll)
+                when (intent.action) {
+                    Intent.ACTION_SEND -> intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let(::add)
+                    Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)?.let(::addAll)
+                }
             }.distinct()
         }.getOrElse {
             reportImportFailure(it)
@@ -89,12 +91,13 @@ class PurePasteApplication : Application() {
     }
 
     fun reportImportFailure(error: Throwable) {
+        Log.e("PurePasteApp", "share import failed: ${error.javaClass.simpleName}: ${error.message}", error)
         importFeedbackMutable.value = when (error.message) {
             "share_quota_exceeded" -> "导入失败：存储配额不足"
             "share_disk_space_low" -> "导入失败：手机可用存储空间不足"
             "share_uri_unreadable", "share_directory_unreadable" -> "导入失败：文件权限已失效或不可读取"
             "share_entry_limit" -> "导入失败：文件数量超过上限"
-            else -> "导入失败：${error.message?.take(120) ?: "无法读取分享内容"}"
+            else -> "导入失败：${error.message?.takeIf(String::isNotBlank)?.take(120) ?: "无法读取分享内容（${error.javaClass.simpleName}）"}"
         }
     }
 

@@ -212,16 +212,35 @@ final class SyncEngine: ObservableObject {
         self.deviceId = deviceId.lowercased()
         self.settingsProvider = settingsProvider
         let initialName = settingsProvider().resolvedDeviceName
-        let state = try db.loadOrCreateLocalSyncState(spaceName: "\(initialName) 的同步空间")
+        let state: ActiveSyncState
+        let groupKey: Data
+        if let existing = try? db.activeSyncState(),
+           !existing.spaceId.isEmpty,
+           existing.keyEpoch >= 1,
+           SyncCrypto.loadGroupKey(spaceId: existing.spaceId, keyEpoch: existing.keyEpoch) == nil {
+            // 换机或备份还原导致旧空间主密钥丢失/不可解密时，100% 保留本地历史并切至全新独立空间（绝不在旧 spaceId 下塞新密钥）
+            db.clearPendingRotationPlan()
+            db.clearPendingPairConfirm()
+            let freshSpaceId = SyncCrypto.uuidV7()
+            let freshKey = SyncCrypto.generateGroupKey()
+            try SyncCrypto.saveGroupKey(freshKey, spaceId: freshSpaceId, keyEpoch: 1)
+            let freshKeys = try SyncCrypto.deriveKeys(groupKey: freshKey, spaceId: freshSpaceId, keyEpoch: 1)
+            state = try db.resetToFreshLocalSpace(spaceId: freshSpaceId, spaceName: "\(initialName) 的同步空间", newKeys: freshKeys)
+            groupKey = freshKey
+        } else {
+            let loaded = try db.loadOrCreateLocalSyncState(spaceName: "\(initialName) 的同步空间")
+            if SyncCrypto.loadGroupKey(spaceId: loaded.spaceId, keyEpoch: loaded.keyEpoch) == nil {
+                try SyncCrypto.saveGroupKey(SyncCrypto.generateGroupKey(), spaceId: loaded.spaceId, keyEpoch: loaded.keyEpoch)
+            }
+            guard let resolvedKey = SyncCrypto.loadGroupKey(spaceId: loaded.spaceId, keyEpoch: loaded.keyEpoch) else {
+                throw SyncCryptoError.invalidGroupKey
+            }
+            state = loaded
+            groupKey = resolvedKey
+        }
         activeSpaceId = state.spaceId
         activeSpaceName = state.spaceName
         activeKeyEpoch = state.keyEpoch
-        if SyncCrypto.loadGroupKey(spaceId: state.spaceId, keyEpoch: state.keyEpoch) == nil {
-            try SyncCrypto.saveGroupKey(SyncCrypto.generateGroupKey(), spaceId: state.spaceId, keyEpoch: state.keyEpoch)
-        }
-        guard let groupKey = SyncCrypto.loadGroupKey(spaceId: state.spaceId, keyEpoch: state.keyEpoch) else {
-            throw SyncCryptoError.invalidGroupKey
-        }
         keys = try SyncCrypto.deriveKeys(groupKey: groupKey, spaceId: state.spaceId, keyEpoch: state.keyEpoch)
         identity = try SyncCrypto.loadOrCreateDeviceIdentity(deviceId: self.deviceId)
         db.localIdentity = identity

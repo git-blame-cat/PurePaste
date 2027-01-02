@@ -462,6 +462,10 @@ interface SyncDao {
     @Query("UPDATE sync_item_blobs SET local_available = 1, local_path = :localPath, updated_at = :now WHERE blob_id = :blobId AND optional = 1")
     suspend fun setOptionalBlobLocalAvailable(blobId: String, localPath: String, now: String): Int
 
+    /** 惰性将本地已缺失的单个 Blob 降级为 local_available=0（仅更新 sync_item_blobs，不污染本机卡片状态）。 */
+    @Query("UPDATE sync_item_blobs SET local_available = 0, updated_at = :now WHERE sync_key = :syncKey AND blob_id = :blobId AND local_available = 1")
+    suspend fun markBlobLocalUnavailable(syncKey: String, blobId: String, now: String): Int
+
     @Query("UPDATE sync_item_blobs SET local_available = 0, local_path = NULL, updated_at = :now WHERE sync_key = :syncKey")
     suspend fun markItemBlobsLocalUnavailable(syncKey: String, now: String): Int
 

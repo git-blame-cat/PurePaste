@@ -3,15 +3,18 @@ package com.purepaste.app.sync
 import com.purepaste.app.clipboard.SourceIconFiles
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.system.Os
 import android.system.OsConstants
 import com.purepaste.app.crypto.CompressionKind
 import com.purepaste.app.crypto.DerivedKeys
 import com.purepaste.app.crypto.ProtocolCrypto
 import com.purepaste.app.crypto.ProtocolTime
+import com.purepaste.app.platform.SafFileHelper
 import com.purepaste.app.storage.PurePasteDatabase
 import com.purepaste.app.storage.StorageFiles
 import com.purepaste.app.storage.SyncItemBlobDetail
+import com.purepaste.app.storage.inImmediateTransaction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +35,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.RandomAccessFile
@@ -277,9 +281,46 @@ class BlobTransferEngine(
         }
     }
 
-    fun clearCompleted() {
-        activeMap.entries.removeIf { it.value.state == "completed" }
-        transfersMutable.value = activeMap.values.sortedByDescending { it.updatedAtMs }.take(50)
+    /** 核验标记 local_available=1 的本地源文件是否仍可读（覆盖常规文件、live:// 内存 FD 与 SAF content:// URI）。 */
+    fun isLocalBlobReadable(blob: SyncItemBlobDetail): Boolean {
+        if (!blob.localAvailable) return false
+        val path = blob.localPath?.takeIf(String::isNotBlank) ?: return false
+        return when {
+            LiveShareFdStore.isLivePath(path) -> LiveShareFdStore.get(path) != null
+            path.startsWith("content://") -> {
+                val uri = Uri.parse(path)
+                !DocumentsContract.isTreeUri(uri) && SafFileHelper.isExternalUriReadable(context, uri, isTree = false)
+            }
+            else -> File(path).isFile
+        }
+    }
+
+    /** 惰性批量将已缺失的本地 Blob 降级为 local_available=0（仅更新 sync_item_blobs，不污染本机卡片状态）。 */
+    suspend fun markBlobsLocalUnavailable(blobs: List<SyncItemBlobDetail>) {
+        if (blobs.isEmpty()) return
+        val now = ProtocolTime.now()
+        db.inImmediateTransaction {
+            val dao = db.syncDao()
+            for (b in blobs) {
+                dao.markBlobLocalUnavailable(b.syncKey, b.blobId, now)
+            }
+        }
+    }
+
+    /** 清理传输中心所有已完成、失败或暂停记录，保留进行中任务。 */
+    fun clearFinished(): Int {
+        var removed = 0
+        val it = activeMap.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().value.state in setOf("completed", "failed", "paused")) {
+                it.remove()
+                removed++
+            }
+        }
+        if (removed > 0) {
+            transfersMutable.value = activeMap.values.sortedByDescending { it.updatedAtMs }.take(50)
+        }
+        return removed
     }
 
     /** 上传/下载共用的 120ms 节流进度发布器与取消/失败统一收口器。 */
@@ -483,8 +524,15 @@ class BlobTransferEngine(
                 val pfd = LiveShareFdStore.get(localPath) ?: throw ProtocolFailure("blob_source_missing")
                 LiveShareFdStore.readFullyPread(pfd.fileDescriptor, plain, offset)
             } else if (localPath.startsWith("content://")) {
-                val pfd = context.contentResolver.openFileDescriptor(Uri.parse(localPath), "r")
-                    ?: throw ProtocolFailure("blob_source_missing")
+                val pfd = try {
+                    context.contentResolver.openFileDescriptor(Uri.parse(localPath), "r")
+                } catch (_: FileNotFoundException) {
+                    null
+                } catch (_: SecurityException) {
+                    null
+                } catch (_: IllegalArgumentException) {
+                    null
+                } ?: throw ProtocolFailure("blob_source_missing")
                 pfd.use { desc ->
                     val isReg = runCatching { OsConstants.S_ISREG(Os.fstat(desc.fileDescriptor).st_mode) }.getOrDefault(false)
                     if (isReg) {
@@ -517,9 +565,13 @@ class BlobTransferEngine(
                 }
             } else {
                 val file = File(localPath).takeIf(File::isFile) ?: throw ProtocolFailure("blob_source_missing")
-                RandomAccessFile(file, "r").use { raf ->
-                    raf.seek(offset)
-                    raf.readFully(plain)
+                try {
+                    RandomAccessFile(file, "r").use { raf ->
+                        raf.seek(offset)
+                        raf.readFully(plain)
+                    }
+                } catch (_: FileNotFoundException) {
+                    throw ProtocolFailure("blob_source_missing")
                 }
             }
         }

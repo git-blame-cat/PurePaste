@@ -94,6 +94,29 @@ extension Database {
         }
     }
 
+    /// 核验标记 local_available=1 的 Blob 源文件是否仍可读（仅允许常规文件，防止已删外置文件虚报）。
+    nonisolated static func isLocalBlobReadable(_ blob: StoredSyncBlob) -> Bool {
+        guard blob.localAvailable, let path = blob.localPath, !path.isEmpty else { return false }
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && !isDir.boolValue
+    }
+
+    /// 惰性将磁盘已缺失的本地 Blob 降级为 local_available=0（仅更新 sync_item_blobs，不污染本机卡片状态）。
+    func markBlobsLocalUnavailable(_ pairs: [(syncKey: String, blobId: String)]) {
+        guard !pairs.isEmpty else { return }
+        let now = Self.timestamp(Date())
+        writeQueue.sync {
+            try? transaction {
+                for (syncKey, blobId) in pairs {
+                    try exec(
+                        "UPDATE sync_item_blobs SET local_available=0, updated_at=? WHERE sync_key=? AND blob_id=? AND local_available=1;",
+                        [.text(now), .text(syncKey), .text(blobId)]
+                    )
+                }
+            }
+        }
+    }
+
     func blobById(_ blobId: String) -> StoredSyncBlob? {
         readQueue.sync {
             queryOne("""

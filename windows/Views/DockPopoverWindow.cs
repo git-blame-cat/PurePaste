@@ -1396,6 +1396,7 @@ internal static class DockPopovers
         var retryAllBtn = SubtleLinkButton("全部重试");
         retryAllBtn.Visibility = Visibility.Collapsed;
         var clearBtn = SubtleLinkButton("清除");
+        clearBtn.ToolTip = "清除已完成与失败记录";
         clearBtn.Visibility = Visibility.Collapsed;
         clearBtn.Margin = new Thickness(6, 0, 0, 0);
         rightActions.Children.Add(retryAllBtn);
@@ -1443,7 +1444,7 @@ internal static class DockPopovers
             failedCountBadge.Visibility = failedTasks.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             if (failedCountBadge.Child is TextBlock fcTb) fcTb.Text = $"失败 {failedTasks.Length}";
             retryAllBtn.Visibility = failedTasks.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-            clearBtn.Visibility = completedTasks.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            clearBtn.Visibility = (completedTasks.Length > 0 || failedTasks.Length > 0) ? Visibility.Visible : Visibility.Collapsed;
 
             if (isCatchingUp)
             {
@@ -1655,7 +1656,7 @@ internal static class DockPopovers
             }
             Render();
         };
-        clearBtn.Click += (_, _) => { app.ClearCompletedTransfers(); Render(); };
+        clearBtn.Click += (_, _) => { app.ClearFinishedTransfers(); Render(); };
         Render();
         return popup;
     }

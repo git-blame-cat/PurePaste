@@ -148,6 +148,23 @@ public partial class App : Application
                 await _database.AtomicSwitchSpaceAsync(id, "我的空间", 1, derived, _shutdown.Token);
                 state = await _database.GetSyncStateAsync(_shutdown.Token);
             }
+            else if (_vault.TryGet(state.SpaceId, state.KeyEpoch, "group_key") is null)
+            {
+                // 既有同步空间主密钥因重装/迁移导致 DPAPI 不可解密：100% 保留本地历史并切至全新独立空间
+                AppLog.Warn("Sync", "检测到既有同步空间密钥丢失或不可解密，保留本地历史并重置为独立同步空间");
+                _vault.ClearAllSecrets();
+                if (_settings.HubEnabled || _settings.HubUrl is not null || _settings.HubTlsSpkiPin is not null)
+                {
+                    _settings = _settings with { HubEnabled = false, HubUrl = null, HubTlsSpkiPin = null };
+                    RuntimeSettingsStore.Save(DataRoot, _settings);
+                }
+                var freshId = Uuid7.NewString();
+                var freshGroupKey = SyncCrypto.GenerateGroupKey();
+                var freshDerived = SyncCrypto.DeriveKeys(freshGroupKey, freshId, 1);
+                _vault.PutEpoch(freshId, 1, freshGroupKey);
+                await _database.AtomicSwitchSpaceAsync(freshId, $"{Identity.DeviceName} 的同步空间", 1, freshDerived, _shutdown.Token);
+                state = await _database.GetSyncStateAsync(_shutdown.Token);
+            }
 
             void NotifyDockChanged() => Dispatcher.BeginInvoke(() =>
             {
@@ -633,8 +650,8 @@ public partial class App : Application
     public LiveTransferState? ActiveTransferFor(string syncKey) =>
         _runtime?.ActiveTransferFor(syncKey);
 
-    public int ClearCompletedTransfers() =>
-        _runtime?.ClearCompletedTransfers() ?? 0;
+    public int ClearFinishedTransfers() =>
+        _runtime?.ClearFinishedTransfers() ?? 0;
 
     public Task<SyncState> GetSyncStateAsync(CancellationToken ct = default) =>
         _database?.GetSyncStateAsync(ct) ?? throw new InvalidOperationException("数据库尚未初始化");

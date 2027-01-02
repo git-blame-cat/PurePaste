@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using PurePaste.Platform;
 
 namespace PurePaste.Crypto;
 
@@ -38,10 +39,30 @@ public sealed class DpapiSecretVault
         var alias = Alias(spaceId, keyEpoch, purpose);
         var path = PathFor(alias);
         if (!File.Exists(path)) return null;
-        return ProtectedData.Unprotect(
-            File.ReadAllBytes(path),
-            Encoding.UTF8.GetBytes(alias),
-            DataProtectionScope.CurrentUser);
+        try
+        {
+            return ProtectedData.Unprotect(
+                File.ReadAllBytes(path),
+                Encoding.UTF8.GetBytes(alias),
+                DataProtectionScope.CurrentUser);
+        }
+        catch (CryptographicException ex)
+        {
+            // 重装系统或更换用户配置后旧 DPAPI 密文无法解密，清理失效文件避免拖垮启动与本地采集
+            AppLog.Warn("Crypto", $"DPAPI 密文无法解密，已清理失效文件 {Path.GetFileName(path)}", ex);
+            try { File.Delete(path); } catch { }
+            return null;
+        }
+    }
+
+    /// <summary>DPAPI 密钥失效恢复时，清空全部不可解密的旧密文文件。</summary>
+    public void ClearAllSecrets()
+    {
+        if (!Directory.Exists(_directory)) return;
+        foreach (var file in Directory.EnumerateFiles(_directory, "*.dpapi"))
+        {
+            try { File.Delete(file); } catch { }
+        }
     }
 
     public void Delete(string spaceId, long keyEpoch, string purpose)

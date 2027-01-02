@@ -666,12 +666,12 @@ struct DockTransferPopoverView: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(Color(hex: "#1677FF"))
                 }
-                if !completedTasks.isEmpty {
+                if !completedTasks.isEmpty || !failedTasks.isEmpty {
                     Button("清除") { sync.clearFinishedTransfers() }
                         .buttonStyle(.plain)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                        .help("清除已完成记录")
+                        .help("清除已完成与失败记录")
                 }
             }
 

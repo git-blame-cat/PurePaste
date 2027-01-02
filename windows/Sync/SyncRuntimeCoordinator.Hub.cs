@@ -230,14 +230,22 @@ public sealed partial class SyncRuntimeCoordinator
         var keys = await _store.CurrentKeysAsync(ct);
         if (keys is null || string.IsNullOrWhiteSpace(state.SpaceId)) return;
 
-        // 1. 纯 Blob 队列批量秒传检测 + 零拷贝分块上传
+        // 1. 纯 Blob 队列批量秒传检测 + 零拷贝分块上传（同时惰性自愈已删本地源文件）
         var autoLimitBytes = (long)_settings.AutoUploadMb * 1024 * 1024;
         var pendingUploads = await _store.PendingHubBlobUploadsAsync(_settings.SyncSensitive, autoLimitBytes, 64, ct);
-        var uploadCandidates = pendingUploads
-            .Where(pair => !string.IsNullOrWhiteSpace(pair.Blob.LocalPath) && File.Exists(pair.Blob.LocalPath))
-            .ToArray();
+        var uploadCandidates = new List<(SyncItemRecord Item, SyncItemBlobRecord Blob)>(pendingUploads.Count);
+        var missingUploadBlobs = new List<(string SyncKey, string BlobId)>();
+        foreach (var pair in pendingUploads)
+        {
+            if (BlobTransferRuntime.IsLocalBlobReadable(pair.Blob))
+                uploadCandidates.Add(pair);
+            else
+                missingUploadBlobs.Add((pair.Blob.SyncKey, pair.Blob.BlobId));
+        }
+        if (missingUploadBlobs.Count > 0)
+            await _store.MarkBlobsLocalUnavailableAsync(missingUploadBlobs, ct);
 
-        if (uploadCandidates.Length > 0)
+        if (uploadCandidates.Count > 0)
         {
             var ids = uploadCandidates.Select(c => c.Blob.BlobId).Distinct().Take(100).ToArray();
             var (present, _) = await hub.CheckBlobsAsync(ids, ct);
@@ -286,6 +294,10 @@ public sealed partial class SyncRuntimeCoordinator
                     _hubEpochStale = true;
                     SignalLan();
                     return;
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    await _store.MarkBlobsLocalUnavailableAsync([(b.SyncKey, b.BlobId)], ct);
                 }
                 catch { }
             }

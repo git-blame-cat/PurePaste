@@ -606,6 +606,22 @@ public sealed partial class SyncStore
             "UPDATE sync_item_blobs SET local_available = 1, local_path = $p, updated_at = $now WHERE sync_key = $sk AND blob_id = $bid",
             ct, ("$p", localPath), ("$now", Rfc3339Milliseconds.Now()), ("$sk", syncKey), ("$bid", blobId)), ct);
 
+    /// <summary>惰性将磁盘已缺失的本地 Blob 降级为 local_available=0（仅更新 sync_item_blobs，不污染本机卡片状态）。</summary>
+    public Task MarkBlobsLocalUnavailableAsync(IReadOnlyList<(string SyncKey, string BlobId)> pairs, CancellationToken ct = default)
+    {
+        if (pairs.Count == 0) return Task.CompletedTask;
+        return _database.WriteAsync(async (c, tx) =>
+        {
+            var now = Rfc3339Milliseconds.Now();
+            foreach (var (syncKey, blobId) in pairs)
+            {
+                await PurePasteDatabase.ExecAsync(c, tx,
+                    "UPDATE sync_item_blobs SET local_available = 0, updated_at = $now WHERE sync_key = $sk AND blob_id = $bid AND local_available = 1",
+                    ct, ("$now", now), ("$sk", syncKey), ("$bid", blobId));
+            }
+        }, ct);
+    }
+
     /// <summary>外置保存大文件落盘标记（单文件保持 local_available=1，多文件 ZIP 解包后置 0 避免误当原归档 seek）。</summary>
     public Task SetBlobExternalReadyAsync(string syncKey, string blobId, string localPath, bool localAvailable, CancellationToken ct = default) =>
         _database.WriteAsync((c, tx) => PurePasteDatabase.ExecAsync(c, tx,

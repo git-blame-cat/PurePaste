@@ -25,7 +25,16 @@ public sealed class DeviceCertificateStore
         // 必须使用 UserKeySet（非 PersistKeySet，随证书 Dispose 自动清理 CNG 临时容器）。
         var existing = _vault.TryGetDeviceSecret(_deviceId, "tls_pfx");
         if (existing is not null)
-            return X509CertificateLoader.LoadPkcs12(existing, string.Empty, X509KeyStorageFlags.UserKeySet);
+        {
+            try
+            {
+                return X509CertificateLoader.LoadPkcs12(existing, string.Empty, X509KeyStorageFlags.UserKeySet);
+            }
+            catch (CryptographicException)
+            {
+                _vault.DeleteDeviceSecret(_deviceId, "tls_pfx");
+            }
+        }
 
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest($"CN=PurePaste-{_deviceId}", key, HashAlgorithmName.SHA256);

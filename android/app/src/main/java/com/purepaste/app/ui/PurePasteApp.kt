@@ -1237,13 +1237,13 @@ fun PurePasteApp(
                         else -> "暂无大文件传输记录"
                     },
                     extraActions = {
-                        if (completedList.isNotEmpty()) {
+                        if (completedList.isNotEmpty() || failedList.isNotEmpty()) {
                             TextButton(onClick = {
                                 scope.launch {
-                                    val cleared = runtime.clearCompletedTransfers()
-                                    if (cleared > 0) Toast.makeText(context, "已清理 $cleared 条已完成记录", Toast.LENGTH_SHORT).show()
+                                    val cleared = runtime.clearFinishedTransfers()
+                                    if (cleared > 0) Toast.makeText(context, "已清理 $cleared 条记录", Toast.LENGTH_SHORT).show()
                                 }
-                            }) { Text("清理已完成", fontSize = 12.sp) }
+                            }) { Text("清理记录", fontSize = 12.sp) }
                         }
                     },
                     onClose = { showTransferSheet = false },

@@ -100,12 +100,17 @@ public sealed class BlobTransferRuntime
     public LiveTransferState? ActiveTransferFor(string syncKey) =>
         _active.Values.FirstOrDefault(t => t.SyncKey == syncKey && t.State is "running" or "pending");
 
-    public int ClearCompleted()
+    /// <summary>核验标记 local_available=1 的本地源文件是否仍可读（常规文件存在）。</summary>
+    public static bool IsLocalBlobReadable(SyncItemBlobRecord blob) =>
+        blob.LocalAvailable && !string.IsNullOrWhiteSpace(blob.LocalPath) && File.Exists(blob.LocalPath);
+
+    /// <summary>清理传输中心所有已完成与失败记录，保留进行中任务。</summary>
+    public int ClearFinished()
     {
         var removed = 0;
         foreach (var kv in _active.ToArray())
         {
-            if (kv.Value.State == "completed" && _active.TryRemove(kv.Key, out _)) removed++;
+            if (kv.Value.State is "completed" or "failed" && _active.TryRemove(kv.Key, out _)) removed++;
         }
         if (removed > 0) _onTransferStateChanged?.Invoke();
         return removed;

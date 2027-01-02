@@ -664,6 +664,11 @@ extension SyncEngine {
             return .json(status: .notFound, body: ProtocolV3.protocolError(code: "blob_not_found", message: "本地无此附件"))
         }
         if method == .HEAD && parts.count == 1 {
+            // HEAD 不读分块，显式核验磁盘常规文件仍存在，缺失时惰性置 local_available=0 并统一回 404
+            guard Database.isLocalBlobReadable(blob) else {
+                db.markBlobsLocalUnavailable([(blob.syncKey, blob.blobId)])
+                return .json(status: .notFound, body: ProtocolV3.protocolError(code: "blob_not_found", message: "本地无此附件"))
+            }
             return .binary(
                 status: .ok, contentType: "application/octet-stream",
                 headers: [
@@ -732,6 +737,8 @@ extension SyncEngine {
                         }
                     }
                 )
+            } catch ProtocolV3Error.invalidRecord("local_blob_missing") {
+                return .json(status: .notFound, body: ProtocolV3.protocolError(code: "blob_not_found", message: "本地无此附件"))
             } catch {
                 return .json(status: .notFound, body: ProtocolV3.protocolError(code: "blob_read_failed", message: error.localizedDescription))
             }

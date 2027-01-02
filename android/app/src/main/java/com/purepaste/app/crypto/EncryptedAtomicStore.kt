@@ -4,9 +4,14 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.AtomicFile
+import android.util.Log
 import java.io.File
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.ProviderException
+import java.security.UnrecoverableKeyException
+import javax.crypto.AEADBadTagException
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -41,28 +46,47 @@ class EncryptedAtomicStore(
     @Synchronized
     fun read(file: File, aad: ByteArray): ByteArray? {
         if (!file.exists()) return null
-        val payload = AtomicFile(file).readFully()
-        val ivStart: Int
-        val nonceLength: Int
-        if (includeNonceLengthByte) {
-            require(payload.size >= 2 + 12 + 16 && payload[0].toInt() == 1)
-            nonceLength = payload[1].toInt() and 255
-            require(nonceLength == 12 && payload.size > 2 + nonceLength)
-            ivStart = 2
-        } else {
-            require(payload.size > 29 && payload[0].toInt() == 1)
-            nonceLength = 12
-            ivStart = 1
+        return try {
+            val payload = AtomicFile(file).readFully()
+            val ivStart: Int
+            val nonceLength: Int
+            if (includeNonceLengthByte) {
+                require(payload.size >= 2 + 12 + 16 && payload[0].toInt() == 1)
+                nonceLength = payload[1].toInt() and 255
+                require(nonceLength == 12 && payload.size > 2 + nonceLength)
+                ivStart = 2
+            } else {
+                require(payload.size > 29 && payload[0].toInt() == 1)
+                nonceLength = 12
+                ivStart = 1
+            }
+            val cipherStart = ivStart + nonceLength
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, wrappingKey(), GCMParameterSpec(128, payload.copyOfRange(ivStart, cipherStart)))
+            cipher.updateAAD(aad)
+            cipher.doFinal(payload, cipherStart, payload.size - cipherStart)
+        } catch (error: Exception) {
+            when (error) {
+                is AEADBadTagException, is BadPaddingException, is InvalidKeyException, is UnrecoverableKeyException, is IllegalArgumentException -> {
+                    // 重装或数据还原后 AndroidKeyStore 包装密钥已变更，仅清理不可解密的旧密文，绝不误伤瞬态硬件异常
+                    Log.w("PurePasteCrypto", "密文文件不可解密，已清理 ${file.name}: ${error.javaClass.simpleName}")
+                    runCatching { file.delete() }
+                    null
+                }
+                else -> throw error
+            }
         }
-        val cipherStart = ivStart + nonceLength
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, wrappingKey(), GCMParameterSpec(128, payload.copyOfRange(ivStart, cipherStart)))
-        cipher.updateAAD(aad)
-        return cipher.doFinal(payload, cipherStart, payload.size - cipherStart)
     }
 
     @Synchronized
     fun delete(file: File): Boolean = file.delete()
+
+    @Synchronized
+    fun clearAll() {
+        directory.listFiles().orEmpty().forEach { entry ->
+            runCatching { if (entry.isDirectory) entry.deleteRecursively() else entry.delete() }
+        }
+    }
 
     private fun wrappingKey(): SecretKey {
         (keyStore.getKey(keyAlias, null) as? SecretKey)?.let { return it }

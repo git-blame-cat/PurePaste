@@ -163,6 +163,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     private lateinit var spaceCoordinator: SpaceLifecycleCoordinator
 
     @Volatile private var started = false
+    private var startupReconciled = false
     @Volatile private var lanEnabled = false
     @Volatile private var syncEnabled = true
     @Volatile private var hubEpochStale = false
@@ -502,8 +503,22 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
 
     suspend fun start() = startMutex.withLock {
         if (started) return
-        syncRepository.initialize()
+        if (syncRepository.initialize()) {
+            // 既有同步空间主密钥失效已无损切至独立空间，顺手清除失效云端地址避免误连
+            preferences.edit().remove("hub_url").remove("hub_tls_spki_pin").remove("hub_token_handoff_epoch").apply()
+        }
         runCatching { syncRepository.ensureLocalMemberAttestations() }
+        // 仅进程首次冷启同步清扫上次崩溃遗留的孤儿草稿与暂存租约，既消除冷启动分享竞态，又避免 stop->start 误清进行中导入
+        if (!startupReconciled) {
+            startupReconciled = true
+            runCatching {
+                syncRepository.cleanupStalePendingDrafts()
+                quotaLeases.reconcile(
+                    emptySet(),
+                    listOf(File(context.cacheDir, "share-import"), File(context.cacheDir, "clipboard-staging")),
+                )
+            }
+        }
         AndroidModeManager.setModeChangedListener { mode -> clipboard.applyMode(mode) }
         refreshActiveSnapshot()
         clipboard.start()
@@ -523,11 +538,6 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
         }
         scope.launch(Dispatchers.IO) {
             runCatching {
-                syncRepository.cleanupStalePendingDrafts()
-                quotaLeases.reconcile(
-                    emptySet(),
-                    listOf(File(context.cacheDir, "share-import"), File(context.cacheDir, "clipboard-staging")),
-                )
                 pairCommitStore.cleanup()
                 pairRequestGuards.cleanup()
                 cleanupCoordinator.cleanupAccordingToPreferences(100, forceMeasure = true)
@@ -656,7 +666,7 @@ class PurePasteRuntime(private val context: Context, private val scope: Coroutin
     suspend fun rotateKeys(newHubToken: String? = null): KeyRotationResult = spaceCoordinator.rotateKeys(newHubToken)
 
     // --- Blob 传输与外置 SAF 委托 ---
-    fun clearCompletedTransfers(): Int = blobCoordinator.clearCompletedTransfers()
+    fun clearFinishedTransfers(): Int = blobCoordinator.clearFinishedTransfers()
     suspend fun requestRemoteFile(syncKey: String) = blobCoordinator.requestRemoteFile(syncKey)
     fun isOverAutoDownloadLimit(sizeBytes: Long?): Boolean = blobCoordinator.isOverAutoDownloadLimit(sizeBytes)
     suspend fun remotePrimaryBlobMeta(syncKey: String): SyncItemBlobDetail? = blobCoordinator.remotePrimaryBlobMeta(syncKey)

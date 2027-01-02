@@ -4,14 +4,23 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class OnboardingState: ObservableObject {
-    @Published var step = 0
+    @Published var step: Int
     @Published var accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted()
+
+    init(initialStep: Int = 0) {
+        self.step = initialStep
+    }
 }
 
 struct OnboardingView: View {
     @ObservedObject var vm: AppViewModel
-    @StateObject private var state = OnboardingState()
+    @StateObject private var state: OnboardingState
     @StateObject private var localNetworkProbe = LocalNetworkPermissionProbe()
+
+    init(vm: AppViewModel, initialStep: Int = 0) {
+        self.vm = vm
+        _state = StateObject(wrappedValue: OnboardingState(initialStep: initialStep))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -45,8 +54,16 @@ struct OnboardingView: View {
                 }
                 Spacer()
                 if state.step < 4 {
-                    Button("继续") { withAnimation(.easeInOut(duration: 0.16)) { state.step += 1 } }
-                        .buttonStyle(.borderedProminent)
+                    HStack(spacing: 10) {
+                        if vm.settings.onboardingCompleted && state.step == 1 {
+                            Button("完成") { vm.panelController.closeOnboardingWindow() }
+                                .buttonStyle(.borderedProminent)
+                            Button("继续完整引导") { withAnimation(.easeInOut(duration: 0.16)) { state.step += 1 } }
+                        } else {
+                            Button("继续") { withAnimation(.easeInOut(duration: 0.16)) { state.step += 1 } }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
                 } else {
                     HStack(spacing: 10) {
                         Button("打开多端同步设置") {
@@ -69,7 +86,17 @@ struct OnboardingView: View {
         }
         .frame(width: 680, height: 500)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onAppear { localNetworkProbe.refresh() }
+        .onAppear {
+            state.accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted()
+            localNetworkProbe.refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            // 从系统设置授权后切回应用，自动刷新权限状态无需手动点刷新
+            state.accessibilityTrusted = FloatingPanelController.isAccessibilityTrusted()
+            if state.step == 1 && !localNetworkProbe.status.granted {
+                localNetworkProbe.refresh()
+            }
+        }
     }
 
     private var welcome: some View {
@@ -102,7 +129,13 @@ struct OnboardingView: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
-            permissionRow("辅助功能", detail: "用于把选中的剪贴板条目自动粘贴回当前活跃应用", state: state.accessibilityTrusted ? .granted : .needsAttention) {
+            permissionRow(
+                "辅助功能",
+                detail: state.accessibilityTrusted
+                    ? "用于把选中的剪贴板条目自动粘贴回当前活跃应用"
+                    : "用于自动粘贴回当前活跃应用（重装/换证书后若已有旧开关，请先移除再重新勾选）",
+                state: state.accessibilityTrusted ? .granted : .needsAttention
+            ) {
                 FloatingPanelController.openAccessibilitySettings()
             }
             permissionRow(

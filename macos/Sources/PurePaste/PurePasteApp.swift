@@ -18,6 +18,9 @@ final class PurePasteAppDelegate: NSObject, NSApplicationDelegate {
             observeIncomingPairing(vm)
             if !vm.settings.onboardingCompleted {
                 vm.panelController.openOnboardingWindow(rootView: OnboardingView(vm: vm))
+            } else if !FloatingPanelController.isAccessibilityTrusted() {
+                // 重装或换证书导致辅助功能权限失效时，启动即打开引导页并直达权限步骤
+                vm.panelController.openOnboardingWindow(rootView: OnboardingView(vm: vm, initialStep: 1))
             }
         } catch {
             let alert = NSAlert()

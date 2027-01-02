@@ -532,6 +532,11 @@ public sealed class LanSyncServer : IAsyncDisposable
                 return LanHttpResponse.Json(400, new { protocol_version = 3, error = new { code = "invalid_blob_id" } });
             var blob = await _store.FindLocalBlobAsync(lowerId, ct);
             if (blob is null) return LanHttpResponse.Empty(404);
+            if (!BlobTransferRuntime.IsLocalBlobReadable(blob))
+            {
+                await _store.MarkBlobsLocalUnavailableAsync([(blob.SyncKey, blob.BlobId)], ct);
+                return LanHttpResponse.JsonError(404, "blob_not_found", "本地无此附件");
+            }
             var resp = LanHttpResponse.Empty(200);
             resp.Headers["X-Blob-Status"] = "frozen";
             resp.Headers["X-Chunk-Count"] = blob.ChunkCount.ToString(CultureInfo.InvariantCulture);
@@ -554,7 +559,17 @@ public sealed class LanSyncServer : IAsyncDisposable
             var space = auth!.SpaceId;
             var epoch = auth.KeyEpoch;
             var keys = _vault.TryGetDerivedKeys(space, epoch) ?? throw new CryptographicException("key_unavailable");
-            var (cipher, sha) = _blobs.SealChunkZeroCopy(blob, index, space, epoch, keys);
+            (byte[] Ciphertext, string Sha256) sealedChunk;
+            try
+            {
+                sealedChunk = _blobs.SealChunkZeroCopy(blob, index, space, epoch, keys);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                await _store.MarkBlobsLocalUnavailableAsync([(blob.SyncKey, blob.BlobId)], ct);
+                return LanHttpResponse.JsonError(404, "blob_not_found", "本地无此附件");
+            }
+            var (cipher, sha) = sealedChunk;
             _blobs.BeginLanChunkServe(blob, index);
 
             var resp = LanHttpResponse.StreamedBinary(
@@ -781,6 +796,7 @@ public sealed class LanSyncServer : IAsyncDisposable
         var meta = new List<LanSidecarBlobMeta>();
         var blobs = new List<byte[]>();
         var seenSidecarIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var missingBlobs = new List<(string SyncKey, string BlobId)>();
         var budget = 0;
 
         foreach (var si in items)
@@ -791,10 +807,22 @@ public sealed class LanSyncServer : IAsyncDisposable
             var itemBlobs = payload.SealedDeleted ? [] : await _store.BlobsForItemAsync(si.SyncKey, ct);
             var allIds = itemBlobs.Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray();
             var reqIds = itemBlobs.Where(b => !b.Optional).Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray();
-            var availIds = itemBlobs.Where(b => b.LocalAvailable).Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray();
+            // 按实核验 local_available=1 的本地源文件，已缺失项剔出 available_blob_ids 并批量惰性自愈
+            var readableBlobs = new List<SyncItemBlobRecord>(itemBlobs.Count);
+            foreach (var b in itemBlobs)
+            {
+                if (!b.LocalAvailable) continue;
+                if (BlobTransferRuntime.IsLocalBlobReadable(b))
+                    readableBlobs.Add(b);
+                else
+                    missingBlobs.Add((b.SyncKey, b.BlobId));
+            }
+            var availIds = readableBlobs.Select(b => b.BlobId).OrderBy(id => id, StringComparer.Ordinal).ToArray();
             wires.Add(createWire(si, payload, itemKey, allIds, reqIds, availIds));
-            CollectSidecars(itemBlobs, spaceId, keyEpoch, keys, meta, blobs, seenSidecarIds, ref budget);
+            CollectSidecars(readableBlobs, spaceId, keyEpoch, keys, meta, blobs, seenSidecarIds, ref budget);
         }
+        if (missingBlobs.Count > 0)
+            await _store.MarkBlobsLocalUnavailableAsync(missingBlobs, ct);
         return (wires, meta, blobs);
     }
 

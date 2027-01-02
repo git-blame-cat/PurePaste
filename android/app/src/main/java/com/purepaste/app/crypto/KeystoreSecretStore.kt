@@ -42,6 +42,11 @@ class KeystoreSecretStore(context: Context) {
         return store.delete(fileFor(descriptor(spaceId, keyEpoch, purpose)))
     }
 
+    @Synchronized fun clearAllSecrets() {
+        memoryCache.clear()
+        store.clearAll()
+    }
+
     private fun cacheKey(spaceId: String, keyEpoch: Long, purpose: SecretPurpose) = "$spaceId:$keyEpoch:${purpose.wireName}"
 
     fun putEpochSecrets(spaceId: String, keyEpoch: Long, groupKey: ByteArray, hubToken: String?) {

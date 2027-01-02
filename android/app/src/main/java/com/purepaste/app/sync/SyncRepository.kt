@@ -42,13 +42,14 @@ class SyncRepository(
     private val syncDao = db.syncDao()
     private val clipboardDao = db.clipboardDao()
 
-    suspend fun initialize() {
+    /** 初始化本地空间；若检测到既有空间主密钥丢失/不可解密，则清理旧密文并无损切至新独立空间，返回 true。 */
+    suspend fun initialize(): Boolean {
         // 正常冷启动快路径：先在写事务外校验状态与密钥，避免占用 SQLite 唯一写连接执行 StrongBox 解密并阻塞首屏查询
         val existing = syncDao.state()
         if (existing != null && existing.spaceId.isNotBlank() && existing.keyEpoch >= 1L) {
-            if (secrets.get(existing.spaceId, existing.keyEpoch, SecretPurpose.GROUP_KEY) != null) return
+            if (secrets.get(existing.spaceId, existing.keyEpoch, SecretPurpose.GROUP_KEY) != null) return false
         }
-        db.inImmediateTransaction {
+        val needsFreshSpace = db.inImmediateTransaction {
             val now = ProtocolTime.now()
             syncDao.initializeState(SyncStateEntity(updatedAt = now))
             val state = requireNotNull(syncDao.state())
@@ -57,11 +58,18 @@ class SyncRepository(
                 val groupKey = ProtocolCrypto.generateGroupKey()
                 secrets.putEpochSecrets(spaceId, 1L, groupKey, null)
                 syncDao.switchSpaceState(spaceId, "我的同步空间", 1L, null, now)
-            } else if (secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.GROUP_KEY) == null) {
-                val groupKey = ProtocolCrypto.generateGroupKey()
-                secrets.putEpochSecrets(state.spaceId, state.keyEpoch, groupKey, null)
+                false
+            } else {
+                // 已有空间但密钥已丢失时，绝不在原 space_id 下静默生成不匹配密钥，交给 switchSpace 切至全新独立空间
+                secrets.get(state.spaceId, state.keyEpoch, SecretPurpose.GROUP_KEY) == null
             }
         }
+        if (needsFreshSpace) {
+            secrets.clearAllSecrets()
+            switchSpace(UuidV7.create(), "我的同步空间", 1L, ProtocolCrypto.generateGroupKey(), null)
+            return true
+        }
+        return false
     }
 
     suspend fun activeState(): SyncStateEntity = syncDao.state() ?: throw ProtocolFailure("space_not_initialized")

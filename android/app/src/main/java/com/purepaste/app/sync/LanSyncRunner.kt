@@ -86,6 +86,10 @@ internal class LanSyncRunner(
             val blobId = parts[0].lowercase()
             if (!ProtocolValidation.lowerHex(blobId, 32)) return ProtocolValidator.error(400, "invalid_blob_id")
             val blob = database.syncDao().findLocalBlob(blobId) ?: return ProtocolValidator.error(404, "blob_not_found")
+            if (!blobEngine.isLocalBlobReadable(blob)) {
+                blobEngine.markBlobsLocalUnavailable(listOf(blob))
+                return ProtocolValidator.error(404, "blob_not_found")
+            }
             return LanHttpResponse(
                 status = 200,
                 contentType = "application/octet-stream",
@@ -102,7 +106,15 @@ internal class LanSyncRunner(
         if (!ProtocolValidation.lowerHex(blobId, 32)) return ProtocolValidator.error(400, "invalid_blob_id")
         val blob = database.syncDao().findLocalBlob(blobId) ?: return ProtocolValidator.error(404, "blob_not_found")
         val keys = secrets.derivedKeys(peer.spaceId, peer.keyEpoch) ?: return ProtocolValidator.error(503, "key_unavailable")
-        val (cipher, sha) = blobEngine.sealChunkZeroCopy(blob, index, keys)
+        val (cipher, sha) = try {
+            blobEngine.sealChunkZeroCopy(blob, index, keys)
+        } catch (err: ProtocolFailure) {
+            if (err.code == "blob_source_missing") {
+                blobEngine.markBlobsLocalUnavailable(listOf(blob))
+                return ProtocolValidator.error(404, "blob_not_found")
+            }
+            throw err
+        }
         blobEngine.beginLanChunkServe(blob, index)
         val chunkPlain = minOf(blob.chunkSize.toLong(), (blob.plaintextBytes - index.toLong() * blob.chunkSize.toLong()).coerceAtLeast(0L))
         val cipherTotal = maxOf(1L, cipher.size.toLong())
@@ -563,7 +575,7 @@ internal class LanSyncRunner(
         keyEpoch: Int,
         keys: DerivedKeys,
     ): Triple<List<HubSyncPushItem>, List<LanSidecarBlobMeta>, List<ByteArray>> =
-        buildLanWireBatch(items, keys) { si, itemKey, payload, blobs ->
+        buildLanWireBatch(items, keys) { si, itemKey, payload, blobs, availableBlobIds ->
             HubSyncPushItem(
                 itemKey = itemKey,
                 entityKind = si.entityKind,
@@ -573,7 +585,7 @@ internal class LanSyncRunner(
                 protected = payload.sealedProtected,
                 blobIds = blobs.map { it.blobId }.sorted(),
                 requiredBlobIds = blobs.filter { !it.optional }.map { it.blobId }.sorted(),
-                availableBlobIds = blobs.filter { it.localAvailable }.map { it.blobId }.sorted(),
+                availableBlobIds = availableBlobIds,
                 envelope = ProtocolCrypto.base64Url(payload.envelope),
                 envelopeSha256 = payload.envelopeSha256,
             )
@@ -584,7 +596,7 @@ internal class LanSyncRunner(
         keyEpoch: Int,
         keys: DerivedKeys,
     ): Triple<List<HubSyncPulledItem>, List<LanSidecarBlobMeta>, List<ByteArray>> =
-        buildLanWireBatch(items, keys) { si, itemKey, payload, blobs ->
+        buildLanWireBatch(items, keys) { si, itemKey, payload, blobs, availableBlobIds ->
             HubSyncPulledItem(
                 seq = si.localSeq,
                 itemKey = itemKey,
@@ -595,7 +607,7 @@ internal class LanSyncRunner(
                 protected = payload.sealedProtected,
                 blobIds = blobs.map { it.blobId }.sorted(),
                 requiredBlobIds = blobs.filter { !it.optional }.map { it.blobId }.sorted(),
-                availableBlobIds = blobs.filter { it.localAvailable }.map { it.blobId }.sorted(),
+                availableBlobIds = availableBlobIds,
                 envelope = ProtocolCrypto.base64Url(payload.envelope),
                 envelopeSha256 = payload.envelopeSha256,
                 updatedAt = si.updatedAt,
@@ -611,22 +623,34 @@ internal class LanSyncRunner(
             itemKey: String,
             payload: com.purepaste.app.storage.SyncItemPayloadEntity,
             blobs: List<com.purepaste.app.storage.SyncItemBlobDetail>,
+            availableBlobIds: List<String>,
         ) -> T,
     ): Triple<List<T>, List<LanSidecarBlobMeta>, List<ByteArray>> {
         val wires = mutableListOf<T>()
         val sidecarMeta = mutableListOf<LanSidecarBlobMeta>()
         val sidecarBytes = mutableListOf<ByteArray>()
         val seenSidecarIds = HashSet<String>()
+        val missingBlobs = mutableListOf<com.purepaste.app.storage.SyncItemBlobDetail>()
         var sidecarBudget = 0
         for (si in items) {
             val payload = database.syncDao().payload(si.syncKey) ?: continue
             val itemKey = si.itemKey ?: ProtocolCrypto.itemKey(si.syncKey, keys.itemKeySecret)
             val blobs = if (payload.sealedDeleted) emptyList() else database.syncDao().blobsForItem(si.syncKey)
-            wires += buildWire(si, itemKey, payload, blobs)
+            // 按实核验 local_available=1 的本地源文件，已缺失项剔出 available_blob_ids 并批量惰性自愈
+            val readableBlobs = mutableListOf<com.purepaste.app.storage.SyncItemBlobDetail>()
             for (blob in blobs) {
+                if (!blob.localAvailable) continue
+                if (blobEngine.isLocalBlobReadable(blob)) {
+                    readableBlobs += blob
+                } else {
+                    missingBlobs += blob
+                }
+            }
+            wires += buildWire(si, itemKey, payload, blobs, readableBlobs.map { it.blobId }.sorted())
+            for (blob in readableBlobs) {
                 val blobKey = blob.blobId.lowercase()
                 if (blobKey in seenSidecarIds) continue
-                val eligibleSidecar = blob.localAvailable && blob.chunkCount == 1 &&
+                val eligibleSidecar = blob.chunkCount == 1 &&
                     ((blob.role == "image" && blob.plaintextBytes <= INLINE_BLOB_LIMIT_BYTES) || blob.role == "source_icon")
                 if (eligibleSidecar && sidecarBudget + blob.plaintextBytes.toInt() + 128 <= LAN_BUNDLE_MAX_BLOB_BYTES) {
                     runCatching {
@@ -640,6 +664,9 @@ internal class LanSyncRunner(
                     }
                 }
             }
+        }
+        if (missingBlobs.isNotEmpty()) {
+            blobEngine.markBlobsLocalUnavailable(missingBlobs)
         }
         return Triple(wires, sidecarMeta, sidecarBytes)
     }

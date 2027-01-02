@@ -155,9 +155,27 @@ extension Database {
         """, [.text(syncKey), .text(syncKey)], on: writeDB) { _ in true } ?? false
     }
 
+    /// 过滤当前仍可读的本地 Blob，并收集已缺失项待读锁释放后批量惰性自愈。
+    private static func filterReadableLocalBlobs(
+        _ blobs: [StoredSyncBlob],
+        missing: inout [(syncKey: String, blobId: String)]
+    ) -> [StoredSyncBlob] {
+        var readable: [StoredSyncBlob] = []
+        readable.reserveCapacity(blobs.count)
+        for blob in blobs where blob.localAvailable {
+            if isLocalBlobReadable(blob) {
+                readable.append(blob)
+            } else {
+                missing.append((blob.syncKey, blob.blobId))
+            }
+        }
+        return readable
+    }
+
     /// 零合成待发数学谓词查询：实时派生某目标待推送条目，含不可变 sync_eligible 与敏感过滤开关。
     func pendingPushCandidates(targetId: String, syncSensitive: Bool, limit: Int = 50, includeMembers: Bool = false) -> [PendingPushCandidate] {
-        readQueue.sync {
+        // 先在 readQueue 内完成纯 SQLite 读取，释放读锁后再做磁盘 stat 与惰性自愈，避免阻塞 UI 读队列
+        let rawRows = readQueue.sync {
             let now = Self.timestamp(Date())
             return query("""
             SELECT si.sync_key, si.item_key, si.entity_kind, p.key_epoch, si.hub_rev, si.local_seq,
@@ -178,27 +196,41 @@ extension Database {
                 let syncKey = r.text(0)
                 let deleted = r.bool(6)
                 let blobs = deleted ? [] : loadBlobsUnlocked(syncKey: syncKey, on: readDB)
-                return PendingPushCandidate(
+                return (
                     syncKey: syncKey, itemKey: r.text(1), entityKind: r.text(2),
                     keyEpoch: r.int(3), hubRev: r.int64(4), localSeq: r.int64(5),
                     deleted: deleted, protected: r.bool(7),
                     envelope: r.blob(8), envelopeSHA256: r.text(9),
-                    blobIds: blobs.map(\.blobId).sorted(),
-                    requiredBlobIds: blobs.filter { !$0.optional }.map(\.blobId).sorted(),
-                    availableBlobIds: blobs.filter(\.localAvailable).map(\.blobId).sorted(),
-                    inlineCandidates: blobs.filter { $0.localAvailable && $0.plaintextBytes <= Int64(ProtocolV3.inlineBlobLimit) && $0.chunkCount == 1 }
+                    blobs: blobs
                 )
             }
         }
+        var missingBlobs: [(syncKey: String, blobId: String)] = []
+        let candidates = rawRows.map { row in
+            let readable = Self.filterReadableLocalBlobs(row.blobs, missing: &missingBlobs)
+            return PendingPushCandidate(
+                syncKey: row.syncKey, itemKey: row.itemKey, entityKind: row.entityKind,
+                keyEpoch: row.keyEpoch, hubRev: row.hubRev, localSeq: row.localSeq,
+                deleted: row.deleted, protected: row.protected,
+                envelope: row.envelope, envelopeSHA256: row.envelopeSHA256,
+                blobIds: row.blobs.map(\.blobId).sorted(),
+                requiredBlobIds: row.blobs.filter { !$0.optional }.map(\.blobId).sorted(),
+                availableBlobIds: readable.map(\.blobId).sorted(),
+                inlineCandidates: readable.filter { $0.plaintextBytes <= Int64(ProtocolV3.inlineBlobLimit) && $0.chunkCount == 1 }
+            )
+        }
+        markBlobsLocalUnavailable(missingBlobs)
+        return candidates
     }
 
     /// 供 LAN 响应拉取：返回 local_seq > afterSeq 且 <= preWriteLatestSeq（倒序）的就绪快照，严格遵循 sync_eligible。
     func localPullItems(afterSeq: Int64, beforeSeq: Int64?, maxSeq: Int64, syncSensitive: Bool, limit: Int, includeMembers: Bool = false) -> ([WireSyncItem], Int64?, Bool, [StoredSyncBlob]) {
-        readQueue.sync {
-            let cappedLimit = max(1, min(limit, 50))
-            var upper = maxSeq
-            if let beforeSeq, beforeSeq > 0 { upper = min(upper, beforeSeq - 1) }
-            guard upper > afterSeq else { return ([], nil, false, []) }
+        let cappedLimit = max(1, min(limit, 50))
+        var upper = maxSeq
+        if let beforeSeq, beforeSeq > 0 { upper = min(upper, beforeSeq - 1) }
+        guard upper > afterSeq else { return ([], nil, false, []) }
+        // 先在 readQueue 内完成纯 SQLite 读取，释放读锁后再做磁盘 stat 与惰性自愈，避免阻塞 UI 读队列
+        let (rawRows, hasMore) = readQueue.sync {
             var rows = query("""
             SELECT si.local_seq, si.sync_key, si.item_key, si.entity_kind, p.key_epoch, si.hub_rev,
                    p.sealed_deleted, p.sealed_protected, p.envelope, p.envelope_sha256, si.updated_at
@@ -211,28 +243,43 @@ extension Database {
               AND si.local_seq > ? AND si.local_seq <= ?
             ORDER BY si.local_seq DESC
             LIMIT ?;
-            """, [.bool(includeMembers), .bool(syncSensitive), .int64(afterSeq), .int64(upper), .int(cappedLimit + 1)], on: readDB) { r -> (WireSyncItem, [StoredSyncBlob]) in
+            """, [.bool(includeMembers), .bool(syncSensitive), .int64(afterSeq), .int64(upper), .int(cappedLimit + 1)], on: readDB) { r in
                 let syncKey = r.text(1)
                 let deleted = r.bool(6)
                 let blobs = deleted ? [] : loadBlobsUnlocked(syncKey: syncKey, on: readDB)
-                let wire = WireSyncItem(
+                return (
                     seq: r.int64(0), itemKey: r.text(2), entityKind: r.text(3),
                     keyEpoch: r.int(4), hubRev: r.int64(5),
                     deleted: deleted, protected: r.bool(7),
-                    blobIds: blobs.map(\.blobId).sorted(),
-                    requiredBlobIds: blobs.filter { !$0.optional }.map(\.blobId).sorted(),
-                    availableBlobIds: blobs.filter(\.localAvailable).map(\.blobId).sorted(),
-                    envelope: SyncCrypto.base64UrlEncode(r.blob(8)),
-                    envelopeSHA256: r.text(9), updatedAt: r.text(10)
+                    envelope: r.blob(8), envelopeSHA256: r.text(9), updatedAt: r.text(10),
+                    blobs: blobs
                 )
-                let itemInline = blobs.filter { $0.localAvailable && $0.plaintextBytes <= Int64(ProtocolV3.inlineBlobLimit) && $0.chunkCount == 1 }
-                return (wire, itemInline)
             }
-            let hasMore = rows.count > cappedLimit
-            if hasMore { rows = Array(rows.prefix(cappedLimit)) }
-            let items = rows.map(\.0)
-            return (items, items.last?.seq, hasMore, rows.flatMap(\.1))
+            let more = rows.count > cappedLimit
+            if more { rows = Array(rows.prefix(cappedLimit)) }
+            return (rows, more)
         }
+        guard !rawRows.isEmpty else { return ([], nil, false, []) }
+        var missingBlobs: [(syncKey: String, blobId: String)] = []
+        var items: [WireSyncItem] = []
+        var inlineBlobs: [StoredSyncBlob] = []
+        items.reserveCapacity(rawRows.count)
+        for row in rawRows {
+            let readable = Self.filterReadableLocalBlobs(row.blobs, missing: &missingBlobs)
+            items.append(WireSyncItem(
+                seq: row.seq, itemKey: row.itemKey, entityKind: row.entityKind,
+                keyEpoch: row.keyEpoch, hubRev: row.hubRev,
+                deleted: row.deleted, protected: row.protected,
+                blobIds: row.blobs.map(\.blobId).sorted(),
+                requiredBlobIds: row.blobs.filter { !$0.optional }.map(\.blobId).sorted(),
+                availableBlobIds: readable.map(\.blobId).sorted(),
+                envelope: SyncCrypto.base64UrlEncode(row.envelope),
+                envelopeSHA256: row.envelopeSHA256, updatedAt: row.updatedAt
+            ))
+            inlineBlobs.append(contentsOf: readable.filter { $0.plaintextBytes <= Int64(ProtocolV3.inlineBlobLimit) && $0.chunkCount == 1 })
+        }
+        markBlobsLocalUnavailable(missingBlobs)
+        return (items, items.last?.seq, hasMore, inlineBlobs)
     }
 
     func recordHubSyncAccepted(_ accepted: [SyncAcceptedItem], pushedSeqByItemKey: [String: Int64], requiredBlobCountByItemKey: [String: Int]) throws {

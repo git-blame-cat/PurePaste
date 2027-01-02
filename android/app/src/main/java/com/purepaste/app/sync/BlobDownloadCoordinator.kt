@@ -66,11 +66,7 @@ internal class BlobDownloadCoordinator(
 
     fun clearOptionalIconAttempts() = optionalIconAttempts.clear()
 
-    fun clearCompletedTransfers(): Int {
-        val before = blobEngine.transfers.value.count { it.state == "completed" }
-        blobEngine.clearCompleted()
-        return before
-    }
+    fun clearFinishedTransfers(): Int = blobEngine.clearFinished()
 
     fun isOverAutoDownloadLimit(sizeBytes: Long?): Boolean {
         val size = sizeBytes ?: return false

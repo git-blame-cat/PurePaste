@@ -80,16 +80,18 @@ internal fun SyncSettingsDetail(
     var qrError by remember { mutableStateOf<String?>(null) }
     var pasteLinkDraft by remember { mutableStateOf("") }
 
-    var hubUrl by remember { mutableStateOf(runtime.configuredHubUrl()) }
+    val persistedHubUrl = remember(prefGen) { runtime.configuredHubUrl() }
+    val persistedHubSpkiPin = remember(prefGen) { runtime.configuredHubSpkiPin() }
+    var hubUrl by remember { mutableStateOf(persistedHubUrl) }
     var hubToken by remember { mutableStateOf("") }
-    var hubSpkiPin by remember { mutableStateOf(runtime.configuredHubSpkiPin()) }
-    // 打开同步设置或切换空间/轮换密钥后回填已保存的 hub_token，直接明文展示且保存后绝不清空
-    LaunchedEffect(state?.spaceId, state?.keyEpoch) {
-        hubUrl = runtime.configuredHubUrl()
+    var hubSpkiPin by remember { mutableStateOf(persistedHubSpkiPin) }
+    // 打开同步设置、切换空间/轮换密钥，或配对写回 hub_url/spki 后均立即回填输入框与凭证；不以裸 prefGen 为 key，避免切其他开关清空用户输入草稿
+    LaunchedEffect(state?.spaceId, state?.keyEpoch, persistedHubUrl, persistedHubSpkiPin) {
+        hubUrl = persistedHubUrl
         hubToken = runtime.configuredHubToken()
-        hubSpkiPin = runtime.configuredHubSpkiPin()
+        hubSpkiPin = persistedHubSpkiPin
     }
-    val hubConfigured = remember(prefGen, hubUrl, state?.spaceId) { syncOn && runtime.configuredHubUrl().isNotBlank() }
+    val hubConfigured = syncOn && persistedHubUrl.isNotBlank()
 
     var hubTestResult by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var hubTesting by remember { mutableStateOf(false) }
@@ -519,7 +521,7 @@ internal fun SyncSettingsDetail(
                         hubTesting = false
                     }
                 }
-                if (runtime.configuredHubUrl().isNotBlank()) {
+                if (persistedHubUrl.isNotBlank()) {
                     CompactOutlinedButton("断开", height = 34.dp) {
                         scope.launch {
                             runtime.disableHub()
@@ -647,7 +649,7 @@ internal fun SyncSettingsDetail(
                         onClick = { showRotateConfirm = true },
                     )
                 }
-                if (runtime.configuredHubUrl().isNotBlank()) {
+                if (persistedHubUrl.isNotBlank()) {
                     SectionDivider(colors.hairline)
                     DangerActionRow(
                         title = "清空云端空间数据…",
